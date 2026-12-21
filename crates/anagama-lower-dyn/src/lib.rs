@@ -4860,6 +4860,237 @@ fn arr_join_elem(v: &Value, _sep: &str) -> String {
 /// collapse to `[Object]`/`[Array]`/`[Map]`/`[Set]`).
 const INSPECT_DEPTH: usize = 2;
 
+/// PAH58: Node's default `util.inspect` line width (`breakLength`).
+const INSPECT_BREAK: usize = 80;
+
+/// PAH58: identity of a container while inspecting, for Node's
+/// `[Circular *N]` / `<ref *N>` back-reference markers. Arrays use
+/// their monotone allocation id; objects use the fields allocation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InspectId {
+    Arr(u64),
+    Obj(usize),
+}
+
+/// PAH58: per-argument inspect state. `stack` holds the containers on
+/// the current path (a repeat is a cycle), `refs` the numbers assigned
+/// to cycled containers in first-hit order, and `indent` the
+/// indentation of the line the current container starts on.
+struct InspectCtx {
+    stack: Vec<InspectId>,
+    refs: Vec<(InspectId, usize)>,
+    indent: usize,
+}
+
+impl InspectCtx {
+    fn new() -> Self {
+        Self {
+            stack: Vec::new(),
+            refs: Vec::new(),
+            indent: 0,
+        }
+    }
+
+    /// Enter a container; `Some("[Circular *N]")` when it is already
+    /// on the path (Node numbers the first such hit 1).
+    fn enter(&mut self, id: InspectId) -> Option<String> {
+        if self.stack.contains(&id) {
+            let n = match self.refs.iter().find(|(i, _)| *i == id) {
+                Some((_, n)) => *n,
+                None => {
+                    let n = self.refs.len() + 1;
+                    self.refs.push((id, n));
+                    n
+                }
+            };
+            return Some(format!("[Circular *{n}]"));
+        }
+        self.stack.push(id);
+        None
+    }
+
+    /// Leave a container, returning the `<ref *N>` prefix when some
+    /// descendant pointed back at it.
+    fn leave(&mut self, id: InspectId) -> Option<String> {
+        self.stack.pop();
+        self.refs
+            .iter()
+            .find(|(i, _)| *i == id)
+            .map(|(_, n)| format!("<ref *{n}>"))
+    }
+}
+
+/// PAH58: display width of one inspect entry (no ANSI colors here, so
+/// the character count is the visible width).
+fn inspect_width(s: &str) -> usize {
+    s.chars().count()
+}
+
+fn inspect_pad_start(s: &str, width: usize) -> String {
+    let w = inspect_width(s);
+    if w >= width {
+        s.to_string()
+    } else {
+        format!("{}{}", " ".repeat(width - w), s)
+    }
+}
+
+fn inspect_pad_end(s: &str, width: usize) -> String {
+    let w = inspect_width(s);
+    if w >= width {
+        s.to_string()
+    } else {
+        format!("{}{}", s, " ".repeat(width - w))
+    }
+}
+
+/// PAH58: Node `isBelowBreakLength` (inspect.js) for the single-line form.
+fn inspect_below_break(output: &[String], start: usize, base: &str) -> bool {
+    let mut total = output.len() + start;
+    if total + output.len() > INSPECT_BREAK {
+        return false;
+    }
+    for o in output {
+        total += inspect_width(o);
+        if total > INSPECT_BREAK {
+            return false;
+        }
+    }
+    base.is_empty() || !base.contains('\n')
+}
+
+/// PAH58: Node `groupArrayElements` (inspect.js) ported for color-free
+/// strings: packs array entries into aligned columns (numeric entries are
+/// right-aligned, others left-aligned) once they no longer fit a line.
+fn group_array_elements(
+    indent: usize,
+    output: Vec<String>,
+    elems: Option<&[Value]>,
+) -> Vec<String> {
+    let output_length = output.len();
+    let mut total_length = 0usize;
+    let mut max_length = 0usize;
+    let mut data_len = Vec::with_capacity(output_length);
+    // Separator space: one for the comma, one for the following space.
+    let separator_space = 2usize;
+    for o in &output {
+        let len = inspect_width(o);
+        data_len.push(len);
+        total_length += len + separator_space;
+        max_length = max_length.max(len);
+    }
+    let actual_max = max_length + separator_space;
+    // At least three entries must fit, and the entries must not be wildly
+    // different in length (a single long entry among short ones).
+    if actual_max * 3 + indent < INSPECT_BREAK
+        && ((total_length as f64 / actual_max as f64) > 5.0 || max_length <= 6)
+    {
+        let approx_char_heights = 2.5f64;
+        let average_bias = (actual_max as f64 - total_length as f64 / output_length as f64).sqrt();
+        let biased_max = (actual_max as f64 - 3.0 - average_bias).max(1.0);
+        let columns = (((approx_char_heights * biased_max * output_length as f64).sqrt()
+            / biased_max)
+            .round() as usize)
+            .min((INSPECT_BREAK - indent) / actual_max)
+            .min(12)
+            .min(15);
+        if columns <= 1 {
+            return output;
+        }
+        let mut max_line_length = vec![0usize; columns];
+        for (i, slot) in max_line_length.iter_mut().enumerate() {
+            let mut line_max = 0usize;
+            let mut j = i;
+            while j < output_length {
+                line_max = line_max.max(data_len[j]);
+                j += columns;
+            }
+            *slot = line_max + separator_space;
+        }
+        // Node right-aligns numeric arrays, left-aligns everything else
+        // (and treats a missing element as non-numeric).
+        let pad_start = match elems {
+            Some(vs) => vs
+                .iter()
+                .all(|v| matches!(v, Value::Num(_) | Value::BigInt(_))),
+            None => true,
+        };
+        let mut tmp = Vec::new();
+        let mut i = 0;
+        while i < output_length {
+            let max = (i + columns).min(output_length);
+            let mut s = String::new();
+            let mut j = i;
+            while j + 1 < max {
+                let padding = max_line_length[j - i] + inspect_width(&output[j]) - data_len[j];
+                let piece = format!("{}, ", output[j]);
+                let padded = if pad_start {
+                    inspect_pad_start(&piece, padding)
+                } else {
+                    inspect_pad_end(&piece, padding)
+                };
+                s.push_str(&padded);
+                j += 1;
+            }
+            if pad_start {
+                let padding = max_line_length[j - i] + inspect_width(&output[j])
+                    - data_len[j]
+                    - separator_space;
+                s.push_str(&inspect_pad_start(&output[j], padding));
+            } else {
+                s.push_str(&output[j]);
+            }
+            tmp.push(s);
+            i += columns;
+        }
+        return tmp;
+    }
+    output
+}
+
+/// PAH58: Node `reduceToSingleString` (inspect.js) for the compact mode
+/// used by console: group long arrays, keep a container on one line when
+/// it fits, otherwise put every entry on its own line at `ctx.indent`.
+fn inspect_reduce(
+    ctx: &mut InspectCtx,
+    mut output: Vec<String>,
+    base: &str,
+    braces: (&str, &str),
+    array_extras: bool,
+    elems: Option<&[Value]>,
+) -> String {
+    let entries = output.len();
+    if array_extras && entries > 6 {
+        output = group_array_elements(ctx.indent, output, elems);
+    }
+    if entries == output.len() {
+        let start = output.len() + ctx.indent + braces.0.len() + base.len() + 10;
+        if inspect_below_break(&output, start, base) {
+            let joined = output.join(", ");
+            if !joined.contains('\n') {
+                let prefix = if base.is_empty() {
+                    String::new()
+                } else {
+                    format!("{base} ")
+                };
+                return format!("{prefix}{} {joined} {}", braces.0, braces.1);
+            }
+        }
+    }
+    let indentation = format!("\n{}", " ".repeat(ctx.indent));
+    let prefix = if base.is_empty() {
+        String::new()
+    } else {
+        format!("{base} ")
+    };
+    format!(
+        "{prefix}{}{indentation}  {}{indentation}{}",
+        braces.0,
+        output.join(&format!(",{indentation}  ")),
+        braces.1
+    )
+}
+
 /// PAH57: quote a string the way Node's inspect does. Default is a
 /// single quote; a string holding a single quote switches to double,
 /// and one holding both switches to a backtick (unless it also holds
@@ -19431,25 +19662,28 @@ impl<'m> DynVm<'m> {
         self.object_proto.clone().unwrap()
     }
 
-    /// Console-print display (Batch IY2): Number/Boolean
+    /// Console-print display (Batch IY2): Number/Boolean/Boolean
     /// wrappers inspect as `[Number: 5]` / `[Boolean: true]`.
     ///
-    /// PAH57: Node-like simple inspect for the common cases. Top-level
+    /// PAH57/58: Node-like simple inspect for the common cases. Top-level
     /// strings print raw (console.log's format), everything else is
     /// inspected: arrays/objects with brackets and quoted nested
     /// strings, Map/Set with their size tag, functions by name, holes as
-    /// `<n empty item(s)>`, and a depth-2 collapse. Recorded subset:
-    /// no breakLength line wrapping, no circular back-references
-    /// (`<ref *1>`), no constructor prefix on class instances, no extra
-    /// named/symbol array properties, no typed-array/Buffer/RegExp/
-    /// Error/Promise tags, and `ObjRt` keeps its `[object Object]` form.
+    /// `<n empty item(s)>`, a depth-2 collapse, circular `<ref *N>` /
+    /// `[Circular *N]` markers, `Uint8Array(n) [...]`/`<Buffer xx>` byte
+    /// views, Date's ISO form, `[Getter]`-style accessor labels, boxed
+    /// primitives, class-instance `Name { ... }` prefixes and Node's
+    /// breakLength-80 line wrapping. Recorded subset: no extra
+    /// named/symbol array properties, no RegExp/Error/Promise tags, no
+    /// getter invocation, and `ObjRt` keeps its `[object Object]` form.
     fn print_display(&self, v: &Value) -> String {
-        self.inspect_value(v, 0, false)
+        let mut ctx = InspectCtx::new();
+        self.inspect_value(v, &mut ctx, 0, false)
     }
 
     /// PAH57: one inspect pass. `nested` is false only for the
     /// console.log argument itself, which is where a string prints raw.
-    fn inspect_value(&self, v: &Value, depth: usize, nested: bool) -> String {
+    fn inspect_value(&self, v: &Value, ctx: &mut InspectCtx, depth: usize, nested: bool) -> String {
         if let Some(desc) = symbol_desc(v) {
             return format!("Symbol({desc})");
         }
@@ -19482,9 +19716,12 @@ impl<'m> DynVm<'m> {
             Value::Fn(_) => self.inspect_fn(v),
             // Recorded subset: iterator objects keep their old tag.
             Value::Iter(_) => "[object Iterator]".to_string(),
-            Value::Cell(c) => self.inspect_value(&c.borrow().clone(), depth, nested),
-            Value::Arr(a) => self.inspect_array(a, depth),
-            Value::Obj { shape, fields } => self.inspect_object(v, shape.get(), fields, depth),
+            Value::Cell(c) => {
+                let inner = c.borrow().clone();
+                self.inspect_value(&inner, ctx, depth, nested)
+            }
+            Value::Arr(a) => self.inspect_array(a, ctx, depth),
+            Value::Obj { shape, fields } => self.inspect_object(v, shape.get(), fields, ctx, depth),
             Value::ObjRt { .. } => v.to_display(),
             Value::Map(_) | Value::Set(_) => v.to_display(),
         }
@@ -19524,72 +19761,168 @@ impl<'m> DynVm<'m> {
         }
     }
 
-    /// PAH57: `[ 1, 'a' ]`, `[]`, holes as `<n empty item(s)>`.
-    fn inspect_array(&self, a: &Rc<RefCell<anagama_interp::ArrVal>>, depth: usize) -> String {
-        if depth > INSPECT_DEPTH {
-            return "[Array]".to_string();
+    /// PAH57/58: `[ 1, 'a' ]`, `[]`, holes as `<n empty item(s)>`;
+    /// `Uint8Array(n) [ ... ]` and `<Buffer xx ...>` byte views, with
+    /// Node's column grouping and circular markers.
+    fn inspect_array(
+        &self,
+        a: &Rc<RefCell<anagama_interp::ArrVal>>,
+        ctx: &mut InspectCtx,
+        depth: usize,
+    ) -> String {
+        let id = InspectId::Arr(a.borrow().id);
+        // Circular wins over the depth collapse, as in Node.
+        if let Some(marker) = ctx.enter(id) {
+            return marker;
         }
-        // Clone first: an element may point back at this array.
-        let elems = a.borrow().elems.clone();
-        if elems.is_empty() {
-            return "[]".to_string();
-        }
-        let mut parts = Vec::new();
-        let mut i = 0;
-        while i < elems.len() {
-            if matches!(elems[i], Value::Hole) {
-                let start = i;
-                while i < elems.len() && matches!(elems[i], Value::Hole) {
-                    i += 1;
-                }
-                let n = i - start;
-                parts.push(if n == 1 {
-                    "<1 empty item>".to_string()
-                } else {
-                    format!("<{n} empty items>")
-                });
-                continue;
+        let (is_u8, is_buf, elems) = {
+            let b = a.borrow();
+            (
+                matches!(b.prop("__anagama_uint8array"), Some(Value::Bool(true))),
+                matches!(b.prop("__anagama_buffer"), Some(Value::Bool(true))),
+                b.elems.clone(),
+            )
+        };
+        let body = if is_buf {
+            Self::inspect_buffer(&elems)
+        } else if is_u8 {
+            if depth > INSPECT_DEPTH {
+                "[Uint8Array]".to_string()
+            } else if elems.is_empty() {
+                "Uint8Array(0) []".to_string()
+            } else {
+                let saved = ctx.indent;
+                ctx.indent += 2;
+                let parts: Vec<String> = elems
+                    .iter()
+                    .map(|e| self.inspect_value(e, ctx, depth + 1, true))
+                    .collect();
+                ctx.indent = saved;
+                let braces = (format!("Uint8Array({}) [", elems.len()), "]".to_string());
+                inspect_reduce(ctx, parts, "", (&braces.0, &braces.1), true, None)
             }
-            parts.push(self.inspect_value(&elems[i], depth + 1, true));
-            i += 1;
+        } else if depth > INSPECT_DEPTH {
+            "[Array]".to_string()
+        } else if elems.is_empty() {
+            "[]".to_string()
+        } else {
+            let saved = ctx.indent;
+            ctx.indent += 2;
+            let mut parts = Vec::new();
+            let mut i = 0;
+            while i < elems.len() {
+                if matches!(elems[i], Value::Hole) {
+                    let start = i;
+                    while i < elems.len() && matches!(elems[i], Value::Hole) {
+                        i += 1;
+                    }
+                    let n = i - start;
+                    parts.push(if n == 1 {
+                        "<1 empty item>".to_string()
+                    } else {
+                        format!("<{n} empty items>")
+                    });
+                    continue;
+                }
+                parts.push(self.inspect_value(&elems[i], ctx, depth + 1, true));
+                i += 1;
+            }
+            ctx.indent = saved;
+            inspect_reduce(ctx, parts, "", ("[", "]"), true, Some(&elems))
+        };
+        match ctx.leave(id) {
+            Some(r) => format!("{r} {body}"),
+            None => body,
         }
-        format!("[ {} ]", parts.join(", "))
     }
 
-    /// PAH57: object inspect with the existing Date/Number/Boolean
-    /// wrapper forms (never depth-collapsed, like Node's special
-    /// objects) and Map/Set tags read from the collection side tables.
+    /// PAH58: Buffer inspect (`<Buffer 01 02>`): the first 50 bytes in
+    /// hex, then Node's `... N more byte(s)` tail.
+    fn inspect_buffer(elems: &[Value]) -> String {
+        let bytes: Vec<u8> = elems.iter().map(to_uint8).collect();
+        let shown = bytes.len().min(50);
+        let hex: Vec<String> = bytes[..shown].iter().map(|b| format!("{b:02x}")).collect();
+        let mut out = String::from("<Buffer");
+        out.push(' ');
+        out.push_str(&hex.join(" "));
+        if bytes.len() > shown {
+            let rem = bytes.len() - shown;
+            out.push_str(&format!(
+                " ... {rem} more byte{}",
+                if rem == 1 { "" } else { "s" }
+            ));
+        }
+        out.push('>');
+        out
+    }
+
+    /// PAH58: object inspect, tracking circular references around the
+    /// special (Date/wrapper/Map/Set) and ordinary forms.
     fn inspect_object(
         &self,
         v: &Value,
         shape: u32,
         fields: &Rc<RefCell<Vec<Value>>>,
+        ctx: &mut InspectCtx,
+        depth: usize,
+    ) -> String {
+        let id = InspectId::Obj(Rc::as_ptr(fields) as usize);
+        if let Some(marker) = ctx.enter(id) {
+            return marker;
+        }
+        let body = self.inspect_object_body(v, shape, fields, ctx, depth);
+        match ctx.leave(id) {
+            Some(r) => format!("{r} {body}"),
+            None => body,
+        }
+    }
+
+    fn inspect_object_body(
+        &self,
+        v: &Value,
+        shape: u32,
+        fields: &Rc<RefCell<Vec<Value>>>,
+        ctx: &mut InspectCtx,
         depth: usize,
     ) -> String {
         let names = self.shape_names(shape);
-        if names.len() == 1
-            && names[0] == "__anagama_time"
-            && let Some(Value::Num(n)) = fields.borrow().first()
+        let vals = fields.borrow().clone();
+
+        // Date: inspect uses the ISO form (toString keeps the human form).
+        if let Some(i) = names.iter().position(|n| n == "__anagama_time")
+            && let Some(Value::Num(n)) = vals.get(i)
         {
-            return Self::date_string(*n);
+            return self.inspect_with_extras(
+                v,
+                &names,
+                &vals,
+                ctx,
+                depth,
+                Self::date_iso(*n),
+                &[i],
+            );
         }
-        if names.len() == 1
-            && names[0] == "__anagama_number"
-            && let Some(Value::Num(n)) = fields.borrow().first()
+        if let Some(i) = names.iter().position(|n| n == "__anagama_number")
+            && let Some(Value::Num(n)) = vals.get(i)
         {
-            return format!("[Number: {}]", Value::Num(*n).to_display());
+            let base = format!("[Number: {}]", Value::Num(*n).to_display());
+            return self.inspect_with_extras(v, &names, &vals, ctx, depth, base, &[i]);
         }
-        if names.len() == 1
-            && names[0] == "__anagama_bool"
-            && let Some(Value::Bool(b)) = fields.borrow().first()
+        if let Some(i) = names.iter().position(|n| n == "__anagama_bool")
+            && let Some(Value::Bool(b)) = vals.get(i)
         {
-            return format!("[Boolean: {b}]");
+            let base = format!("[Boolean: {b}]");
+            return self.inspect_with_extras(v, &names, &vals, ctx, depth, base, &[i]);
+        }
+        if let Some((s, consumed)) = self.string_wrapper_parts(v, &names, &vals) {
+            let base = format!("[String: {}]", inspect_quote(&s));
+            return self.inspect_with_extras(v, &names, &vals, ctx, depth, base, &consumed);
         }
         if let Some(i) = names.iter().position(|n| n == "__anagama_map_id") {
             if depth > INSPECT_DEPTH {
                 return "[Map]".to_string();
             }
-            let id = match fields.borrow().get(i) {
+            let id = match vals.get(i) {
                 Some(Value::Num(n)) => *n as usize,
                 _ => 0,
             };
@@ -19597,50 +19930,112 @@ impl<'m> DynVm<'m> {
             if entries.is_empty() {
                 return "Map(0) {}".to_string();
             }
+            let saved = ctx.indent;
+            ctx.indent += 2;
             let parts: Vec<String> = entries
                 .iter()
                 .map(|(k, val)| {
                     format!(
                         "{} => {}",
-                        self.inspect_value(k, depth + 1, true),
-                        self.inspect_value(val, depth + 1, true)
+                        self.inspect_value(k, ctx, depth + 1, true),
+                        self.inspect_value(val, ctx, depth + 1, true)
                     )
                 })
                 .collect();
-            return format!("Map({}) {{ {} }}", entries.len(), parts.join(", "));
+            ctx.indent = saved;
+            let braces = format!("Map({}) {{", entries.len());
+            return inspect_reduce(ctx, parts, "", (&braces, "}"), false, None);
         }
         if let Some(i) = names.iter().position(|n| n == "__anagama_set_id") {
             if depth > INSPECT_DEPTH {
                 return "[Set]".to_string();
             }
-            let id = match fields.borrow().get(i) {
+            let id = match vals.get(i) {
                 Some(Value::Num(n)) => *n as usize,
                 _ => 0,
             };
-            let vals = self.set_states.get(&id).cloned().unwrap_or_default();
-            if vals.is_empty() {
+            let vals_set = self.set_states.get(&id).cloned().unwrap_or_default();
+            if vals_set.is_empty() {
                 return "Set(0) {}".to_string();
             }
-            let parts: Vec<String> = vals
+            let saved = ctx.indent;
+            ctx.indent += 2;
+            let parts: Vec<String> = vals_set
                 .iter()
-                .map(|val| self.inspect_value(val, depth + 1, true))
+                .map(|val| self.inspect_value(val, ctx, depth + 1, true))
                 .collect();
-            return format!("Set({}) {{ {} }}", vals.len(), parts.join(", "));
+            ctx.indent = saved;
+            let braces = format!("Set({}) {{", vals_set.len());
+            return inspect_reduce(ctx, parts, "", (&braces, "}"), false, None);
         }
         if depth > INSPECT_DEPTH {
-            return "[Object]".to_string();
+            return match self.inspect_ctor_name(v) {
+                Some(n) => format!("[{n}]"),
+                None => "[Object]".to_string(),
+            };
         }
-        // Clone first: a field may point back at this object.
-        let vals = fields.borrow().clone();
-        // OrdinaryOwnPropertyKeys order: array indices ascending, then
-        // the remaining strings in insertion order, then symbols.
+
+        let saved = ctx.indent;
+        ctx.indent += 2;
+        let parts = self.inspect_object_parts(v, &names, &vals, ctx, depth, &[]);
+        ctx.indent = saved;
+
+        let ctor = self.inspect_ctor_name(v);
+        if parts.is_empty() {
+            return match ctor {
+                Some(n) => format!("{n} {{}}"),
+                None => "{}".to_string(),
+            };
+        }
+        let braces0 = match ctor {
+            Some(n) => format!("{n} {{"),
+            None => "{".to_string(),
+        };
+        inspect_reduce(ctx, parts, "", (&braces0, "}"), false, None)
+    }
+
+    /// PAH58: a base form (Date/boxed) plus any remaining own
+    /// enumerable properties, laid out like Node.
+    #[allow(clippy::too_many_arguments)]
+    fn inspect_with_extras(
+        &self,
+        v: &Value,
+        names: &[String],
+        vals: &[Value],
+        ctx: &mut InspectCtx,
+        depth: usize,
+        base: String,
+        consumed: &[usize],
+    ) -> String {
+        let saved = ctx.indent;
+        ctx.indent += 2;
+        let parts = self.inspect_object_parts(v, names, vals, ctx, depth, consumed);
+        ctx.indent = saved;
+        if parts.is_empty() {
+            return base;
+        }
+        inspect_reduce(ctx, parts, &base, ("{", "}"), false, None)
+    }
+
+    /// PAH58: own enumerable property entries (indices first, then
+    /// strings, then symbols) with accessor fields shown as Node's
+    /// `[Getter]` / `[Getter/Setter]` / `[Setter]` labels.
+    fn inspect_object_parts(
+        &self,
+        v: &Value,
+        names: &[String],
+        vals: &[Value],
+        ctx: &mut InspectCtx,
+        depth: usize,
+        consumed: &[usize],
+    ) -> Vec<String> {
         let mut indices: Vec<(u32, String)> = Vec::new();
         let mut strings: Vec<String> = Vec::new();
         let mut symbols: Vec<String> = Vec::new();
         for (i, name) in names.iter().enumerate() {
             // Internal slots (Date/Map/Set/Boxed/...) are not JS-visible
-            // own properties.
-            if name.starts_with("__anagama_") {
+            // own properties; `consumed` are the ones a base form used.
+            if consumed.contains(&i) || name.starts_with("__anagama_") {
                 continue;
             }
             if name.starts_with("__sym_") {
@@ -19648,7 +20043,7 @@ impl<'m> DynVm<'m> {
                     let val = vals.get(i).cloned().unwrap_or(Value::Void);
                     symbols.push(format!(
                         "[Symbol({desc})]: {}",
-                        self.inspect_value(&val, depth + 1, true)
+                        self.inspect_value(&val, ctx, depth + 1, true)
                     ));
                 }
                 continue;
@@ -19657,24 +20052,145 @@ impl<'m> DynVm<'m> {
                 continue;
             }
             let val = vals.get(i).cloned().unwrap_or(Value::Void);
-            let rendered = format!(
-                "{}: {}",
-                inspect_key(name),
-                self.inspect_value(&val, depth + 1, true)
-            );
+            let rendered = match accessor_parts(&val) {
+                Some((getter, setter)) => {
+                    let has_get = !matches!(getter, Value::Void);
+                    let has_set = !matches!(setter, Value::Void);
+                    match (has_get, has_set) {
+                        (true, true) => "[Getter/Setter]".to_string(),
+                        (true, false) => "[Getter]".to_string(),
+                        (false, true) => "[Setter]".to_string(),
+                        (false, false) => "undefined".to_string(),
+                    }
+                }
+                None => self.inspect_value(&val, ctx, depth + 1, true),
+            };
+            let entry = format!("{}: {}", inspect_key(name), rendered);
             match inspect_array_index(name) {
-                Some(n) => indices.push((n, rendered)),
-                None => strings.push(rendered),
+                Some(n) => indices.push((n, entry)),
+                None => strings.push(entry),
             }
         }
         indices.sort_by_key(|(n, _)| *n);
         let mut parts: Vec<String> = indices.into_iter().map(|(_, s)| s).collect();
         parts.extend(strings);
         parts.extend(symbols);
-        if parts.is_empty() {
-            "{}".to_string()
-        } else {
-            format!("{{ {} }}", parts.join(", "))
+        parts
+    }
+
+    /// PAH58: recognize a String exotic wrapper (index fields plus a
+    /// non-enumerable `length`, chained to String.prototype) and recover
+    /// its primitive value. Returns the value and consumed field indices.
+    fn string_wrapper_parts(
+        &self,
+        v: &Value,
+        names: &[String],
+        vals: &[Value],
+    ) -> Option<(String, Vec<usize>)> {
+        let n = names.len();
+        if n == 0 || names[n - 1] != "length" {
+            return None;
+        }
+        let len = match vals.get(n - 1) {
+            Some(Value::Num(x)) if *x >= 0.0 && x.fract() == 0.0 => *x as usize,
+            _ => return None,
+        };
+        if len + 1 != n {
+            return None;
+        }
+        for i in 0..len {
+            if names[i] != i.to_string() || !matches!(vals.get(i), Some(Value::Str(_))) {
+                return None;
+            }
+        }
+        if !self.proto_chain_has_ctor(v, 0xFFFF_FF48) {
+            return None;
+        }
+        let mut s = String::new();
+        for val in vals.iter().take(len) {
+            if let Value::Str(c) = val {
+                s.push_str(c);
+            }
+        }
+        Some((s, (0..n).collect()))
+    }
+
+    /// PAH58: does the prototype chain of `v` reach a prototype whose
+    /// own `constructor` is the builtin sentinel `code`?
+    fn proto_chain_has_ctor(&self, v: &Value, code: u32) -> bool {
+        let mut cur = v.clone();
+        let mut guard = 0;
+        while let Some(proto) = self.proto_link_of(&cur) {
+            if let Some(Value::Fn(cl)) = self.own_field(&proto, "constructor")
+                && cl.func == code
+            {
+                return true;
+            }
+            cur = proto;
+            guard += 1;
+            if guard > 100 {
+                break;
+            }
+        }
+        false
+    }
+
+    /// PAH58: own data field of an object/function/array by name.
+    fn own_field(&self, v: &Value, name: &str) -> Option<Value> {
+        match v {
+            Value::Obj { shape, fields } => {
+                let names = self.shape_names(shape.get());
+                let i = names.iter().position(|n| n == name)?;
+                fields.borrow().get(i).cloned()
+            }
+            Value::Fn(cl) => cl
+                .props
+                .borrow()
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, x)| x.clone()),
+            Value::Arr(a) => a.borrow().prop(name),
+            _ => None,
+        }
+    }
+
+    /// PAH58: constructor name for the `Name { ... }` prefix: the nearest
+    /// prototype's `constructor`, only when it is user-defined (a compiled
+    /// template or a branded class), so builtin prototypes keep their old
+    /// inspect forms.
+    fn inspect_ctor_name(&self, v: &Value) -> Option<String> {
+        let mut cur = self.proto_link_of(v)?;
+        let mut guard = 0;
+        loop {
+            if let Some(ctor) = self.own_field(&cur, "constructor") {
+                if let Value::Fn(cl) = &ctor {
+                    if let Some(n) =
+                        cl.props
+                            .borrow()
+                            .iter()
+                            .find_map(|(n, val)| match (n.as_str(), val) {
+                                ("__sym_class", Value::Str(s)) => Some(s.clone()),
+                                _ => None,
+                            })
+                    {
+                        return Some(n);
+                    }
+                    if self.tmpl_by_idx(cl.func).is_none() {
+                        return None;
+                    }
+                    let name = self.fn_display_name(&ctor).unwrap_or_default();
+                    if name.is_empty() || name == "Object" {
+                        return None;
+                    }
+                    return Some(name);
+                }
+                return None;
+            }
+            cur = self.proto_link_of(&cur)?;
+            guard += 1;
+            if guard > 100 {
+                return None;
+            }
         }
     }
 
@@ -37898,6 +38414,53 @@ console.log(["it's", 'say "hi"']);
                 "[ undefined, <1 empty item>, 3 ]",
                 "{ a: { b: { c: [Array] } } }",
                 r#"[ "it's", 'say "hi"' ]"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_console_inspect_node_round2() {
+        // PAH58: closes the recorded PAH57 inspect limits. Every expected line
+        // is Node v26 console output for the same source (the Date toString
+        // probe asserts the human form structurally because the zone is
+        // host-local; inspect itself is TZ-independent ISO). Buffer follows
+        // Node's actual `<Buffer 01 02>` custom-inspect form.
+        //
+        // Recorded remaining subset: no RegExp/Error/Promise tags, no extra
+        // named/symbol array properties, getters are never invoked
+        // (`[Getter]` only), `[Object: null prototype]` and `ObjRt` keep their
+        // old forms, and non-ASCII widths use character counts.
+        let (_v, out) = run(r#"const a: any = {}; a.self = a; console.log(a);
+const b: any = [1]; b.push(b); console.log(b);
+console.log(new Uint8Array([1,2]));
+console.log(Buffer.from([1,2]));
+console.log(new Date(0));
+console.log(String(new Date(0)).indexOf('GMT') > 0, new Date(0).toISOString());
+const g = { get x() { return 1; }, set y(v: any) {}, z: 2 }; console.log(g);
+console.log(new Number(5));
+console.log(new String('ab'));
+console.log(new Boolean(true));
+console.log([1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20]);
+console.log({alpha:1,beta:2,gamma:3,delta:4,epsilon:5,zeta:6,eta:7,theta:8});
+class Foo { field: number; constructor() { this.field = 1; } }
+console.log(new Foo());
+"#);
+        assert_eq!(
+            out,
+            vec![
+                "<ref *1> { self: [Circular *1] }",
+                "<ref *1> [ 1, [Circular *1] ]",
+                "Uint8Array(2) [ 1, 2 ]",
+                "<Buffer 01 02>",
+                "1970-01-01T00:00:00.000Z",
+                "true 1970-01-01T00:00:00.000Z",
+                "{ x: [Getter], y: [Setter], z: 2 }",
+                "[Number: 5]",
+                "[String: 'ab']",
+                "[Boolean: true]",
+                "[\n   1,  2,  3,  4,  5,  6,  7,\n   8,  9, 10, 11, 12, 13, 14,\n  15, 16, 17, 18, 19, 20\n]",
+                "{\n  alpha: 1,\n  beta: 2,\n  gamma: 3,\n  delta: 4,\n  epsilon: 5,\n  zeta: 6,\n  eta: 7,\n  theta: 8\n}",
+                "Foo { field: 1 }",
             ]
         );
     }
