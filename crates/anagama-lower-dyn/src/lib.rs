@@ -11859,9 +11859,6 @@ impl<'m> DynVm<'m> {
                             ("__sym_class", Value::Str(s)) => Some(s.clone()),
                             _ => None,
                         });
-                if let Some(n) = class_name {
-                    return Ok(Value::Str(format!("class {n} {{}}")));
-                }
                 let idx = cl.func as usize;
                 let source = self
                     .module
@@ -11873,6 +11870,15 @@ impl<'m> DynVm<'m> {
                             .get(idx.wrapping_sub(self.module.functions.len()))
                             .and_then(|f| f.source.clone())
                     });
+                if let Some(n) = class_name {
+                    // A class constructor's kept source is the whole
+                    // class text, which is exactly what Node prints.
+                    // Fall back to the brand shape when no slice was
+                    // kept (e.g. a copied brand on another function).
+                    return Ok(Value::Str(
+                        source.unwrap_or_else(|| format!("class {n} {{}}")),
+                    ));
+                }
                 if let Some(src) = source {
                     return Ok(Value::Str(src));
                 }
@@ -36357,6 +36363,26 @@ console.log('merge64: ' + seq(a));
         assert_eq!(
             out,
             vec!["class C {}", "true", "[object Function]", "TypeError"]
+        );
+    }
+
+    #[test]
+    fn d0_class_constructor_to_string_source() {
+        // A class constructor's Function.prototype.toString is the
+        // whole class source slice, exactly like Node, while ordinary
+        // functions keep their own slice. Node-verified (node 22):
+        //   class A { m(){ return 1 } }
+        //   true
+        //   function f(){}
+        let (_v, out) = run("class A { m(){ return 1 } }\n\
+             console.log(Function.prototype.toString.call(A));\n\
+             var B = class extends A { constructor(){ super() } };\n\
+             console.log(String(B).startsWith(\"class\"));\n\
+             function f(){}\n\
+             console.log(Function.prototype.toString.call(f));\n");
+        assert_eq!(
+            out,
+            vec!["class A { m(){ return 1 } }", "true", "function f(){}",]
         );
     }
 

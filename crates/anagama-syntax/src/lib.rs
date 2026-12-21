@@ -5464,6 +5464,7 @@ fn build_class_constructor(
     private_methods: &[&MethodDefinition<'_>],
     derived: bool,
     class_name: &str,
+    class_span: oxc_span::Span,
 ) -> Option<Stmt> {
     let mut setup = private_method_inits(ctx, private_methods)?;
     setup.extend(convert_field_inits(ctx, fields)?);
@@ -5604,7 +5605,10 @@ fn build_class_constructor(
             defaults,
             strict: true,
             generator: false,
-            source: None,
+            // The constructor's source slice is the whole class text:
+            // Function.prototype.toString on a class prints the class,
+            // not the constructor method.
+            source: ctx.span_text(class_span),
         },
     ))
 }
@@ -5745,6 +5749,7 @@ fn convert_class_inner(
         &private_methods,
         super_name.is_some(),
         &inner,
+        class.span,
     )?;
     ctx.class_stack.pop();
     body.push(ctor_stmt);
