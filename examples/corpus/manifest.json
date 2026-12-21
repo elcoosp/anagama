@@ -8963,6 +8963,124 @@
         "D0 array method concat on non-array value"
       ],
       "losses": "D0 host array method `concat` receives a non-array value in css-what's token accumulation."
+    },
+    {
+      "name": "events",
+      "version": "3.3.0",
+      "integrity_sha512": "sha512-mQw+2fkQbALzQ7V0MY0IqdnXNOeTtP4r0lN9z7AAawCXgqea7bDii20AYrIBrFd/Hx0M2Ocz6S111CaFkUcb0Q==",
+      "entry": "vendor/events/events.js",
+      "entry_bytes": 14890,
+      "entry_sha256": "b6d7d26a2395a94dd1b9dc0d06e699bb50b4ec664589fd477ce7cc344e20e172",
+      "node_ext": "cjs",
+      "probe_suffix": "\n;(function(){\nconst EventEmitter = module.exports;\nconst em = new EventEmitter();\nconst seen = [];\nem.on('data', function (a, b) { seen.push('on:' + a + ':' + b); });\nem.once('ready', function () { seen.push('once'); });\nem.emit('data', 1, 2);\nem.emit('ready');\nem.emit('ready');\nconsole.log(seen.join(','));\nconsole.log(em.listenerCount('data'));\nconsole.log(EventEmitter.EventEmitter === EventEmitter);\nconsole.log(EventEmitter.defaultMaxListeners);\n\n})();\n",
+      "expected_node_output": [
+        "on:1:2,once",
+        "1",
+        "true",
+        "10"
+      ],
+      "expected_anagama": "run",
+      "expected_err_substrings": []
+    },
+    {
+      "name": "he",
+      "version": "1.2.0",
+      "integrity_sha512": "sha512-F/1DnUGPopORZi0ni+CvrCgHQ5FyEAHRLSApuYWMmrbSwoN2Mn/7k+Gl38gJnR7yyDZk6WLXwiGod1JOWNDKGw==",
+      "entry": "vendor/he/he.js",
+      "entry_bytes": 100899,
+      "entry_sha256": "76c554d5bbfd032fe620595076a50abea5124b9cbd4e9ffe6ac94a4f855aeceb",
+      "node_ext": "cjs",
+      "probe_suffix": "\n;(function(){\nconst he = module.exports;\nconsole.log(he.encode('<div class=\"a\">Tom & Jerry</div>'));\nconsole.log(he.decode('&lt;p&gt;caf&eacute;&lt;/p&gt;'));\nconsole.log(he.escape('\"<>&\\''));\nconsole.log(he.unescape('&quot;&lt;&gt;&amp;&#39;'));\nconsole.log(he.version);\n\n})();\n",
+      "expected_node_output": [
+        "&#x3C;div class=&#x22;a&#x22;&#x3E;Tom &#x26; Jerry&#x3C;/div&#x3E;",
+        "<p>café</p>",
+        "&quot;&lt;&gt;&amp;&#x27;",
+        "\"<>&'",
+        "1.2.0"
+      ],
+      "expected_anagama": "err",
+      "expected_err_substrings": [
+        "look-around, including look-ahead and look-behind, is not supported"
+      ],
+      "losses": "D0 regex engine rejects the look-ahead in he's invalid-character ranges regex (look-around unsupported)."
+    },
+    {
+      "name": "ini",
+      "version": "1.3.8",
+      "integrity_sha512": "sha512-JV/yugV2uzW5iMRSiZAyDtQd+nxtUnjeLt0acNdw98kKLrvuRVyB80tsREOE7yvGVgalhZ6RNXCmEHkUKBKxew==",
+      "entry": "vendor/ini/ini.js",
+      "entry_bytes": 4976,
+      "entry_sha256": "54ab2a07998e9efc1f79667ee52650479f22e6d6f2bd3bb9c629b1426f5b1906",
+      "node_ext": "cjs",
+      "probe_suffix": "\n;(function(){\nconst ini = module.exports;\nconst cfg = ini.parse('a=1\\n[sec]\\nb = true\\nc[]=x\\nc[]=y\\n');\nconsole.log(JSON.stringify(cfg));\nconsole.log(ini.stringify(cfg).replace(/\\n/g, '|'));\nconsole.log(JSON.stringify(ini.decode('d = hello\\n')));\nconsole.log(ini.parse('x=1\\n').x);\n\n})();\n",
+      "expected_node_output": [
+        "{\"a\":\"1\",\"sec\":{\"b\":true,\"c\":[\"x\",\"y\"]}}",
+        "a=1||[sec]|b=true|c[]=x|c[]=y|",
+        "{\"d\":\"hello\"}",
+        "1"
+      ],
+      "expected_anagama": "run",
+      "expected_err_substrings": []
+    },
+    {
+      "name": "process-nextick-args",
+      "version": "2.0.1",
+      "integrity_sha512": "sha512-3ouUOpQhtgrbOa17J7+uxOTpITYWaGP7/AhoR3+A+/1e9skrzelGi/dXzEYyvbxubEF6Wn2ypscTKiKJFFn1ag==",
+      "entry": "vendor/process-nextick-args/index.js",
+      "entry_bytes": 1083,
+      "entry_sha256": "90ba524851f721e8aced79870d6d6a733cd3939b293a83e2d04417812a8ba330",
+      "node_ext": "cjs",
+      "probe_suffix": "\n;(function(){\nconst pna = module.exports;\nconsole.log(typeof pna.nextTick);\npna.nextTick(function (a, b) { console.log('tick', a, b); }, 'x', 'y');\nconsole.log('sync');\n\n})();\n",
+      "expected_node_output": [
+        "function",
+        "sync",
+        "tick x y"
+      ],
+      "expected_anagama": "run",
+      "expected_err_substrings": []
+    },
+    {
+      "name": "punycode",
+      "version": "2.3.1",
+      "integrity_sha512": "sha512-vYt7UD1U9Wg6138shLtLOvdAu+8DsC/ilFtEVHcH+wydcSpNE20AfSOduf6MkRFahL5FY7X1oU7nKVZFtfq8Fg==",
+      "entry": "vendor/punycode/punycode.js",
+      "entry_bytes": 12711,
+      "entry_sha256": "6052a80eac47e46bd4de17ae0095e0192c336d3d7c387d292ad2176ebfc53d04",
+      "node_ext": "cjs",
+      "probe_suffix": "\n;(function(){\nconst p = module.exports;\nconsole.log(p.encode('mañana'));\nconsole.log(p.decode('maana-pta'));\nconsole.log(p.toASCII('mañana.com'));\nconsole.log(p.toUnicode('xn--maana-pta.com'));\nconsole.log(p.toASCII('例え.テスト'));\nconsole.log(p.toUnicode('xn--r8jz45g.xn--zckzah'));\nconsole.log(p.version);\n\n})();\n",
+      "expected_node_output": [
+        "maana-pta",
+        "mañana",
+        "xn--maana-pta.com",
+        "mañana.com",
+        "xn--r8jz45g.xn--zckzah",
+        "例え.テスト",
+        "2.3.1"
+      ],
+      "expected_anagama": "err",
+      "expected_err_substrings": [
+        "D0: spread in JSON.parse calls unsupported"
+      ],
+      "losses": "D0 cannot lower the spread argument passed to JSON.parse in punycode's domain-mapping path."
+    },
+    {
+      "name": "util-deprecate",
+      "version": "1.0.2",
+      "integrity_sha512": "sha512-EPD5q1uXyFxJpCrLnCc1nHnq3gOa6DZBocAIiI2TaSCA7VCJ1UJDMagCzIkXNsUYfD1daK//LTEQ8xiIbrHtcw==",
+      "entry": "vendor/util-deprecate/node.js",
+      "entry_bytes": 123,
+      "entry_sha256": "9a86a29fa34a99b861e707345fb1d1e2e55a6c23edb8f992bed57cc607f42d8e",
+      "node_ext": "cjs",
+      "probe_suffix": "\n;(function(){\nconst deprecate = module.exports;\nconst fn = deprecate(function (x) { return x * 2; }, 'oldFn is deprecated');\nconsole.log(fn(3));\nconsole.log(typeof deprecate);\n\n})();\n",
+      "expected_node_output": [
+        "6",
+        "function"
+      ],
+      "expected_anagama": "err",
+      "expected_err_substrings": [
+        "TypeError: undefined is not a function"
+      ],
+      "losses": "Host `util` module exposes no `deprecate`, so util-deprecate's node entry exports undefined."
     }
   ]
 }
