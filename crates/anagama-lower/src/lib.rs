@@ -3679,6 +3679,9 @@ impl<'a> FnLower<'a> {
             StmtKind::ForIn { .. } => {
                 Err("for-in unsupported in sealed tier (use D0 or an index loop)".into())
             }
+            StmtKind::SharedInit { .. } => {
+                Err("async segment desugar is unsupported in sealed tier (use D0)".into())
+            }
             StmtKind::FnDecl { .. } => Err(
                 "nested function declarations unsupported in sealed tier (use top-level functions)"
                     .into(),
@@ -4364,6 +4367,7 @@ fn scan_undef_stmts(stmts: &[Stmt], has_cp: &mut bool, calls: &mut BTreeSet<Stri
                 scan_undef_expr(target, has_cp, calls);
                 scan_undef_expr(value, has_cp, calls);
             }
+            StmtKind::SharedInit { value, .. } => scan_undef_expr(value, has_cp, calls),
             StmtKind::ExprStmt(e) | StmtKind::Throw(e) => scan_undef_expr(e, has_cp, calls),
             StmtKind::Return(Some(e)) => scan_undef_expr(e, has_cp, calls),
             StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => {}

@@ -279,6 +279,13 @@ pub enum StmtKind {
     },
     LabeledContinue(String),
     Throw(Expr),
+    /// Initialize an already-predeclared shared cell (async segment
+    /// desugar). Unlike `Assign` this is a declaration store: it clears
+    /// the TDZ without the TDZ-write check, so a read before it throws.
+    SharedInit {
+        name: String,
+        value: Expr,
+    },
     TryCatch {
         body: Vec<Stmt>,
         param: Option<String>,
@@ -3915,8 +3922,8 @@ fn build_segments(
                 if top_decls.map(|d| d.contains(n)).unwrap_or(false) {
                     Stmt {
                         id: stmt.id,
-                        kind: StmtKind::Assign {
-                            target: Expr::Ident(n.clone()),
+                        kind: StmtKind::SharedInit {
+                            name: n.clone(),
                             value: new_init,
                         },
                     }
@@ -4042,23 +4049,39 @@ fn async_desugar(ctx: &mut Ctx, name: &str, body: Vec<Stmt>) -> Option<Vec<Stmt>
     rewrite_returns(ctx, &mut body, &ret);
     // Batch HA fix: top-level VarDecl names are predeclared in
     // the function frame (shared cells across segments); segment
-    // VarDecls for those names become assignments.
-    let mut top_decls: Vec<String> = body
-        .iter()
-        .filter_map(|s| match &s.kind {
-            StmtKind::VarDecl { name, .. } => Some(name.clone()),
-            _ => None,
-        })
-        .collect();
-    let mut seen = std::collections::HashSet::new();
-    top_decls.retain(|n| seen.insert(n.clone()));
+    // VarDecls for those names become declaration stores. Lexical
+    // bindings start uninitialized (TDZ), `var` bindings as undefined.
+    let mut top_decls: Vec<(String, bool)> = Vec::new();
+    for s in &body {
+        if let StmtKind::VarDecl { name, is_var, .. } = &s.kind {
+            match top_decls.iter_mut().find(|(n, _)| n == name) {
+                Some(e) => e.1 &= *is_var,
+                None => top_decls.push((name.clone(), *is_var)),
+            }
+        }
+    }
+    let top_names: Vec<String> = top_decls.iter().map(|(n, _)| n.clone()).collect();
     let (segments, temps, frame_decls) =
-        build_segments(ctx, name, body, Some(&top_decls), &ret, false)?;
+        build_segments(ctx, name, body, Some(&top_names), &ret, false)?;
     let acc = chain_from_segments(ctx, segments, temps, &ret);
-    let mut out: Vec<Stmt> = top_decls
-        .iter()
-        .chain(frame_decls.iter())
-        .map(|n| Stmt {
+    let mut out: Vec<Stmt> = Vec::new();
+    for (n, is_var) in &top_decls {
+        out.push(Stmt {
+            id: ctx.id(),
+            kind: StmtKind::VarDecl {
+                name: n.clone(),
+                ty: None,
+                init: if *is_var {
+                    Expr::Ident("undefined".to_string())
+                } else {
+                    Expr::Ident("__anagama_tdz__".to_string())
+                },
+                is_var: false,
+            },
+        });
+    }
+    for n in &frame_decls {
+        out.push(Stmt {
             id: ctx.id(),
             kind: StmtKind::VarDecl {
                 name: n.clone(),
@@ -4066,8 +4089,8 @@ fn async_desugar(ctx: &mut Ctx, name: &str, body: Vec<Stmt>) -> Option<Vec<Stmt>
                 init: Expr::Ident("undefined".to_string()),
                 is_var: false,
             },
-        })
-        .collect();
+        });
+    }
     out.push(Stmt {
         id: ctx.id(),
         kind: StmtKind::VarDecl {
@@ -4170,6 +4193,10 @@ fn convert_function(ctx: &mut Ctx, f: &Function<'_>) -> Option<FunctionDecl> {
     let mut body = match &f.body {
         Some(b) => {
             predeclare_fn_decls(ctx, &b.statements);
+            // A function body is a block scope: predeclare `let`/`const`
+            // names too, so `typeof x` before `let x` keeps TDZ instead
+            // of folding to "undefined" as an undeclared global.
+            predeclare_var_decls(ctx, &b.statements);
             b.statements
                 .iter()
                 .filter_map(|s| convert_stmt(ctx, s))
@@ -5897,6 +5924,10 @@ fn convert_class_method(ctx: &mut Ctx, f: &Function<'_>, span: oxc_span::Span) -
     let mut body = match &f.body {
         Some(b) => {
             predeclare_fn_decls(ctx, &b.statements);
+            // A function body is a block scope: predeclare `let`/`const`
+            // names too, so `typeof x` before `let x` keeps TDZ instead
+            // of folding to "undefined" as an undeclared global.
+            predeclare_var_decls(ctx, &b.statements);
             b.statements
                 .iter()
                 .filter_map(|s| convert_stmt(ctx, s))
@@ -8230,6 +8261,10 @@ fn convert_method_fn(ctx: &mut Ctx, f: &Function<'_>, span: oxc_span::Span) -> O
     let mut body = match &f.body {
         Some(b) => {
             predeclare_fn_decls(ctx, &b.statements);
+            // A function body is a block scope: predeclare `let`/`const`
+            // names too, so `typeof x` before `let x` keeps TDZ instead
+            // of folding to "undefined" as an undeclared global.
+            predeclare_var_decls(ctx, &b.statements);
             b.statements
                 .iter()
                 .filter_map(|s| convert_stmt(ctx, s))
@@ -8351,6 +8386,10 @@ fn hoist_object_method(
     let mut body = match &f.body {
         Some(b) => {
             predeclare_fn_decls(ctx, &b.statements);
+            // A function body is a block scope: predeclare `let`/`const`
+            // names too, so `typeof x` before `let x` keeps TDZ instead
+            // of folding to "undefined" as an undeclared global.
+            predeclare_var_decls(ctx, &b.statements);
             b.statements
                 .iter()
                 .filter_map(|s| convert_stmt(ctx, s))

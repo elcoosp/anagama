@@ -6290,12 +6290,21 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     initialized only when its segment ran, so an earlier segment reading
     it (`typeof g` before an `await`) hit the TDZ and rejected the async
     function. async_desugar now rewrites top-level declarations as
-    shared-cell assignments initialized ahead of the first await
-    (function declarations are initialized at scope entry); top_decls is
-    deduplicated. Test `d0-async-fn-decl-hoisting`. Recorded remains:
-    `let`/`const` shared cells are predeclared as `undefined`, so a TDZ
-    read across segments does not throw like Node (proper TDZ needs an
-    uninitialized sentinel in the shared-cell scheme).
+    shared-cell stores initialized ahead of the first await (function
+    declarations are initialized at scope entry); top_decls is
+    deduplicated. Test `d0-async-fn-decl-hoisting`.
+
+1064. **TDZ across async segments and typeof**: shared cells are
+    TDZ-correct. `StmtKind::SharedInit` is a declaration store
+    (`StoreLocalDecl`) into the predeclared cell, so the declaring
+    segment clears the TDZ while an earlier read throws; lexical
+    bindings are predeclared with a `__anagama_tdz__` sentinel (new
+    `ConstTdz` D0 opcode) and `var` bindings with undefined. Function
+    bodies (and methods/arrows) now predeclare their variable
+    declarators like blocks do, so `typeof x` before `let x` loads the
+    TDZ binding instead of folding to "undefined" as an undeclared
+    global; `typeof v` for a later `var v` still reads undefined. Tests
+    `d0-async-tdz-read`, `d0-typeof-tdz-vs-var`.
 
 1014. **Class source in toString** (swarm fntostring2): the class
     constructor keeps the whole class source slice; FE0C prefers a stored

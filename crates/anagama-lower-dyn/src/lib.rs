@@ -23,6 +23,9 @@ pub enum ByteInst {
     /// Batch PAF: array-literal elision hole.
     ConstHole,
     ConstNull,
+    /// Uninitialized binding sentinel (TDZ reads throw). The async
+    /// segment predeclare emits it via the magic `__anagama_tdz__`.
+    ConstTdz,
     LoadLocal(u32),
     StoreLocal(u32),
     /// Declaration store (VarDecl/ForIn key/catch param/FnDecl):
@@ -885,6 +888,9 @@ impl Lower {
                     self.emit(ByteInst::ConstNull);
                 } else if let Some(gi) = self.global_slot(n) {
                     self.emit(ByteInst::LoadGlobal(gi));
+                } else if n == "__anagama_tdz__" {
+                    // Async segment predeclare: uninitialized binding.
+                    self.emit(ByteInst::ConstTdz);
                 } else if n == "__anagama_iter_array__" {
                     // Batch NK: array-literal spread conversion.
                     self.emit(ByteInst::LoadBuiltin { kind: 42 });
@@ -2644,6 +2650,13 @@ impl Lower {
                     }
                 }
             }
+            StmtKind::SharedInit { name, value } => {
+                // Declaration store into an already-predeclared shared
+                // cell: clears the TDZ without the TDZ-write check.
+                self.expr(value);
+                let i = self.local(name);
+                self.emit(ByteInst::StoreLocalDecl(i));
+            }
             StmtKind::Assign { target, value } => match target {
                 Expr::Ident(n) => {
                     self.expr(value);
@@ -3514,6 +3527,10 @@ fn free_vars(body: &[Stmt], params: &[String], fn_index: &HashMap<String, u32>) 
                 StmtKind::TryFinally { body, finalizer } => {
                     walk_stmts(body, bound, free, fn_index);
                     walk_stmts(finalizer, bound, free, fn_index);
+                }
+                StmtKind::SharedInit { name, value } => {
+                    walk_expr(value, bound, free, fn_index);
+                    use_name(name, bound, free, fn_index);
                 }
                 _ => {}
             }
@@ -31981,6 +31998,7 @@ impl<'m> DynVm<'m> {
                 ByteInst::ConstVoid => stack.push(Value::Void),
                 // Batch PAF: literal elision hole.
                 ByteInst::ConstHole => stack.push(Value::Hole),
+                ByteInst::ConstTdz => stack.push(Value::Tdz),
                 ByteInst::ConstNull => stack.push(Value::Null),
                 ByteInst::LoadLocal(i) => {
                     let v = locals

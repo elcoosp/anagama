@@ -207,6 +207,9 @@ pub fn emit_stmts(stmts: &[Stmt], indent: usize, out: &mut String) {
                 emit_expr(target),
                 emit_expr(value)
             )),
+            StmtKind::SharedInit { name, value } => {
+                out.push_str(&format!("{pad}{name} = {};\n", emit_expr(value)))
+            }
             StmtKind::ExprStmt(e) => {
                 // Batch FW: skip converter-synthesized
                 // module.exports assignments (D0 surface only).

@@ -1646,6 +1646,19 @@ const D0_CASES: &[(&str, &str)] = &[
         "async function f() { console.log(typeof g); await 0; function g() { return 1; } console.log(g()); }\nf().then(() => console.log(\"done\"));\n",
     ),
     (
+        // A lexical binding shared across async segments stays in its
+        // TDZ until its declaring segment runs. Node: ReferenceError 1 done
+        "d0-async-tdz-read",
+        "async function f() { try { console.log(x); } catch (e) { console.log(e.name); } await 0; let x = 1; console.log(x); }\nf().then(() => console.log(\"done\"));\n",
+    ),
+    (
+        // typeof on a later-declared let keeps TDZ (function bodies
+        // predeclare their declarators); var still reads as undefined.
+        // Node: ReferenceError 1 undefined
+        "d0-typeof-tdz-vs-var",
+        "function f() { try { console.log(typeof x); } catch (e) { console.log(e.name); } let x = 1; console.log(x); console.log(typeof v); var v = 2; }\nf();\n",
+    ),
+    (
         "d0-weakref-fr-live",
         // Batch OS: live-entry WeakRef/FinalizationRegistry
         // surface (deterministic in both engines). Death-timing
