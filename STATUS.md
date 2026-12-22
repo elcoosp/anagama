@@ -6314,10 +6314,13 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     nested unions and `\p` operands). Test
     `d0-regexp-v-set-notation`. A class made only of `\q{...}` string
     items lowers to a non-capturing alternation (`d0-regexp-v-string-class`).
-    Recorded remains: mixed character/string classes and string
-    properties are not implemented, and v-set notation inside a pattern
-    that also needs the backtracking engine (look-around/backreferences)
-    is an explicit SyntaxError.
+    The backtracking engine (used when a pattern also has
+    look-around/backreferences) parses v-mode classes recursively too and
+    evaluates `&&`/`--` over code-point ranges
+    (`d0-regexp-v-set-bt`). Recorded remains: mixed character/string
+    classes, string properties, and set operations whose operands are
+    property escapes (a regex predicate is not a range) are explicit
+    errors.
 
 1066. **await in a super logical assignment**: `super.x ||= await v` inside an
     async method left the await inside the desugared IIFE arrow, which the

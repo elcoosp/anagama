@@ -121,10 +121,10 @@ These are deliberate, documented gaps, not regressions:
   stringify yields U+FFFD where Node keeps the lone half).
 - **RegExp engine**: look-around and backreferences run on a bounded
   backtracking matcher (can be exponential; the D0 step limit is the bound);
-  v-flag set notation (nested classes, `&&`, `--`) and `\q{...}`-only string
-  classes work on the fast path; mixed character/string classes and string
-  properties are not implemented, and v-set notation combined with
-  look-around/backreferences is an explicit error.
+  v-flag set notation (nested classes, `&&`, `--`) works on both the fast path
+  and the backtracking engine, as do `\q{...}`-only string classes on the fast
+  path; mixed character/string classes, string properties, and set operations
+  on property escapes are explicit errors.
 - **Async transform**: labeled jumps from nested loops to an awaited outer
   loop are supported (flags + break propagation), each await costs one
   microtask, an async function's promise settles when its return executes,

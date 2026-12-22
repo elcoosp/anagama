@@ -1677,6 +1677,12 @@ const D0_CASES: &[(&str, &str)] = &[
         "class A { get x() { return this._x || 0; } set x(v) { this._x = v; } }\nclass B extends A { async m() { super.x ||= await Promise.resolve(9); return this._x; } }\nnew B().m().then(v => console.log(\"v\" + v));\n",
     ),
     (
+        // v-flag set operations also in the backtracking engine (a
+        // backreference/look-ahead forces it). Node: - aa - / a-c / a-c / --- / -b-
+        "d0-regexp-v-set-bt",
+        "console.log(\"bb aa cc\".replace(/([[a-z]&&[^aeiou]])\\1/gv, \"-\"));\nconsole.log(\"a-c\".replace(/([[a-z]--[aeiou]])(?=.)/gv, \"-\"));\nconsole.log(\"abc\".replace(/[[a-c]&&b]/gv, \"-\"));\nconsole.log(\"abc\".replace(/[[ab]c]/gv, \"-\"));\nconsole.log(\"abc\".replace(/[^b]/gv, \"-\"));\n",
+    ),
+    (
         "d0-weakref-fr-live",
         // Batch OS: live-entry WeakRef/FinalizationRegistry
         // surface (deterministic in both engines). Death-timing

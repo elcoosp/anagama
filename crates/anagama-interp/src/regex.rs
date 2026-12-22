@@ -1840,6 +1840,143 @@ impl BtClass {
     }
 }
 
+// ---------- v-flag class set arithmetic ----------
+
+fn bt_norm_ranges(mut r: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    r.sort_unstable();
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    for (a, b) in r {
+        if let Some(last) = out.last_mut()
+            && a <= last.1.saturating_add(1)
+        {
+            last.1 = last.1.max(b);
+            continue;
+        }
+        out.push((a, b));
+    }
+    out
+}
+
+fn bt_range_intersect(a: &[(u32, u32)], b: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    let mut out = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        let lo = a[i].0.max(b[j].0);
+        let hi = a[i].1.min(b[j].1);
+        if lo <= hi {
+            out.push((lo, hi));
+        }
+        if a[i].1 < b[j].1 {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    out
+}
+
+fn bt_range_subtract(a: &[(u32, u32)], b: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    let mut out = Vec::new();
+    for &(lo, hi) in a {
+        let mut cur = lo;
+        let mut dead = false;
+        for &(blo, bhi) in b {
+            if bhi < cur {
+                continue;
+            }
+            if blo > hi {
+                break;
+            }
+            if blo > cur {
+                out.push((cur, blo - 1));
+            }
+            if bhi >= hi {
+                dead = true;
+                break;
+            }
+            cur = bhi + 1;
+        }
+        if !dead && cur <= hi {
+            out.push((cur, hi));
+        }
+    }
+    out
+}
+
+fn bt_complement(r: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    let r = bt_norm_ranges(r.to_vec());
+    let mut out = Vec::new();
+    let mut cur: u32 = 0;
+    for &(a, b) in &r {
+        if a > cur {
+            out.push((cur, a - 1));
+        }
+        if b >= 0x10FFFF {
+            return out;
+        }
+        cur = b + 1;
+    }
+    if cur <= 0x10FFFF {
+        out.push((cur, 0x10FFFF));
+    }
+    out
+}
+
+/// Ranges of a class operand, materializing a negated one. Property
+/// escapes cannot be represented in set arithmetic (they are regex
+/// predicates, not ranges), so they are an explicit error there.
+fn bt_materialize(c: &BtClass) -> Result<Vec<(u32, u32)>, String> {
+    if !c.props.is_empty() {
+        return Err("SyntaxError: v-flag set operation on property escapes unsupported in backtracking engine".to_string());
+    }
+    let r = bt_norm_ranges(c.ranges.clone());
+    Ok(if c.negated { bt_complement(&r) } else { r })
+}
+
+/// Union of two class operands. A negated operand is materialized to
+/// ranges first (properties in a negated operand stay unsupported).
+fn bt_union(a: BtClass, b: BtClass) -> Result<BtClass, String> {
+    let (mut ranges, mut props) = if a.negated {
+        (bt_materialize(&a)?, Vec::new())
+    } else {
+        (a.ranges, a.props)
+    };
+    let (br, bp) = if b.negated {
+        (bt_materialize(&b)?, Vec::new())
+    } else {
+        (b.ranges, b.props)
+    };
+    ranges.extend(br);
+    props.extend(bp);
+    Ok(BtClass {
+        negated: false,
+        ranges: bt_norm_ranges(ranges),
+        props,
+    })
+}
+
+fn bt_set_op(intersect: bool, a: BtClass, b: BtClass) -> Result<BtClass, String> {
+    let ar = bt_materialize(&a)?;
+    let br = bt_materialize(&b)?;
+    Ok(BtClass {
+        negated: false,
+        ranges: if intersect {
+            bt_range_intersect(&ar, &br)
+        } else {
+            bt_range_subtract(&ar, &br)
+        },
+        props: Vec::new(),
+    })
+}
+
+fn bt_range_class(a: u32, b: u32) -> BtClass {
+    BtClass {
+        negated: false,
+        ranges: vec![(a, b)],
+        props: Vec::new(),
+    }
+}
+
 #[derive(Debug, Clone)]
 enum BtAtom {
     /// Literal symbol plus whether `i` matching applies.
@@ -2712,7 +2849,160 @@ impl<'a> BtParser<'a> {
         Ok(cl)
     }
 
+    /// v-mode character class: nested classes plus `&&` (intersection)
+    /// and `--` (subtraction), evaluated over code-point ranges.
+    fn parse_v_class(&mut self) -> Result<BtClass, String> {
+        self.i += 1; // '['
+        let negated = self.eat('^');
+        enum VTok {
+            Unit(u32),
+            Set(BtClass),
+            Dash,
+            And,
+            Sub,
+        }
+        let mut toks: Vec<VTok> = Vec::new();
+        loop {
+            match self.peek() {
+                None => return Err("SyntaxError: unterminated character class".to_string()),
+                Some(']') => {
+                    self.i += 1;
+                    break;
+                }
+                Some('[') => {
+                    let cl = self.parse_v_class()?;
+                    toks.push(VTok::Set(cl));
+                }
+                Some('\\') => {
+                    self.i += 1;
+                    let mut items = Vec::new();
+                    self.class_escape_char(&mut items)?;
+                    for it in items {
+                        match it {
+                            ClItem::Unit(u) => toks.push(VTok::Unit(u)),
+                            ClItem::Set(c) => toks.push(VTok::Set(c)),
+                            ClItem::Dash => toks.push(VTok::Dash),
+                        }
+                    }
+                }
+                Some('&') => {
+                    self.i += 1;
+                    if !self.eat('&') {
+                        return Err(
+                            "SyntaxError: invalid set operation in character class".to_string()
+                        );
+                    }
+                    toks.push(VTok::And);
+                }
+                Some('-') => {
+                    self.i += 1;
+                    if self.eat('-') {
+                        toks.push(VTok::Sub);
+                    } else {
+                        toks.push(VTok::Dash);
+                    }
+                }
+                Some(c) => {
+                    self.i += 1;
+                    if self.unicode {
+                        toks.push(VTok::Unit(c as u32));
+                    } else {
+                        let mut buf = [0u16; 2];
+                        for u in c.encode_utf16(&mut buf) {
+                            toks.push(VTok::Unit(*u as u32));
+                        }
+                    }
+                }
+            }
+        }
+        enum Part {
+            Set(BtClass),
+            And,
+            Sub,
+        }
+        let mut parts: Vec<Part> = Vec::new();
+        let mut k = 0;
+        while k < toks.len() {
+            match &toks[k] {
+                VTok::And => {
+                    parts.push(Part::And);
+                    k += 1;
+                }
+                VTok::Sub => {
+                    parts.push(Part::Sub);
+                    k += 1;
+                }
+                VTok::Dash => {
+                    parts.push(Part::Set(bt_range_class('-' as u32, '-' as u32)));
+                    k += 1;
+                }
+                VTok::Unit(a) => {
+                    let a = *a;
+                    if k + 2 < toks.len()
+                        && matches!(toks[k + 1], VTok::Dash)
+                        && let VTok::Unit(b) = toks[k + 2]
+                    {
+                        if a <= b {
+                            parts.push(Part::Set(bt_range_class(a, b)));
+                        } else if self.unicode {
+                            return Err("SyntaxError: range out of order in class".to_string());
+                        }
+                        k += 3;
+                        continue;
+                    }
+                    parts.push(Part::Set(bt_range_class(a, a)));
+                    k += 1;
+                }
+                VTok::Set(cl) => {
+                    parts.push(Part::Set(cl.clone()));
+                    k += 1;
+                }
+            }
+        }
+        // Left fold: union binds tighter than && / --.
+        let mut result: Option<BtClass> = None;
+        let mut pending: Option<bool> = None; // true = &&, false = --
+        let mut run: Option<BtClass> = None;
+        for p in parts {
+            match p {
+                Part::Set(c) => {
+                    run = Some(match run.take() {
+                        Some(r) => bt_union(r, c)?,
+                        None => c,
+                    });
+                }
+                Part::And | Part::Sub => {
+                    let is_and = matches!(p, Part::And);
+                    let Some(r) = run.take() else {
+                        return Err(
+                            "SyntaxError: invalid set operation in character class".to_string()
+                        );
+                    };
+                    result = Some(match result.take() {
+                        Some(prev) => bt_set_op(pending.unwrap_or(true), prev, r)?,
+                        None => r,
+                    });
+                    pending = Some(is_and);
+                }
+            }
+        }
+        let Some(r) = run.take() else {
+            return Err("SyntaxError: invalid set operation in character class".to_string());
+        };
+        let mut out = match result.take() {
+            Some(prev) => bt_set_op(pending.unwrap_or(true), prev, r)?,
+            None => r,
+        };
+        if negated {
+            out.negated = !out.negated;
+        }
+        Ok(out)
+    }
+
     fn parse_class(&mut self) -> Result<BtClass, String> {
+        if self.vflag {
+            return self.parse_v_class();
+        }
         self.i += 1; // '['
         let negated = self.eat('^');
         let mut toks: Vec<ClItem> = Vec::new();
