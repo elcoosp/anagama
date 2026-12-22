@@ -6359,6 +6359,14 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     iteration are still not visited (Node does not visit them either). Test
     `d0-async-forin-live`.
 
+1069. **Labeled awaited loops**: `stmt_contains_await` had no `Labeled` arm,
+    so a labeled loop inside `try/finally` hid its await and the try was
+    emitted unsplit ("await outside straight-line async desugar"). It now
+    descends through the label. A label on a desugared for-of is also
+    re-attached to the desugared while loop (the label would otherwise sit on
+    a block and `continue outer` would be rejected as a non-loop label).
+    Test `d0-async-labeled-in-try`.
+
 1014. **Class source in toString** (swarm fntostring2): the class
     constructor keeps the whole class source slice; FE0C prefers a stored
     source over the `class Name {}` brand (brand still drives the guard

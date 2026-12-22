@@ -1657,6 +1657,7 @@ fn stmt_contains_await(s: &Stmt) -> bool {
         } => in_stmts(body) || in_stmts(catch_body),
         StmtKind::TryFinally { body, finalizer } => in_stmts(body) || in_stmts(finalizer),
         StmtKind::Throw(e) => expr_contains_await(e),
+        StmtKind::Labeled { body, .. } => stmt_contains_await(body),
         StmtKind::FnDecl { .. } => false,
         _ => false,
     }
@@ -4723,6 +4724,44 @@ fn desugar_binding_pattern(
             None
         }
     }
+}
+
+/// Put `label` on the first loop inside `stmt`, for statements whose
+/// desugar hides the original loop (a labeled `for-of` becomes a block
+/// with try/finally around a while). Without this, `continue label`
+/// targets a non-loop label and is rejected.
+fn label_inner_loop(ctx: &mut Ctx, stmt: Stmt, label: &str) -> Stmt {
+    fn walk(ctx: &mut Ctx, s: &mut Stmt, label: &str) -> bool {
+        match &mut s.kind {
+            StmtKind::While { .. } | StmtKind::For { .. } | StmtKind::ForIn { .. } => {
+                let inner = Stmt {
+                    id: ctx.id(),
+                    kind: std::mem::replace(&mut s.kind, StmtKind::Break),
+                };
+                s.kind = StmtKind::Labeled {
+                    label: label.to_string(),
+                    body: Box::new(inner),
+                };
+                true
+            }
+            StmtKind::Block(ss) => ss.iter_mut().any(|x| walk(ctx, x, label)),
+            StmtKind::TryFinally { body, .. } => body.iter_mut().any(|x| walk(ctx, x, label)),
+            StmtKind::TryCatch { body, .. } => body.iter_mut().any(|x| walk(ctx, x, label)),
+            _ => false,
+        }
+    }
+    let mut stmt = stmt;
+    if !walk(ctx, &mut stmt, label) {
+        let id = stmt.id;
+        stmt = Stmt {
+            id,
+            kind: StmtKind::Labeled {
+                label: label.to_string(),
+                body: Box::new(stmt),
+            },
+        };
+    }
+    stmt
 }
 
 fn convert_block(ctx: &mut Ctx, b: &BlockStatement<'_>) -> Vec<Stmt> {
@@ -7818,10 +7857,23 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                 source,
             }
         }
-        Statement::LabeledStatement(l) => StmtKind::Labeled {
-            label: l.label.name.to_string(),
-            body: Box::new(convert_stmt(ctx, &l.body)?),
-        },
+        Statement::LabeledStatement(l) => {
+            let label = l.label.name.to_string();
+            let body = convert_stmt(ctx, &l.body)?;
+            // A `for-of` desugars to a block holding try/finally around a
+            // while loop; the label must stay on that loop (a labeled
+            // block would make `continue outer` illegal). Other statement
+            // forms keep the plain labeled wrapper.
+            if matches!(l.body, Statement::ForOfStatement(_)) {
+                let body = label_inner_loop(ctx, body, &label);
+                StmtKind::Block(vec![body])
+            } else {
+                StmtKind::Labeled {
+                    label,
+                    body: Box::new(body),
+                }
+            }
+        }
         Statement::ClassDeclaration(c) => {
             // Class desugar runs in the enclosing scope (the lowered
             // `let` binding is block-scoped like the class binding).

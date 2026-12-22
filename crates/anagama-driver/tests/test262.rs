@@ -1698,6 +1698,14 @@ const D0_CASES: &[(&str, &str)] = &[
         "async function f() { const o = { a: 1, b: 2, c: 3 }; let s = \"\"; for (const k in o) { await 0; if (k === \"a\") delete o.b; s += k; } return s; }\nf().then(v => console.log(v));\nasync function g() { let s = \"\"; for (const ch in \"xyz\") { await 0; s += ch; } return s; }\ng().then(v => console.log(v));\n",
     ),
     (
+        // A labeled awaited loop inside try/finally still segments
+        // (stmt_contains_await descends through the label), and a label
+        // on a desugared for-of stays on its loop so `continue outer` is
+        // legal. Node: h= / fin / t=t
+        "d0-async-labeled-in-try",
+        "async function h() { let s = \"\"; outer: for (const k of [\"a\", \"b\"]) { for (const q of [\"x\", \"y\"]) { if (q === \"y\") continue outer; } await 0; s += k; } return s; }\nasync function t() { try { outer: while (true) { await 0; break outer; } return \"t\"; } finally { console.log(\"fin\"); } }\nasync function main2() { console.log(\"h=\" + await h()); console.log(\"t=\" + await t()); }\nmain2();\n",
+    ),
+    (
         // v-flag set operations also in the backtracking engine (a
         // backreference/look-ahead forces it). Node: - aa - / a-c / a-c / --- / -b-
         "d0-regexp-v-set-bt",
