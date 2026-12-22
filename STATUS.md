@@ -6264,10 +6264,13 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     a seg0 call near the depth bound as a `Job::Seg0` microtask that
     settles its promise, so `down(300)` no longer hits MAX_CALL_DEPTH
     (`d0_async_delegation_depth_trampoline`). Test
-    `async_labeled_jumps_from_nested_loops_convert`. Recorded remains:
-    an async function's returned promise settles one tick later than Node
-    (the `async_desugar` tail maps through `ret.value`), so some
-    interleavings across independent chains still differ. Gate green
+    `async_labeled_jumps_from_nested_loops_convert`. Follow-up: the
+    async return now resolves the chain with the completion value
+    directly (guards and try/finally handlers return it) instead of a
+    trailing `.then` mapping, so an async function's promise settles when
+    its return executes (`d0-async-return-tick`). Recorded remains:
+    loop-exit and awaited try/finally continuations can still land one
+    microtask later than Node relative to independent chains. Gate green
     (fmt, clippy -D warnings, check, workspace lib tests 580, test262 29,
     differential 24, corpus 490, docs).
 

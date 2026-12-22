@@ -2079,6 +2079,9 @@ impl AsyncReturn {
     }
 
     /// `if (done) return;` at the top of a segment arrow.
+    /// `if (done) return value;` at the top of a segment arrow. The
+    /// pending completion value is returned so the chain resolves with
+    /// it (no trailing mapping link is needed).
     fn guard(&self, ctx: &mut Ctx) -> Stmt {
         Stmt {
             id: ctx.id(),
@@ -2086,7 +2089,7 @@ impl AsyncReturn {
                 cond: Expr::Ident(self.done.clone()),
                 then: vec![Stmt {
                     id: ctx.id(),
-                    kind: StmtKind::Return(None),
+                    kind: StmtKind::Return(Some(Expr::Ident(self.value.clone()))),
                 }],
                 els: Vec::new(),
             },
@@ -2144,7 +2147,7 @@ fn rewrite_returns(ctx: &mut Ctx, stmts: &mut [Stmt], ret: &AsyncReturn) {
                     },
                     Stmt {
                         id,
-                        kind: StmtKind::Return(None),
+                        kind: StmtKind::Return(Some(Expr::Ident(ret.value.clone()))),
                     },
                 ]);
             }
@@ -3660,6 +3663,10 @@ fn build_segments(
                         els: Vec::new(),
                     },
                 };
+                let restore_value = Stmt {
+                    id: ctx.id(),
+                    kind: StmtKind::Return(Some(Expr::Ident(ret.value.clone()))),
+                };
                 let mut fulfilled_body = vec![
                     Stmt {
                         id: ctx.id(),
@@ -3690,7 +3697,7 @@ fn build_segments(
                         )),
                         vec![Expr::FnExpr {
                             params: Vec::new(),
-                            body: vec![restore],
+                            body: vec![restore, restore_value],
                             rest: None,
                             defaults: Vec::new(),
                             arrow: true,
@@ -3732,7 +3739,13 @@ fn build_segments(
                         )),
                         vec![Expr::FnExpr {
                             params: Vec::new(),
-                            body: vec![rethrow],
+                            body: vec![
+                                rethrow,
+                                Stmt {
+                                    id: ctx.id(),
+                                    kind: StmtKind::Return(Some(Expr::Ident(ret.value.clone()))),
+                                },
+                            ],
                             rest: None,
                             defaults: Vec::new(),
                             arrow: true,
@@ -3908,25 +3921,14 @@ fn async_desugar(ctx: &mut Ctx, name: &str, body: Vec<Stmt>) -> Option<Vec<Stmt>
             is_var: false,
         },
     });
-    let resolve_value = Expr::Call(
-        Box::new(Expr::Member(Box::new(acc), "then".to_string())),
-        vec![Expr::FnExpr {
-            params: Vec::new(),
-            body: vec![Stmt {
-                id: ctx.id(),
-                kind: StmtKind::Return(Some(Expr::Ident(ret.value))),
-            }],
-            rest: None,
-            defaults: Vec::new(),
-            arrow: true,
-            name: None,
-            strict: ctx.strict,
-            source: None,
-        }],
-    );
+    // The chain itself resolves with the completion value: every return
+    // site returns `ret.value`, guards return it on early exits, and the
+    // try/finally handlers return it after restoring. A trailing
+    // `.then(() => ret.value)` mapping would settle the function's
+    // promise one microtask later than Node.
     out.push(Stmt {
         id: ctx.id(),
-        kind: StmtKind::Return(Some(resolve_value)),
+        kind: StmtKind::Return(Some(acc)),
     });
     Some(out)
 }

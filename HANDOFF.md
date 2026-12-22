@@ -123,10 +123,10 @@ These are deliberate, documented gaps, not regressions:
   backtracking matcher (can be exponential; the D0 step limit is the bound);
   `v`-flag set notation not implemented.
 - **Async transform**: labeled jumps from nested loops to an awaited outer
-  loop are supported (flags + break propagation) and each await costs one
-  microtask; an async function's returned promise still settles one tick
-  later than Node (the `async_desugar` tail maps through `ret.value`), so
-  some microtask interleavings across independent chains differ.
+  loop are supported (flags + break propagation), each await costs one
+  microtask, and an async function's promise settles when its return
+  executes; loop-exit and awaited try/finally continuations can still land
+  one microtask later than Node relative to independent chains.
 - **T0 oracle**: no closures, no `this` for ordinary methods, limited `Map`/`Set`
   construction from user iterators, no WeakMap/WeakSet.
 - **D1**: some union positions still explicit Errs (e.g. VoidNum into `Arr{Num}`);

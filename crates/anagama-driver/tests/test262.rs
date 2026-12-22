@@ -1622,6 +1622,13 @@ const D0_CASES: &[(&str, &str)] = &[
         "async function f() { console.log(\"f1\"); await Promise.resolve(); console.log(\"f2\"); await 0; console.log(\"f3\"); }\nf(); Promise.resolve().then(() => console.log(\"t1\")).then(() => console.log(\"t2\"));\nconsole.log(\"sync\");\n",
     ),
     (
+        // An async function's promise settles when its return executes:
+        // callbacks registered on it queue before later independent
+        // .then chains. Node: B C D
+        "d0-async-return-tick",
+        "async function inner() { return 1; }\nconst p = inner();\np.then(() => console.log(\"B\"));\nPromise.resolve().then(() => console.log(\"C\")).then(() => console.log(\"D\"));\n",
+    ),
+    (
         "d0-weakref-fr-live",
         // Batch OS: live-entry WeakRef/FinalizationRegistry
         // surface (deterministic in both engines). Death-timing
