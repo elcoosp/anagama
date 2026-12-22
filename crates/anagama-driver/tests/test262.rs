@@ -1614,6 +1614,14 @@ const D0_CASES: &[(&str, &str)] = &[
         "async function f() { console.log(\"seg0\"); await 1; console.log(\"seg1\"); }\nf();\nconsole.log(\"after\");\nqueueMicrotask(() => console.log(\"qm\"));\n",
     ),
     (
+        // Each await costs exactly one microtask (a reaction on the
+        // awaited value), so a second await in the same function stays
+        // ahead of independent .then chains queued later. Node:
+        // f1 sync f2 t1 f3 t2
+        "d0-async-await-tick-order",
+        "async function f() { console.log(\"f1\"); await Promise.resolve(); console.log(\"f2\"); await 0; console.log(\"f3\"); }\nf(); Promise.resolve().then(() => console.log(\"t1\")).then(() => console.log(\"t2\"));\nconsole.log(\"sync\");\n",
+    ),
+    (
         "d0-weakref-fr-live",
         // Batch OS: live-entry WeakRef/FinalizationRegistry
         // surface (deterministic in both engines). Death-timing

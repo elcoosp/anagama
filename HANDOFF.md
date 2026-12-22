@@ -40,12 +40,13 @@ See STATUS.md rows 1053-1060. Highlights:
 Completed: the async labeled-jump rewrite. A labeled break/continue that
 targets an awaited outer loop from nested loops now lowers to the outer
 loop's flags plus break propagation (previously an explicit
-"labeled break/continue in awaited loop unsupported" error). The segment
-chain stays the flat `new Promise(executor).then(...)` shape so the D0 seg0
-trampoline keeps 300-deep await delegation under `MAX_CALL_DEPTH`; the
-nested-continuation variant bypassed that trampoline and failed
-`d0_async_delegation_depth_trampoline`. Test
-`async_labeled_jumps_from_nested_loops_convert`.
+"labeled break/continue in awaited loop unsupported" error). The chain keeps
+nested continuations so each await costs exactly one microtask like Node,
+and the D0 VM trampolines a near-limit seg0 call as a `Job::Seg0` microtask
+(the seg0 arrow carries a `__await_seg0_` marker param), so 300-deep await
+delegation stays under `MAX_CALL_DEPTH`. Tests
+`async_labeled_jumps_from_nested_loops_convert`,
+`d0-async-await-tick-order` and `d0_async_delegation_depth_trampoline`.
 
 ## 3. Sentinel allocation (keep disjoint)
 
@@ -122,9 +123,10 @@ These are deliberate, documented gaps, not regressions:
   backtracking matcher (can be exponential; the D0 step limit is the bound);
   `v`-flag set notation not implemented.
 - **Async transform**: labeled jumps from nested loops to an awaited outer
-  loop are supported (flags + break propagation); microtask interleaving order
-  across independent chains can still differ from Node, and the segment chain
-  trades an adoption tick for trampoline safety at seg0.
+  loop are supported (flags + break propagation) and each await costs one
+  microtask; an async function's returned promise still settles one tick
+  later than Node (the `async_desugar` tail maps through `ret.value`), so
+  some microtask interleavings across independent chains differ.
 - **T0 oracle**: no closures, no `this` for ordinary methods, limited `Map`/`Set`
   construction from user iterators, no WeakMap/WeakSet.
 - **D1**: some union positions still explicit Errs (e.g. VoidNum into `Arr{Num}`);

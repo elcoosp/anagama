@@ -8097,6 +8097,14 @@ enum Job {
         resolve: Value,
         reject: Value,
     },
+    /// Trampoline for a desugar async seg0 arrow invoked near the
+    /// native-stack bound: run it out of the current stack, then settle
+    /// its pending promise with the result (or rejection).
+    Seg0 {
+        key: usize,
+        fv: Value,
+        argv: Vec<Value>,
+    },
     /// Array.fromAsync progress step (PAH59): advance the state keyed
     /// by the result promise id.
     FromAsyncStep {
@@ -21015,6 +21023,11 @@ impl<'m> DynVm<'m> {
                     work.push(resolve.clone());
                     work.push(reject.clone());
                 }
+                Job::Seg0 { key, fv, argv } => {
+                    Self::promise_reach(*key, &mut promise_keep, &mut promise_queue);
+                    work.push(fv.clone());
+                    work.extend(argv.iter().cloned());
+                }
                 Job::FromAsyncStep { key } => {
                     // The queued step will settle the result promise and
                     // still needs its state (source items, mapFn, ...).
@@ -29515,6 +29528,14 @@ impl<'m> DynVm<'m> {
                     Err(e) => Err(e),
                 }
             }
+            Job::Seg0 { key, fv, argv } => {
+                match self.call_fn_value(&fv, &argv) {
+                    Ok(v) => self.resolve_promise(key, v),
+                    Err(DynFlow::Throw(v)) => self.reject_promise(key, v),
+                    Err(e) => return Err(e),
+                }
+                Ok(())
+            }
             Job::Call(f, args) => {
                 self.call_fn_value(&f, &args)?;
                 Ok(())
@@ -34265,6 +34286,27 @@ impl<'m> DynVm<'m> {
                         .tmpl_by_idx(cl.func)
                         .ok_or_else(|| format!("D0 closure func index {} out of range", cl.func))?
                         .clone();
+                    // Seg0 trampoline: a desugar async seg0 arrow (first
+                    // param is the `__await_seg0_` marker) invoked near the
+                    // native-stack bound runs as a microtask job instead of
+                    // recursing; the caller receives its pending promise.
+                    if tmpl
+                        .params
+                        .first()
+                        .map(|p| p.starts_with("__await_seg0_"))
+                        .unwrap_or(false)
+                        && self.depth.saturating_add(EXECUTOR_DEPTH_MARGIN) >= self.depth_limit
+                    {
+                        let pobj = self.new_promise();
+                        let pk = self.promise_key(&pobj).unwrap_or(0);
+                        self.microtasks.push_back(Job::Seg0 {
+                            key: pk,
+                            fv: Value::Fn(cl.clone()),
+                            argv,
+                        });
+                        stack.push(pobj);
+                        continue;
+                    }
                     let mut locals2: Vec<Value> = vec![Value::Void; tmpl.locals.len()];
                     for (i, a) in argv
                         .iter()
@@ -34333,6 +34375,27 @@ impl<'m> DynVm<'m> {
                         .tmpl_by_idx(cl.func)
                         .ok_or_else(|| format!("D0 closure func index {} out of range", cl.func))?
                         .clone();
+                    // Seg0 trampoline: a desugar async seg0 arrow (first
+                    // param is the `__await_seg0_` marker) invoked near the
+                    // native-stack bound runs as a microtask job instead of
+                    // recursing; the caller receives its pending promise.
+                    if tmpl
+                        .params
+                        .first()
+                        .map(|p| p.starts_with("__await_seg0_"))
+                        .unwrap_or(false)
+                        && self.depth.saturating_add(EXECUTOR_DEPTH_MARGIN) >= self.depth_limit
+                    {
+                        let pobj = self.new_promise();
+                        let pk = self.promise_key(&pobj).unwrap_or(0);
+                        self.microtasks.push_back(Job::Seg0 {
+                            key: pk,
+                            fv: Value::Fn(cl.clone()),
+                            argv,
+                        });
+                        stack.push(pobj);
+                        continue;
+                    }
                     let mut locals2: Vec<Value> = vec![Value::Void; tmpl.locals.len()];
                     for (i, a) in argv
                         .iter()

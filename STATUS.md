@@ -6255,13 +6255,21 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     break/continue flags plus break propagation out of each intervening
     loop (previously "labeled break/continue in awaited loop
     unsupported"), for while/for/for-in and through if/block/try/label
-    wrappers. The segment chaining was restored to the flat
-    `new Promise(executor).then(...)` shape: the nested continuation
-    rewrite bypassed the D0 seg0 trampoline and regressed
-    `d0_async_delegation_depth_trampoline` with "D0 call depth
-    exceeded". Test `async_labeled_jumps_from_nested_loops_convert`;
-    gate green (fmt, clippy -D warnings, check, workspace lib tests 580,
-    test262 29, differential 24, corpus 490, docs).
+    wrappers. The chain keeps the nested-continuation shape (each await is
+    one reaction on the awaited value, so it costs exactly one microtask
+    like Node) instead of the flat executor chain, which adopted the
+    awaited promise and ran continuations a tick late
+    (`d0-async-await-tick-order`). To keep deep delegation safe, the seg0
+    arrow carries a `__await_seg0_` marker param and the D0 VM trampolines
+    a seg0 call near the depth bound as a `Job::Seg0` microtask that
+    settles its promise, so `down(300)` no longer hits MAX_CALL_DEPTH
+    (`d0_async_delegation_depth_trampoline`). Test
+    `async_labeled_jumps_from_nested_loops_convert`. Recorded remains:
+    an async function's returned promise settles one tick later than Node
+    (the `async_desugar` tail maps through `ret.value`), so some
+    interleavings across independent chains still differ. Gate green
+    (fmt, clippy -D warnings, check, workspace lib tests 580, test262 29,
+    differential 24, corpus 490, docs).
 
 1014. **Class source in toString** (swarm fntostring2): the class
     constructor keeps the whole class source slice; FE0C prefers a stored

@@ -1856,66 +1856,79 @@ fn resolved_return_stmt(ctx: &mut Ctx) -> Stmt {
     }
 }
 
-/// Build Promise.resolve().then(...) chain from segments.
-/// runs synchronously inside a Promise executor (try/catch ->
-/// resolve/reject), later segments chain via .then.
+/// Build the promise chain for async segments.
+///
+/// Segment 0 runs synchronously (inside an arrow invoked immediately,
+/// with try/catch turning a synchronous throw into a rejection). Each
+/// later segment is attached as `Promise.resolve(awaited).then(next)`
+/// from inside the previous segment's continuation. That shape matters:
+/// resolving a *new* promise with the awaited value adopts it and costs
+/// an extra microtask when the value is itself a promise, while
+/// `Promise.resolve(v)` returns a native promise unchanged. Node's
+/// `await` costs exactly one microtask for a native promise or a plain
+/// value, and this nesting matches it.
 fn chain_from_segments(
     ctx: &mut Ctx,
     segments: Vec<Vec<Stmt>>,
     temps: Vec<String>,
     ret: &AsyncReturn,
 ) -> Expr {
+    fn promise_call(method: &str, args: Vec<Expr>) -> Expr {
+        Expr::Call(
+            Box::new(Expr::Member(
+                Box::new(Expr::Ident("Promise".to_string())),
+                method.to_string(),
+            )),
+            args,
+        )
+    }
+    // Replace the awaited `return v;` at the end of a segment with
+    // `return Promise.resolve(v).then(next);` so the continuation is a
+    // reaction on the awaited value itself.
+    fn attach(ctx: &mut Ctx, body: &mut Vec<Stmt>, next: Expr) {
+        let awaited = matches!(
+            body.last().map(|s| &s.kind),
+            Some(StmtKind::Return(Some(_)))
+        );
+        let v = if awaited {
+            match body.pop() {
+                Some(Stmt {
+                    kind: StmtKind::Return(Some(v)),
+                    ..
+                }) => v,
+                _ => unreachable!(),
+            }
+        } else {
+            Expr::Ident("undefined".to_string())
+        };
+        let resolved = Expr::Call(
+            Box::new(Expr::Member(
+                Box::new(Expr::Ident("Promise".to_string())),
+                "resolve".to_string(),
+            )),
+            vec![v],
+        );
+        body.push(Stmt {
+            id: ctx.id(),
+            kind: StmtKind::Return(Some(Expr::Call(
+                Box::new(Expr::Member(Box::new(resolved), "then".to_string())),
+                vec![next],
+            ))),
+        });
+    }
+
     let mut iter = segments.into_iter();
     let seg0 = iter.next().unwrap_or_default();
-    let res_name = format!("__await_res_{}", ctx.id());
-    let rej_name = format!("__await_rej_{}", ctx.id());
-    let err_name = format!("__await_err_{}", ctx.id());
-    let mut seg0_body = vec![ret.guard(ctx)];
-    seg0_body.extend(seg0);
-    let seg0_arrow = Expr::FnExpr {
-        params: Vec::new(),
-        body: seg0_body,
-        rest: None,
-        defaults: Vec::new(),
-        arrow: true,
-        name: None,
-        strict: ctx.strict,
-        source: None,
-    };
-    let executor = Expr::FnExpr {
-        params: vec![res_name.clone(), rej_name.clone()],
-        body: vec![Stmt {
-            id: ctx.id(),
-            kind: StmtKind::TryCatch {
-                body: vec![Stmt {
-                    id: ctx.id(),
-                    kind: StmtKind::ExprStmt(Expr::Call(
-                        Box::new(Expr::Ident(res_name)),
-                        vec![Expr::Call(Box::new(seg0_arrow), vec![])],
-                    )),
-                }],
-                param: Some(err_name.clone()),
-                catch_body: vec![Stmt {
-                    id: ctx.id(),
-                    kind: StmtKind::ExprStmt(Expr::Call(
-                        Box::new(Expr::Ident(rej_name)),
-                        vec![Expr::Ident(err_name)],
-                    )),
-                }],
-            },
-        }],
-        rest: None,
-        defaults: vec![None, None],
-        arrow: true,
-        name: None,
-        strict: ctx.strict,
-        source: None,
-    };
-    let mut acc = Expr::New(Box::new(Expr::Ident("Promise".to_string())), vec![executor]);
-    for (i, seg) in iter.enumerate() {
+    let later: Vec<Vec<Stmt>> = iter.collect();
+    // Build the continuation arrows from the last segment backwards.
+    let mut next: Option<Expr> = None;
+    for (i, seg) in later.into_iter().enumerate().rev() {
         let mut body = vec![ret.guard(ctx)];
         body.extend(seg);
-        let arrow = Expr::FnExpr {
+        if let Some(n) = next.take() {
+            attach(ctx, &mut body, n);
+        }
+        next = Some(Expr::FnExpr {
             params: vec![temps[i].clone()],
             body,
             rest: None,
@@ -1924,13 +1937,60 @@ fn chain_from_segments(
             name: None,
             strict: ctx.strict,
             source: None,
-        };
-        acc = Expr::Call(
-            Box::new(Expr::Member(Box::new(acc), "then".to_string())),
-            vec![arrow],
+        });
+    }
+    let mut seg0_body = vec![ret.guard(ctx)];
+    seg0_body.extend(seg0);
+    // The first parameter is a marker only (the arrow is called with no
+    // arguments): the D0 VM recognizes `__await_seg0_` and trampolines a
+    // deeply nested seg0 invocation as a microtask job instead of
+    // recursing on the native stack. Without it a long await-delegation
+    // chain (e.g. `await down(n - 1)`) hits MAX_CALL_DEPTH synchronously.
+    let seg0_arrow = Expr::FnExpr {
+        params: vec![format!("__await_seg0_{}", ctx.id())],
+        body: seg0_body,
+        rest: None,
+        defaults: vec![None],
+        arrow: true,
+        name: None,
+        strict: ctx.strict,
+        source: None,
+    };
+    let mut chain = promise_call("resolve", vec![Expr::Call(Box::new(seg0_arrow), vec![])]);
+    if let Some(n) = next {
+        chain = Expr::Call(
+            Box::new(Expr::Member(Box::new(chain), "then".to_string())),
+            vec![n],
         );
     }
-    acc
+    let err_name = format!("__await_err_{}", ctx.id());
+    let iife = Expr::FnExpr {
+        params: Vec::new(),
+        body: vec![Stmt {
+            id: ctx.id(),
+            kind: StmtKind::TryCatch {
+                body: vec![Stmt {
+                    id: ctx.id(),
+                    kind: StmtKind::Return(Some(chain)),
+                }],
+                param: Some(err_name.clone()),
+                catch_body: vec![Stmt {
+                    id: ctx.id(),
+                    kind: StmtKind::Return(Some(promise_call(
+                        "reject",
+                        vec![Expr::Ident(err_name)],
+                    ))),
+                }],
+            },
+        }],
+        rest: None,
+        defaults: Vec::new(),
+        arrow: true,
+        name: None,
+        strict: ctx.strict,
+        source: None,
+    };
+    Expr::Call(Box::new(iife), vec![])
 }
 
 /// Chain expression executing a statement list (Batch HA).

@@ -5328,7 +5328,7 @@
     },
     {
       "name": "async_labeled_jumps_from_nested_loops",
-      "value": "PAH61 async rewrite completed: labeled break/continue targeting an awaited outer loop from nested inner loops lower to the outer loop's break/continue flags plus break propagation, and the flat Promise-executor segment chain keeps the seg0 trampoline so 300-deep await delegation stays under MAX_CALL_DEPTH. Gate green: fmt, clippy -D warnings, check, workspace lib tests 580, test262 29, differential 24, corpus 490, docs.",
+      "value": "PAH61 async rewrite completed: labeled break/continue targeting an awaited outer loop from nested inner loops lower to the outer loop's break/continue flags plus break propagation; the nested-continuation chain keeps await at one microtask (d0-async-await-tick-order) and the D0 VM trampolines a near-limit seg0 call as a Job::Seg0 microtask (marker param __await_seg0_), so 300-deep await delegation stays under MAX_CALL_DEPTH. Gate green: fmt, clippy -D warnings, check, workspace lib tests 580, test262 29, differential 24, corpus 490, docs.",
       "unit": "bool",
       "source": "STATUS.md row 1062; crates/anagama-syntax/src/lib.rs; workspace gate 2026-12-22"
     }
