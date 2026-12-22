@@ -11451,6 +11451,10 @@ impl<'m> DynVm<'m> {
                 return Ok(true);
             }
             return Ok(false);
+        } else if self.inherited_set_reject(target, &name).is_some() {
+            // An inherited non-writable data property (e.g.
+            // Function.prototype[@@hasInstance]) rejects the write.
+            return Ok(false);
         }
         // A primitive receiver cannot hold the new property:
         // OrdinarySetWithOwnDescriptor answers false (Node).

@@ -6342,10 +6342,10 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     undefined for inherited data properties), forcing the lazy bootstrap;
     computed symbol-key reads, `in`, and builtin method-value identity
     (`G.call === Function.prototype.call`) now agree with Node. Test
-    `d0-function-proto-inherit`. Recorded remains: [[Set]] on a function can
-    still create an own property where Node rejects the inherited
-    non-writable `@@hasInstance` (the walk and the descriptor path can see
-    two structurally-equal Function.prototype objects), and
+    `d0-function-proto-inherit`. Reflect.set (and thus a proxy's default set)
+    now also rejects an inherited non-writable data property, so
+    `G[Symbol.hasInstance] = fn` is ignored like Node. Recorded remains:
+    identity of `@@hasInstance` read through a proxy over a function, and
     Function.prototype itself is an ordinary object missing
     name/length/caller/arguments.
 
