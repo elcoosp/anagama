@@ -28,8 +28,20 @@ See STATUS.md rows 1053-1060. Highlights:
 - Corpus: 490 libs = 427 run / 61 Err / 2 recorded divergent runs. The new
   `diff` pin records the exact divergent output and asserts it still
   differs from Node, so fixing it forces a flip to `run`.
-- test262: 18 D0 + 3 typed cases; a strict-mode non-writable assignment bug
-  was found and recorded, not fixed.
+- test262: 18 D0 + 3 typed cases; a strict-mode non-writable assignment
+  finding was corrected to a harness-fidelity note (Node runs the case as an
+  ESM module, anagama as a script; with an explicit directive anagama throws
+  correctly).
+- Date.parse now coerces with ToString (String object parses, Symbol throws),
+  test `d0_date_parse_tostring`.
+
+Parked: `wip/pah61-async-partial` holds the async labeled-jump rewrite. It
+regresses `d0_async_delegation_depth_trampoline` through the direct
+`lower_dyn` path: the new segment chaining nests `.then` continuations, so
+each await adds JS call depth, while the old flat chain unwound between
+links. The fix is to flatten the continuations (or merge adjacent segments)
+without losing the labeled-jump flags. The CLI `d0` path does not reproduce
+the depth error, only the direct `DynVm::call` path in the test does.
 
 ## 3. Sentinel allocation (keep disjoint)
 
