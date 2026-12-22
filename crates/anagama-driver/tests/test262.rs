@@ -1629,6 +1629,16 @@ const D0_CASES: &[(&str, &str)] = &[
         "async function inner() { return 1; }\nconst p = inner();\np.then(() => console.log(\"B\"));\nPromise.resolve().then(() => console.log(\"C\")).then(() => console.log(\"D\"));\n",
     ),
     (
+        // A loop's exit continuation runs in the same microtask as its
+        // last body continuation, ahead of independent .then chains.
+        "d0-async-loop-exit-tick",
+        "async function f() { for (let i = 0; i < 2; i++) { await 0; console.log(\"b\" + i); } console.log(\"done\"); }\nf(); Promise.resolve().then(() => console.log(\"t1\")).then(() => console.log(\"t2\")).then(() => console.log(\"t3\"));\n",
+    ),
+    (
+        "d0-async-while-exit-tick",
+        "async function f() { let i = 0; while (i < 2) { await 0; console.log(\"b\" + i); i++; } console.log(\"done\"); }\nf(); Promise.resolve().then(() => console.log(\"t1\")).then(() => console.log(\"t2\")).then(() => console.log(\"t3\"));\n",
+    ),
+    (
         "d0-weakref-fr-live",
         // Batch OS: live-entry WeakRef/FinalizationRegistry
         // surface (deterministic in both engines). Death-timing

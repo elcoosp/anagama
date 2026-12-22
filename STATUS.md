@@ -6268,11 +6268,17 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     async return now resolves the chain with the completion value
     directly (guards and try/finally handlers return it) instead of a
     trailing `.then` mapping, so an async function's promise settles when
-    its return executes (`d0-async-return-tick`). Recorded remains:
-    loop-exit and awaited try/finally continuations can still land one
-    microtask later than Node relative to independent chains. Gate green
-    (fmt, clippy -D warnings, check, workspace lib tests 580, test262 29,
-    differential 24, corpus 490, docs).
+    its return executes (`d0-async-return-tick`). Loop exits are inlined:
+    the statements after a converted loop become a thunk called from the
+    loop's exit path (condition false or break) when no enclosing tail
+    follows, so they run in the same microtask as the last body
+    continuation (`d0-async-loop-exit-tick`, `d0-async-while-exit-tick`).
+    Recorded remains: awaited try/finally continuations can still land
+    one microtask later than Node relative to independent chains (the
+    try chain's handlers are reactions), and a break that exits a loop
+    with an inlined rest can still settle the function promise a tick
+    late. Gate green (fmt, clippy -D warnings, check, workspace lib tests
+    580, test262 29, differential 24, corpus 490, docs).
 
 1014. **Class source in toString** (swarm fntostring2): the class
     constructor keeps the whole class source slice; FE0C prefers a stored

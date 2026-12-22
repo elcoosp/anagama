@@ -2001,7 +2001,7 @@ fn chain_from_stmts(
     top_decls: Option<&Vec<String>>,
     ret: &AsyncReturn,
 ) -> Option<(Expr, Vec<String>)> {
-    let (segments, temps, frame_decls) = build_segments(ctx, name, stmts, top_decls, ret)?;
+    let (segments, temps, frame_decls) = build_segments(ctx, name, stmts, top_decls, ret, false)?;
     Some((chain_from_segments(ctx, segments, temps, ret), frame_decls))
 }
 
@@ -2017,12 +2017,53 @@ fn chain_from_stmts_tail(
     ret: &AsyncReturn,
     tail: Vec<Stmt>,
 ) -> Option<(Expr, Vec<String>)> {
-    let (mut segments, temps, frame_decls) = build_segments(ctx, name, stmts, top_decls, ret)?;
+    let (mut segments, temps, frame_decls) =
+        build_segments(ctx, name, stmts, top_decls, ret, true)?;
     match segments.last_mut() {
         Some(last) => last.extend(tail),
         None => segments.push(tail),
     }
     Some((chain_from_segments(ctx, segments, temps, ret), frame_decls))
+}
+
+/// Declare `rest_name = () => <chain for rest>` in the current segment.
+/// A converted loop calls it on exit (condition false or break) so the
+/// statements after the loop run in the same microtask as the loop's
+/// last continuation, as in Node, instead of through one more promise
+/// boundary. Shared cells of the rest chain are added to
+/// `frame_decls` (predeclared where the thunk lives).
+fn rest_thunk(
+    ctx: &mut Ctx,
+    name: &str,
+    rest: Vec<Stmt>,
+    top_decls: Option<&Vec<String>>,
+    frame_decls: &mut Vec<String>,
+    rest_name: &str,
+    ret: &AsyncReturn,
+) -> Option<Stmt> {
+    let (rest_chain, rest_frame) = chain_from_stmts(ctx, name, rest, top_decls, ret)?;
+    frame_decls.extend(rest_frame);
+    Some(Stmt {
+        id: ctx.id(),
+        kind: StmtKind::VarDecl {
+            name: rest_name.to_string(),
+            ty: None,
+            init: Expr::FnExpr {
+                params: Vec::new(),
+                body: vec![Stmt {
+                    id: ctx.id(),
+                    kind: StmtKind::Return(Some(rest_chain)),
+                }],
+                rest: None,
+                defaults: Vec::new(),
+                arrow: true,
+                name: None,
+                strict: ctx.strict,
+                source: None,
+            },
+            is_var: false,
+        },
+    })
 }
 
 /// Top-level VarDecl names of a statement list (Batch HJ segment
@@ -3037,6 +3078,7 @@ fn build_segments(
     body: Vec<Stmt>,
     top_decls: Option<&Vec<String>>,
     ret: &AsyncReturn,
+    tail_follows: bool,
 ) -> Option<AsyncSegments> {
     let mut segments: Vec<Vec<Stmt>> = vec![Vec::new()];
     let mut temps: Vec<String> = Vec::new();
@@ -3277,6 +3319,45 @@ fn build_segments(
                 }
                 let wbody_x = xform_flag_list(ctx, wbody, &brk_name, Some(&cont_name));
                 let body_decls = stmts_toplevel_decls(&wbody_x);
+                // Statements after the loop run from the loop's exit path
+                // (same microtask as the last body continuation).
+                let rest_name = format!("__rest_{}", ctx.id());
+                let inline_rest = !queue.is_empty() && !tail_follows;
+                if inline_rest {
+                    let rest: Vec<Stmt> = queue.drain(..).collect();
+                    let thunk = rest_thunk(
+                        ctx,
+                        name,
+                        rest,
+                        top_decls,
+                        &mut frame_decls,
+                        &rest_name,
+                        ret,
+                    )?;
+                    segments.last_mut().unwrap().push(thunk);
+                }
+                let brk_exit = if inline_rest {
+                    Stmt {
+                        id: ctx.id(),
+                        kind: StmtKind::Return(Some(Expr::Call(
+                            Box::new(Expr::Ident(rest_name.clone())),
+                            vec![],
+                        ))),
+                    }
+                } else {
+                    resolved_return_stmt(ctx)
+                };
+                let else_exit = if inline_rest {
+                    Expr::Call(Box::new(Expr::Ident(rest_name.clone())), vec![])
+                } else {
+                    Expr::Call(
+                        Box::new(Expr::Member(
+                            Box::new(Expr::Ident("Promise".to_string())),
+                            "resolve".to_string(),
+                        )),
+                        vec![],
+                    )
+                };
                 // Continuation appended to the body chain's last segment
                 // (same microtask as the awaited continuation).
                 let recurse_body = vec![
@@ -3285,7 +3366,7 @@ fn build_segments(
                         id: ctx.id(),
                         kind: StmtKind::If {
                             cond: Expr::Ident(brk_name.clone()),
-                            then: vec![resolved_return_stmt(ctx)],
+                            then: vec![brk_exit],
                             els: Vec::new(),
                         },
                     },
@@ -3316,13 +3397,7 @@ fn build_segments(
                     kind: StmtKind::Return(Some(Expr::Ternary(
                         Box::new(cond.clone()),
                         Box::new(body_chain),
-                        Box::new(Expr::Call(
-                            Box::new(Expr::Member(
-                                Box::new(Expr::Ident("Promise".to_string())),
-                                "resolve".to_string(),
-                            )),
-                            vec![],
-                        )),
+                        Box::new(else_exit),
                     ))),
                 });
                 let arrow = Expr::FnExpr {
@@ -3351,8 +3426,10 @@ fn build_segments(
                         vec![],
                     ))),
                 });
-                temps.push(format!("__await_{}", ctx.id()));
-                segments.push(Vec::new());
+                if !inline_rest {
+                    temps.push(format!("__await_{}", ctx.id()));
+                    segments.push(Vec::new());
+                }
                 continue;
             }
             StmtKind::For {
@@ -3381,6 +3458,45 @@ fn build_segments(
                 }
                 let fbody_x = xform_flag_list(ctx, fbody, &brk_name, Some(&cont_name));
                 let body_decls = stmts_toplevel_decls(&fbody_x);
+                // Statements after the loop run from the loop's exit path
+                // (same microtask as the last body continuation).
+                let rest_name = format!("__rest_{}", ctx.id());
+                let inline_rest = !queue.is_empty() && !tail_follows;
+                if inline_rest {
+                    let rest: Vec<Stmt> = queue.drain(..).collect();
+                    let thunk = rest_thunk(
+                        ctx,
+                        name,
+                        rest,
+                        top_decls,
+                        &mut frame_decls,
+                        &rest_name,
+                        ret,
+                    )?;
+                    segments.last_mut().unwrap().push(thunk);
+                }
+                let brk_exit = if inline_rest {
+                    Stmt {
+                        id: ctx.id(),
+                        kind: StmtKind::Return(Some(Expr::Call(
+                            Box::new(Expr::Ident(rest_name.clone())),
+                            vec![],
+                        ))),
+                    }
+                } else {
+                    resolved_return_stmt(ctx)
+                };
+                let else_exit = if inline_rest {
+                    Expr::Call(Box::new(Expr::Ident(rest_name.clone())), vec![])
+                } else {
+                    Expr::Call(
+                        Box::new(Expr::Member(
+                            Box::new(Expr::Ident("Promise".to_string())),
+                            "resolve".to_string(),
+                        )),
+                        vec![],
+                    )
+                };
                 // for-update runs unless broken or returned; break
                 // exits without recursing (continue still updates).
                 let mut after_body: Vec<Stmt> = vec![
@@ -3398,7 +3514,7 @@ fn build_segments(
                     id: ctx.id(),
                     kind: StmtKind::If {
                         cond: Expr::Ident(brk_name.clone()),
-                        then: vec![resolved_return_stmt(ctx)],
+                        then: vec![brk_exit],
                         els: Vec::new(),
                     },
                 });
@@ -3446,13 +3562,7 @@ fn build_segments(
                     kind: StmtKind::Return(Some(Expr::Ternary(
                         Box::new(cond.clone()),
                         Box::new(body_chain),
-                        Box::new(Expr::Call(
-                            Box::new(Expr::Member(
-                                Box::new(Expr::Ident("Promise".to_string())),
-                                "resolve".to_string(),
-                            )),
-                            vec![],
-                        )),
+                        Box::new(else_exit),
                     ))),
                 });
                 let arrow = Expr::FnExpr {
@@ -3482,8 +3592,10 @@ fn build_segments(
                         vec![],
                     ))),
                 });
-                temps.push(format!("__await_{}", ctx.id()));
-                segments.push(Vec::new());
+                if !inline_rest {
+                    temps.push(format!("__await_{}", ctx.id()));
+                    segments.push(Vec::new());
+                }
                 continue;
             }
             _ => {}
@@ -3888,7 +4000,8 @@ fn async_desugar(ctx: &mut Ctx, name: &str, body: Vec<Stmt>) -> Option<Vec<Stmt>
             _ => None,
         })
         .collect();
-    let (segments, temps, frame_decls) = build_segments(ctx, name, body, Some(&top_decls), &ret)?;
+    let (segments, temps, frame_decls) =
+        build_segments(ctx, name, body, Some(&top_decls), &ret, false)?;
     let acc = chain_from_segments(ctx, segments, temps, &ret);
     let mut out: Vec<Stmt> = top_decls
         .iter()
