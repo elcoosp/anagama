@@ -5325,6 +5325,12 @@
       "value": "Close-out after the PAH61 parallel wave: 881 claims (0 dupes), 25 crates anagama-*, 286 D0 + 70 typed skeleton CASES vs Node, 490 pristine corpus libs (427 pinned-run, 61 pinned Errs, 2 recorded divergent runs), workspace gate green (fmt, clippy -D warnings, check, lib tests 579, driver integration suites). Supersedes the PAH60 counts.",
       "unit": "bool",
       "source": "STATUS.md Batch PAH61 rows; corpus harness + workspace gate 2026-12-22"
+    },
+    {
+      "name": "async_labeled_jumps_from_nested_loops",
+      "value": "PAH61 async rewrite completed: labeled break/continue targeting an awaited outer loop from nested inner loops lower to the outer loop's break/continue flags plus break propagation, and the flat Promise-executor segment chain keeps the seg0 trampoline so 300-deep await delegation stays under MAX_CALL_DEPTH. Gate green: fmt, clippy -D warnings, check, workspace lib tests 580, test262 29, differential 24, corpus 490, docs.",
+      "unit": "bool",
+      "source": "STATUS.md row 1062; crates/anagama-syntax/src/lib.rs; workspace gate 2026-12-22"
     }
   ],
   "perf": {

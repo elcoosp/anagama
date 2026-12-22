@@ -1690,27 +1690,6 @@ fn switch_suffix(stmts: &[Stmt]) -> (Vec<Stmt>, bool) {
     (out, falls)
 }
 
-/// Labeled break/continue targeting some loop (Batch HP: still
-/// explicit Errs in awaited loops; unlabeled ones flag-desugar).
-fn stmts_contain_labeled_break_continue(ss: &[Stmt]) -> bool {
-    fn one(s: &Stmt) -> bool {
-        match &s.kind {
-            StmtKind::LabeledBreak(_) | StmtKind::LabeledContinue(_) => true,
-            StmtKind::If { then, els, .. } => then.iter().any(one) || els.iter().any(one),
-            StmtKind::Block(inner) => inner.iter().any(one),
-            StmtKind::TryCatch {
-                body, catch_body, ..
-            } => body.iter().any(one) || catch_body.iter().any(one),
-            StmtKind::TryFinally { body, finalizer } => {
-                body.iter().any(one) || finalizer.iter().any(one)
-            }
-            StmtKind::Labeled { body, .. } => one(body),
-            _ => false,
-        }
-    }
-    ss.iter().any(one)
-}
-
 fn stmt_assigns_flag(s: &Stmt, flags: &[String]) -> bool {
     match &s.kind {
         StmtKind::Assign {
@@ -1733,6 +1712,17 @@ fn stmt_assigns_flag(s: &Stmt, flags: &[String]) -> bool {
                 || finalizer.iter().any(|x| stmt_assigns_flag(x, flags))
         }
         StmtKind::Labeled { body, .. } => stmt_assigns_flag(body, flags),
+        // A labeled jump to this loop from a nested loop assigns the
+        // flag inside that loop; the guard after it must still apply.
+        StmtKind::While { body, .. } => body.iter().any(|x| stmt_assigns_flag(x, flags)),
+        StmtKind::For {
+            init, update, body, ..
+        } => {
+            stmt_assigns_flag(init, flags)
+                || stmt_assigns_flag(update, flags)
+                || body.iter().any(|x| stmt_assigns_flag(x, flags))
+        }
+        StmtKind::ForIn { body, .. } => body.iter().any(|x| stmt_assigns_flag(x, flags)),
         _ => false,
     }
 }
@@ -1952,6 +1942,26 @@ fn chain_from_stmts(
     ret: &AsyncReturn,
 ) -> Option<(Expr, Vec<String>)> {
     let (segments, temps, frame_decls) = build_segments(ctx, name, stmts, top_decls, ret)?;
+    Some((chain_from_segments(ctx, segments, temps, ret), frame_decls))
+}
+
+/// Like [`chain_from_stmts`], but appends `tail` to the chain's last
+/// segment. Loop continuation goes in the same microtask as the
+/// awaited body's continuation; an extra `.then` link would add a
+/// tick Node does not have.
+fn chain_from_stmts_tail(
+    ctx: &mut Ctx,
+    name: &str,
+    stmts: Vec<Stmt>,
+    top_decls: Option<&Vec<String>>,
+    ret: &AsyncReturn,
+    tail: Vec<Stmt>,
+) -> Option<(Expr, Vec<String>)> {
+    let (mut segments, temps, frame_decls) = build_segments(ctx, name, stmts, top_decls, ret)?;
+    match segments.last_mut() {
+        Some(last) => last.extend(tail),
+        None => segments.push(tail),
+    }
     Some((chain_from_segments(ctx, segments, temps, ret), frame_decls))
 }
 
@@ -2579,42 +2589,238 @@ fn lower_branch_await_stmt(
 }
 
 /// Rewrite labeled break/continue that target the loop currently being
-/// converted into unlabeled ones so the loop's flag desugar sees them.
-/// Nested loops are not descended into: their jumps belong to them and
-/// any leftover labeled jump stays an explicit Err.
-fn rewrite_loop_label(stmts: &mut [Stmt], label: &str) {
-    for s in stmts.iter_mut() {
-        let replacement = match &s.kind {
-            StmtKind::LabeledBreak(l) if l == label => Some(StmtKind::Break),
-            StmtKind::LabeledContinue(l) if l == label => Some(StmtKind::Continue),
-            _ => None,
-        };
-        if let Some(kind) = replacement {
-            s.kind = kind;
-            continue;
-        }
-        match &mut s.kind {
-            StmtKind::If { then, els, .. } => {
-                rewrite_loop_label(then, label);
-                rewrite_loop_label(els, label);
-            }
-            StmtKind::Block(inner) => rewrite_loop_label(inner, label),
-            StmtKind::TryCatch {
-                body, catch_body, ..
-            } => {
-                rewrite_loop_label(body, label);
-                rewrite_loop_label(catch_body, label);
-            }
-            StmtKind::TryFinally { body, finalizer } => {
-                rewrite_loop_label(body, label);
-                rewrite_loop_label(finalizer, label);
-            }
-            StmtKind::Labeled { body, .. } => {
-                rewrite_loop_label(std::slice::from_mut(body.as_mut()), label);
-            }
-            _ => {}
+/// converted into the loop's break/continue flags. Unlike the plain
+/// flag desugar this descends into nested loops: `continue outer` from
+/// inside an inner loop must set the outer flag and then unwind out of
+/// every intervening loop, so the jump becomes `{ flag = true; break; }`
+/// and each enclosing loop breaks again while the flag is set. A jump
+/// that is not inside a nested loop (or `in_loop == false`) just
+/// assigns the flag; the loop's own flag desugar guards the rest.
+/// Returns the rewritten list and whether a jump to `label` was found.
+fn rewrite_loop_label_flags(
+    ctx: &mut Ctx,
+    stmts: Vec<Stmt>,
+    label: &str,
+    brk: &str,
+    cont: &str,
+    in_loop: bool,
+) -> (Vec<Stmt>, bool) {
+    fn assign(ctx: &mut Ctx, name: &str) -> Stmt {
+        Stmt {
+            id: ctx.id(),
+            kind: StmtKind::Assign {
+                target: Expr::Ident(name.to_string()),
+                value: Expr::Bool(true),
+            },
         }
     }
+    fn propagate(ctx: &mut Ctx, brk: &str, cont: &str) -> Stmt {
+        Stmt {
+            id: ctx.id(),
+            kind: StmtKind::If {
+                cond: Expr::Logical {
+                    and: false,
+                    left: Box::new(Expr::Ident(brk.to_string())),
+                    right: Box::new(Expr::Ident(cont.to_string())),
+                },
+                then: vec![Stmt {
+                    id: ctx.id(),
+                    kind: StmtKind::Break,
+                }],
+                els: Vec::new(),
+            },
+        }
+    }
+    fn one(
+        ctx: &mut Ctx,
+        s: Stmt,
+        label: &str,
+        brk: &str,
+        cont: &str,
+        in_loop: bool,
+    ) -> (Vec<Stmt>, bool) {
+        let id = s.id;
+        match s.kind {
+            StmtKind::LabeledBreak(l) if l == label => {
+                let a = assign(ctx, brk);
+                if in_loop {
+                    (
+                        vec![Stmt {
+                            id,
+                            kind: StmtKind::Block(vec![
+                                a,
+                                Stmt {
+                                    id: ctx.id(),
+                                    kind: StmtKind::Break,
+                                },
+                            ]),
+                        }],
+                        true,
+                    )
+                } else {
+                    (vec![a], true)
+                }
+            }
+            StmtKind::LabeledContinue(l) if l == label => {
+                let a = assign(ctx, cont);
+                if in_loop {
+                    (
+                        vec![Stmt {
+                            id,
+                            kind: StmtKind::Block(vec![
+                                a,
+                                Stmt {
+                                    id: ctx.id(),
+                                    kind: StmtKind::Break,
+                                },
+                            ]),
+                        }],
+                        true,
+                    )
+                } else {
+                    (vec![a], true)
+                }
+            }
+            StmtKind::If { cond, then, els } => {
+                let (then, f1) = list(ctx, then, label, brk, cont, in_loop);
+                let (els, f2) = list(ctx, els, label, brk, cont, in_loop);
+                (
+                    vec![Stmt {
+                        id,
+                        kind: StmtKind::If { cond, then, els },
+                    }],
+                    f1 || f2,
+                )
+            }
+            StmtKind::Block(inner) => {
+                let (inner, f) = list(ctx, inner, label, brk, cont, in_loop);
+                (
+                    vec![Stmt {
+                        id,
+                        kind: StmtKind::Block(inner),
+                    }],
+                    f,
+                )
+            }
+            StmtKind::TryCatch {
+                body,
+                param,
+                catch_body,
+            } => {
+                let (body, f1) = list(ctx, body, label, brk, cont, in_loop);
+                let (catch_body, f2) = list(ctx, catch_body, label, brk, cont, in_loop);
+                (
+                    vec![Stmt {
+                        id,
+                        kind: StmtKind::TryCatch {
+                            body,
+                            param,
+                            catch_body,
+                        },
+                    }],
+                    f1 || f2,
+                )
+            }
+            StmtKind::TryFinally { body, finalizer } => {
+                let (body, f1) = list(ctx, body, label, brk, cont, in_loop);
+                let (finalizer, f2) = list(ctx, finalizer, label, brk, cont, in_loop);
+                (
+                    vec![Stmt {
+                        id,
+                        kind: StmtKind::TryFinally { body, finalizer },
+                    }],
+                    f1 || f2,
+                )
+            }
+            StmtKind::Labeled { label: l, body } => {
+                // Keep the label on its body; a propagation break after
+                // an inner loop must stay outside that label.
+                let (mut inner, f) = one(ctx, *body, label, brk, cont, in_loop);
+                let first = inner.remove(0);
+                let mut out = vec![Stmt {
+                    id,
+                    kind: StmtKind::Labeled {
+                        label: l,
+                        body: Box::new(first),
+                    },
+                }];
+                out.extend(inner);
+                (out, f)
+            }
+            StmtKind::While { cond, body } => {
+                let (body, f) = list(ctx, body, label, brk, cont, true);
+                let mut out = vec![Stmt {
+                    id,
+                    kind: StmtKind::While { cond, body },
+                }];
+                if f && in_loop {
+                    out.push(propagate(ctx, brk, cont));
+                }
+                (out, f)
+            }
+            StmtKind::For {
+                init,
+                cond,
+                update,
+                body,
+            } => {
+                let (body, f) = list(ctx, body, label, brk, cont, true);
+                let mut out = vec![Stmt {
+                    id,
+                    kind: StmtKind::For {
+                        init,
+                        cond,
+                        update,
+                        body,
+                    },
+                }];
+                if f && in_loop {
+                    out.push(propagate(ctx, brk, cont));
+                }
+                (out, f)
+            }
+            StmtKind::ForIn {
+                name,
+                is_var,
+                coll,
+                body,
+            } => {
+                let (body, f) = list(ctx, body, label, brk, cont, true);
+                let mut out = vec![Stmt {
+                    id,
+                    kind: StmtKind::ForIn {
+                        name,
+                        is_var,
+                        coll,
+                        body,
+                    },
+                }];
+                if f && in_loop {
+                    out.push(propagate(ctx, brk, cont));
+                }
+                (out, f)
+            }
+            other => (vec![Stmt { id, kind: other }], false),
+        }
+    }
+    fn list(
+        ctx: &mut Ctx,
+        stmts: Vec<Stmt>,
+        label: &str,
+        brk: &str,
+        cont: &str,
+        in_loop: bool,
+    ) -> (Vec<Stmt>, bool) {
+        let mut found = false;
+        let mut out = Vec::with_capacity(stmts.len());
+        for s in stmts {
+            let (mut ss, f) = one(ctx, s, label, brk, cont, in_loop);
+            found |= f;
+            out.append(&mut ss);
+        }
+        (out, found)
+    }
+    list(ctx, stmts, label, brk, cont, in_loop)
 }
 
 /// Rewrite an awaited for-in into key collection plus an index loop
@@ -2628,7 +2834,7 @@ fn rewrite_awaited_forin(
     name: String,
     is_var: bool,
     coll: Expr,
-    mut body: Vec<Stmt>,
+    body: Vec<Stmt>,
     label: Option<&str>,
     frame: &mut Vec<String>,
 ) -> Option<Vec<Stmt>> {
@@ -2648,13 +2854,6 @@ fn rewrite_awaited_forin(
     } else {
         coll
     };
-    if let Some(l) = label {
-        rewrite_loop_label(&mut body, l);
-    }
-    if stmts_contain_labeled_break_continue(&body) {
-        ctx.err("labeled break/continue in awaited loop unsupported in subset");
-        return None;
-    }
     let keys = fresh_await_name(ctx, "keys");
     let idx = fresh_await_name(ctx, "idx");
     // A `var` head is function-scoped. Declare it in the enclosing
@@ -2716,7 +2915,7 @@ fn rewrite_awaited_forin(
     };
     let mut for_body = vec![bind];
     for_body.extend(body);
-    out.push(Stmt {
+    let mut for_stmt = Stmt {
         id: ctx.id(),
         kind: StmtKind::For {
             init: Box::new(Stmt {
@@ -2746,7 +2945,20 @@ fn rewrite_awaited_forin(
             }),
             body: for_body,
         },
-    });
+    };
+    // Keep the label on the index loop: build_segments' loop-arrow
+    // conversion turns jumps targeting it (from nested loops too)
+    // into the loop's flags.
+    if let Some(l) = label {
+        for_stmt = Stmt {
+            id: for_stmt.id,
+            kind: StmtKind::Labeled {
+                label: l.to_string(),
+                body: Box::new(for_stmt),
+            },
+        };
+    }
+    out.push(for_stmt);
     Some(out)
 }
 
@@ -2777,16 +2989,14 @@ fn build_segments(
         // Batch HP: a labeled loop desugars as its loop. A label on an
         // awaited loop is kept for the loop-arrow conversion (labeled
         // jumps targeting it become the loop's break/continue flags);
-        // otherwise the label is dropped as before.
+        // a synchronous labeled loop keeps its label (D0 resolves it
+        // natively), so jumps into it are never orphaned.
         let (mut stmt, loop_label) = match stmt.kind {
             StmtKind::Labeled { label, body }
-                if matches!(&body.kind, StmtKind::While { .. } | StmtKind::For { .. }) =>
-            {
-                let awaiting = stmt_contains_await(&body);
-                (*body, if awaiting { Some(label) } else { None })
-            }
-            StmtKind::Labeled { label, body }
-                if matches!(&body.kind, StmtKind::ForIn { .. }) && stmt_contains_await(&body) =>
+                if matches!(
+                    &body.kind,
+                    StmtKind::While { .. } | StmtKind::For { .. } | StmtKind::ForIn { .. }
+                ) && stmt_contains_await(&body) =>
             {
                 (*body, Some(label))
             }
@@ -2995,50 +3205,43 @@ fn build_segments(
                     return None;
                 }
                 let mut wbody = wbody.clone();
-                if let Some(l) = &loop_label {
-                    rewrite_loop_label(&mut wbody, l);
-                }
-                if stmts_contain_labeled_break_continue(&wbody) {
-                    ctx.err(format!(
-                        "labeled break/continue in awaited loop unsupported in subset in {name}"
-                    ));
-                    return None;
-                }
                 let loop_name = format!("__loop_{}", ctx.id());
                 // Batch HP: unlabeled break/continue flag-desugar.
                 let brk_name = format!("__brk_{}", ctx.id());
                 let cont_name = format!("__cont_{}", ctx.id());
+                if let Some(l) = &loop_label {
+                    wbody = rewrite_loop_label_flags(ctx, wbody, l, &brk_name, &cont_name, false).0;
+                }
                 let wbody_x = xform_flag_list(ctx, wbody, &brk_name, Some(&cont_name));
                 let body_decls = stmts_toplevel_decls(&wbody_x);
-                let (body_chain, body_frame) =
-                    chain_from_stmts(ctx, name, wbody_x, Some(&body_decls), ret)?;
-                let recurse = Expr::FnExpr {
-                    params: Vec::new(),
-                    body: vec![
-                        ret.guard(ctx),
-                        Stmt {
-                            id: ctx.id(),
-                            kind: StmtKind::If {
-                                cond: Expr::Ident(brk_name.clone()),
-                                then: vec![resolved_return_stmt(ctx)],
-                                els: Vec::new(),
-                            },
+                // Continuation appended to the body chain's last segment
+                // (same microtask as the awaited continuation).
+                let recurse_body = vec![
+                    ret.guard(ctx),
+                    Stmt {
+                        id: ctx.id(),
+                        kind: StmtKind::If {
+                            cond: Expr::Ident(brk_name.clone()),
+                            then: vec![resolved_return_stmt(ctx)],
+                            els: Vec::new(),
                         },
-                        Stmt {
-                            id: ctx.id(),
-                            kind: StmtKind::Return(Some(Expr::Call(
-                                Box::new(Expr::Ident(loop_name.clone())),
-                                vec![],
-                            ))),
-                        },
-                    ],
-                    rest: None,
-                    defaults: Vec::new(),
-                    arrow: true,
-                    name: None,
-                    strict: ctx.strict,
-                    source: None,
-                };
+                    },
+                    Stmt {
+                        id: ctx.id(),
+                        kind: StmtKind::Return(Some(Expr::Call(
+                            Box::new(Expr::Ident(loop_name.clone())),
+                            vec![],
+                        ))),
+                    },
+                ];
+                let (body_chain, body_frame) = chain_from_stmts_tail(
+                    ctx,
+                    name,
+                    wbody_x,
+                    Some(&body_decls),
+                    ret,
+                    recurse_body,
+                )?;
                 let mut arrow_body = vec![
                     flag_init_stmt(ctx, &brk_name),
                     flag_init_stmt(ctx, &cont_name),
@@ -3049,10 +3252,7 @@ fn build_segments(
                     id: ctx.id(),
                     kind: StmtKind::Return(Some(Expr::Ternary(
                         Box::new(cond.clone()),
-                        Box::new(Expr::Call(
-                            Box::new(Expr::Member(Box::new(body_chain), "then".to_string())),
-                            vec![recurse],
-                        )),
+                        Box::new(body_chain),
                         Box::new(Expr::Call(
                             Box::new(Expr::Member(
                                 Box::new(Expr::Ident("Promise".to_string())),
@@ -3109,23 +3309,15 @@ fn build_segments(
                     return None;
                 }
                 let mut fbody = fbody.clone();
-                if let Some(l) = &loop_label {
-                    rewrite_loop_label(&mut fbody, l);
-                }
-                if stmts_contain_labeled_break_continue(&fbody) {
-                    ctx.err(format!(
-                        "labeled break/continue in awaited loop unsupported in subset in {name}"
-                    ));
-                    return None;
-                }
                 let loop_name = format!("__loop_{}", ctx.id());
                 // Batch HP: unlabeled break/continue flag-desugar.
                 let brk_name = format!("__brk_{}", ctx.id());
                 let cont_name = format!("__cont_{}", ctx.id());
+                if let Some(l) = &loop_label {
+                    fbody = rewrite_loop_label_flags(ctx, fbody, l, &brk_name, &cont_name, false).0;
+                }
                 let fbody_x = xform_flag_list(ctx, fbody, &brk_name, Some(&cont_name));
                 let body_decls = stmts_toplevel_decls(&fbody_x);
-                let (body_chain, body_frame) =
-                    chain_from_stmts(ctx, name, fbody_x, Some(&body_decls), ret)?;
                 // for-update runs unless broken or returned; break
                 // exits without recursing (continue still updates).
                 let mut after_body: Vec<Stmt> = vec![
@@ -3171,16 +3363,14 @@ fn build_segments(
                 } else {
                     (after_body, Vec::new())
                 };
-                let recurse = Expr::FnExpr {
-                    params: Vec::new(),
-                    body: recurse_body,
-                    rest: None,
-                    defaults: Vec::new(),
-                    arrow: true,
-                    name: None,
-                    strict: ctx.strict,
-                    source: None,
-                };
+                let (body_chain, body_frame) = chain_from_stmts_tail(
+                    ctx,
+                    name,
+                    fbody_x,
+                    Some(&body_decls),
+                    ret,
+                    recurse_body,
+                )?;
                 let mut arrow_body = vec![
                     flag_init_stmt(ctx, &brk_name),
                     flag_init_stmt(ctx, &cont_name),
@@ -3192,10 +3382,7 @@ fn build_segments(
                     id: ctx.id(),
                     kind: StmtKind::Return(Some(Expr::Ternary(
                         Box::new(cond.clone()),
-                        Box::new(Expr::Call(
-                            Box::new(Expr::Member(Box::new(body_chain), "then".to_string())),
-                            vec![recurse],
-                        )),
+                        Box::new(body_chain),
                         Box::new(Expr::Call(
                             Box::new(Expr::Member(
                                 Box::new(Expr::Ident("Promise".to_string())),
@@ -9626,6 +9813,37 @@ mod tests {
                     .all(|e| e.contains("ADR-30") || e.is_empty()),
                 "{src:?} -> {:?}",
                 out.errors
+            );
+        }
+    }
+
+    #[test]
+    fn async_labeled_jumps_from_nested_loops_convert() {
+        // A labeled break/continue that targets an awaited outer loop
+        // from inside (possibly several) nested loops lowers to the
+        // outer loop's flags plus break propagation, not an "unknown
+        // label" at D0.
+        for src in [
+            "async function f(){ let n=0; outer: while(n<3){ n++; for(let i=0;i<3;i++){ if(i===1) continue outer; } await 0; } return n; }\n",
+            "async function f(){ let n=0; outer: while(n<3){ n++; for(let i=0;i<3;i++){ for(let j=0;j<3;j++){ if(i===1&&j===1) continue outer; } } await 0; } return n; }\n",
+            "async function f(){ let i0=0; outer: for(let i=0;i<3;i++){ i0=i; for(let j=0;j<3;j++){ if(j===1) continue outer; } await 0; } return i0; }\n",
+            "async function f(){ let n=0; outer: while(n<5){ n++; for(let i=0;i<3;i++){ for(let j=0;j<3;j++){ if(i===1&&j===1) break outer; } } await 0; } return n; }\n",
+            "async function f(){ const o={a:1,b:2}; let s=\"\"; outer: for(const k in o){ for(const q in o){ if(q===k) continue outer; } s+=k; await 0; } return s; }\n",
+            "async function f(){ let n=0; outer: while(n<3){ n++; for(let i=0;i<2;i++){ await 0; if(i===1) continue outer; } } return n; }\n",
+        ] {
+            let out = parse_source(src);
+            assert!(
+                out.errors
+                    .iter()
+                    .all(|e| e.contains("ADR-30") || e.is_empty()),
+                "{src:?} -> {:?}",
+                out.errors
+            );
+            let dbg = format!("{:?}", out.module);
+            assert!(
+                !dbg.contains("LabeledContinue(\"outer\")")
+                    && !dbg.contains("LabeledBreak(\"outer\")"),
+                "outer labeled jumps must be rewritten: {src:?}"
             );
         }
     }

@@ -1,18 +1,20 @@
 # HANDOFF - Anagama
 
-_Last updated 2026-12-22 at `main` = PAH61 batch (parallel wave)._
+_Last updated 2026-12-22: PAH61 batch (parallel wave) plus the async
+labeled-jump completion on `pah61-async-complete`._
 
 ## 1. Where the project stands
 
-`main` is green. The blocking gate (fmt, clippy `-D warnings`, `cargo check`,
-workspace lib tests 578, docs zero-width check) passes, and the driver
+The tree is green. The blocking gate (fmt, clippy `-D warnings`, `cargo check`,
+workspace lib tests 580, docs zero-width check) passes, and the driver
 integration suites pass (test262 29, differential 24, corpus 490).
 
 PAH61 ran a parallel wave: RegExp look-around/backreferences, D1 Error
 `.cause`, a closure-capture shadowing fix, corpus round 50, test262
-expansion, and T0-oracle groundwork. The async labeled-jump rewrite is
-preserved on `wip/pah61-async-partial` because it regresses
-`d0_async_delegation_depth_trampoline` (call depth); it is NOT on main.
+expansion, and T0-oracle groundwork. The async labeled-jump rewrite that the
+wave left parked is now completed (STATUS row 1062): labeled jumps from
+nested loops to an awaited outer loop lower to flags + break propagation,
+and the segment chain keeps the D0 seg0 trampoline.
 
 ## 2. What landed in PAH61
 
@@ -35,13 +37,15 @@ See STATUS.md rows 1053-1060. Highlights:
 - Date.parse now coerces with ToString (String object parses, Symbol throws),
   test `d0_date_parse_tostring`.
 
-Parked: `wip/pah61-async-partial` holds the async labeled-jump rewrite. It
-regresses `d0_async_delegation_depth_trampoline` through the direct
-`lower_dyn` path: the new segment chaining nests `.then` continuations, so
-each await adds JS call depth, while the old flat chain unwound between
-links. The fix is to flatten the continuations (or merge adjacent segments)
-without losing the labeled-jump flags. The CLI `d0` path does not reproduce
-the depth error, only the direct `DynVm::call` path in the test does.
+Completed: the async labeled-jump rewrite. A labeled break/continue that
+targets an awaited outer loop from nested loops now lowers to the outer
+loop's flags plus break propagation (previously an explicit
+"labeled break/continue in awaited loop unsupported" error). The segment
+chain stays the flat `new Promise(executor).then(...)` shape so the D0 seg0
+trampoline keeps 300-deep await delegation under `MAX_CALL_DEPTH`; the
+nested-continuation variant bypassed that trampoline and failed
+`d0_async_delegation_depth_trampoline`. Test
+`async_labeled_jumps_from_nested_loops_convert`.
 
 ## 3. Sentinel allocation (keep disjoint)
 
@@ -117,9 +121,10 @@ These are deliberate, documented gaps, not regressions:
 - **RegExp engine**: look-around and backreferences run on a bounded
   backtracking matcher (can be exponential; the D0 step limit is the bound);
   `v`-flag set notation not implemented.
-- **Async transform**: some labeled jumps from nested loops to an outer awaited
-  loop remain errors; microtask interleaving order across independent chains can
-  differ from Node. (A rewrite is parked on `wip/pah61-async-partial`.)
+- **Async transform**: labeled jumps from nested loops to an awaited outer
+  loop are supported (flags + break propagation); microtask interleaving order
+  across independent chains can still differ from Node, and the segment chain
+  trades an adoption tick for trampoline safety at seg0.
 - **T0 oracle**: no closures, no `this` for ordinary methods, limited `Map`/`Set`
   construction from user iterators, no WeakMap/WeakSet.
 - **D1**: some union positions still explicit Errs (e.g. VoidNum into `Arr{Num}`);
@@ -140,8 +145,8 @@ These are deliberate, documented gaps, not regressions:
 
 ## 8. Counts at handoff
 
-- Claims: 881 (`LEDGER.json`, 0 dupes, PAH61 closeout)
+- Claims: 882 (`LEDGER.json`, 0 dupes, PAH61 closeout + async labeled-jump completion)
 - Crates: 25 in the 27 envelope
 - Corpus: 490 libs (427 run, 61 pinned Err, 2 recorded divergent runs)
 - test262: 286 D0 cases + 70 typed cases
-- lower-dyn lib tests: 378; workspace lib tests: 579 at PAH61
+- lower-dyn lib tests: 378; workspace lib tests: 580 (PAH61 + async labeled-jump test)

@@ -6249,6 +6249,20 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     object now parses and a Symbol throws "Cannot convert a Symbol value
     to a string". Test `d0_date_parse_tostring`.
 
+1062. **Async labeled jumps from nested loops** (finishing the parked
+    PAH61 rewrite): labeled break/continue that targets an awaited outer
+    loop from one or more nested loops now lowers to the outer loop's
+    break/continue flags plus break propagation out of each intervening
+    loop (previously "labeled break/continue in awaited loop
+    unsupported"), for while/for/for-in and through if/block/try/label
+    wrappers. The segment chaining was restored to the flat
+    `new Promise(executor).then(...)` shape: the nested continuation
+    rewrite bypassed the D0 seg0 trampoline and regressed
+    `d0_async_delegation_depth_trampoline` with "D0 call depth
+    exceeded". Test `async_labeled_jumps_from_nested_loops_convert`;
+    gate green (fmt, clippy -D warnings, check, workspace lib tests 580,
+    test262 29, differential 24, corpus 490, docs).
+
 1014. **Class source in toString** (swarm fntostring2): the class
     constructor keeps the whole class source slice; FE0C prefers a stored
     source over the `class Name {}` brand (brand still drives the guard
