@@ -11395,6 +11395,14 @@ impl<'m> DynVm<'m> {
         }
         let name = self.property_key_name(key)?;
         let recv = receiver.unwrap_or_else(|| target.clone());
+        // Functions inherit from Function.prototype through an implicit
+        // link; materialize it so the ordinary lookup below sees it.
+        if matches!(target, Value::Fn(_))
+            && self.proto_link_of(target).is_none()
+            && let Some(fp) = self.implicit_proto(target)
+        {
+            self.set_proto_link(target, fp);
+        }
         let v = match self.own_prop_value(target, &name) {
             Some(v) => v,
             None => {

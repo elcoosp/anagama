@@ -6344,10 +6344,12 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     (`G.call === Function.prototype.call`) now agree with Node. Test
     `d0-function-proto-inherit`. Reflect.set (and thus a proxy's default set)
     now also rejects an inherited non-writable data property, so
-    `G[Symbol.hasInstance] = fn` is ignored like Node. Recorded remains:
-    identity of `@@hasInstance` read through a proxy over a function, and
+    `G[Symbol.hasInstance] = fn` is ignored like Node, and Reflect.get (hence
+    a proxy's default get) materializes a function's implicit prototype link
+    so `s[Symbol.hasInstance] === Function.prototype[Symbol.hasInstance]`
+    holds (`d0-function-proxy-get-identity`). Recorded remains:
     Function.prototype itself is an ordinary object missing
-    name/length/caller/arguments.
+    name/length/caller/arguments (and a callable typeof).
 
 1014. **Class source in toString** (swarm fntostring2): the class
     constructor keeps the whole class source slice; FE0C prefers a stored

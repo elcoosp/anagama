@@ -1685,6 +1685,12 @@ const D0_CASES: &[(&str, &str)] = &[
         "function H() {}\nconsole.log(typeof H[Symbol.hasInstance]);\nconsole.log(typeof Function.prototype[Symbol.hasInstance]);\nconsole.log(\"prototype\" in H, \"nope\" in H);\nconsole.log(H.call === Function.prototype.call);\nconsole.log(Object.getPrototypeOf(H) === Function.prototype);\n",
     ),
     (
+        // Reflect.get and a proxy's default get walk a function's
+        // implicit prototype. Node: true true
+        "d0-function-proxy-get-identity",
+        "function F() {}\nconst s = new Proxy(F, {});\nconsole.log(s[Symbol.hasInstance] === Function.prototype[Symbol.hasInstance]);\nconsole.log(Reflect.get(F, Symbol.hasInstance) === Function.prototype[Symbol.hasInstance]);\n",
+    ),
+    (
         // v-flag set operations also in the backtracking engine (a
         // backreference/look-ahead forces it). Node: - aa - / a-c / a-c / --- / -b-
         "d0-regexp-v-set-bt",
