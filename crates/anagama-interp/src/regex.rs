@@ -254,6 +254,51 @@ enum ClassTok {
     Dash,
 }
 
+/// Parse a v-flag class that consists only of `\q{...}` string items,
+/// e.g. `[\q{ab|cd}\q{x}]`. Returns the flattened alternatives and the
+/// index just past the closing `]`. `None` when the class has any other
+/// member (mixed character/string classes stay unsupported).
+fn q_class_alternatives(chars: &[char], start: usize) -> Option<(Vec<String>, usize)> {
+    let mut i = start + 1;
+    let mut alts: Vec<String> = Vec::new();
+    let mut any = false;
+    while i < chars.len() {
+        if chars[i] == ']' {
+            return any.then_some((alts, i + 1));
+        }
+        if chars[i] == '\\' && chars.get(i + 1) == Some(&'q') && chars.get(i + 2) == Some(&'{') {
+            any = true;
+            i += 3;
+            let mut cur = String::new();
+            while i < chars.len() && chars[i] != '}' {
+                if chars[i] == '\\' && i + 1 < chars.len() {
+                    cur.push(match chars[i + 1] {
+                        'n' => '\n',
+                        'r' => '\r',
+                        't' => '\t',
+                        e => e,
+                    });
+                    i += 2;
+                } else if chars[i] == '|' {
+                    alts.push(std::mem::take(&mut cur));
+                    i += 1;
+                } else {
+                    cur.push(chars[i]);
+                    i += 1;
+                }
+            }
+            if i >= chars.len() {
+                return None; // unterminated \q{
+            }
+            alts.push(cur);
+            i += 1; // `}`
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
 /// Translate one JS character class (starting at `chars[start] == '['`)
 /// into a regex-crate class over the code-unit view. Returns the class
 /// text and the index just past the closing `]`.
@@ -1153,6 +1198,22 @@ pub fn compile(pattern: &str, flags: &str) -> Result<JsRegex, String> {
                 }
                 if c == '[' {
                     if depth == 0 {
+                        // v-flag `\q{...}` string disjunction: a class
+                        // made only of `\q` items is a set of strings,
+                        // which the regex crate cannot express as a
+                        // class; lower it to an alternation.
+                        if vflag && let Some((alts, next)) = q_class_alternatives(&chars, i) {
+                            fixed.push_str("(?:");
+                            for (k, a) in alts.iter().enumerate() {
+                                if k > 0 {
+                                    fixed.push('|');
+                                }
+                                fixed.push_str(&regex::escape(a));
+                            }
+                            fixed.push(')');
+                            i = next;
+                            continue;
+                        }
                         depth = 1;
                         fixed.push(c);
                         i += 1;

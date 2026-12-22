@@ -1665,6 +1665,12 @@ const D0_CASES: &[(&str, &str)] = &[
         "console.log(\"abc\".replace(/[[a-z]&&[^aeiou]]/gv, \"-\"));\nconsole.log(\"abc\".replace(/[[a-z]--[aeiou]]/gv, \"-\"));\nconsole.log(/[\\p{ASCII}&&\\p{Letter}]/v.test(\"A\"), /[\\p{ASCII}&&\\p{Letter}]/v.test(\"1\"));\nconsole.log(\"abc\".replace(/[[ab]c]/gv, \"-\"));\n",
     ),
     (
+        // v-flag \q{...} string disjunction (a class of strings lowers to
+        // an alternation). Node: - - x / -- / -c
+        "d0-regexp-v-string-class",
+        "console.log(\"ab cd x\".replace(/[\\q{ab|cd}]/gv, \"-\"));\nconsole.log(\"ab\".replace(/[\\q{a|b}]*/gv, \"-\"));\nconsole.log(\"abc\".replace(/[\\q{ab|cd}]+/gv, \"-\"));\n",
+    ),
+    (
         "d0-weakref-fr-live",
         // Batch OS: live-entry WeakRef/FinalizationRegistry
         // surface (deterministic in both engines). Death-timing
