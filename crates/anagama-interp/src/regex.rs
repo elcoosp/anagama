@@ -1131,11 +1131,13 @@ pub fn compile(pattern: &str, flags: &str) -> Result<JsRegex, String> {
         // Batch HK: JS character classes treat `[` as a literal
         // and a leading `]` as a literal; the regex crate opens a
         // nested set on `[` and rejects the empty class. Escape
-        // unescaped `[` inside classes and a leading `]`.
+        // unescaped `[` inside classes and a leading `]`. In v mode
+        // `[` really does open a nested class, so track depth instead.
         {
+            let vflag = flags.contains('v');
             let chars: Vec<char> = pat.chars().collect();
             let mut fixed = String::new();
-            let mut in_class = false;
+            let mut depth: usize = 0;
             let mut i = 0;
             while i < chars.len() {
                 let c = chars[i];
@@ -1149,29 +1151,33 @@ pub fn compile(pattern: &str, flags: &str) -> Result<JsRegex, String> {
                     }
                     continue;
                 }
-                if !in_class && c == '[' {
-                    in_class = true;
-                    fixed.push(c);
-                    i += 1;
-                    // Optional negation, then a leading `]` is a
-                    // literal member in JS.
-                    if i < chars.len() && chars[i] == '^' {
-                        fixed.push('^');
+                if c == '[' {
+                    if depth == 0 {
+                        depth = 1;
+                        fixed.push(c);
                         i += 1;
-                    }
-                    if i < chars.len() && chars[i] == ']' {
-                        fixed.push_str("\\]");
+                        // Optional negation, then a leading `]` is a
+                        // literal member in JS (invalid in v mode).
+                        if i < chars.len() && chars[i] == '^' {
+                            fixed.push('^');
+                            i += 1;
+                        }
+                        if i < chars.len() && chars[i] == ']' && !vflag {
+                            fixed.push_str("\\]");
+                            i += 1;
+                        }
+                    } else if vflag {
+                        depth += 1;
+                        fixed.push(c);
+                        i += 1;
+                    } else {
+                        fixed.push_str("\\[");
                         i += 1;
                     }
                     continue;
                 }
-                if in_class && c == '[' {
-                    fixed.push_str("\\[");
-                    i += 1;
-                    continue;
-                }
-                if in_class && c == ']' {
-                    in_class = false;
+                if depth > 0 && c == ']' {
+                    depth -= 1;
                 }
                 fixed.push(c);
                 i += 1;

@@ -1659,6 +1659,12 @@ const D0_CASES: &[(&str, &str)] = &[
         "function f() { try { console.log(typeof x); } catch (e) { console.log(e.name); } let x = 1; console.log(x); console.log(typeof v); var v = 2; }\nf();\n",
     ),
     (
+        // v-flag set notation: nested classes with && and -- (and a
+        // plain nested union). Node: a-- a-- true false ---
+        "d0-regexp-v-set-notation",
+        "console.log(\"abc\".replace(/[[a-z]&&[^aeiou]]/gv, \"-\"));\nconsole.log(\"abc\".replace(/[[a-z]--[aeiou]]/gv, \"-\"));\nconsole.log(/[\\p{ASCII}&&\\p{Letter}]/v.test(\"A\"), /[\\p{ASCII}&&\\p{Letter}]/v.test(\"1\"));\nconsole.log(\"abc\".replace(/[[ab]c]/gv, \"-\"));\n",
+    ),
+    (
         "d0-weakref-fr-live",
         // Batch OS: live-entry WeakRef/FinalizationRegistry
         // surface (deterministic in both engines). Death-timing

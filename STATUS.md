@@ -6306,6 +6306,17 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     global; `typeof v` for a later `var v` still reads undefined. Tests
     `d0-async-tdz-read`, `d0-typeof-tdz-vs-var`.
 
+1065. **v-flag set notation**: the u-mode class fixer escaped every `[`
+    inside a class, which broke v-mode nested classes. It now tracks
+    class nesting depth and only escapes `[` when the flag is not `v`,
+    so nested classes and the `&&`/`--` set operations run through the
+    fast path (verified against Node for intersections, differences,
+    nested unions and `\p` operands). Test
+    `d0-regexp-v-set-notation`. Recorded remains: `\q{...}` string
+    disjunctions and string properties are not implemented, and v-set
+    notation inside a pattern that also needs the backtracking engine
+    (look-around/backreferences) is an explicit SyntaxError.
+
 1014. **Class source in toString** (swarm fntostring2): the class
     constructor keeps the whole class source slice; FE0C prefers a stored
     source over the `class Name {}` brand (brand still drives the guard
