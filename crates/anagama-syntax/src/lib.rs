@@ -5766,13 +5766,28 @@ fn super_logical(
         },
     );
     let ret_old = synth_stmt(ctx, StmtKind::Return(Some(Expr::Ident(old))));
+    // The RHS lives inside the IIFE, so an await in it would never be
+    // reached by the enclosing function's async desugar. Desugar the
+    // IIFE body here and await its resulting promise instead.
+    let body = vec![old_decl, assign_arm, ret_old];
+    let out = if body.iter().any(stmt_contains_await) {
+        let stmts = async_desugar(ctx, "<super>", body)?;
+        let arrow = Expr::FnExpr {
+            params: vec![k],
+            body: stmts,
+            rest: None,
+            defaults: vec![None],
+            arrow: true,
+            name: None,
+            strict: ctx.strict,
+            source: None,
+        };
+        Expr::Await(Box::new(Expr::Call(Box::new(arrow), vec![key])))
+    } else {
+        iife_arrow(ctx, vec![k], body, vec![key])
+    };
     ctx.pop_scope();
-    Some(iife_arrow(
-        ctx,
-        vec![k],
-        vec![old_decl, assign_arm, ret_old],
-        vec![key],
-    ))
+    Some(out)
 }
 
 /// `super.k++` / `--super.k` (Batch PAH57): Get then Set with `this` as

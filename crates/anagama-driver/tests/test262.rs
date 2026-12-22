@@ -1671,6 +1671,12 @@ const D0_CASES: &[(&str, &str)] = &[
         "console.log(\"ab cd x\".replace(/[\\q{ab|cd}]/gv, \"-\"));\nconsole.log(\"ab\".replace(/[\\q{a|b}]*/gv, \"-\"));\nconsole.log(\"abc\".replace(/[\\q{ab|cd}]+/gv, \"-\"));\n",
     ),
     (
+        // await in the RHS of a super logical assignment: the desugared
+        // IIFE body is async-desugared too. Node: v9
+        "d0-super-logical-assign-await",
+        "class A { get x() { return this._x || 0; } set x(v) { this._x = v; } }\nclass B extends A { async m() { super.x ||= await Promise.resolve(9); return this._x; } }\nnew B().m().then(v => console.log(\"v\" + v));\n",
+    ),
+    (
         "d0-weakref-fr-live",
         // Batch OS: live-entry WeakRef/FinalizationRegistry
         // surface (deterministic in both engines). Death-timing

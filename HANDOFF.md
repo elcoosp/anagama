@@ -139,8 +139,7 @@ These are deliberate, documented gaps, not regressions:
 - **Compiled tiers**: `codePointAt` OOB tag is carried through locals/fields/
   elements/returns but not through direct Num call arguments or `Any`/`Union`
   F64 slots.
-- **Class desugar**: `accessor x` auto-accessors (Node 26 rejects the syntax);
-  some `super` logical/update forms.
+- **Class desugar**: `accessor x` auto-accessors (Node 26 rejects the syntax).
 - **Proxy**: `@@hasInstance` interactions and some exotic trap corners are
   partial.
 - **Intl**: not implemented (out of scope by decision).
