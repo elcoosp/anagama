@@ -6319,6 +6319,15 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     that also needs the backtracking engine (look-around/backreferences)
     is an explicit SyntaxError.
 
+1066. **await in a super logical assignment**: `super.x ||= await v` inside an
+    async method left the await inside the desugared IIFE arrow, which the
+    enclosing async desugar never reached ("await outside straight-line
+    async desugar"). When the RHS contains an await, the IIFE body is now
+    async-desugared in place and the call is awaited, so laziness (RHS only
+    when the guard holds) and the get/set-once reference are preserved. Test
+    `d0-super-logical-assign-await`. Compound (`+=`), plain and update super
+    forms already worked.
+
 1014. **Class source in toString** (swarm fntostring2): the class
     constructor keeps the whole class source slice; FE0C prefers a stored
     source over the `class Name {}` brand (brand still drives the guard
