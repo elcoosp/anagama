@@ -13697,7 +13697,10 @@ impl<'m> DynVm<'m> {
                 };
                 let n = match arg0 {
                     Some(Value::Str(s)) => Self::parse_date_string(s),
-                    Some(v) => to_number_js(v),
+                    // Date.parse does ToString (not ToNumber) before
+                    // parsing: a String object yields its primitive text
+                    // and a Symbol throws the conversion TypeError.
+                    Some(v) => Self::parse_date_string(&self.to_string_vm(v)?),
                     None => f64::NAN,
                 };
                 return Ok(Value::Num(n));
@@ -36653,6 +36656,23 @@ mod tests {
         assert_eq!(
             out,
             vec!["true", "true", "true", "true", "undefined", "true"]
+        );
+    }
+
+    #[test]
+    fn d0_date_parse_tostring() {
+        // Date.parse coerces its argument with ToString, not ToNumber: a
+        // String object contributes its text and a Symbol throws
+        // (Node-verified).
+        let (_v, out) = run(
+            "console.log(Date.parse(new String(\"2018-01-01\")));\ntry { Date.parse(Symbol(\"x\")); } catch (e) { console.log(e.name + \": \" + e.message); }\n",
+        );
+        assert_eq!(
+            out,
+            vec![
+                "1514764800000",
+                "TypeError: Cannot convert a Symbol value to a string"
+            ]
         );
     }
 

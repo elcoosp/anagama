@@ -132,4 +132,4 @@ These are deliberate, documented gaps, not regressions:
 - Crates: 25 in the 27 envelope
 - Corpus: 490 libs (427 run, 61 pinned Err, 2 recorded divergent runs)
 - test262: 286 D0 cases + 70 typed cases
-- lower-dyn lib tests: 377; workspace lib tests: 578 at PAH61
+- lower-dyn lib tests: 378; workspace lib tests: 579 at PAH61

@@ -5322,7 +5322,7 @@
     },
     {
       "name": "continuation_closeout_counts_pah61",
-      "value": "Close-out after the PAH61 parallel wave: 881 claims (0 dupes), 25 crates anagama-*, 286 D0 + 70 typed skeleton CASES vs Node, 490 pristine corpus libs (427 pinned-run, 61 pinned Errs, 2 recorded divergent runs), workspace gate green (fmt, clippy -D warnings, check, lib tests 578, driver integration suites). Supersedes the PAH60 counts.",
+      "value": "Close-out after the PAH61 parallel wave: 881 claims (0 dupes), 25 crates anagama-*, 286 D0 + 70 typed skeleton CASES vs Node, 490 pristine corpus libs (427 pinned-run, 61 pinned Errs, 2 recorded divergent runs), workspace gate green (fmt, clippy -D warnings, check, lib tests 579, driver integration suites). Supersedes the PAH60 counts.",
       "unit": "bool",
       "source": "STATUS.md Batch PAH61 rows; corpus harness + workspace gate 2026-12-22"
     }

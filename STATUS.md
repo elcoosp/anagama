@@ -6244,6 +6244,11 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     clippy -D warnings, check, workspace lib tests (578), test262 29,
     differential 24, corpus 490 libs (427 run / 61 Err / 2 diff), docs.
 
+1061. **Date.parse ToString coercion**: Date.parse coerced non-strings
+    with ToNumber; the spec (and Node) use ToString first, so a String
+    object now parses and a Symbol throws "Cannot convert a Symbol value
+    to a string". Test `d0_date_parse_tostring`.
+
 1014. **Class source in toString** (swarm fntostring2): the class
     constructor keeps the whole class source slice; FE0C prefers a stored
     source over the `class Name {}` brand (brand still drives the guard
