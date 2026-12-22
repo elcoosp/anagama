@@ -6278,7 +6278,12 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     try chain's handlers are reactions), and a break that exits a loop
     with an inlined rest can still settle the function promise a tick
     late. Gate green (fmt, clippy -D warnings, check, workspace lib tests
-    580, test262 29, differential 24, corpus 490, docs).
+    580, test262 29, differential 24, corpus 490, docs). Escalated
+    2026-12-22: the last tick differences are inherent to the
+    segment-chain lowering's promise boundaries; removing them needs a
+    structural redesign (promise-free async frames with VM suspend/resume
+    like generators, or a completion-record finally) rather than another
+    local rewrite.
 
 1063. **Top-level function declarations across async segments**: a
     function declaration at the top level of an async body was
