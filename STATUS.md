@@ -6280,6 +6280,18 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     late. Gate green (fmt, clippy -D warnings, check, workspace lib tests
     580, test262 29, differential 24, corpus 490, docs).
 
+1063. **Top-level function declarations across async segments**: a
+    function declaration at the top level of an async body was
+    initialized only when its segment ran, so an earlier segment reading
+    it (`typeof g` before an `await`) hit the TDZ and rejected the async
+    function. async_desugar now rewrites top-level declarations as
+    shared-cell assignments initialized ahead of the first await
+    (function declarations are initialized at scope entry); top_decls is
+    deduplicated. Test `d0-async-fn-decl-hoisting`. Recorded remains:
+    `let`/`const` shared cells are predeclared as `undefined`, so a TDZ
+    read across segments does not throw like Node (proper TDZ needs an
+    uninitialized sentinel in the shared-cell scheme).
+
 1014. **Class source in toString** (swarm fntostring2): the class
     constructor keeps the whole class source slice; FE0C prefers a stored
     source over the `class Name {}` brand (brand still drives the guard

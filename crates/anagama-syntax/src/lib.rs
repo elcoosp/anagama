@@ -3988,18 +3988,70 @@ fn async_desugar(ctx: &mut Ctx, name: &str, body: Vec<Stmt>) -> Option<Vec<Stmt>
     // cells. Rewrite them before splitting so `return await x` still
     // splits at its await, and guard every segment afterwards.
     let ret = AsyncReturn::new(ctx);
-    let mut body = body;
+    // Function declarations are initialized at scope entry. Segments run
+    // the body across arrows, so a declaration that lands in a later
+    // segment would still be in its TDZ for seg0 (`typeof g` before an
+    // `await` used to reject the async function). Rewrite top-level
+    // declarations as shared-cell assignments initialized ahead of the
+    // first await, preserving their order; block-scoped declarations
+    // stay where they are.
+    let mut hoisted: Vec<Stmt> = Vec::new();
+    let mut rest: Vec<Stmt> = Vec::new();
+    for s in body {
+        match s.kind {
+            StmtKind::FnDecl {
+                name,
+                params,
+                body,
+                rest: r,
+                defaults,
+                strict,
+                generator,
+                source,
+            } => {
+                let fe = Expr::FnExpr {
+                    params,
+                    body,
+                    rest: r,
+                    defaults,
+                    arrow: false,
+                    name: Some(name.clone()),
+                    strict,
+                    source,
+                };
+                let init = if generator {
+                    Expr::GeneratorFnExpr(Box::new(fe))
+                } else {
+                    fe
+                };
+                hoisted.push(Stmt {
+                    id: s.id,
+                    kind: StmtKind::VarDecl {
+                        name,
+                        ty: None,
+                        init,
+                        is_var: false,
+                    },
+                });
+            }
+            _ => rest.push(s),
+        }
+    }
+    let mut body = hoisted;
+    body.extend(rest);
     rewrite_returns(ctx, &mut body, &ret);
     // Batch HA fix: top-level VarDecl names are predeclared in
     // the function frame (shared cells across segments); segment
     // VarDecls for those names become assignments.
-    let top_decls: Vec<String> = body
+    let mut top_decls: Vec<String> = body
         .iter()
         .filter_map(|s| match &s.kind {
             StmtKind::VarDecl { name, .. } => Some(name.clone()),
             _ => None,
         })
         .collect();
+    let mut seen = std::collections::HashSet::new();
+    top_decls.retain(|n| seen.insert(n.clone()));
     let (segments, temps, frame_decls) =
         build_segments(ctx, name, body, Some(&top_decls), &ret, false)?;
     let acc = chain_from_segments(ctx, segments, temps, &ret);

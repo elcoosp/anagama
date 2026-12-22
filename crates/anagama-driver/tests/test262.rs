@@ -1639,6 +1639,13 @@ const D0_CASES: &[(&str, &str)] = &[
         "async function f() { let i = 0; while (i < 2) { await 0; console.log(\"b\" + i); i++; } console.log(\"done\"); }\nf(); Promise.resolve().then(() => console.log(\"t1\")).then(() => console.log(\"t2\")).then(() => console.log(\"t3\"));\n",
     ),
     (
+        // A function declaration at the top level of an async body is
+        // initialized at scope entry even when it sits in a later
+        // segment. Node: function 1 done
+        "d0-async-fn-decl-hoisting",
+        "async function f() { console.log(typeof g); await 0; function g() { return 1; } console.log(g()); }\nf().then(() => console.log(\"done\"));\n",
+    ),
+    (
         "d0-weakref-fr-live",
         // Batch OS: live-entry WeakRef/FinalizationRegistry
         // surface (deterministic in both engines). Death-timing
