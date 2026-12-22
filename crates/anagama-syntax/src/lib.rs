@@ -2938,8 +2938,9 @@ fn rewrite_loop_label_flags(
 /// whose body can await (the index loop is handled by the loop-arrow
 /// path). The collection expression is evaluated once; the key
 /// enumeration reuses the synchronous ForIn lowering. Keys are
-/// snapshotted before the body runs (a recorded subset nuance:
-/// mutations made by the body do not change the iteration).
+/// snapshotted before the body runs, but each key is re-checked for
+/// existence when visited (JS skips keys deleted in the meantime; keys
+/// added later are not visited).
 fn rewrite_awaited_forin(
     ctx: &mut Ctx,
     name: String,
@@ -2950,21 +2951,19 @@ fn rewrite_awaited_forin(
     frame: &mut Vec<String>,
 ) -> Option<Vec<Stmt>> {
     let mut out = Vec::new();
-    let coll = if expr_contains_await(&coll) {
-        let t = fresh_await_name(ctx, "coll");
-        out.push(Stmt {
-            id: ctx.id(),
-            kind: StmtKind::VarDecl {
-                name: t.clone(),
-                ty: None,
-                init: coll,
-                is_var: false,
-            },
-        });
-        Expr::Ident(t)
-    } else {
-        coll
-    };
+    // Evaluate the collection once: the enumeration loop and the
+    // per-key liveness check both read it.
+    let coll_t = fresh_await_name(ctx, "coll");
+    out.push(Stmt {
+        id: ctx.id(),
+        kind: StmtKind::VarDecl {
+            name: coll_t.clone(),
+            ty: None,
+            init: coll,
+            is_var: false,
+        },
+    });
+    let coll = Expr::Ident(coll_t.clone());
     let keys = fresh_await_name(ctx, "keys");
     let idx = fresh_await_name(ctx, "idx");
     // A `var` head is function-scoped. Declare it in the enclosing
@@ -3024,7 +3023,48 @@ fn rewrite_awaited_forin(
             },
         }
     };
-    let mut for_body = vec![bind];
+    // JS for-in is live at visit time: a key deleted before it is
+    // reached is skipped (the snapshot alone would still visit it).
+    // Primitives (string indices) are exempt: `in` needs an object.
+    let key_val = Expr::Index(
+        Box::new(Expr::Ident(keys.clone())),
+        Box::new(Expr::Ident(idx.clone())),
+    );
+    let coll_val = Expr::Ident(coll_t);
+    let mut for_body = vec![
+        Stmt {
+            id: ctx.id(),
+            kind: StmtKind::If {
+                cond: Expr::Logical {
+                    and: true,
+                    left: Box::new(Expr::BinOp(
+                        BinOpKind::Eq,
+                        Box::new(Expr::Typeof(Box::new(coll_val.clone()))),
+                        Box::new(Expr::Str("object".to_string())),
+                    )),
+                    right: Box::new(Expr::Logical {
+                        and: true,
+                        left: Box::new(Expr::BinOp(
+                            BinOpKind::Ne,
+                            Box::new(coll_val.clone()),
+                            Box::new(Expr::Ident("null".to_string())),
+                        )),
+                        right: Box::new(Expr::UnaryNot(Box::new(Expr::BinOp(
+                            BinOpKind::In,
+                            Box::new(key_val),
+                            Box::new(coll_val),
+                        )))),
+                    }),
+                },
+                then: vec![Stmt {
+                    id: ctx.id(),
+                    kind: StmtKind::Continue,
+                }],
+                els: Vec::new(),
+            },
+        },
+        bind,
+    ];
     for_body.extend(body);
     let mut for_stmt = Stmt {
         id: ctx.id(),

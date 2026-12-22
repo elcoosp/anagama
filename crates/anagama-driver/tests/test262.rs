@@ -1691,6 +1691,13 @@ const D0_CASES: &[(&str, &str)] = &[
         "function F() {}\nconst s = new Proxy(F, {});\nconsole.log(s[Symbol.hasInstance] === Function.prototype[Symbol.hasInstance]);\nconsole.log(Reflect.get(F, Symbol.hasInstance) === Function.prototype[Symbol.hasInstance]);\n",
     ),
     (
+        // Awaited for-in visits keys live: a key deleted before it is
+        // reached is skipped; string-index enumeration is unchanged.
+        // Node: ac / 012
+        "d0-async-forin-live",
+        "async function f() { const o = { a: 1, b: 2, c: 3 }; let s = \"\"; for (const k in o) { await 0; if (k === \"a\") delete o.b; s += k; } return s; }\nf().then(v => console.log(v));\nasync function g() { let s = \"\"; for (const ch in \"xyz\") { await 0; s += ch; } return s; }\ng().then(v => console.log(v));\n",
+    ),
+    (
         // v-flag set operations also in the backtracking engine (a
         // backreference/look-ahead forces it). Node: - aa - / a-c / a-c / --- / -b-
         "d0-regexp-v-set-bt",

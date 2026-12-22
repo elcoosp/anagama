@@ -6351,6 +6351,14 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     Function.prototype itself is an ordinary object missing
     name/length/caller/arguments (and a callable typeof).
 
+1068. **Awaited for-in liveness**: the awaited for-in rewrite snapshots keys
+    and runs an index loop, so a key deleted by the body before it was visited
+    was still visited. Each key is now re-checked with `in` at visit time
+    (object collections only; string-index enumeration is unchanged), matching
+    Node's EnumerateObjectProperties behavior for deletions. Keys added during
+    iteration are still not visited (Node does not visit them either). Test
+    `d0-async-forin-live`.
+
 1014. **Class source in toString** (swarm fntostring2): the class
     constructor keeps the whole class source slice; FE0C prefers a stored
     source over the `class Name {}` brand (brand still drives the guard
