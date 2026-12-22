@@ -6339,11 +6339,15 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     was created before Symbol.hasInstance was first read. Bootstrap now
     writes the well-known symbol slots directly. Function property reads
     also fall back through the prototype chain (FieldGet previously returned
-    undefined for inherited data properties). Test
-    `d0-function-proto-inherit`. Recorded remains: identity of builtin method
-    values (`G.call === Function.prototype.call`), computed-key reads
-    (`G[Symbol.hasInstance]`), `in`, and [[Set]] on functions still use the
-    ad-hoc function tables rather than the ordinary object operations.
+    undefined for inherited data properties), forcing the lazy bootstrap;
+    computed symbol-key reads, `in`, and builtin method-value identity
+    (`G.call === Function.prototype.call`) now agree with Node. Test
+    `d0-function-proto-inherit`. Recorded remains: [[Set]] on a function can
+    still create an own property where Node rejects the inherited
+    non-writable `@@hasInstance` (the walk and the descriptor path can see
+    two structurally-equal Function.prototype objects), and
+    Function.prototype itself is an ordinary object missing
+    name/length/caller/arguments.
 
 1014. **Class source in toString** (swarm fntostring2): the class
     constructor keeps the whole class source slice; FE0C prefers a stored

@@ -1678,10 +1678,11 @@ const D0_CASES: &[(&str, &str)] = &[
     ),
     (
         // Function.prototype bootstraps fully even when a function is
-        // created first, and functions inherit data properties.
-        // Node: function 1 1
+        // created first, and functions inherit through it: computed
+        // symbol reads, `in`, and method identity.
+        // Node: function function true false true true
         "d0-function-proto-inherit",
-        "function G() {}\nconsole.log(typeof Function.prototype[Symbol.hasInstance]);\nconsole.log(Object.getOwnPropertySymbols(Function.prototype).length);\nFunction.prototype.foo = 1;\nconsole.log(G.foo);\n",
+        "function H() {}\nconsole.log(typeof H[Symbol.hasInstance]);\nconsole.log(typeof Function.prototype[Symbol.hasInstance]);\nconsole.log(\"prototype\" in H, \"nope\" in H);\nconsole.log(H.call === Function.prototype.call);\nconsole.log(Object.getPrototypeOf(H) === Function.prototype);\n",
     ),
     (
         // v-flag set operations also in the backtracking engine (a

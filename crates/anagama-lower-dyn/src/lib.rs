@@ -10302,6 +10302,11 @@ impl<'m> DynVm<'m> {
                     // (Function.prototype[@@hasInstance] is the visible
                     // case: Node ignores `G[Symbol.hasInstance] = fn`).
                     let own = cl.props.borrow().iter().any(|(n, _)| n == &name);
+                    if !own {
+                        // Bootstrap Function.prototype before the walk:
+                        // its @@hasInstance is installed lazily.
+                        let _ = self.implicit_proto(arr);
+                    }
                     if !own && let Some(msg) = self.inherited_set_reject(arr, &name) {
                         self.reject_mutation(msg)?;
                         return Ok(());
@@ -25071,7 +25076,9 @@ impl<'m> DynVm<'m> {
                         .unwrap_or(false)
             }
             Value::Fn(cl) => {
-                cl.props.borrow().iter().any(|(n, _)| n == name) || name == "prototype"
+                cl.props.borrow().iter().any(|(n, _)| n == name)
+                    || name == "prototype"
+                    || !matches!(self.field_get_value(obj, name), Value::Void)
             }
             _ => {
                 return Err(
@@ -28872,7 +28879,8 @@ impl<'m> DynVm<'m> {
             ("bind", 0xFFFF_FF4E),
             ("toString", 0xFFFF_FE0C),
         ] {
-            let _ = self.dyn_field_set(&proto, name, Self::sentinel_fn(code));
+            let f = self.sentinel_cached(code);
+            let _ = self.dyn_field_set(&proto, name, f);
         }
         // Function.prototype[@@hasInstance] is the ordinary hasInstance
         // algorithm, non-writable/non-configurable: assigning
@@ -34809,13 +34817,10 @@ impl<'m> DynVm<'m> {
                                     )
                                 })
                         } else {
-                            cl.props
-                                .borrow()
-                                .iter()
-                                .rev()
-                                .find(|(n, _)| n == name)
-                                .map(|(_, v)| v.clone())
-                                .unwrap_or(Value::Void)
+                            // Force Function.prototype bootstrap before
+                            // the inherited lookup (it is lazy).
+                            let _ = self.implicit_proto(&arr);
+                            self.field_get_value(&arr, name)
                         };
                         // Accessor descriptors on function objects
                         // (static symbol-keyed get/set) invoke through
@@ -36398,11 +36403,11 @@ impl<'m> DynVm<'m> {
                             continue;
                         }
                         if name == "apply" {
-                            stack.push(Self::sentinel_fn(0xFFFF_FF70));
+                            stack.push(self.sentinel_cached(0xFFFF_FF70));
                             continue;
                         }
                         if name == "call" {
-                            stack.push(Self::sentinel_fn(0xFFFF_FF71));
+                            stack.push(self.sentinel_cached(0xFFFF_FF71));
                             continue;
                         }
                         // Batch JJ: Date.now/parse/UTC statics.
@@ -36432,12 +36437,13 @@ impl<'m> DynVm<'m> {
                         }
                         if name == "bind" {
                             // Batch HF: bound-function sentinel.
-                            stack.push(Self::sentinel_fn(0xFFFF_FF4E));
+                            stack.push(self.sentinel_cached(0xFFFF_FF4E));
                             continue;
                         }
                         // Own property, else inherited from
                         // Function.prototype (functions never inherit
                         // through their own `.prototype` object).
+                        let _ = self.implicit_proto(&obj);
                         let v = self.field_get_value(&obj, &name);
                         // Accessor descriptors on function objects
                         // (static get/set accessors) invoke like the
