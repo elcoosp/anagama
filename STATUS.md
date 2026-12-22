@@ -6331,6 +6331,20 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     `d0-super-logical-assign-await`. Compound (`+=`), plain and update super
     forms already worked.
 
+1067. **Function prototype bootstrap and inheritance**: well-known symbols
+    were installed on the Symbol constructor through the ordinary [[Set]]
+    path, which builds Function.prototype; the re-entrant symbol_ctor read
+    then saw a half-initialized Symbol and skipped @@hasInstance, so
+    Function.prototype[Symbol.hasInstance] was missing whenever a function
+    was created before Symbol.hasInstance was first read. Bootstrap now
+    writes the well-known symbol slots directly. Function property reads
+    also fall back through the prototype chain (FieldGet previously returned
+    undefined for inherited data properties). Test
+    `d0-function-proto-inherit`. Recorded remains: identity of builtin method
+    values (`G.call === Function.prototype.call`), computed-key reads
+    (`G[Symbol.hasInstance]`), `in`, and [[Set]] on functions still use the
+    ad-hoc function tables rather than the ordinary object operations.
+
 1014. **Class source in toString** (swarm fntostring2): the class
     constructor keeps the whole class source slice; FE0C prefers a stored
     source over the `class Name {}` brand (brand still drives the guard

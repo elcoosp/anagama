@@ -140,8 +140,10 @@ These are deliberate, documented gaps, not regressions:
   elements/returns but not through direct Num call arguments or `Any`/`Union`
   F64 slots.
 - **Class desugar**: `accessor x` auto-accessors (Node 26 rejects the syntax).
-- **Proxy**: `@@hasInstance` interactions and some exotic trap corners are
-  partial.
+- **Proxy / function objects**: `@@hasInstance` interactions and some exotic
+  trap corners are partial; `Function.prototype` is a single object now, but
+  method-value identity, computed-key reads, `in` and [[Set]] on functions
+  still use the ad-hoc function tables instead of ordinary object operations.
 - **Intl**: not implemented (out of scope by decision).
 - **Corpus pins**: every pinned Err is an honest recorded loss in
   `examples/corpus/manifest.json` with its exact substring; the `diff` state

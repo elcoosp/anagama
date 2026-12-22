@@ -1677,6 +1677,13 @@ const D0_CASES: &[(&str, &str)] = &[
         "class A { get x() { return this._x || 0; } set x(v) { this._x = v; } }\nclass B extends A { async m() { super.x ||= await Promise.resolve(9); return this._x; } }\nnew B().m().then(v => console.log(\"v\" + v));\n",
     ),
     (
+        // Function.prototype bootstraps fully even when a function is
+        // created first, and functions inherit data properties.
+        // Node: function 1 1
+        "d0-function-proto-inherit",
+        "function G() {}\nconsole.log(typeof Function.prototype[Symbol.hasInstance]);\nconsole.log(Object.getOwnPropertySymbols(Function.prototype).length);\nFunction.prototype.foo = 1;\nconsole.log(G.foo);\n",
+    ),
+    (
         // v-flag set operations also in the backtracking engine (a
         // backreference/look-ahead forces it). Node: - aa - / a-c / a-c / --- / -b-
         "d0-regexp-v-set-bt",

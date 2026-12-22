@@ -19632,14 +19632,45 @@ impl<'m> DynVm<'m> {
             Value::Fn(cl) => {
                 if name == "prototype" {
                     cl.proto.borrow().clone().unwrap_or(Value::Void)
+                } else if let Some((_, v)) = cl
+                    .props
+                    .borrow()
+                    .iter()
+                    .rev()
+                    .find(|(n, _)| n == name)
+                    .cloned()
+                {
+                    v
                 } else {
-                    cl.props
-                        .borrow()
-                        .iter()
-                        .rev()
-                        .find(|(n, _)| n == name)
-                        .map(|(_, v)| v.clone())
-                        .unwrap_or(Value::Void)
+                    // Inherited read: walk from Function.prototype.
+                    // Functions must not inherit through their own
+                    // `.prototype` object.
+                    let mut cur = self.fn_ctor_proto();
+                    let mut found = Value::Void;
+                    for _ in 0..16 {
+                        let Some(p) = cur else { break };
+                        match &p {
+                            Value::Obj { shape, fields } => {
+                                let names = self.shape_names(shape.get());
+                                if let Some(idx) = names.iter().position(|n| n == name) {
+                                    found =
+                                        fields.borrow().get(idx).cloned().unwrap_or(Value::Void);
+                                    break;
+                                }
+                            }
+                            Value::Fn(pcl) => {
+                                if let Some((_, v)) =
+                                    pcl.props.borrow().iter().rev().find(|(n, _)| n == name)
+                                {
+                                    found = v.clone();
+                                    break;
+                                }
+                            }
+                            _ => break,
+                        }
+                        cur = self.proto_link_of(&p);
+                    }
+                    found
                 }
             }
             Value::Arr(a) => a.borrow().prop(name).unwrap_or(Value::Void),
@@ -21498,7 +21529,15 @@ impl<'m> DynVm<'m> {
             "asyncDispose",
         ] {
             let sv = make_symbol_value(&format!("Symbol.{ws}"));
-            let _ = self.dyn_field_set(&v, ws, sv);
+            // Direct own-slot write: the ordinary [[Set]] path would
+            // consult the function prototype chain, and building
+            // Function.prototype re-enters symbol_ctor while the
+            // well-known symbols are still being installed (the
+            // re-entrant read then misses them). Bootstrap must not
+            // depend on the object model it is bootstrapping.
+            if let Value::Fn(cl) = &v {
+                self.fn_slot_set(cl, ws, sv);
+            }
         }
         v
     }
@@ -23457,6 +23496,16 @@ impl<'m> DynVm<'m> {
     /// allocation address for Obj/Fn, so a freed instance's slot can
     /// be recycled; the weak identity token must still match before
     /// the stored prototype is trusted. A stale key reads as no link.
+    /// Function.prototype as cached by `function_ctor` (None until it
+    /// has been built). Functions inherit from this, not from their
+    /// own per-function `.prototype` object.
+    fn fn_ctor_proto(&self) -> Option<Value> {
+        match self.closure_cache0.get(&0xFFFF_FF4D) {
+            Some(Value::Fn(cl)) => cl.proto.borrow().clone(),
+            _ => None,
+        }
+    }
+
     fn proto_link_of(&self, v: &Value) -> Option<Value> {
         let k = Self::obj_key(v)?;
         match self.proto_links.get(&k) {
@@ -36386,14 +36435,10 @@ impl<'m> DynVm<'m> {
                             stack.push(Self::sentinel_fn(0xFFFF_FF4E));
                             continue;
                         }
-                        let v = cl
-                            .props
-                            .borrow()
-                            .iter()
-                            .rev()
-                            .find(|(n, _)| n == &name)
-                            .map(|(_, v)| v.clone())
-                            .unwrap_or(Value::Void);
+                        // Own property, else inherited from
+                        // Function.prototype (functions never inherit
+                        // through their own `.prototype` object).
+                        let v = self.field_get_value(&obj, &name);
                         // Accessor descriptors on function objects
                         // (static get/set accessors) invoke like the
                         // Obj path above; a setter-only reads undefined.
