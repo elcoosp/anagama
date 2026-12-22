@@ -6225,8 +6225,12 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     repeat/pad, Symbol registry, sticky RegExp, Array.from, parseInt
     edges, coercion, comma/void, `in`, String.raw, Date methods, iterator
     helpers, descriptor flags, Array constructor forms) and 3 sealed-tier
-    typed cases. Found and recorded (not fixed): strict-mode assignment to
-    a non-writable own data property is silently ignored on D0.
+    typed cases. Noted: the D0-vs-Node harness runs the Node side as an
+    ES module (always strict) while anagama runs script semantics, so
+    strict-only TypeErrors (e.g. assignment to a non-writable property)
+    diverge unless the case carries a `"use strict"` directive; with the
+    directive anagama throws correctly (verified), so this is a harness
+    fidelity note, not a confirmed engine bug.
 
 1059. **T0 oracle groundwork** (swarm t0oracle): iterator close and a
     single for-each item helper shared by Map/Set construction and spread.
