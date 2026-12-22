@@ -1,5 +1,5 @@
 ---
-milestone: PAH60 swarm-14 wrap-up (12-agent wave, corpus 484)
+milestone: PAH61 parallel wave: regex look-around/backrefs, Error .cause, capture shadowing, corpus 490
 milestones: [M0 bootstrap+process+CI, M1 first vertical slice, Q1.1 aegraph spike, Q1.2 copy-and-patch prototype, Q1.3 dispatch microbench, Q1.4 Forge-IR spike (NO-GO deferred), Q1.5 peregrine section-diff prototype, Q1.6 oxide seam verification + adapter, Q1.7 public wedge (decodeInto + no-alloc cert), Q1.8 TypeOracle go/no-go, Q1.9 test262 skeleton + D0 decision, Q2.1 D0 skeleton, Q2.2 per-function sections, Q2.3 CALL_INDIRECT witness dispatch, Q2.4 anagama-npm resolver v0, Q2.5 D0 broaden, Q2.6 wasm32-wasi check, Q2.7 D0 closures, Q2.8 anagama-npm types discovery/promotion logging, Q2.9 x86_64 stencils, Q2.10 D0 true shape transitions + try/catch, Q2.11 promotion execution v0, Q2.12 native AOT link (anagama build --native), Q2.13 anagama-repr formalization, Q2.14 anagama-store v0, Q2.15 anagama-std core intrinsics, Q2.16 anagama-host v0, Q2.17 anagama-gc spike, Q2.18 anagama-dev sketch, Q2.19 anagama-rt core slice, Q2.20 anagama-dyn rquickjs spike, Q2.21 aegraph production evidence, Q2.22 T0 objects onto anagama-rt, Q2.23 RtHeap collection (gc-over-rt), Q2.24 wasm execution spike (NO-GO deferred), Q2.25 anagama-cg-wasm emitter v0, Q2.26 gc-into-RtHeap, Q2.27 full-repo verification, Q2.28 T0 rt-default flip, Q2.29 wasm memory/strings breadth, Q2.30 D1 boxed AOT v0, Q2.31 wasm witness tables, Q2.32 GcHeap into rt-mode, Q2.33 release/native size smoke, Q2.34 wasm existential slots, Q2.35 D1 string/bool print slice, Q2.36 anagama build --wasm artifact, Q2.37 D0 test262 expansion + closure fix, Q2.38 Clif single-call fix + print capture, Q2.39 driver wasm-e2e smoke, Q2.40 test262 typed expansion + ArrayGet typing, Q2.41 D1 on stencil + needed-host Err, Q2.42 DynVm index hardening, Q2.43 param elem typing + D1 on wasm, Q2.44 validate/RefVm index hardening, Q2.45 returned-array elem typing + x86 cross-check + D0 string index, Q2.46 field elem typing, Q2.47 D1 string-index NO-GO, Q2.48 clean-target gate + native_link target-dir fix, Q2.49 STR_CONCAT/STR_EQ stencil+wasm, Q2.50 anagama --tier d1, Q2.51 nested-array audit, Q2.52 nested literals + type chains, Q2.53 STR_CHAR_AT + D1 indexing, Q2.54 driver --wasm concat exec, Q2.55 D1 string concat/eq, Q2.56 D1 array len slice + ArrayGet NO-GO, Q2.57 D0 string-method probe, Q2.58 stencil/wasm bitwise AND/OR/XOR, Q2.59 D0 StrCall slice, Q2.60 GUARD bounds-check NO-GO, Q2.61 D0 ArrCall slice, Q2.62 D1 string methods (ops 73-77), Q2.63 checked-array-get design, Q2.64 B3 checked-get prints + wasm scale fix, Q2.65 D0 charAt/substring/replace, Q2.66 D1-vs-D0 timing, Q2.67 ArrStr checked gets, Q2.68 loop-carried checked gets, Q2.69 wasm slot-offset audit, Q2.70 checked-get JumpIfFalse, Q2.71 D0 concat/flat, Q2.72 wasm coverage + PRINT_OBJ tir_ty fix, Q2.73 checked-get while, Q2.74 PRINT_ARR op, Q2.75 JSON wasm ABI design, Q2.76 nested PRINT_ARR, Q2.77 D1 ArrCall NO-GO, Q2.78 call-bridge design, Q2.79 call-bridge implementation, Q2.80 D1 depth-2 arrays, Q2.81 JSON wasm implementation, Q2.82 nested checked-get conditions, Q2.83 method-result array prints, Q2.84 JSON differential, Q2.85 depth-3 D1 arrays, Q2.86 ArrIdx Eq/Ne bridge + Void kind, Q2.87 JSON string-field differential, Q2.88 ArrIdx relational bridge, Q2.89 bare-undefined ConstVoid, Q2.90 decodeInto differential, Q2.91 ArrIdx arithmetic bridge + Not fix, Q2.92 depth-tracked Arr kinds, Q2.93 depth cap 6, Q2.94 ArrIdx store/load pairs, Q2.95 NaN condition falsiness, Q2.96 chained checked gets, Q2.97 depth cap 10, Q2.98 chained gets in loop conditions, Q2.99 temp-reserve exhaustion pin, Q2.100 phi materialization, Q2.101 chained-get null-base fix, Q2.102 mixed-kind phi NO-GO, Q2.103 loop-carried ArrIdx pairs, Q2.104 && in if conditions, Q2.105 ArrIdx phi merges, Q2.106 && result values, Q2.107 temp-reserve mixed stress, Q2.108 ternary mixed phi + loop-head ArrIdx merge, Q2.109 reserve 1024, continuation Batches A-DY rows 1-358 (2026-12-12)]
 spec: docs/ARCHITECTURE.md v8 (cleaned to plain text; rename recorded in git)
 rustc: "1.100.1 (20ddd0171 2026-11-25)"
@@ -6183,6 +6183,62 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     `is_multiple_of`, OR-to-range, `slice::from_ref`). Final gate: fmt,
     clippy -D warnings, workspace lib tests (573), test262 29,
     differential 24, corpus 484 libs.
+
+1053. **RegExp look-around/backreferences** (swarm regex): a bounded
+    backtracking matcher takes over patterns the `regex` crate rejects:
+    lookahead/lookbehind (positive and negative), backreferences,
+    numbered capture bookkeeping, case-insensitive and unicode-aware
+    literal/class matching. The `regex` crate still handles everything it
+    accepts. Recorded: backtracking is exponential-bounded by the D0 step
+    limit (two corpus probes exhaust fuel and stay pinned Err).
+
+1054. **D1 Error `.cause`** (swarm d1gaps): cause knowledge is tracked per
+    payload allocation (not per SSA value) so reads and stores through
+    aliases stay kind-exact; primitive causes and nested Errors (including
+    `e.cause.message`) are supported, the constructor options object
+    contributes its `cause`. Recorded gaps: global payload, function with
+    a loop, one payload stored with two different cause kinds, caught
+    Error. Test `d1_error_cause_kinds`.
+
+1055. **Closure capture shadowing** (swarm, found by corpus): a nested
+    closure that references an enclosing local whose name also names a
+    module-level function captured nothing and silently read the global
+    function (`fn_free_vars` drops `fn_index` names). `closure_expr` now
+    re-adds such enclosing locals to the capture list. Fixes lodash.ary
+    (`ary(add, 1)(40, 2, 99)` is NaN like Node) and lodash.result (now
+    runs to Node's output).
+
+1056. **Corpus round 50** (swarm corpus50): 6 npm libs (shell-quote, co,
+    blueimp-md5, deep-freeze, filter-obj, q) -> 490 libs. Look-around
+    landing flipped 98 recorded pins deliberately: 83 libs now run to
+    Node-matching output, 15 still Err with re-pinned later errors, 2 are
+    recorded divergences (see 1057).
+
+1057. **Corpus `diff` pin state**: the harness now supports an entry that
+    runs but diverges from Node: `expected_anagama_output` pins the exact
+    anagama output and the test also asserts it still differs from Node,
+    so a fix forces a flip to `run`. Two entries use it (lodash.unset's
+    array delete, is-date's String object and Symbol conversion).
+
+1058. **test262 expansion 10** (swarm test262): 18 D0 cases (array HOFs,
+    at/flat, Object.assign/entries, Number methods, Math rounding, string
+    repeat/pad, Symbol registry, sticky RegExp, Array.from, parseInt
+    edges, coercion, comma/void, `in`, String.raw, Date methods, iterator
+    helpers, descriptor flags, Array constructor forms) and 3 sealed-tier
+    typed cases. Found and recorded (not fixed): strict-mode assignment to
+    a non-writable own data property is silently ignored on D0.
+
+1059. **T0 oracle groundwork** (swarm t0oracle): iterator close and a
+    single for-each item helper shared by Map/Set construction and spread.
+    Recorded gaps unchanged (method `this`, WeakMap/WeakSet, user
+    iterators, closures) - partial, covered only by the existing suite.
+
+1060. **PAH61 integration**: one parallel wave; four agents completed or
+    were salvaged after the free-usage limit, the async rewrite was
+    preserved on `wip/pah61-async-partial` because it regresses
+    `d0_async_delegation_depth_trampoline` (call depth). Final gate: fmt,
+    clippy -D warnings, check, workspace lib tests (578), test262 29,
+    differential 24, corpus 490 libs (427 run / 61 Err / 2 diff), docs.
 
 1014. **Class source in toString** (swarm fntostring2): the class
     constructor keeps the whole class source slice; FE0C prefers a stored

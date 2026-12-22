@@ -313,6 +313,19 @@ type ObjKindMap = HashMap<u32, Vec<Kind>>;
 /// Named-call sites for Obj param inference (Batch EF).
 type CallSites = Vec<(u32, Vec<Kind>)>;
 
+/// PAH61: static cause knowledge for one Error payload allocation. The
+/// payload is a mutable array shared by every alias, so knowledge is kept
+/// per allocation ("cell") rather than per SSA value.
+struct ErrorCell {
+    /// Statically known kind of the `.cause` slot: `Some(Void)` for a
+    /// fresh Error (no cause), `Some(k)` after a tracked cause store, and
+    /// `None` once a call or an untracked alias store may have changed it.
+    cause: Option<Kind>,
+    /// When the cause is itself a tracked Error, its cell (so
+    /// `e.cause.message` keeps the inner payload's field knowledge).
+    cause_cell: Option<usize>,
+}
+
 /// Full per-fn lowering output (Batch EH).
 type LowerFullOut = (
     LirFunction,
@@ -472,6 +485,16 @@ struct FnLower {
     /// PAH54: module-global index -> holds an exec-shaped match array,
     /// so `.index`/`.input` provenance survives a global store/load.
     global_exec: std::collections::HashSet<u32>,
+    /// PAH61: Error payload cells allocated in this fn.
+    error_cells: Vec<ErrorCell>,
+    /// PAH61: SSA id -> Error payload cell it denotes.
+    value_cell: HashMap<u32, usize>,
+    /// PAH61: local index -> Error payload cell it currently holds.
+    local_cell: HashMap<u32, usize>,
+    /// PAH61: false when the fn has a back edge. A cell's cause kind is
+    /// only trusted for straight-line reads: a loop can re-execute an
+    /// already-lowered read after a later store changed the payload.
+    cause_reads_ok: bool,
 }
 
 impl FnLower {
@@ -663,16 +686,18 @@ impl FnLower {
         let ii = self.const_i(i as i64);
         self.fresh(op::LOAD_ARR, LTy::Ptr, rv, ii, 0, 0, 0)
     }
-    /// PAH57/PAH58: runtime Error payload is a five-slot array holding
+    /// PAH57/PAH58: runtime Error payload is a six-slot array holding
     /// the name and the message (both strings), the class tag used by
-    /// `instanceof`, the cached `.stack` text and a flag saying whether
-    /// that text has been computed yet. The class tag is a number (see
-    /// `error_class_id`), so renaming an Error never changes what it is
-    /// an instance of. PAH60: Node formats `.stack` lazily on first
-    /// access from the then-current name/message and caches it (later
-    /// stores do not change it), so the slot starts empty with flag 0.
+    /// `instanceof`, the cached `.stack` text, a flag saying whether
+    /// that text has been computed yet, and the `.cause` payload
+    /// (PAH61). The class tag is a number (see `error_class_id`), so
+    /// renaming an Error never changes what it is an instance of. PAH60:
+    /// Node formats `.stack` lazily on first access from the
+    /// then-current name/message and caches it (later stores do not
+    /// change it), so the slot starts empty with flag 0. PAH61: every
+    /// payload gets a tracking cell whose cause starts as undefined.
     fn new_error_value(&mut self, name: u32, msg: u32, class: &str) -> u32 {
-        let arr = self.fresh(op::ALLOC_ARR, LTy::Ptr, 0, 0, 0, 0, 5);
+        let arr = self.fresh(op::ALLOC_ARR, LTy::Ptr, 0, 0, 0, 0, 6);
         let i0 = self.const_i(0);
         self.emit(LInst::new(
             op::STORE_ARR,
@@ -731,6 +756,14 @@ impl FnLower {
             0,
             0,
         ));
+        // PAH61: a fresh payload's cause is undefined; the cell lets a
+        // later cause store/read through any alias stay kind-exact.
+        let cell = self.error_cells.len();
+        self.error_cells.push(ErrorCell {
+            cause: Some(Kind::Void),
+            cause_cell: None,
+        });
+        self.value_cell.insert(arr, cell);
         arr
     }
     /// Load slot `i` of an Error payload (0 name, 1 message, 2 class tag,
@@ -839,6 +872,152 @@ impl FnLower {
             0,
         ));
     }
+    /// PAH61: Error payload cell denoted by an SSA value, if tracked.
+    fn cell_of(&self, v: u32) -> Option<usize> {
+        self.value_cell.get(&v).copied()
+    }
+    /// PAH61: any call may mutate an Error payload reachable under another
+    /// alias, so cause knowledge is dropped (cell identity stays, so
+    /// name/message/stack reads keep working).
+    fn invalidate_error_cells(&mut self) {
+        for c in &mut self.error_cells {
+            c.cause = None;
+            c.cause_cell = None;
+        }
+    }
+    /// PAH61: `.cause` slot payload type for a statically known kind.
+    /// `None` for pair-backed kinds (their value is not one SSA slot).
+    fn cause_slot_ty(k: Kind) -> Option<LTy> {
+        match k {
+            Kind::Void | Kind::Num | Kind::Bool | Kind::Null => Some(LTy::F64),
+            Kind::Str
+            | Kind::IdxStr
+            | Kind::Error
+            | Kind::Regex(_)
+            | Kind::Obj { .. }
+            | Kind::Arr { .. } => Some(LTy::Ptr),
+            _ => None,
+        }
+    }
+    /// PAH61: store `val` (of kind `kval`) into an Error's cause slot and
+    /// record it on the payload's cell. Storing through an untracked alias
+    /// drops every cell's cause knowledge (it may have hit any payload).
+    fn error_cause_set(
+        &mut self,
+        ev: u32,
+        val: u32,
+        kval: Kind,
+        fname: &str,
+    ) -> Result<(), String> {
+        if Self::cause_slot_ty(kval).is_none() {
+            return Err(format!(
+                "D1 v0: Error cause store kind {kval:?} unsupported in {fname}"
+            ));
+        }
+        let stored = if kval == Kind::Void {
+            self.const_f(0.0)
+        } else {
+            val
+        };
+        let i5 = self.const_i(5);
+        self.emit(LInst::new(
+            op::STORE_ARR,
+            LTy::Void,
+            u32::MAX,
+            ev,
+            i5,
+            stored,
+            0,
+            0,
+        ));
+        let val_cell = if kval == Kind::Error {
+            self.cell_of(val)
+        } else {
+            None
+        };
+        match self.cell_of(ev) {
+            Some(c) => {
+                self.error_cells[c].cause = Some(kval);
+                self.error_cells[c].cause_cell = val_cell;
+            }
+            None => self.invalidate_error_cells(),
+        }
+        Ok(())
+    }
+    /// PAH61: read `.cause` when its kind is statically known. A loop can
+    /// re-execute this read after a later store, so reads Err there.
+    fn error_cause_get(&mut self, ev: u32, fname: &str) -> Result<(u32, Kind), String> {
+        if !self.cause_reads_ok {
+            return Err(format!(
+                "D1 v0: Error field cause read in a fn with a loop unsupported in {fname}"
+            ));
+        }
+        let Some(cell) = self.cell_of(ev) else {
+            return Err(format!("D1 v0: Error field cause unsupported in {fname}"));
+        };
+        let Some(k) = self.error_cells[cell].cause else {
+            return Err(format!(
+                "D1 v0: Error field cause kind unknown at this point in {fname}"
+            ));
+        };
+        if k == Kind::Void {
+            return Ok((self.const_f(0.0), Kind::Void));
+        }
+        let ty = Self::cause_slot_ty(k)
+            .ok_or_else(|| format!("D1 internal: cause kind {k:?} without a slot type"))?;
+        let i5 = self.const_i(5);
+        let v = self.fresh(op::LOAD_ARR, ty, ev, i5, 0, 0, 0);
+        if k == Kind::Error
+            && let Some(cc) = self.error_cells[cell].cause_cell
+        {
+            self.value_cell.insert(v, cc);
+        }
+        Ok((v, k))
+    }
+    /// PAH61: apply the options argument's `cause` at an Error constructor
+    /// call. A static-shape object contributes its recorded `cause` field;
+    /// primitives have no own cause (Node's ToObject path); a union that
+    /// may be an object at runtime is an explicit Err.
+    fn error_ctor_cause(
+        &mut self,
+        ev: u32,
+        opts: u32,
+        k: Kind,
+        class: &'static str,
+    ) -> Result<(), String> {
+        match k {
+            Kind::Obj { shape } => {
+                let Some(slot) = self
+                    .dyn_shapes
+                    .get(shape as usize)
+                    .and_then(|names| names.iter().position(|n| n == "cause"))
+                else {
+                    return Ok(());
+                };
+                let fk = *self
+                    .obj_kinds
+                    .get(&shape)
+                    .and_then(|ks| ks.get(slot))
+                    .ok_or("D1 internal: Error options cause without recorded kind")?;
+                let ty = match fk {
+                    Kind::Bool => LTy::I64,
+                    Kind::Num => LTy::F64,
+                    _ => LTy::Ptr,
+                };
+                let raw = self.fresh(op::LOAD_SLOT, ty, opts, 0, 0, 0, slot as u32);
+                let val = if fk == Kind::Bool {
+                    self.fresh(op::TO_NUM_I, LTy::F64, raw, 0, 0, 0, 0)
+                } else {
+                    raw
+                };
+                self.error_cause_set(ev, val, fk, class)
+            }
+            Kind::ObjNull { .. } => Err(format!(
+                "D1 v0: Error options object union unsupported in {class}"
+            )),
+            _ => Ok(()),
+        }
+    }
     /// PAH57: `String(error)` / template text: the name alone when the
     /// message is empty, else `name: message` (ES2026 20.5.3.4).
     fn display_error(&mut self, ev: u32) -> Result<u32, String> {
@@ -912,11 +1091,11 @@ impl FnLower {
     /// PAH57: lower `Error(msg)` / `new TypeError(msg)` etc. The
     /// payload carries the class name and the (optional) message.
     /// PAH58: a second options argument is accepted (an object or
-    /// undefined) but its `cause` is not modeled - the payload has no
-    /// per-instance field kind, so `.cause` reads stay an explicit Err.
+    /// undefined). PAH61: a static-shape options object's `cause` field
+    /// is stored in the payload's cause slot with its recorded kind.
     /// PAH60: Node ignores a non-object options value (null, number,
     /// string, ...): only `Get(options, "cause")` would observe it and
-    /// cause is unmodeled, so every options kind is accepted.
+    /// primitives have no own cause, so every primitive kind is accepted.
     fn fold_error_ctor(
         &mut self,
         argvk: &[(u32, Kind)],
@@ -940,6 +1119,11 @@ impl FnLower {
             }
         };
         let ev = self.new_error_value(name, msg, class);
+        if let [(_, _), (ov, ok)] = argvk {
+            // PAH61: the options argument's cause (if any) becomes the
+            // payload's cause slot.
+            self.error_ctor_cause(ev, *ov, *ok, class)?;
+        }
         self.push_k(ev, Kind::Error);
         Ok(())
     }
@@ -3574,6 +3758,16 @@ fn lower_fn_full(
         exec_sites: std::collections::HashSet::new(),
         local_exec: std::collections::HashSet::new(),
         global_exec: seeds.global_exec.clone(),
+        error_cells: Vec::new(),
+        value_cell: HashMap::new(),
+        local_cell: HashMap::new(),
+        // PAH61: a back edge can re-execute an already-lowered read after a
+        // later store changed the payload, so loop-bearing fns keep cause
+        // reads as explicit Errs.
+        cause_reads_ok: !f.code.iter().enumerate().any(|(pc, inst)| match inst {
+            ByteInst::Jump(t) | ByteInst::JumpIfFalse(t) => *t as usize <= pc,
+            _ => false,
+        }),
     };
     // entry block: allocate locals array + store params
     lo.blocks.push(LBlock {
@@ -3635,6 +3829,14 @@ fn lower_fn_full(
         };
         lo.stack.clear();
         lo.kinds.clear();
+        // PAH61: past the first block a local may hold any payload (join),
+        // so cause cells are dropped: the tracked region is the current
+        // straight-line segment.
+        if *bi != 0 {
+            lo.error_cells.clear();
+            lo.value_cell.clear();
+            lo.local_cell.clear();
+        }
         lo.init_phi(bi + 1)?;
         // Catch entry with no recorded predecessor (empty try body, or
         // probe pass where call dispatches are skipped): seed the
@@ -3759,6 +3961,12 @@ fn lower_fn_full(
                         let iv = lo.load_local_typed(islot, LTy::I64);
                         lo.charat_sites.insert(v, (sv, iv));
                     }
+                    // PAH61: reloading an Error local restores its cell.
+                    if k == Kind::Error
+                        && let Some(c) = lo.local_cell.get(i).copied()
+                    {
+                        lo.value_cell.insert(v, c);
+                    }
                     lo.push_k(v, k);
                 }
                 ByteInst::StoreLocal(i) | ByteInst::StoreLocalDecl(i) => {
@@ -3775,6 +3983,20 @@ fn lower_fn_full(
                         lo.local_exec.insert(*i);
                     } else {
                         lo.local_exec.remove(i);
+                    }
+                    // PAH61: a local keeps the Error payload cell it holds
+                    // (any other kind clears it).
+                    if k == Kind::Error {
+                        match lo.cell_of(v) {
+                            Some(c) => {
+                                lo.local_cell.insert(*i, c);
+                            }
+                            None => {
+                                lo.local_cell.remove(i);
+                            }
+                        }
+                    } else {
+                        lo.local_cell.remove(i);
                     }
                     // Kind-stable locals only (Batch EO): D1 locals have
                     // one static kind; a different-kind store would
@@ -5840,6 +6062,9 @@ fn lower_fn_full(
                     terminated = true;
                 }
                 ByteInst::Call { func, argc } => {
+                    // PAH61: a call can mutate an Error payload reachable
+                    // under another alias.
+                    lo.invalidate_error_cells();
                     let mut argvk = Vec::new();
                     for _ in 0..*argc {
                         argvk.push(lo.pop_k()?);
@@ -6140,6 +6365,8 @@ fn lower_fn_full(
                     lo.push_k(v, Kind::Num);
                 }
                 ByteInst::CallValue { argc } => {
+                    // PAH61: see the Call arm.
+                    lo.invalidate_error_cells();
                     let mut argvk = Vec::new();
                     for _ in 0..*argc {
                         argvk.push(lo.pop_k()?);
@@ -7063,10 +7290,9 @@ fn lower_fn_full(
                     if kobj == Kind::Error {
                         // PAH57/PAH58/PAH60: name/message live in the
                         // payload; `.stack` is the cached first stack line
-                        // (Node's trace lines are not modeled). `.cause` is
-                        // a recorded gap: the payload has no per-instance
-                        // field kind, so an arbitrary cause value cannot
-                        // be reloaded with its own kind.
+                        // (Node's trace lines are not modeled). PAH61:
+                        // `.cause` reads the payload's cause slot when the
+                        // stored kind is statically tracked.
                         match name.as_str() {
                             "name" => {
                                 let v = lo.error_field(obj, 0);
@@ -7075,6 +7301,10 @@ fn lower_fn_full(
                             "message" => {
                                 let v = lo.error_field(obj, 1);
                                 lo.push_k(v, Kind::Str);
+                            }
+                            "cause" => {
+                                let (v, k) = lo.error_cause_get(obj, &f.name)?;
+                                lo.push_k(v, k);
                             }
                             "stack" => {
                                 // PAH60: lazy first-access format + cache,
@@ -7262,9 +7492,19 @@ fn lower_fn_full(
                     // reflect the store. PAH60: `e.stack = ...` writes the
                     // cached stack text (string stores only: the slot is
                     // read as Ptr, so a non-string value would need a
-                    // per-slot kind the payload does not carry). `.cause`
-                    // stores stay recorded gaps.
+                    // per-slot kind the payload does not carry). PAH61:
+                    // `.cause` stores any single-slot kind and records it
+                    // on the payload's cell.
                     if kobj == Kind::Error {
+                        if fname == "cause" {
+                            lo.error_cause_set(obj, val, kval, &f.name)?;
+                            if keep_old {
+                                lo.push_k(old_v, kold);
+                            } else if dup_val {
+                                lo.push_k(val, kval);
+                            }
+                            continue;
+                        }
                         if fname == "stack" {
                             if !matches!(kval, Kind::Str | Kind::IdxStr) {
                                 return Err(format!(
@@ -11886,14 +12126,6 @@ console.log(new RangeError(""));
         };
         for (src, needle) in [
             (
-                "try { throw new Error(\"x\"); } catch (e) { console.log(e.cause); }\n",
-                "Error field cause",
-            ),
-            (
-                "try { throw new Error(\"x\"); } catch (e) { e.cause = 1; }\n",
-                "Error field store cause",
-            ),
-            (
                 "try { throw new Error(\"x\"); } catch (e) { e.stack = 42; }\n",
                 "Error field store stack kind Num",
             ),
@@ -11917,6 +12149,34 @@ console.log(new RangeError(""));
             let e = err_of(src);
             assert!(e.contains(needle), "{src}: got {e}");
         }
+    }
+
+    #[test]
+    fn d1_error_cause_kinds() {
+        // PAH61: `.cause` is tracked per payload allocation, so reads and
+        // stores through aliases stay kind-exact for primitive causes and
+        // nested Errors. Node-verified.
+        let src = r#"function f() {
+  const e = new Error("x", { cause: 42 });
+  console.log(e.cause);
+  const g = new Error("y");
+  g.cause = "why";
+  console.log(g.cause);
+}
+function h() {
+  const inner = new Error("in");
+  const outer = new Error("out");
+  outer.cause = inner;
+  console.log(outer.cause.message);
+}
+f();
+h();
+"#;
+        // Recorded gaps (not asserted): `.cause` is tracked only for local
+        // payloads in straight-line code - a global, a loop, a payload
+        // stored with two different kinds, and a caught Error stay
+        // unsupported (they lower to an explicit D1 Err).
+        d1_string_backends(src, "42\nwhy\nin\n");
     }
 
     #[test]

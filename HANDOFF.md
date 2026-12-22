@@ -1,25 +1,35 @@
 # HANDOFF - Anagama
 
-_Last updated 2026-12-21 at `main` = `3b123e4` (Batch PAH60)._
+_Last updated 2026-12-22 at `main` = PAH61 batch (parallel wave)._
 
 ## 1. Where the project stands
 
 `main` is green. The blocking gate (fmt, clippy `-D warnings`, `cargo check`,
-workspace lib tests, docs zero-width check) passes, and the driver integration
-suites pass (test262 29, differential 24, corpus 484).
+workspace lib tests 578, docs zero-width check) passes, and the driver
+integration suites pass (test262 29, differential 24, corpus 490).
 
-This session ran 14 agent swarms; all fourteen are now integrated and pushed
-(each with STATUS rows and a LEDGER closeout claim). PAH60, the twelfth-wave
-integration, landed as `Batch PAH60: swarm-14 integration, sentinel
-reconciliation` (STATUS rows 1040-1052, LEDGER claim
-`continuation_closeout_counts_pah60`).
+PAH61 ran a parallel wave: RegExp look-around/backreferences, D1 Error
+`.cause`, a closure-capture shadowing fix, corpus round 50, test262
+expansion, and T0-oracle groundwork. The async labeled-jump rewrite is
+preserved on `wip/pah61-async-partial` because it regresses
+`d0_async_delegation_depth_trampoline` (call depth); it is NOT on main.
 
-## 2. The PAH60 wave (integrated)
+## 2. What landed in PAH61
 
-Twelve branches were merged: TextEncoder/TextDecoder, URL/URLSearchParams,
-atob/btoa, AbortController/AbortSignal, EventTarget/Event, performance.now,
-eager await sequencing, T0 Map/Set any-dispatch, D1 Error stack cache, D1
-RegExp round 7, console inspect round 3, corpus round 49.
+See STATUS.md rows 1053-1060. Highlights:
+
+- RegExp: a bounded backtracking matcher for look-around/backreferences;
+  the `regex` crate still handles everything it accepts.
+- Error `.cause` in D1 with per-allocation tracking (recorded gaps remain:
+  global payload, loops, mixed cause kinds, caught Error).
+- Closure capture: an enclosing local shadowing a module-level function is
+  now captured instead of silently resolving the global (found via
+  lodash.ary).
+- Corpus: 490 libs = 427 run / 61 Err / 2 recorded divergent runs. The new
+  `diff` pin records the exact divergent output and asserts it still
+  differs from Node, so fixing it forces a flip to `run`.
+- test262: 18 D0 + 3 typed cases; a strict-mode non-writable assignment bug
+  was found and recorded, not fixed.
 
 ## 3. Sentinel allocation (keep disjoint)
 
@@ -47,6 +57,9 @@ URLSearchParams 61.
   dropped URL accessors from the receiver path; clippy's "unused closure"
   warning was the only signal. Treat new warnings in merged branches as
   bugs, not noise.
+- Parallel agents that die at a usage limit leave a mixed tree: every
+  modified file must be triaged (compile, run its suite, keep or revert)
+  before trusting anything.
 
 ## 5. Gate commands
 
@@ -89,15 +102,17 @@ These are deliberate, documented gaps, not regressions:
 - **String representation**: `Value::Str` is UTF-8-backed, so lone surrogate
   halves are unrepresentable (reads yield the whole scalar or `""`; JSON
   stringify yields U+FFFD where Node keeps the lone half).
-- **RegExp engine**: no lookaround or backreferences (`regex` crate); `v`-flag
-  set notation not implemented.
+- **RegExp engine**: look-around and backreferences run on a bounded
+  backtracking matcher (can be exponential; the D0 step limit is the bound);
+  `v`-flag set notation not implemented.
 - **Async transform**: some labeled jumps from nested loops to an outer awaited
   loop remain errors; microtask interleaving order across independent chains can
-  differ from Node.
+  differ from Node. (A rewrite is parked on `wip/pah61-async-partial`.)
 - **T0 oracle**: no closures, no `this` for ordinary methods, limited `Map`/`Set`
   construction from user iterators, no WeakMap/WeakSet.
-- **D1**: some union positions still explicit Errs (e.g. VoidNum into `Arr{Num}`,
-  arbitrary `.cause` values); no multi-line stack traces.
+- **D1**: some union positions still explicit Errs (e.g. VoidNum into `Arr{Num}`);
+  `.cause` is tracked for locals in straight-line code only (not globals, loops,
+  mixed kinds on one payload, or caught Errors); no multi-line stack traces.
 - **Compiled tiers**: `codePointAt` OOB tag is carried through locals/fields/
   elements/returns but not through direct Num call arguments or `Any`/`Union`
   F64 slots.
@@ -107,12 +122,14 @@ These are deliberate, documented gaps, not regressions:
   partial.
 - **Intl**: not implemented (out of scope by decision).
 - **Corpus pins**: every pinned Err is an honest recorded loss in
-  `examples/corpus/manifest.json` with its exact substring.
+  `examples/corpus/manifest.json` with its exact substring; the `diff` state
+  records a lib that runs but diverges, pinning the exact anagama output and
+  asserting it still differs from Node.
 
 ## 8. Counts at handoff
 
-- Claims: 880 (`LEDGER.json`, 0 dupes, PAH60 closeout)
+- Claims: 881 (`LEDGER.json`, 0 dupes, PAH61 closeout)
 - Crates: 25 in the 27 envelope
-- Corpus: 484 libs (343 run, 141 pinned Err)
-- test262: 286 D0 cases + 67 typed cases
-- lower-dyn lib tests: 376; workspace lib tests: 573 at PAH60
+- Corpus: 490 libs (427 run, 61 pinned Err, 2 recorded divergent runs)
+- test262: 286 D0 cases + 70 typed cases
+- lower-dyn lib tests: 377; workspace lib tests: 578 at PAH61

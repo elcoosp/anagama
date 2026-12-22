@@ -1394,8 +1394,10 @@ impl<'m> Vm<'m> {
             Value::Str(s) => IterTarget::Str(s.clone()),
             Value::Map(m) => IterTarget::Map(m.clone(), IterMode::Entries),
             Value::Set(s) => IterTarget::Set(s.clone(), IterMode::Values),
-            // PAH53: user iterable: call its `@@iterator`.
-            v @ (Value::Obj { .. } | Value::ObjRt { .. }) => {
+            // PAH53: user iterable: call its `@@iterator`. Functions are
+            // objects too, so an iterable function (a `@@iterator` prop)
+            // follows the same protocol.
+            v @ (Value::Obj { .. } | Value::ObjRt { .. } | Value::Fn(_)) => {
                 let m = self
                     .get_field(v, "__sym_iterator")?
                     .ok_or_else(|| format!("TypeError: {} is not iterable", v.kind_name()))?;
@@ -1452,6 +1454,40 @@ impl<'m> Vm<'m> {
         } else {
             it.borrow_mut().step()
         }
+    }
+
+    /// Close an iterator (spec IteratorClose): a user iterator that is
+    /// not done has its `return` method called with itself as `this`;
+    /// native iterators have no `return`, so close is a no-op for them.
+    /// The iterator is marked done either way.
+    fn close_iter(&mut self, it: &Rc<RefCell<IterVal>>) -> Result<(), String> {
+        let target = it.borrow().target.clone();
+        let done = it.borrow().done;
+        if let IterTarget::User(obj) = target
+            && !done
+            && let Some(ret) = self.get_field(&obj, "return")?
+        {
+            match ret {
+                Value::Void | Value::Null => {}
+                Value::Fn(_) => {
+                    // `return` is called with the iterator as `this`.
+                    let r = self.call_protocol_method(&ret, obj.clone(), &[])?;
+                    if !matches!(r, Value::Obj { .. } | Value::ObjRt { .. } | Value::Arr(_)) {
+                        return Err(
+                            "TypeError: iterator return result is not an object".to_string()
+                        );
+                    }
+                }
+                other => {
+                    return Err(format!(
+                        "TypeError: iterator return is not callable ({})",
+                        other.kind_name()
+                    ));
+                }
+            }
+        }
+        it.borrow_mut().done = true;
+        Ok(())
     }
 
     /// PAH60: run a Map/Set prototype method selected at run time (the
@@ -1629,52 +1665,100 @@ impl<'m> Vm<'m> {
         }
     }
 
-    /// T0-only: the default iteration items of a value, as the Map/Set
-    /// constructors consume them. Arrays yield elements (holes as
-    /// undefined), strings code points, a Map entry pairs and a Set its
-    /// values; an existing native iterator is drained. `undefined`/`null`
-    /// is the empty iterable the constructors accept. PAH60: a user
-    /// iterable is driven through its `@@iterator`/`next` protocol.
-    fn iter_default_items(&mut self, v: &Value) -> Result<Vec<Value>, String> {
+    /// T0-only: feed the default iteration items of a value to
+    /// `on_item`, as the Map/Set constructors and spread consume them.
+    /// Arrays yield elements (holes as undefined), strings code points, a
+    /// Map entry pairs, a Set its values and an existing native iterator is
+    /// drained; `undefined`/`null` is the empty iterable the constructors
+    /// accept. PAH60: a user iterable is driven through its
+    /// `@@iterator`/`next` protocol. If `on_item` rejects an item, a user
+    /// iterator is closed with `return` before the error propagates
+    /// (IteratorClose), so a failing constructor does not leak the
+    /// iterator.
+    fn for_each_iter_item(
+        &mut self,
+        v: &Value,
+        mut on_item: impl FnMut(&mut Self, Value) -> Result<(), String>,
+    ) -> Result<(), String> {
         let v = match v {
             Value::Cell(c) => c.borrow().clone(),
             other => other.clone(),
         };
         match &v {
-            Value::Void | Value::Null => Ok(Vec::new()),
-            Value::Arr(a) => Ok(a
-                .borrow()
-                .elems
-                .iter()
-                .map(|e| match e {
-                    Value::Hole => Value::Void,
-                    other => other.clone(),
-                })
-                .collect()),
-            Value::Str(s) => Ok(s.chars().map(|ch| Value::Str(ch.to_string())).collect()),
-            Value::Map(m) => Ok(m
-                .borrow()
-                .entries
-                .iter()
-                .map(|(k, val)| entry_pair(k, val))
-                .collect()),
-            Value::Set(s) => Ok(s.borrow().entries.clone()),
-            Value::Iter(_) | Value::Obj { .. } | Value::ObjRt { .. } => {
+            Value::Void | Value::Null => Ok(()),
+            Value::Arr(a) => {
+                // Snapshot first: the callback may mutate the array.
+                let items: Vec<Value> = a
+                    .borrow()
+                    .elems
+                    .iter()
+                    .map(|e| match e {
+                        Value::Hole => Value::Void,
+                        other => other.clone(),
+                    })
+                    .collect();
+                for item in items {
+                    on_item(self, item)?;
+                }
+                Ok(())
+            }
+            Value::Str(s) => {
+                let items: Vec<Value> = s.chars().map(|ch| Value::Str(ch.to_string())).collect();
+                for item in items {
+                    on_item(self, item)?;
+                }
+                Ok(())
+            }
+            Value::Map(m) => {
+                let items: Vec<Value> = m
+                    .borrow()
+                    .entries
+                    .iter()
+                    .map(|(k, val)| entry_pair(k, val))
+                    .collect();
+                for item in items {
+                    on_item(self, item)?;
+                }
+                Ok(())
+            }
+            Value::Set(s) => {
+                let items = s.borrow().entries.clone();
+                for item in items {
+                    on_item(self, item)?;
+                }
+                Ok(())
+            }
+            Value::Iter(_) | Value::Obj { .. } | Value::ObjRt { .. } | Value::Fn(_) => {
                 let Value::Iter(it) = self.open_iter(&v)? else {
                     return Err("iterator open did not produce an iterator".into());
                 };
-                let mut out = Vec::new();
                 loop {
                     let done = self.step_iter(&it)?;
                     if done {
-                        break;
+                        return Ok(());
                     }
-                    out.push(it.borrow().current.clone());
+                    let item = it.borrow().current.clone();
+                    if let Err(e) = on_item(self, item) {
+                        // IteratorClose keeps the original error unless
+                        // `return` itself throws (then that one wins).
+                        self.close_iter(&it)?;
+                        return Err(e);
+                    }
                 }
-                Ok(out)
             }
             other => Err(format!("TypeError: {} is not iterable", other.kind_name())),
         }
+    }
+
+    /// T0-only: materialize a value's default iteration items into a
+    /// vector (spread and the collection constructors share this).
+    fn iter_default_items(&mut self, v: &Value) -> Result<Vec<Value>, String> {
+        let mut out = Vec::new();
+        self.for_each_iter_item(v, |_, item| {
+            out.push(item);
+            Ok(())
+        })?;
+        Ok(out)
     }
 
     /// PAH53: read an own property by name from a T0 value, following
@@ -2972,83 +3056,59 @@ impl<'m> Vm<'m> {
                 // PAH53: a user iterator is closed only on abrupt exit
                 // (break); normal exhaustion (done) does not call it.
                 if let Some(it) = Self::iter_of(&vals[*iter as usize]) {
-                    let target = it.borrow().target.clone();
-                    let done = it.borrow().done;
-                    if let IterTarget::User(obj) = target
-                        && !done
-                        && let Some(ret) = self.get_field(&obj, "return")?
-                    {
-                        match ret {
-                            Value::Void | Value::Null => {}
-                            Value::Fn(_) => {
-                                // PAH54: `return` is called with the
-                                // iterator as `this`.
-                                let r = self.call_protocol_method(&ret, obj.clone(), &[])?;
-                                if !matches!(
-                                    r,
-                                    Value::Obj { .. } | Value::ObjRt { .. } | Value::Arr(_)
-                                ) {
-                                    return Err(
-                                        "TypeError: iterator return result is not an object"
-                                            .to_string(),
-                                    );
-                                }
-                            }
-                            other => {
-                                return Err(format!(
-                                    "TypeError: iterator return is not callable ({})",
-                                    other.kind_name()
-                                ));
-                            }
-                        }
-                    }
-                    it.borrow_mut().done = true;
+                    self.close_iter(&it)?;
                 }
             }
             Op::MapNew { init } => {
-                let items = match init {
-                    Some(id) => self.iter_default_items(&vals[*id as usize].clone())?,
-                    None => Vec::new(),
-                };
                 let mut entries: Vec<(Value, Value)> = Vec::new();
-                for item in items {
-                    let (k, v) = match &item {
-                        Value::Arr(p) => {
-                            let p = p.borrow();
-                            if p.elems.len() < 2 {
-                                return Err(
-                                    "TypeError: Iterator value is not an entry object".into()
-                                );
+                if let Some(id) = init {
+                    let v = vals[*id as usize].clone();
+                    self.for_each_iter_item(&v, |vm, item| {
+                        // Spec: each item is an entry object; read "0"/"1"
+                        // (arrays are the common case, plain objects work).
+                        let (k, val) = match &item {
+                            Value::Arr(p) => {
+                                let p = p.borrow();
+                                if p.elems.len() < 2 {
+                                    return Err(
+                                        "TypeError: Iterator value is not an entry object".into()
+                                    );
+                                }
+                                (p.elems[0].clone(), p.elems[1].clone())
                             }
-                            (p.elems[0].clone(), p.elems[1].clone())
+                            Value::Obj { .. } | Value::ObjRt { .. } => (
+                                vm.get_field(&item, "0")?.unwrap_or(Value::Void),
+                                vm.get_field(&item, "1")?.unwrap_or(Value::Void),
+                            ),
+                            other => {
+                                return Err(format!(
+                                    "TypeError: Iterator value {} is not an entry object",
+                                    other.kind_name()
+                                ));
+                            }
+                        };
+                        match entries
+                            .iter_mut()
+                            .find(|(ek, _)| Self::same_value_zero(ek, &k))
+                        {
+                            Some(e) => e.1 = val,
+                            None => entries.push((k, val)),
                         }
-                        other => {
-                            return Err(format!(
-                                "TypeError: Iterator value {} is not an entry object",
-                                other.kind_name()
-                            ));
-                        }
-                    };
-                    match entries
-                        .iter_mut()
-                        .find(|(ek, _)| Self::same_value_zero(ek, &k))
-                    {
-                        Some(e) => e.1 = v,
-                        None => entries.push((k, v)),
-                    }
+                        Ok(())
+                    })?;
                 }
                 set(Value::Map(Rc::new(RefCell::new(MapVal { entries }))), vals);
             }
             Op::SetNew { init } => {
-                let items = match init {
-                    Some(id) => self.iter_default_items(&vals[*id as usize].clone())?,
-                    None => Vec::new(),
-                };
                 let mut entries: Vec<Value> = Vec::new();
-                for item in items {
-                    if !entries.iter().any(|e| Self::same_value_zero(e, &item)) {
-                        entries.push(item);
-                    }
+                if let Some(id) = init {
+                    let v = vals[*id as usize].clone();
+                    self.for_each_iter_item(&v, |_, item| {
+                        if !entries.iter().any(|e| Self::same_value_zero(e, &item)) {
+                            entries.push(item);
+                        }
+                        Ok(())
+                    })?;
                 }
                 set(Value::Set(Rc::new(RefCell::new(SetVal { entries }))), vals);
             }

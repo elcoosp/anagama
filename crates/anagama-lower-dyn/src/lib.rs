@@ -687,6 +687,16 @@ impl Lower {
         source: Option<String>,
     ) -> Vec<String> {
         let mut captures = fn_free_vars(body, params, defaults, &self.fn_index);
+        // PAH61: a module-level function name can be shadowed by an
+        // enclosing local (a parameter or let named like a top-level
+        // helper). fn_free_vars skips fn_index names, so re-add any
+        // enclosing local it dropped; the closure must capture the
+        // local, not resolve the module function.
+        for l in &self.locals {
+            if self.fn_index.contains_key(l) && !captures.contains(l) && !params.contains(l) {
+                captures.push(l.clone());
+            }
+        }
         let _ = self_name;
         let has_this = !arrow && captures.iter().any(|c| c == "this");
         if has_this {

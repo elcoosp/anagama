@@ -555,9 +555,9 @@
       ],
       "expected_anagama": "err",
       "expected_err_substrings": [
-        "look-around"
+        "D0 step limit exceeded (fuel)"
       ],
-      "losses": "Regex lookahead/backreferences unsupported by regex crate (compile-time SyntaxError, explicit)."
+      "losses": "PAH61: look-around/backreferences landed; the probe now fails later with the pinned error."
     },
     {
       "name": "es6-error",
@@ -695,11 +695,9 @@
       "expected_node_output": [
         "1,2,3"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Load-time/callee Err: literal array holes now parse (Batch PAF); execution reaches the lookahead regex SyntaxError (recorded no-lookahead subset). Scouted earlier rounds."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "kind-of",
@@ -1005,11 +1003,9 @@
         "true",
         "false"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Builds a lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError)."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.isstring",
@@ -1059,11 +1055,9 @@
         "true",
         "false"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Builds a lookahead regex at load time (host-constructor detection); regex crate rejects look-around (explicit SyntaxError). Same loss class as lodash.isarray."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.isboolean",
@@ -1098,9 +1092,9 @@
       ],
       "expected_anagama": "err",
       "expected_err_substrings": [
-        "look-around"
+        "TypeError: undefined is not a function"
       ],
-      "losses": "Unicode words regex uses lookahead at load time; regex crate rejects look-around (explicit SyntaxError)."
+      "losses": "PAH61: look-around/backreferences landed; the probe now fails later with the pinned error."
     },
     {
       "name": "lodash.isfunction",
@@ -1376,11 +1370,9 @@
         "false",
         "true"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Builds a lookahead regex at load time (host-constructor detection); regex crate rejects look-around (explicit SyntaxError). Same class as lodash.isarray/isequal/camelcase."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "minimist",
@@ -1472,11 +1464,9 @@
         "false",
         "false"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Bundles the host-constructor lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.isarray/isequal/camelcase/isnative."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.escaperegexp",
@@ -1545,9 +1535,9 @@
       ],
       "expected_anagama": "err",
       "expected_err_substrings": [
-        "look-around"
+        "TypeError: property name must be a string"
       ],
-      "losses": "Bundles the host-constructor lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.isarray/isequal/camelcase/isnative/isempty."
+      "losses": "PAH61: look-around/backreferences landed; the probe now fails later with the pinned error."
     },
     {
       "name": "lodash.capitalize",
@@ -1564,9 +1554,9 @@
       ],
       "expected_anagama": "err",
       "expected_err_substrings": [
-        "look-around"
+        "TypeError: undefined is not a function"
       ],
-      "losses": "Bundles the unicode-words lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.camelcase."
+      "losses": "PAH61: look-around/backreferences landed; the probe now fails later with the pinned error."
     },
     {
       "name": "lodash.upperfirst",
@@ -1583,9 +1573,9 @@
       ],
       "expected_anagama": "err",
       "expected_err_substrings": [
-        "look-around"
+        "TypeError: undefined is not a function"
       ],
-      "losses": "Bundles the unicode-words lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.camelcase."
+      "losses": "PAH61: look-around/backreferences landed; the probe now fails later with the pinned error."
     },
     {
       "name": "lodash.ismap",
@@ -1603,9 +1593,9 @@
       ],
       "expected_anagama": "err",
       "expected_err_substrings": [
-        "look-around"
+        "TypeError: undefined is not a constructor"
       ],
-      "losses": "Bundles the host-constructor lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError). Map tag itself fixed in Batch KZ."
+      "losses": "PAH61: look-around/backreferences landed; the probe now fails later with the pinned error."
     },
     {
       "name": "lodash.isset",
@@ -1623,9 +1613,9 @@
       ],
       "expected_anagama": "err",
       "expected_err_substrings": [
-        "look-around"
+        "TypeError: undefined is not a constructor"
       ],
-      "losses": "Bundles the host-constructor lookahead regex at load time; regex crate rejects look-ahead (explicit SyntaxError). Set tag itself fixed in Batch KZ."
+      "losses": "PAH61: look-around/backreferences landed; the probe now fails later with the pinned error."
     },
     {
       "name": "lodash.ismatch",
@@ -1640,11 +1630,9 @@
         "true",
         "false"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Bundles the host-constructor lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.isarray/isequal/camelcase/isnative/isempty/memoize/ismap/isset."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.isweakmap",
@@ -1659,11 +1647,9 @@
         "false",
         "false"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Bundles the host-constructor lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError). WeakMap construction itself is also an explicit Err in anagama."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.trim",
@@ -1678,11 +1664,9 @@
         "[abc]",
         "[ab]"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Bundles the unicode-words lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.camelcase/capitalize/upperfirst."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.trimstart",
@@ -1697,11 +1681,9 @@
         "[abc  ]",
         "[abc]"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Bundles the unicode-words lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.trim."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.chunk",
@@ -1853,11 +1835,9 @@
         "1,3",
         "1,2"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Bundles the host-constructor lookahead regex at load time; regex crate rejects look-ahead (explicit SyntaxError). Same class as lodash.isarray/isequal/camelcase/isnative/isempty/memoize/ismap/isset/ismatch/isweakmap/capitalize/upperfirst/trim/trimstart."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.shuffle",
@@ -1872,11 +1852,9 @@
         "1",
         "0"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Bundles the host-constructor lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.difference."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.random",
@@ -1942,11 +1920,9 @@
       "expected_node_output": [
         "42"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Bundles the host-constructor lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError). Bitwise-not in its sources now converts (Batch LV) but load still hits the regex."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.values",
@@ -2008,11 +1984,9 @@
       "expected_node_output": [
         "42"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Bundles the host-constructor lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.isarray/isequal/camelcase/isnative/isempty/memoize/ismap/isset/ismatch/isweakmap/capitalize/upperfirst/trim/trimstart/difference/shuffle/bind."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.get",
@@ -2026,11 +2000,9 @@
       "expected_node_output": [
         "2"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Bundles stringToPath regex with lookahead/backreference at load time; regex crate rejects look-around (explicit SyntaxError)."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.omit",
@@ -2047,9 +2019,9 @@
       ],
       "expected_anagama": "err",
       "expected_err_substrings": [
-        "look-around"
+        "D0 step limit exceeded (fuel)"
       ],
-      "losses": "Bundles the host-constructor lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.get's stringToPath."
+      "losses": "PAH61: look-around/backreferences landed; the probe now fails later with the pinned error."
     },
     {
       "name": "lodash.zipobject",
@@ -2079,11 +2051,9 @@
       "expected_node_output": [
         "2"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Bundles stringToPath lookahead/backreference regex at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.get."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.curry",
@@ -2097,11 +2067,9 @@
       "expected_node_output": [
         "42"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Bundles the host-constructor lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.isarray/isequal/camelcase/isnative/isempty/memoize/ismap/isset/ismatch/isweakmap/capitalize/upperfirst/trim/trimstart/difference/shuffle/bind/partial/get/omit/mapvalues."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.iselement",
@@ -2215,11 +2183,9 @@
       "expected_node_output": [
         "007"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Bundles unicode string-length regex with lookahead at load time; regex crate rejects look-around (explicit SyntaxError)."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.cond",
@@ -2233,11 +2199,9 @@
       "expected_node_output": [
         "pos"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Bundles stringToPath lookahead/backreference regex at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.get."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.iteratee",
@@ -2252,11 +2216,9 @@
         "1",
         "true"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Bundles stringToPath lookahead/backreference regex at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.get."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.property",
@@ -2270,11 +2232,9 @@
       "expected_node_output": [
         "3"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Bundles stringToPath lookahead/backreference regex at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.get."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.debounce",
@@ -2371,11 +2331,9 @@
       "expected_node_output": [
         "foo-bar-baz"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Bundles unicode words regex with lookahead at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.padstart."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.snakecase",
@@ -2389,11 +2347,9 @@
       "expected_node_output": [
         "foo_bar_baz"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Bundles unicode words regex with lookahead at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.padstart."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.inrange",
@@ -2458,11 +2414,9 @@
       "expected_node_output": [
         "foo bar"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Bundles unicode words regex with lookahead at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.kebabcase."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.uppercase",
@@ -2476,11 +2430,9 @@
       "expected_node_output": [
         "FOO BAR"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Bundles unicode words regex with lookahead at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.kebabcase."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.has",
@@ -2495,11 +2447,9 @@
         "true",
         "false"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Bundles stringToPath lookahead/backreference regex at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.get."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.rest",
@@ -2545,11 +2495,9 @@
       "expected_node_output": [
         "-7"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Bundles the host-constructor lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError)."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.ary",
@@ -2563,11 +2511,9 @@
       "expected_node_output": [
         "NaN"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Bundles the host-constructor lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError)."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.unary",
@@ -2581,11 +2527,9 @@
       "expected_node_output": [
         "a"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Bundles the host-constructor lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError)."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.rearg",
@@ -2599,11 +2543,9 @@
       "expected_node_output": [
         "CAB"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Bundles the host-constructor lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError)."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.wrap",
@@ -2617,11 +2559,9 @@
       "expected_node_output": [
         "42"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Bundles the host-constructor lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError)."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.initial",
@@ -2718,11 +2658,9 @@
       "expected_node_output": [
         "1,3"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Bundles the host-constructor lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError)."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.first",
@@ -2916,11 +2854,9 @@
       "expected_node_output": [
         "1"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Bundles stringToPath lookahead/backreference regex at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.get."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.foreach",
@@ -3005,11 +2941,9 @@
       "expected_node_output": [
         "10"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Bundles stringToPath lookahead/backreference regex (reIsDeepProp/rePropName) at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.get."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.map",
@@ -3023,11 +2957,9 @@
       "expected_node_output": [
         "[2,4,6]"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Bundles stringToPath lookahead/backreference regex (reIsDeepProp/rePropName) at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.get."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.filter",
@@ -3041,11 +2973,9 @@
       "expected_node_output": [
         "[2,4,6]"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Bundles stringToPath lookahead/backreference regex (reIsDeepProp/rePropName) at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.get."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.every",
@@ -3059,11 +2989,9 @@
       "expected_node_output": [
         "true"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Bundles stringToPath lookahead/backreference regex (reIsDeepProp/rePropName) at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.get."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.some",
@@ -3077,11 +3005,9 @@
       "expected_node_output": [
         "true"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Bundles stringToPath lookahead/backreference regex (reIsDeepProp/rePropName) at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.get."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.find",
@@ -3095,11 +3021,9 @@
       "expected_node_output": [
         "3"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Bundles stringToPath lookahead/backreference regex (reIsDeepProp/rePropName) at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.get."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.trunc",
@@ -3191,11 +3115,9 @@
         "[\"fred\",\"barney\",\"peebles\"]",
         "[\"foo\",\"Bar\",\"42\",\"baz\",\"qux\"]"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Bundles unicode words regex with lookahead at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.kebabcase."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.template",
@@ -3211,9 +3133,9 @@
       ],
       "expected_anagama": "err",
       "expected_err_substrings": [
-        "look-around"
+        "TypeError: Function arguments must be strings"
       ],
-      "losses": "Bundles the host-constructor lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError). Dep-only lodash._reinterpolate@3.0.0 + lodash.templatesettings@4.2.0 vendored for the Node sanity run."
+      "losses": "PAH61: look-around/backreferences landed; the probe now fails later with the pinned error."
     },
     {
       "name": "lodash.result",
@@ -3229,11 +3151,9 @@
         "plain",
         "20"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Bundles stringToPath lookahead/backreference regex at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.get."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: shadowed-enclosing-local capture fixed; probe output now matches Node."
     },
     {
       "name": "lodash.findlastindex",
@@ -3249,11 +3169,9 @@
         "1",
         "0"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Bundles stringToPath lookahead/backreference regex at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.get."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.partialright",
@@ -3267,11 +3185,9 @@
       "expected_node_output": [
         "A/B/C/D"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Bundles the host-constructor lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError)."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.unset",
@@ -3288,11 +3204,15 @@
         "true",
         "{\"a\":{\"c\":2},\"d\":[null,2,3]}"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Bundles stringToPath lookahead/backreference regex at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.get."
+      "expected_anagama": "diff",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around landed so the probe runs, but D0 still diverges from Node (see expected_anagama_output vs expected_node_output). Recorded, not hidden.",
+      "expected_anagama_output": [
+        "true",
+        "{\"a\":{\"c\":2},\"d\":[1,2,3]}",
+        "true",
+        "{\"a\":{\"c\":2},\"d\":[1,2,3]}"
+      ]
     },
     {
       "name": "lodash.unzipwith",
@@ -3325,11 +3245,9 @@
       "expected_node_output": [
         "[1,3]"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Fails at load under anagama (array holes in source unsupported at conversion; explicit SyntaxError). Scouted by parallel agent round 3."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.union",
@@ -3343,11 +3261,9 @@
       "expected_node_output": [
         "[2,1,3]"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Fails at load under anagama (array holes in source unsupported at conversion; explicit SyntaxError). Scouted by parallel agent round 3."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.intersection",
@@ -3361,11 +3277,9 @@
       "expected_node_output": [
         "[2]"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Bundles the host-constructor lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError)."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.differenceby",
@@ -3379,11 +3293,9 @@
       "expected_node_output": [
         "[3,2]"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Bundles stringToPath lookahead/backreference regex at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.get."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.invert",
@@ -3416,11 +3328,9 @@
         "arr:[1,2,3]",
         "null:[]"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Bundles unicode string-length regex with lookahead at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.padstart."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.clonedeep",
@@ -3434,11 +3344,9 @@
       "expected_node_output": [
         "{\"a\":{\"b\":1}}"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Bundles the host-constructor lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError)."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.merge",
@@ -3452,11 +3360,9 @@
       "expected_node_output": [
         "{\"a\":{\"x\":1,\"y\":2}}"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Bundles the host-constructor lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError)."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.zipobjectdeep",
@@ -3470,11 +3376,9 @@
       "expected_node_output": [
         "{\"a\":{\"b\":[{\"c\":1},{\"d\":2}]}}"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Bundles stringToPath lookahead/backreference regex at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.get."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.clone",
@@ -3488,11 +3392,9 @@
       "expected_node_output": [
         "{\"a\":{\"b\":1}}"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Bundles the host-constructor lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError)."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.clonewith",
@@ -3506,11 +3408,9 @@
       "expected_node_output": [
         "{\"a\":1}"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Bundles the host-constructor lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError)."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.assignin",
@@ -3540,11 +3440,9 @@
       "expected_node_output": [
         "{\"a\":{\"x\":1,\"y\":2}}"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Bundles the host-constructor lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError)."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.mergewith",
@@ -3558,11 +3456,9 @@
       "expected_node_output": [
         "{\"a\":1,\"b\":2}"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Bundles the host-constructor lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError)."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.transform",
@@ -3576,11 +3472,9 @@
       "expected_node_output": [
         "[2,4,6]"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Bundles stringToPath lookahead/backreference regex at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.get."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.xorby",
@@ -3594,11 +3488,9 @@
       "expected_node_output": [
         "[1,3]"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Fails at load under anagama (array holes in source unsupported at conversion; explicit SyntaxError). Scouted by parallel agent round 4."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.unionby",
@@ -3612,11 +3504,9 @@
       "expected_node_output": [
         "[2.1,1]"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Fails at load under anagama (array holes in source unsupported at conversion; explicit SyntaxError). Scouted by parallel agent round 4."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.differencewith",
@@ -3630,11 +3520,9 @@
       "expected_node_output": [
         "[2,3]"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Bundles the host-constructor lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError)."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.intersectionby",
@@ -3650,9 +3538,9 @@
       ],
       "expected_anagama": "err",
       "expected_err_substrings": [
-        "look-around"
+        "TypeError: property name must be a string"
       ],
-      "losses": "Bundles stringToPath lookahead/backreference regex at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.get."
+      "losses": "PAH61: look-around/backreferences landed; the probe now fails later with the pinned error."
     },
     {
       "name": "lodash.sorteduniq",
@@ -3704,11 +3592,9 @@
       "expected_node_output": [
         "[1.2,2.3]"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Bundles stringToPath lookahead/backreference regex at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.get."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.unionwith",
@@ -3722,11 +3608,9 @@
       "expected_node_output": [
         "[{\"x\":1},{\"x\":2},{\"x\":3}]"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Fails at load under anagama (array holes in source unsupported at conversion; explicit SyntaxError). Scouted by parallel agent round 5."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.xorwith",
@@ -3740,11 +3624,9 @@
       "expected_node_output": [
         "[1,3]"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Fails at load under anagama (array holes in source unsupported at conversion; explicit SyntaxError). Scouted by parallel agent round 5."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.intersectionwith",
@@ -3758,11 +3640,9 @@
       "expected_node_output": [
         "[2,3]"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Bundles the host-constructor lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError)."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.conforms",
@@ -3777,11 +3657,9 @@
         "true",
         "false"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Bundles the host-constructor lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError)."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.matches",
@@ -3795,11 +3673,9 @@
       "expected_node_output": [
         "true"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Bundles the host-constructor lookahead regex at load time; regex crate rejects look-around (explicit SyntaxError)."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.propertyof",
@@ -3815,11 +3691,9 @@
         "2",
         "20"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Bundles stringToPath lookahead/backreference regex at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.get."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.invertby",
@@ -3835,9 +3709,9 @@
       ],
       "expected_anagama": "err",
       "expected_err_substrings": [
-        "look-around"
+        "TypeError: property name must be a string"
       ],
-      "losses": "Bundles stringToPath lookahead/backreference regex at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.get."
+      "losses": "PAH61: look-around/backreferences landed; the probe now fails later with the pinned error."
     },
     {
       "name": "lodash.indexof",
@@ -3917,11 +3791,9 @@
       "expected_node_output": [
         "\"  abc   \""
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Bundles unicode string-length regex with lookahead at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.padstart."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.padend",
@@ -3935,11 +3807,9 @@
       "expected_node_output": [
         "\"abc   \""
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Bundles unicode string-length regex with lookahead at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.padstart."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.trimend",
@@ -3953,11 +3823,9 @@
       "expected_node_output": [
         "\"  abc\""
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Bundles unicode-whitespace regex with lookahead at load time; regex crate rejects look-around (explicit SyntaxError)."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.startcase",
@@ -3973,9 +3841,9 @@
       ],
       "expected_anagama": "err",
       "expected_err_substrings": [
-        "look-around"
+        "TypeError: undefined is not a function"
       ],
-      "losses": "Bundles unicode words regex with lookahead at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.kebabcase."
+      "losses": "PAH61: look-around/backreferences landed; the probe now fails later with the pinned error."
     },
     {
       "name": "lodash.set",
@@ -3989,11 +3857,9 @@
       "expected_node_output": [
         "{\"a\":{\"b\":[null,null,{\"c\":3}]}}"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Bundles stringToPath lookahead/backreference regex at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.get."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.update",
@@ -4007,11 +3873,9 @@
       "expected_node_output": [
         "{\"a\":2,\"b\":{\"c\":10}}"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Bundles stringToPath lookahead/backreference regex at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.get."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.divide",
@@ -4149,11 +4013,9 @@
       "expected_node_output": [
         "{\"n\":3,\"id\":\"c\"}"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Bundles stringToPath lookahead/backreference regex at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.get."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.minby",
@@ -4167,11 +4029,9 @@
       "expected_node_output": [
         "{\"n\":1,\"id\":\"a\"}"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Bundles stringToPath lookahead/backreference regex at load time; regex crate rejects look-around (explicit SyntaxError). Same class as lodash.get."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.split",
@@ -4185,11 +4045,9 @@
       "expected_node_output": [
         "[\"a\",\"b\",\"c\"]"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Bundles unicode whitespace regex with lookahead at load time; regex crate rejects look-around (explicit SyntaxError)."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.assignwith",
@@ -4262,11 +4120,9 @@
         "4",
         "undefined"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Load-time Err: internal string-path regex uses lookahead rejected by the regex crate (scouted round 8)."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.lowerfirst",
@@ -4286,9 +4142,9 @@
       ],
       "expected_anagama": "err",
       "expected_err_substrings": [
-        "look-around"
+        "TypeError: undefined is not a function"
       ],
-      "losses": "Load-time Err: unicode-words regex uses lookahead (scouted round 8)."
+      "losses": "PAH61: look-around/backreferences landed; the probe now fails later with the pinned error."
     },
     {
       "name": "lodash.at",
@@ -4304,11 +4160,9 @@
         "[1,2,null]",
         "[10,30]"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Load-time Err: string-path regex uses lookahead (scouted round 8)."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.ismatchwith",
@@ -4325,11 +4179,9 @@
         "true",
         "false"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Load-time Err: function-decomp regex uses lookahead (scouted round 8)."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "has-flag",
@@ -4449,11 +4301,9 @@
         "...",
         "..."
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Load-time Err: unicode-words regex uses lookahead (scouted round 9)."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.parseint",
@@ -4573,11 +4423,9 @@
         "[\"c\"]",
         "[\"a\",\"b\"]"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Load-time Err: string-path regex uses lookahead (scouted round 10)."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "lodash.eq",
@@ -5377,11 +5225,57 @@
         "date-invalid:true",
         "regexp:false"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Call-time Err: the lib regex contains a (?=...) lookahead on every call (regex crate rejects look-around; recorded no-backref/lookahead subset). Scouted round 21."
+      "expected_anagama": "diff",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around landed so the probe runs, but D0 still diverges from Node (see expected_anagama_output vs expected_node_output). Recorded, not hidden.",
+      "expected_anagama_output": [
+        "typeof:function",
+        "length:1",
+        "valid-slash:true",
+        "valid-dash:true",
+        "valid-2digit:true",
+        "valid-readme1:true",
+        "valid-readme2:true",
+        "valid-readme3:true",
+        "valid-dot:true",
+        "boundary-1digityear:true",
+        "boundary-4digit:true",
+        "invalid-5digityear:false",
+        "invalid-3digitmid:false",
+        "invalid-alpha:false",
+        "invalid-mixed:false",
+        "invalid-plainnumstr:false",
+        "empty:false",
+        "space-only:false",
+        "padded-valid:false",
+        "trailing-space:false",
+        "time-suffix:true",
+        "time-suffix-12:true",
+        "missing-arg:ERR:TypeError:Cannot read properties of undefined (reading 'replace')",
+        "extra-arg:true",
+        "num-int:false",
+        "num-float:false",
+        "num-1234:false",
+        "num-zero:false",
+        "num-nan:false",
+        "num-inf:false",
+        "num-neg:false",
+        "bool-true:false",
+        "bool-false:false",
+        "null:ERR:TypeError:Cannot read properties of null (reading 'replace')",
+        "undefined:ERR:TypeError:Cannot read properties of undefined (reading 'replace')",
+        "obj-empty:false",
+        "array-empty:false",
+        "array-datestring:true",
+        "function:false",
+        "string-object-valid:false",
+        "string-object-invalid:false",
+        "symbol:false",
+        "date-epoch:true",
+        "date-valid:true",
+        "date-invalid:true",
+        "regexp:false"
+      ]
     },
     {
       "name": "is-module",
@@ -8337,11 +8231,9 @@
         "3",
         "3"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around"
-      ],
-      "losses": "Generated Unicode regex uses look-ahead; the regex engine rejects look-around with an explicit SyntaxError."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "fast-levenshtein",
@@ -8509,11 +8401,9 @@
         "2",
         "0"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around, including look-ahead and look-behind, is not supported"
-      ],
-      "losses": "Regex look-ahead /^[ \\t]*(?=\\S)/gm is unsupported by the D0 regex engine."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "core-util-is",
@@ -8868,11 +8758,9 @@
         "{\"type\":\"number\",\"value\":\"42\"}",
         "{\"type\":\"string\",\"value\":\"'hi'\",\"closed\":true}"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "look-around, including look-ahead and look-behind, is not supported"
-      ],
-      "losses": "D0's regex engine rejects the look-ahead in the js-tokens master tokenizer regex (look-around unsupported)."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node."
     },
     {
       "name": "to-fast-properties",
@@ -9000,9 +8888,9 @@
       ],
       "expected_anagama": "err",
       "expected_err_substrings": [
-        "look-around, including look-ahead and look-behind, is not supported"
+        "TypeError: undefined is not a function"
       ],
-      "losses": "D0 regex engine rejects the look-ahead in he's invalid-character ranges regex (look-around unsupported)."
+      "losses": "PAH61: look-around/backreferences landed; the probe now fails later with the pinned error."
     },
     {
       "name": "ini",
@@ -9196,6 +9084,122 @@
       "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Flat objects/arrays and primitives clone; nested objects/arrays trip D0 (`undefined is not a function`), so the probe stays flat."
+    },
+    {
+      "name": "shell-quote",
+      "version": "1.12.0",
+      "integrity_sha512": "sha512-PcByqNyT/38F2kDNi006HAMRJaULuBzq/FOsw3qdZvX/GA9W/jamDaRskgHjubHiftXK5sIFxLNkvrXUwcof6Q==",
+      "entry": "vendor/shell-quote/index.js",
+      "entry_bytes": 87,
+      "entry_sha256": "6dba443a976bcfdb5972a479c5c43c298e96bdef471c1629844ce9d6b31f5b68",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(__lib.quote([\"a b\", \"c\"]));\nconsole.log(__lib.parse(\"a b 'c d'\").join(\"|\"));\nconsole.log(__lib.parse(\"FOO=bar echo $FOO\").length);\n",
+      "expected_node_output": [
+        "'a b' c",
+        "a|b|c d",
+        "3"
+      ],
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "PAH61: look-around/backreferences landed; probe output now matches Node.",
+      "multi_file": true
+    },
+    {
+      "name": "co",
+      "version": "4.6.0",
+      "integrity_sha512": "sha512-QVb0dM5HvG+uaxitm8wONl7jltx8dqhfU33DcqtOZcLSVIKSDDLDi7+0LbAKiyI8hD9u42m2YxXSkMGWThaecQ==",
+      "entry": "vendor/co/index.js",
+      "entry_bytes": 5036,
+      "entry_sha256": "00f5a6b863a35d1ec7d0170c808ef885979ac20a5beac7c8926e0517d75617ab",
+      "node_ext": "cjs",
+      "probe_suffix": "\n;(function(){\nconst co = module.exports;\nconsole.log(typeof co, typeof co.wrap);\nco(function* () {\n  const a = yield Promise.resolve(1);\n  const b = yield Promise.resolve(a + 1);\n  console.log(a + b);\n}).then(function(){ console.log(\"done\"); });\n})();\n",
+      "expected_node_output": [
+        "function function",
+        "3",
+        "done"
+      ],
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Probe drives a generator through co with resolved promises."
+    },
+    {
+      "name": "q",
+      "version": "1.5.1",
+      "integrity_sha512": "sha512-kV/CThkXo6xyFEZUugw/+pIOywXcDbFYgSct5cT3gqlbkBE1SJdwy6UQoZvodiWF/ckQLZyDE/Bu1M6gVu5lVw==",
+      "entry": "vendor/q/q.js",
+      "entry_bytes": 64012,
+      "entry_sha256": "de9d26adcc6e6b63bfd755c17a8600fc53576d705f27a515dd5e6975ab4f57ad",
+      "node_ext": "cjs",
+      "probe_suffix": "\n;(function(){\nconst Q = module.exports;\nconsole.log(typeof Q, typeof Q.Promise);\nQ(20).then(function(v){ console.log(v + 22); });\nQ.reject(new Error(\"boom\")).catch(function(e){ console.log(e.message); });\n})();\n",
+      "expected_node_output": [
+        "function function",
+        "42",
+        "boom"
+      ],
+      "expected_anagama": "err",
+      "expected_err_substrings": [
+        "do-while with break/continue unsupported in subset"
+      ],
+      "losses": "q's async scheduling loop is a do-while with break/continue, which the D0 subset rejects; the probe never resolves."
+    },
+    {
+      "name": "filter-obj",
+      "version": "6.1.0",
+      "integrity_sha512": "sha512-xdMtCAODmPloU9qtmPcdBV9Kd27NtMse+4ayThxqIHUES5Z2S6bGpap5PpdmNM56ub7y3i1eyr+vJJIIgWGKmA==",
+      "entry": "vendor/filter-obj/index.js",
+      "entry_bytes": 1282,
+      "entry_sha256": "9af064b051a4b4400376cb696c40479ee9692d51de3ca4fcbe79a5c864e93af8",
+      "node_ext": "mjs",
+      "probe_suffix": "\nconst obj = {a: 1, b: 2, c: 3};\nconsole.log(JSON.stringify(includeKeys(obj, [\"a\", \"c\"])));\nconsole.log(JSON.stringify(excludeKeys(obj, [\"b\"])));\nconsole.log(JSON.stringify(includeKeys(obj, (k, v) => v > 1)));\nconsole.log(JSON.stringify(includeKeys(obj, new Set([\"b\"]))));\n",
+      "expected_node_output": [
+        "{\"a\":1,\"c\":3}",
+        "{\"a\":1,\"c\":3}",
+        "{\"b\":2,\"c\":3}",
+        "{\"b\":2}"
+      ],
+      "expected_anagama": "err",
+      "expected_err_substrings": [
+        "unsupported expression at span Span { start: 434, end: 456 }",
+        "unsupported expression at span Span { start: 736, end: 758 }"
+      ],
+      "losses": "Both rejected spans are `descriptor?.enumerable`: optional chaining is unsupported in the D0 subset, so the entry never lowers."
+    },
+    {
+      "name": "blueimp-md5",
+      "version": "2.19.0",
+      "integrity_sha512": "sha512-DRQrD6gJyy8FbiE4s+bDoXS9hiW3Vbx5uCdwvcCf3zLHL+Iv7LtGHLpr+GZV8rHG8tK766FGYBwRbu8pELTt+w==",
+      "entry": "vendor/blueimp-md5/js/md5.js",
+      "entry_bytes": 11559,
+      "entry_sha256": "5f14f0efb563db7b23efaf394339a78bced6fd5ba649f049961a65476d928af5",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(module.exports(\"hello\"));\nconsole.log(module.exports(\"hello\", \"secret\"));\nconsole.log(module.exports(\"日本語\"));\n",
+      "expected_node_output": [
+        "5d41402abc4b2a76b9719d911017c592",
+        "bade63863c61ed0b3165806ecd6acefc",
+        "00110af8b4393ef3f72c50be5b332bec"
+      ],
+      "expected_anagama": "err",
+      "expected_err_substrings": [
+        "ReferenceError: cannot access before initialization (local TDZ)"
+      ],
+      "losses": "Loading the entry hits a local temporal-dead-zone access (a binding is read before its declaration executes) that D0 rejects."
+    },
+    {
+      "name": "deep-freeze",
+      "version": "0.0.1",
+      "integrity_sha512": "sha512-Z+z8HiAvsGwmjqlphnHW5oz6yWlOwu6EQfFTjmeTWlDeda3FS2yv3jhq35TX/ewmsnqB+RX2IdsIOyjJCQN5tg==",
+      "entry": "vendor/deep-freeze/index.js",
+      "entry_bytes": 340,
+      "entry_sha256": "11cb4ed25fdb79dd7b90479fb1c812b2c0dd92e66f165db4f1f907f25faee105",
+      "node_ext": "cjs",
+      "probe_suffix": "\nconsole.log(JSON.stringify(module.exports({a:{b:1},c:[2]})));\nconst o = {x: {y: 1}};\nmodule.exports(o);\nconsole.log(Object.isFrozen(o), Object.isFrozen(o.x));\n",
+      "expected_node_output": [
+        "{\"a\":{\"b\":1},\"c\":[2]}",
+        "true true"
+      ],
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Probe recursively freezes nested objects and arrays, then checks Object.isFrozen on the root and a child."
     }
   ]
 }

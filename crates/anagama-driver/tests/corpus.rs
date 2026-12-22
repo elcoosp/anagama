@@ -48,7 +48,7 @@ fn node_bin() -> Option<String> {
 #[test]
 fn pristine_corpus_outcomes_pinned() {
     let libs = parse_manifest();
-    assert_eq!(libs.len(), 484, "skeleton pins exactly 484 libs");
+    assert_eq!(libs.len(), 490, "skeleton pins exactly 490 libs");
     let node = node_bin();
     let dir = std::env::temp_dir().join(format!("anagama-corpus-{}", std::process::id()));
     std::fs::create_dir_all(dir.join("node_modules")).unwrap();
@@ -178,6 +178,34 @@ fn pristine_corpus_outcomes_pinned() {
                     ran_output,
                     Some(want),
                     "{name}: anagama run output (errors: {anagama_errors:?})"
+                );
+            }
+            // PAH61: a lib that now runs but diverges from Node. The exact
+            // anagama output is pinned (tripwire in both directions): a
+            // change to it fails, and matching Node fails so the entry is
+            // flipped to "run" when the divergence is fixed.
+            "diff" => {
+                let got: Vec<String> = lib["expected_anagama_output"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_str().unwrap().to_string())
+                    .collect();
+                assert_eq!(
+                    ran_output,
+                    Some(got),
+                    "{name}: recorded divergence changed (errors: {anagama_errors:?})"
+                );
+                let node: Vec<String> = lib["expected_node_output"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_str().unwrap().to_string())
+                    .collect();
+                assert_ne!(
+                    ran_output,
+                    Some(node),
+                    "{name}: divergence fixed - flip expected_anagama to run"
                 );
             }
             other => panic!("{name}: unknown expected_anagama {other}"),

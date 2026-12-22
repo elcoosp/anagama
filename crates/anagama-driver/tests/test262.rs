@@ -317,6 +317,20 @@ const CASES: &[Case] = &[
         name: "forof-string-skip-typed",
         ts: "export function calc(): number { let n: number = 0; for (const c of \"abca\") { if (c === \"a\") { continue; } n = n + 1; } return n; }\nconsole.log(calc());\n",
     },
+    // Sealed-tier breadth: string repeat/pad/at, numeric parsing and
+    // array concat all lower in the sealed subset.
+    Case {
+        name: "string-repeat-pad-at-typed",
+        ts: "export function calc(): number { const s: string = \"ab\".repeat(3); const p: string = \"5\".padStart(3, \"0\"); const q: string = \"5\".padEnd(3, \"0\"); const r: string = \"abc\".padStart(6, \"ab\"); const t: string = \"route\".at(-2); return (s === \"ababab\" ? 1 : 0) * 10000 + (p === \"005\" ? 1 : 0) * 1000 + (q === \"500\" ? 1 : 0) * 100 + (r === \"abaabc\" ? 1 : 0) * 10 + (t === \"t\" ? 1 : 0); }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "parseint-float-typed",
+        ts: "export function calc(): number { const a: number = parseInt(\"42px\"); const b: number = Number.parseInt(\"0x1f\"); const c: number = parseFloat(\"3.14x\") === 3.14 ? 1 : 0; const d: number = Number(\"  12  \"); const e: number = parseInt(\"10\", 2); return a * 10000 + b * 100 + c * 10 + d + e; }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "string-slice-at-typed",
+        ts: "export function calc(): number { const s: string = \"route\"; const a: string = s.slice(1, 3); const b: string = s.slice(-2); const c: string = s.at(0); return (a === \"ou\" ? 100 : 0) + (b === \"te\" ? 10 : 0) + (c === \"r\" ? 1 : 0); }\nconsole.log(calc());\n",
+    },
 ];
 
 fn tsgo_bin() -> Option<std::path::PathBuf> {
@@ -2183,6 +2197,78 @@ const D0_CASES: &[(&str, &str)] = &[
     (
         "d0-async-throw-awaited-finally",
         "async function h() {\n  try { throw new Error(\"x\"); } finally { await 0; console.log(\"fin2\"); }\n}\nh().catch((e) => console.log(\"err:\" + e.message));\nconsole.log(\"sync\");\n",
+    ),
+    (
+        "d0-array-find-hofs",
+        "const a = [5, 12, 8, 130, 44];\nconsole.log(a.find((x) => x > 10));\nconsole.log(a.findIndex((x) => x > 10));\nconsole.log(a.findLast((x) => x > 10));\nconsole.log(a.findLastIndex((x) => x > 10));\nconsole.log(a.find((x) => x > 999));\nconsole.log(a.findLastIndex((x) => x > 999));\nconsole.log(a.some((x) => x > 100));\nconsole.log(a.every((x) => x > 0));\nconsole.log(a.flatMap((x) => [x, x * 2]).join(\",\"));\n",
+    ),
+    (
+        "d0-array-at-flat",
+        "const a = [10, 20, 30];\nconsole.log(a.at(0), a.at(-1), a.at(9));\nconsole.log([1, [2, [3, [4]]]].flat().join(\",\"));\nconsole.log([1, [2, [3, [4]]]].flat(2).join(\",\"));\nconsole.log([1, [2, [3, [4]]]].flat(Infinity).join(\",\"));\nconsole.log([1, 2, 3].flatMap((x) => x % 2 ? [] : [x, x]).join(\",\"));\nconsole.log(\"route\".at(-1), \"route\".at(0));\n",
+    ),
+    (
+        "d0-object-assign-entries",
+        "const t = {a: 1};\nconst r = Object.assign(t, {b: 2}, {a: 3, c: 4});\nconsole.log(r === t, JSON.stringify(t));\nconsole.log(Object.entries({x: 1, y: 2}).map((e) => e[0] + \"=\" + e[1]).join(\";\"));\nconsole.log(JSON.stringify(Object.fromEntries([[\"a\", 1], [\"b\", 2]])));\nconsole.log(Object.fromEntries(new Map([[\"m\", 9]])).m);\nconst dst = Object.assign({}, {p: 1}, null, undefined);\nconsole.log(JSON.stringify(dst));\n",
+    ),
+    (
+        "d0-number-methods",
+        "console.log(Number.isInteger(5), Number.isInteger(5.5), Number.isInteger(\"5\"));\nconsole.log(Number.isFinite(1), Number.isFinite(Infinity), Number.isFinite(NaN));\nconsole.log(Number.isSafeInteger(2 ** 53), Number.isSafeInteger(2 ** 53 - 1));\nconsole.log(Number.MAX_SAFE_INTEGER, Number.MIN_SAFE_INTEGER);\nconsole.log(Number.parseInt(\"42px\"), Number.parseFloat(\"3.14x\"));\nconsole.log((1234.5678).toFixed(2), (2.5).toFixed(0), (1.005).toFixed(2));\nconsole.log((255).toString(16), (10).toString(2));\nconsole.log(Number(\"  12  \"), Number(\"\"), Number(\"x\"));\n",
+    ),
+    (
+        "d0-math-rounding",
+        "console.log(Math.round(2.5), Math.round(-2.5), Math.round(-0.5));\nconsole.log(Object.is(Math.round(-0.5), -0));\nconsole.log(Math.sign(-3), Math.sign(0), Object.is(Math.sign(-0), -0), Math.sign(4));\nconsole.log(Math.trunc(4.9), Math.trunc(-4.9));\nconsole.log(Math.imul(3, 4), Math.imul(-5, 12), Math.imul(0xffffffff, 5));\nconsole.log(Math.clz32(1), Math.clz32(0), Math.clz32(0x80000000));\nconsole.log(Math.fround(1.337), Math.fround(1.5));\n",
+    ),
+    (
+        "d0-string-repeat-pad",
+        "console.log(\"ab\".repeat(3));\nconsole.log(\"x\".repeat(0));\nconsole.log(\"5\".padStart(3, \"0\"));\nconsole.log(\"5\".padEnd(3, \"0\"));\nconsole.log(\"abc\".padStart(2, \"0\"));\nconsole.log(\"abc\".padStart(6, \"ab\"));\nconsole.log(\"abc\".padEnd(6));\nconsole.log(\"route\".at(-2));\ntry { \"ab\".repeat(-1); } catch (e) { console.log(e.name); }\n",
+    ),
+    (
+        "d0-symbol-registry",
+        "const a = Symbol.for(\"shared\");\nconst b = Symbol.for(\"shared\");\nconsole.log(a === b);\nconsole.log(Symbol.keyFor(a));\nconsole.log(Symbol.keyFor(Symbol(\"local\")));\nconsole.log(a.description);\nconsole.log(String(Symbol(\"desc\")));\nconsole.log(typeof Symbol.for(\"x\"));\nconsole.log(a === Symbol.for(\"other\"));\n",
+    ),
+    (
+        "d0-regexp-sticky",
+        "const re = /[0-9]+/y;\nconsole.log(re.sticky, re.flags);\nre.lastIndex = 1;\nconst m = re.exec(\"a12b34\");\nconsole.log(m[0], m.index, re.lastIndex);\nconst m2 = re.exec(\"a12b34\");\nconsole.log(m2 === null, re.lastIndex);\nconst re2 = /a/y;\nconsole.log(re2.test(\"ba\"), re2.lastIndex);\nre2.lastIndex = 1;\nconsole.log(re2.test(\"ba\"), re2.lastIndex);\n",
+    ),
+    (
+        "d0-array-from",
+        "console.log(Array.from(\"abc\").join(\",\"));\nconsole.log(Array.from([1, 2, 3], (x) => x * 2).join(\",\"));\nconsole.log(Array.from(new Set([1, 2, 2, 3])).join(\",\"));\nconsole.log(Array.from({length: 3, 0: \"a\", 1: \"b\"}).join(\",\"));\nconsole.log(Array.from({length: 2}, (_, i) => i + 10).join(\",\"));\nconsole.log(Array.from(\"ab\").length);\n",
+    ),
+    (
+        "d0-parseint-edges",
+        "console.log(parseInt(\"42\"));\nconsole.log(parseInt(\"  42px\"));\nconsole.log(parseInt(\"0x1f\"));\nconsole.log(parseInt(\"1f\", 16));\nconsole.log(parseInt(\"10\", 2));\nconsole.log(parseInt(\"08\"));\nconsole.log(parseInt(\"z\", 36));\nconsole.log(parseInt(\"abc\"));\nconsole.log(parseFloat(\"3.14abc\"));\nconsole.log(parseFloat(\".5\"));\nconsole.log(parseFloat(\"1e3\"));\nconsole.log(parseFloat(\"0x10\"));\n",
+    ),
+    (
+        "d0-number-coercion",
+        "console.log(+true, +false, +\"\", +\"  12 \", +null, +undefined);\nconsole.log(Number(true), Number([]), Number([5]), Number([1,2]), Number({}));\nconst o = { valueOf() { return 41; } };\nconsole.log(o + 1, +o);\nconst p = { toString() { return \"7\"; } };\nconsole.log(p + 1, +p);\nconst q = { valueOf() { return 1; }, toString() { return \"2\"; } };\nconsole.log(q + 0, String(q));\nconsole.log(1 - \"2\", \"3\" * \"4\", \"10\" / 2);\n",
+    ),
+    (
+        "d0-comma-void",
+        "let x = 1;\nconst y = (x = 5, x + 1);\nconsole.log(y, x);\nconsole.log((1, 2, 3));\nconsole.log(void 0, typeof void 0);\nconsole.log(void \"x\");\nlet n = 0;\nconst z = (n++, n++, n);\nconsole.log(z, n);\n",
+    ),
+    (
+        "d0-in-operator",
+        "const o = {a: 1};\nconsole.log(\"a\" in o, \"b\" in o);\nconsole.log(\"toString\" in o);\nconsole.log(o.hasOwnProperty(\"a\"), o.hasOwnProperty(\"toString\"));\nconsole.log(o.propertyIsEnumerable(\"a\"), o.propertyIsEnumerable(\"toString\"));\nconst a = [10, 20];\nconsole.log(0 in a, 2 in a, \"length\" in a);\nconsole.log(\"p\" in Object.create({p: 1}));\n",
+    ),
+    (
+        "d0-string-raw",
+        "console.log(String.raw`a\\nb`);\nconsole.log(String.raw`x${1}y${2}z`);\nconsole.log(String.raw`\\u0041`);\nconsole.log(String.raw({ raw: [\"a\", \"b\"] }, 1));\nconsole.log(`a\\nb`);\n",
+    ),
+    (
+        "d0-date-methods",
+        "const d = new Date(Date.UTC(2021, 4, 6, 7, 8, 9));\nconsole.log(d.getTime());\nconsole.log(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());\nconsole.log(d.getUTCHours(), d.getUTCMinutes(), d.getUTCSeconds());\nconsole.log(d.toISOString());\nconsole.log(Date.parse(\"2021-05-06T07:08:09.000Z\"));\nconsole.log(Date.UTC(1970, 0, 1));\nconst bad = new Date(NaN);\nconsole.log(bad.getTime(), Object.is(bad.getTime(), NaN));\nconsole.log(Date.parse(\"not a date\"));\n",
+    ),
+    (
+        "d0-iterator-helpers",
+        "console.log([1,2,3,4].values().map((x) => x * 2).toArray().join(\",\"));\nconsole.log([1,2,3,4].values().filter((x) => x % 2 === 0).toArray().join(\",\"));\nconsole.log([1,2,3,4].values().take(2).toArray().join(\",\"));\nconsole.log([1,2,3,4].values().drop(2).toArray().join(\",\"));\nconsole.log([1,2,3].values().reduce((a, b) => a + b));\nconsole.log([1,2,3].values().some((x) => x === 2));\nconsole.log([1,2,3].values().find((x) => x > 1));\nconsole.log([1,2,3].values().flatMap((x) => [x, x]).toArray().join(\",\"));\n",
+    ),
+    (
+        "d0-object-descriptor-flags",
+        "const o = {};\nObject.defineProperty(o, \"a\", { value: 1, enumerable: false, writable: false, configurable: false });\nconst d = Object.getOwnPropertyDescriptor(o, \"a\");\nconsole.log(d.value, d.writable, d.enumerable, d.configurable);\nconsole.log(o.a);\nconsole.log(Object.keys(o).length);\ntry { Object.defineProperty(o, \"a\", { value: 3 }); } catch (e) { console.log(e.name); }\nconst p = { get x() { return 7; } };\nconst pd = Object.getOwnPropertyDescriptor(p, \"x\");\nconsole.log(typeof pd.get, typeof pd.set, pd.enumerable, pd.configurable);\nconsole.log(JSON.stringify(Object.getOwnPropertyDescriptor([1], \"0\")));\n",
+    ),
+    (
+        "d0-array-constructor-forms",
+        "console.log(new Array(3).length);\nconsole.log(new Array(3)[0]);\nconsole.log(Array(1, 2, 3).join(\"-\"));\nconsole.log(Array.of(3).length, Array.of(3)[0]);\nconsole.log(Array(3).fill(0).join(\",\"));\nconsole.log(new Array(\"3\").length, new Array(\"3\")[0]);\n",
     ),
 ];
 
