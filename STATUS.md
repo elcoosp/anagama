@@ -6398,9 +6398,10 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     for-in over a function now materializes its implicit proto link and
     enumerates inherited keys, and own properties on function objects are
     deletable (`d0-function-forin-delete`); Function.prototype name/length
-    are non-enumerable like Node. Recorded remains: Function.prototype's
-    own-key order and duplicate virtual name/length entries in
-    getOwnPropertyNames.
+    are non-enumerable like Node, and Function.prototype's own-key order
+    and getOwnPropertyNames surface match Node exactly (length, name,
+    constructor, apply, bind, call, toString, arguments, caller, then the
+    @@hasInstance symbol; no duplicate virtual entries).
 
 1014. **Class source in toString** (swarm fntostring2): the class
     constructor keeps the whole class source slice; FE0C prefers a stored

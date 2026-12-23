@@ -11046,15 +11046,19 @@ impl<'m> DynVm<'m> {
                 names.push("length".to_string());
             }
             Value::Fn(cl) => {
-                for (n, _) in cl.props.borrow().iter() {
-                    if n == "__sym_class" {
-                        continue;
-                    }
-                    names.push(n.clone());
+                // OrdinaryOwnPropertyKeys: length/name first, then the
+                // constructible `.prototype`, then own slots in creation
+                // order (Function.prototype itself is not constructible).
+                if !matches!(self.tmpl_by_idx(cl.func), Some(t) if t.non_constructible)
+                    && !(cl.func == 0xFFFF_FEB1)
+                {
+                    names.push("prototype".to_string());
                 }
-                names.push("length".to_string());
-                names.push("name".to_string());
-                names.push("prototype".to_string());
+                for n in ["length", "name"] {
+                    if !names.iter().any(|m| m == n) {
+                        names.push(n.to_string());
+                    }
+                }
                 for (n, _) in cl.props.borrow().iter() {
                     if n.starts_with("__sym_") || n.starts_with("__anagama_") {
                         continue;
@@ -28962,19 +28966,21 @@ impl<'m> DynVm<'m> {
             let anchor = self.object_proto.clone().unwrap();
             self.set_proto_link(&proto, anchor);
         }
+        // Own-property creation order matches Node's Function.prototype:
+        // length, name, constructor, apply, bind, call, toString,
+        // arguments, caller, @@hasInstance.
+        let _ = self.dyn_field_set(&proto, "length", Value::Num(0.0));
+        let _ = self.dyn_field_set(&proto, "name", Value::Str(String::new()));
         let _ = self.dyn_field_set(&proto, "constructor", v.clone());
         for (name, code) in [
-            ("call", 0xFFFF_FF71u32),
-            ("apply", 0xFFFF_FF70),
+            ("apply", 0xFFFF_FF70u32),
             ("bind", 0xFFFF_FF4E),
+            ("call", 0xFFFF_FF71),
             ("toString", 0xFFFF_FE0C),
         ] {
             let f = self.sentinel_cached(code);
             let _ = self.dyn_field_set(&proto, name, f);
         }
-        // Function.prototype's own name/length (Node: "" and 0).
-        let _ = self.dyn_field_set(&proto, "name", Value::Str(String::new()));
-        let _ = self.dyn_field_set(&proto, "length", Value::Num(0.0));
         for n in ["name", "length"] {
             self.set_prop_attrs(
                 &proto,
@@ -28994,7 +29000,7 @@ impl<'m> DynVm<'m> {
         ]);
         av.set_prop("__anagama_accessor", Value::Bool(true));
         let acc = Value::Arr(Rc::new(RefCell::new(av)));
-        for n in ["caller", "arguments"] {
+        for n in ["arguments", "caller"] {
             let _ = self.dyn_field_set(&proto, n, acc.clone());
             self.set_prop_attrs(
                 &proto,
