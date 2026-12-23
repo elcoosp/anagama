@@ -121,10 +121,10 @@ These are deliberate, documented gaps, not regressions:
   stringify yields U+FFFD where Node keeps the lone half).
 - **RegExp engine**: look-around and backreferences run on a bounded
   backtracking matcher (can be exponential; the D0 step limit is the bound);
-  v-flag set notation (nested classes, `&&`, `--`) works on both the fast path
-  and the backtracking engine, and `\q{...}` string classes lower to
-  alternations on the fast path; string properties and set operations on
-  property escapes are explicit errors.
+  v-flag set notation (nested classes, `&&`, `--`, property escapes) works on
+  both the fast path and the backtracking engine, and `\q{...}` string classes
+  lower to alternations on the fast path; string properties are explicit
+  errors.
 - **Async transform**: D0 runs async functions as native frames (await
   suspends the frame; try/finally, labels and breaks are ordinary bytecode),
   so microtask order matches Node, finally included. Past the call-depth
