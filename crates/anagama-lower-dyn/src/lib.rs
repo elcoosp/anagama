@@ -13260,6 +13260,28 @@ impl<'m> DynVm<'m> {
                 // Function.prototype itself: callable, returns undefined.
                 return Ok(Value::Void);
             }
+            0xFFFF_FEB2 => {
+                // Legacy `caller`/`arguments` getter: sloppy non-arrow
+                // functions read null, everything else throws (Node).
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let sloppy_fn = matches!(&recv, Value::Fn(cl)
+                    if self
+                        .tmpl_by_idx(cl.func)
+                        .map(|t| !t.strict && !t.non_constructible)
+                        .unwrap_or(false));
+                if sloppy_fn {
+                    return Ok(Value::Null);
+                }
+                return Err(self.throw_class_str(
+                    "TypeError: 'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them",
+                ));
+            }
+            0xFFFF_FEB3 => {
+                // Legacy `caller`/`arguments` setter: always throws.
+                return Err(self.throw_class_str(
+                    "TypeError: 'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them",
+                ));
+            }
             0xFFFF_FE37 => {
                 // Function.prototype[@@hasInstance](O): argv is
                 // [this = C, O].
@@ -28936,6 +28958,26 @@ impl<'m> DynVm<'m> {
         // Function.prototype's own name/length (Node: "" and 0).
         let _ = self.dyn_field_set(&proto, "name", Value::Str(String::new()));
         let _ = self.dyn_field_set(&proto, "length", Value::Num(0.0));
+        // Legacy caller/arguments accessors (Node: non-enumerable,
+        // configurable; sloppy functions read null, strict/arrow throw).
+        let mut av = anagama_interp::ArrVal::new(vec![
+            Self::sentinel_fn(0xFFFF_FEB2),
+            Self::sentinel_fn(0xFFFF_FEB3),
+        ]);
+        av.set_prop("__anagama_accessor", Value::Bool(true));
+        let acc = Value::Arr(Rc::new(RefCell::new(av)));
+        for n in ["caller", "arguments"] {
+            let _ = self.dyn_field_set(&proto, n, acc.clone());
+            self.set_prop_attrs(
+                &proto,
+                n,
+                PropAttrs {
+                    writable: true,
+                    enumerable: false,
+                    configurable: true,
+                },
+            );
+        }
         // Function.prototype[@@hasInstance] is the ordinary hasInstance
         // algorithm, non-writable/non-configurable: assigning
         // `G[Symbol.hasInstance] = fn` is rejected by [[Set]] instead of

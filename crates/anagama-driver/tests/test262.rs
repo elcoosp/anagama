@@ -1692,6 +1692,14 @@ const D0_CASES: &[(&str, &str)] = &[
         "console.log(typeof Function.prototype, Object.getPrototypeOf(Object.prototype) === null, Object.getPrototypeOf({}) === Object.prototype, Object.getPrototypeOf(Function.prototype) === Object.prototype, Function.prototype.length);\n",
     ),
     (
+        // Legacy caller/arguments accessors: module (strict) functions
+        // and arrows throw; the descriptor is configurable,
+        // non-enumerable with a getter. Node: G:TypeError arrow:TypeError
+        // proto:TypeError true false function
+        "d0-function-caller-arguments",
+        "function G() {}\ntry { console.log(G.caller); } catch (e) { console.log(\"G:\" + e.name); }\nconst arrow = () => 1;\ntry { console.log(arrow.caller); } catch (e) { console.log(\"arrow:\" + e.name); }\ntry { console.log(Function.prototype.arguments); } catch (e) { console.log(\"proto:\" + e.name); }\nconst d = Object.getOwnPropertyDescriptor(Function.prototype, \"caller\");\nconsole.log(d.configurable, d.enumerable, typeof d.get);\n",
+    ),
+    (
         // Reflect.get and a proxy's default get walk a function's
         // implicit prototype. Node: true true
         "d0-function-proxy-get-identity",

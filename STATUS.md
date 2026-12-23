@@ -6391,9 +6391,13 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     `Object.getPrototypeOf(Object.prototype)` is null like Node. Three corpus
     libs previously pinned on the step limit now run with Node-matching output
     (typeof, lodash.pickby, lodash.omit; corpus 430 run / 58 Err / 2 diff).
-    Test `d0-intrinsic-prototype-bootstrap`. Recorded remains:
-    Function.prototype's caller/arguments accessors and own-key order; for-in
-    over a function still misses inherited keys when no proto link has been
+    Test `d0-intrinsic-prototype-bootstrap`. Legacy `caller`/`arguments`
+    accessors are installed on Function.prototype (non-enumerable,
+    configurable): sloppy non-arrow functions read null, module/strict
+    functions and arrows throw TypeError (`d0-function-caller-arguments`).
+    Recorded remains: Function.prototype's own-key order and duplicate
+    virtual name/length entries in getOwnPropertyNames; for-in over a
+    function still misses inherited keys when no proto link has been
     materialized.
 
 1014. **Class source in toString** (swarm fntostring2): the class
