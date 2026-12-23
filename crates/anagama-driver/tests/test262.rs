@@ -1747,6 +1747,12 @@ const D0_CASES: &[(&str, &str)] = &[
         "async function f() { const o = { a: 1, b: 2, c: 3 }; let s = \"\"; for (const k in o) { await 0; if (k === \"a\") delete o.b; s += k; } return s; }\nf().then(v => console.log(v));\nasync function g() { let s = \"\"; for (const ch in \"xyz\") { await 0; s += ch; } return s; }\ng().then(v => console.log(v));\n",
     ),
     (
+        // Async generators: for-await consumption, manual next() promises
+        // and the return value. Node: v1 / v2 / 1 false / 2 false / end true / undefined true
+        "d0-async-generators",
+        "async function* g() { yield 1; await 0; yield 2; return \"end\"; }\nasync function main2() {\n  for await (const v of g()) console.log(\"v\" + v);\n  const it = g();\n  const a = await it.next(); console.log(a.value, a.done);\n  const b = await it.next(); console.log(b.value, b.done);\n  const c = await it.next(); console.log(c.value, c.done);\n  const d = await it.next(); console.log(d.value, d.done);\n}\nmain2();\n",
+    ),
+    (
         // for await...of: sync iterables (values awaited, promises unwrapped),
         // async iterables, destructuring, break closing the iterator and
         // error propagation. Node: 123 / 10,20, / closed / a 1 / b 2 / caught boom

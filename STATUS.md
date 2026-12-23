@@ -6464,6 +6464,16 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     still close the iterator. Non-frame tiers keep the explicit error. Test
     `d0-for-await-of`. Async generators remain unsupported.
 
+1077. **Async generators**: `async function*` was an explicit error. On D0 it now runs as a
+    frame: `await` and `yield` are distinct suspensions (`ByteInst::Await`
+    propagates as `DynFlow::Await`; `yield` stays `DynFlow::Yield`), and the
+    call returns an async generator object whose next/return/throw queue
+    requests and return promises. An await inside the generator resumes the
+    frame without settling the request; a yield settles it with
+    {value, done:false}; completion drains the queue. `for await` consumes it
+    through `@@asyncIterator` (itself). Test `d0-async-generators`. Other
+    tiers still reject async generators.
+
 1014. **Class source in toString** (swarm fntostring2): the class
     constructor keeps the whole class source slice; FE0C prefers a stored
     source over the `class Name {}` brand (brand still drives the guard

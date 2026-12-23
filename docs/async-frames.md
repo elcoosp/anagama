@@ -39,8 +39,8 @@ Consequences recorded in STATUS/HANDOFF:
 
 ## Non-goals
 
-- Async generators (`async function*`) and `for await`. They need an
-  async-generator request queue and remain a separate row.
+- Async generators (`async function*`) and `for await`: since implemented on
+  D0 (frames plus an async-generator request queue, and a for-await desugar).
 - Changing how ordinary (non-async) functions execute.
 
 ## Options

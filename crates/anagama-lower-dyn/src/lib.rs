@@ -179,6 +179,9 @@ pub enum ByteInst {
     /// the value passed to `next`/`throw`/`return` is delivered as the
     /// yield expression's result (PAH57).
     Yield,
+    /// Async suspension: like Yield, but the value is awaited by the async
+    /// frame driver instead of being delivered to an iterator consumer.
+    Await,
     /// `yield* expr`: delegate to the iterator popped from the stack.
     YieldDelegate,
     Return,
@@ -817,7 +820,7 @@ impl Lower {
             strict,
             home_exports: None,
             source,
-            generator: generator || is_async,
+            generator,
             async_fn: is_async,
             code: sub.code,
         };
@@ -1087,7 +1090,7 @@ impl Lower {
                     // driver, which resumes with the value or throws the
                     // rejection at this point.
                     self.expr(inner);
-                    self.emit(ByteInst::Yield);
+                    self.emit(ByteInst::Await);
                 } else {
                     self.errors
                         .push("D0: await outside an async function unsupported".into());
@@ -2356,6 +2359,11 @@ impl Lower {
                 }
             }
             Expr::AsyncFnExpr(inner) => {
+                // An async generator nests the generator wrapper.
+                let (fn_expr, is_gen) = match &**inner {
+                    Expr::GeneratorFnExpr(g) => (&**g, true),
+                    other => (other, false),
+                };
                 if let Expr::FnExpr {
                     params,
                     body,
@@ -2365,7 +2373,7 @@ impl Lower {
                     strict,
                     name,
                     source,
-                } = &**inner
+                } = fn_expr
                 {
                     self.closure_expr(
                         params,
@@ -2374,7 +2382,7 @@ impl Lower {
                         defaults,
                         *arrow,
                         *strict,
-                        false,
+                        is_gen,
                         true,
                         name.as_deref(),
                         source.clone(),
@@ -3293,7 +3301,7 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
             strict,
             home_exports: None,
             source,
-            generator: generator || is_async,
+            generator,
             async_fn: is_async,
             locals: lo.locals.clone(),
             cell_locals: lo
@@ -4036,6 +4044,18 @@ struct GenState {
     result_key: Option<usize>,
 }
 
+/// Async generator bookkeeping: the suspended frame plus the queue of
+/// pending next/return/throw requests (each with its result promise).
+struct AsyncGenState {
+    frame: usize,
+    /// (kind 0 = next / 1 = return / 2 = throw, argument, promise key).
+    queue: std::collections::VecDeque<(u8, Value, usize)>,
+    /// Request currently being serviced (kind, promise key).
+    current: Option<(u8, usize)>,
+    running: bool,
+    done: bool,
+}
+
 /// One pending resume of a generator frame, consumed by the exec
 /// prologue (PAH57).
 struct GenResume {
@@ -4236,6 +4256,9 @@ pub struct DynVm<'m> {
     /// Suspended generator frames by generator-object id (PAH57).
     gen_states: std::collections::HashMap<usize, GenState>,
     next_gen_id: usize,
+    /// Async generator objects: id -> frame + request queue.
+    async_gen_states: std::collections::HashMap<usize, AsyncGenState>,
+    next_agen_id: usize,
     /// Generator frame currently executing: its `Yield` saves here.
     active_gen: Option<usize>,
     /// Pending resume consumed by the exec prologue.
@@ -4343,8 +4366,8 @@ fn expand_spread_counts(
                 Ok(es) => es,
                 Err(DynFlow::Error(s)) => return Err(s),
                 Err(DynFlow::Throw(tv)) => return Err(tv.to_display()),
-                Err(DynFlow::Yield(_)) => {
-                    return Err("D0: unexpected generator suspension".to_string());
+                Err(DynFlow::Yield(_)) | Err(DynFlow::Await(_)) => {
+                    return Err("D0: unexpected suspension".to_string());
                 }
             };
             parts_rev.push(elems);
@@ -8286,6 +8309,8 @@ pub enum DynFlow {
     /// A generator frame suspended at a yield (internal to D0; the
     /// generator driver consumes it, it never escapes to user code).
     Yield(Value),
+    /// An async frame suspended at an await (consumed by the async driver).
+    Await(Value),
 }
 impl From<String> for DynFlow {
     fn from(s: String) -> Self {
@@ -9007,6 +9032,8 @@ impl<'m> DynVm<'m> {
             iter_states: std::collections::HashMap::new(),
             gen_states: std::collections::HashMap::new(),
             next_gen_id: 1,
+            async_gen_states: std::collections::HashMap::new(),
+            next_agen_id: 1,
             active_gen: None,
             gen_resume: None,
         };
@@ -12771,6 +12798,25 @@ impl<'m> DynVm<'m> {
         if matches!(cl.func, 0xFFFF_FEB4 | 0xFFFF_FEB5) {
             return self.async_resume_callback(cl, argv);
         }
+        if matches!(cl.func, 0xFFFF_FEB6 | 0xFFFF_FEB7) {
+            let id = cl
+                .captures
+                .borrow()
+                .first()
+                .and_then(|v| match v {
+                    Value::Num(n) => Some(*n as usize),
+                    _ => None,
+                })
+                .unwrap_or(0);
+            let value = argv.first().cloned().unwrap_or(Value::Void);
+            let incoming = if cl.func == 0xFFFF_FEB7 {
+                GenIncoming::Throw(value)
+            } else {
+                GenIncoming::Next(value)
+            };
+            self.async_gen_advance(id, incoming)?;
+            return Ok(Value::Void);
+        }
         if cl.func == 0xFFFF_FFC9 || cl.func == 0xFFFF_FFCA {
             let target = cl.captures.borrow().first().cloned().unwrap_or(Value::Void);
             if let Some(k) = self.promise_target_key(&target) {
@@ -13469,6 +13515,12 @@ impl<'m> DynVm<'m> {
                 return Err(self.throw_class_str(
                     "TypeError: 'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them",
                 ));
+            }
+            0xFFFF_FEB8..=0xFFFF_FEBA => {
+                // AsyncGenerator.prototype.next/return/throw.
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let arg = argv.get(1).cloned().unwrap_or(Value::Void);
+                return self.async_gen_request(&recv, (code - 0xFFFF_FEB8) as u8, arg);
             }
             0xFFFF_FEB3 => {
                 // Legacy `caller`/`arguments` setter: always throws.
@@ -21237,6 +21289,22 @@ impl<'m> DynVm<'m> {
         let mut promise_keep: HashSet<usize> = HashSet::new();
         let mut promise_queue: Vec<usize> = Vec::new();
         let mut work: Vec<Value> = Vec::new();
+        // Suspended frames (generators, async frames, async generators)
+        // hold values that must stay alive across a checkpoint.
+        for st in self.gen_states.values() {
+            if let Some(k) = st.result_key {
+                Self::promise_reach(k, &mut promise_keep, &mut promise_queue);
+            }
+            work.extend(st.locals.iter().cloned());
+            work.extend(st.stack.iter().cloned());
+            work.extend(st.argv.iter().cloned());
+            if let Some(c) = &st.callee {
+                work.push(c.clone());
+            }
+            if let Some(d) = &st.delegate {
+                work.push(d.clone());
+            }
+        }
         work.extend(external_roots.iter().cloned());
         for v in &self.globals {
             work.push(v.clone());
@@ -25626,6 +25694,25 @@ impl<'m> DynVm<'m> {
         if matches!(cl.func, 0xFFFF_FEB4 | 0xFFFF_FEB5) {
             return self.async_resume_callback(cl, argv);
         }
+        if matches!(cl.func, 0xFFFF_FEB6 | 0xFFFF_FEB7) {
+            let id = cl
+                .captures
+                .borrow()
+                .first()
+                .and_then(|v| match v {
+                    Value::Num(n) => Some(*n as usize),
+                    _ => None,
+                })
+                .unwrap_or(0);
+            let value = argv.first().cloned().unwrap_or(Value::Void);
+            let incoming = if cl.func == 0xFFFF_FEB7 {
+                GenIncoming::Throw(value)
+            } else {
+                GenIncoming::Next(value)
+            };
+            self.async_gen_advance(id, incoming)?;
+            return Ok(Value::Void);
+        }
         if cl.func == 0xFFFF_FFC9 || cl.func == 0xFFFF_FFCA {
             let target = cl.captures.borrow().first().cloned().unwrap_or(Value::Void);
             if let Some(k) = self.promise_target_key(&target) {
@@ -26652,6 +26739,8 @@ impl<'m> DynVm<'m> {
                 Ok(self.gen_result(v, true))
             }
             Err(DynFlow::Yield(v)) => Ok(self.gen_result(v, false)),
+            // An async suspension is consumed by the async driver.
+            Err(f @ DynFlow::Await(_)) => Err(f),
             Err(DynFlow::Throw(v)) => {
                 if let Some(st) = self.gen_states.get_mut(&id) {
                     st.done = true;
@@ -26748,6 +26837,10 @@ impl<'m> DynVm<'m> {
             return Ok(());
         };
         match r {
+            Err(DynFlow::Await(v)) => {
+                self.async_frame_await(id, result_key, v)?;
+                Ok(())
+            }
             Ok(res) => {
                 let done = truthy(&self.field_get_value(&res, "done"));
                 let value = self.field_get_value(&res, "value");
@@ -26789,6 +26882,248 @@ impl<'m> DynVm<'m> {
         let on_err = Self::fn_with_captures(0xFFFF_FEB5, vec![Value::Num(id as f64)]);
         self.then_impl(&q, on_ok, on_err)?;
         Ok(())
+    }
+
+    /// Async generator prototype: next/return/throw returning promises,
+    /// plus both iterator symbols (itself).
+    fn async_generator_proto(&mut self) -> Value {
+        const CACHE_KEY: u32 = 0xFFFF_FEBF;
+        if let Some(v) = self.closure_cache0.get(&CACHE_KEY) {
+            return v.clone();
+        }
+        let p = self.empty_obj();
+        let _ = self.dyn_field_set(&p, "next", Self::sentinel_fn(0xFFFF_FEB8));
+        let _ = self.dyn_field_set(&p, "return", Self::sentinel_fn(0xFFFF_FEB9));
+        let _ = self.dyn_field_set(&p, "throw", Self::sentinel_fn(0xFFFF_FEBA));
+        for sym in ["iterator", "asyncIterator"] {
+            let sc = self.symbol_ctor();
+            let sv = self.field_get_value(&sc, sym);
+            if let Some(sk) = symbol_key(&sv) {
+                let _ = self.dyn_field_set(&p, &sk, Self::sentinel_fn(0xFFFF_FE44));
+            }
+        }
+        let ip = self.iterator_proto();
+        self.set_proto_link(&p, ip);
+        self.closure_cache0.insert(CACHE_KEY, p.clone());
+        p
+    }
+
+    /// Allocate an async generator object over a prepared call frame.
+    /// The body runs on the first request, never here.
+    fn new_async_generator(
+        &mut self,
+        f: &DynFn,
+        locals: Vec<Value>,
+        argv: &[Value],
+        callee: Option<Value>,
+    ) -> Value {
+        let id = self.next_agen_id;
+        self.next_agen_id += 1;
+        let frame = self.next_gen_id;
+        self.next_gen_id += 1;
+        self.gen_states.insert(
+            frame,
+            GenState {
+                func: f.clone(),
+                argv: argv.to_vec(),
+                callee,
+                locals,
+                stack: Vec::new(),
+                handlers: HandlerStack::new(),
+                pc: 0,
+                mapped_args: None,
+                started: false,
+                done: false,
+                running: false,
+                delegate: None,
+                result_key: None,
+            },
+        );
+        self.async_gen_states.insert(
+            id,
+            AsyncGenState {
+                frame,
+                queue: std::collections::VecDeque::new(),
+                current: None,
+                running: false,
+                done: false,
+            },
+        );
+        let obj = self.empty_obj();
+        let _ = self.dyn_field_set(&obj, "__anagama_agen_id", Value::Num(id as f64));
+        let proto = self.async_generator_proto();
+        self.set_proto_link(&obj, proto);
+        obj
+    }
+
+    /// Queue a next/return/throw request (kind 0/1/2) and return the
+    /// promise for its result.
+    fn async_gen_request(&mut self, recv: &Value, kind: u8, arg: Value) -> Result<Value, DynFlow> {
+        let Some(id) = self.coll_key(recv, "__anagama_agen_id") else {
+            return Err(self.throw_class_str(
+                "TypeError: AsyncGenerator method called on incompatible receiver",
+            ));
+        };
+        let p = self.new_promise();
+        let pk = self.promise_key(&p).unwrap_or(0);
+        if self
+            .async_gen_states
+            .get(&id)
+            .map(|st| st.done)
+            .unwrap_or(true)
+        {
+            match kind {
+                2 => self.reject_promise(pk, arg),
+                1 => {
+                    let r = self.gen_result(arg, true);
+                    self.resolve_promise(pk, r);
+                }
+                _ => {
+                    let r = self.gen_result(Value::Void, true);
+                    self.resolve_promise(pk, r);
+                }
+            }
+            return Ok(p);
+        }
+        if let Some(st) = self.async_gen_states.get_mut(&id) {
+            st.queue.push_back((kind, arg, pk));
+        }
+        self.async_gen_pump(id)?;
+        Ok(p)
+    }
+
+    /// Start the next queued request if the generator is idle.
+    fn async_gen_pump(&mut self, id: usize) -> Result<(), DynFlow> {
+        let Some(st) = self.async_gen_states.get_mut(&id) else {
+            return Ok(());
+        };
+        if st.running {
+            return Ok(());
+        }
+        let Some((kind, arg, pk)) = st.queue.pop_front() else {
+            return Ok(());
+        };
+        st.running = true;
+        st.current = Some((kind, pk));
+        let incoming = match kind {
+            1 => GenIncoming::Return(arg),
+            2 => GenIncoming::Throw(arg),
+            _ => GenIncoming::Next(arg),
+        };
+        self.async_gen_advance(id, incoming)
+    }
+
+    /// Run the frame until it awaits, yields to the consumer, or finishes.
+    fn async_gen_advance(&mut self, id: usize, incoming: GenIncoming) -> Result<(), DynFlow> {
+        let Some(frame) = self.async_gen_states.get(&id).map(|st| st.frame) else {
+            return Ok(());
+        };
+        let r = self.gen_step_id(frame, incoming);
+        match r {
+            Err(DynFlow::Await(v)) => {
+                // An await inside the async generator resumes the frame
+                // (not the request) when the promise settles.
+                let q = match self.builtin_dispatch(0xFFFF_FFD5, &[v]) {
+                    Ok(q) => q,
+                    Err(DynFlow::Throw(tv)) => {
+                        return self.async_gen_advance(id, GenIncoming::Throw(tv));
+                    }
+                    Err(e) => return Err(e),
+                };
+                let on_ok = Self::fn_with_captures(0xFFFF_FEB6, vec![Value::Num(id as f64)]);
+                let on_err = Self::fn_with_captures(0xFFFF_FEB7, vec![Value::Num(id as f64)]);
+                self.then_impl(&q, on_ok, on_err)?;
+                Ok(())
+            }
+            Err(DynFlow::Yield(v)) => {
+                let cur = self
+                    .async_gen_states
+                    .get_mut(&id)
+                    .and_then(|st| st.current.take());
+                if let Some((_, pk)) = cur {
+                    let r = self.gen_result(v, false);
+                    self.resolve_promise(pk, r);
+                }
+                if let Some(st) = self.async_gen_states.get_mut(&id) {
+                    st.running = false;
+                }
+                self.async_gen_pump(id)
+            }
+            Ok(res) => {
+                let done = truthy(&self.field_get_value(&res, "done"));
+                let v = self.field_get_value(&res, "value");
+                if !done {
+                    // Yielded to the consumer.
+                    let cur = self
+                        .async_gen_states
+                        .get_mut(&id)
+                        .and_then(|st| st.current.take());
+                    if let Some((_, pk)) = cur {
+                        let r = self.gen_result(v, false);
+                        self.resolve_promise(pk, r);
+                    }
+                    if let Some(st) = self.async_gen_states.get_mut(&id) {
+                        st.running = false;
+                    }
+                    return self.async_gen_pump(id);
+                }
+                if let Some(st) = self.async_gen_states.get_mut(&id) {
+                    st.done = true;
+                    st.running = false;
+                }
+                let cur = self
+                    .async_gen_states
+                    .get_mut(&id)
+                    .and_then(|st| st.current.take());
+                if let Some((kind, pk)) = cur {
+                    if kind == 2 {
+                        self.reject_promise(pk, v);
+                    } else {
+                        let r = self.gen_result(v, true);
+                        self.resolve_promise(pk, r);
+                    }
+                }
+                self.async_gen_drain(id);
+                Ok(())
+            }
+            Err(DynFlow::Throw(v)) => {
+                if let Some(st) = self.async_gen_states.get_mut(&id) {
+                    st.done = true;
+                    st.running = false;
+                }
+                let cur = self
+                    .async_gen_states
+                    .get_mut(&id)
+                    .and_then(|st| st.current.take());
+                if let Some((_, pk)) = cur {
+                    self.reject_promise(pk, v.clone());
+                }
+                self.async_gen_drain(id);
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Settle every request still queued after the generator finished.
+    fn async_gen_drain(&mut self, id: usize) {
+        let Some(st) = self.async_gen_states.get_mut(&id) else {
+            return;
+        };
+        let queued: Vec<(u8, Value, usize)> = st.queue.drain(..).collect();
+        for (kind, arg, pk) in queued {
+            match kind {
+                2 => self.reject_promise(pk, arg),
+                1 => {
+                    let r = self.gen_result(arg, true);
+                    self.resolve_promise(pk, r);
+                }
+                _ => {
+                    let r = self.gen_result(Value::Void, true);
+                    self.resolve_promise(pk, r);
+                }
+            }
+        }
     }
 
     /// Allocate a lazy RegExp String Iterator (PAH53) for
@@ -31397,6 +31732,7 @@ impl<'m> DynVm<'m> {
             }
             DynFlow::Error(e) => e,
             DynFlow::Yield(_) => "D0: unexpected generator suspension".to_string(),
+            DynFlow::Await(_) => "D0: unexpected async suspension".to_string(),
         }
     }
 
@@ -31533,6 +31869,11 @@ impl<'m> DynVm<'m> {
         argv: &[Value],
         callee: Option<Value>,
     ) -> Result<Value, DynFlow> {
+        // Async generator: the call returns an async generator object and
+        // never runs the body.
+        if f.async_fn && f.generator && self.gen_resume.is_none() {
+            return Ok(self.new_async_generator(f, locals, argv, callee));
+        }
         // Async frame: the call creates the result promise and starts (or
         // defers) the frame. A pending gen_resume means the frame is being
         // resumed by its own driver.
@@ -33481,12 +33822,10 @@ impl<'m> DynVm<'m> {
                                 self.reject_promise(k, e);
                             }
                         }
-                        Err(DynFlow::Yield(_)) => {
+                        Err(DynFlow::Yield(_)) | Err(DynFlow::Await(_)) => {
                             let e = self.make_error(
                                 0xFFFF_FF90,
-                                &[Value::Str(
-                                    "D0: unexpected generator suspension".to_string(),
-                                )],
+                                &[Value::Str("D0: unexpected suspension".to_string())],
                             );
                             if let Some(k) = key {
                                 self.reject_promise(k, e);
@@ -34601,6 +34940,7 @@ impl<'m> DynVm<'m> {
                             || cl.func == 0xFFFF_FE42
                             || (0xFFFF_FE43..=0xFFFF_FE44).contains(&cl.func)
                             || (0xFFFF_FE79..=0xFFFF_FE7B).contains(&cl.func)
+                            || (0xFFFF_FEB8..=0xFFFF_FEBA).contains(&cl.func)
                             || (0xFFFF_FE82..=0xFFFF_FE90).contains(&cl.func)
                             || (0xFFFF_FECD..=0xFFFF_FED0).contains(&cl.func)
                         {
@@ -34751,6 +35091,7 @@ impl<'m> DynVm<'m> {
                             || cl.func == 0xFFFF_FE42
                             || (0xFFFF_FE43..=0xFFFF_FE44).contains(&cl.func)
                             || (0xFFFF_FE79..=0xFFFF_FE7B).contains(&cl.func)
+                            || (0xFFFF_FEB8..=0xFFFF_FEBA).contains(&cl.func)
                             || (0xFFFF_FE82..=0xFFFF_FE90).contains(&cl.func)
                             || (0xFFFF_FECD..=0xFFFF_FED0).contains(&cl.func)
                         {
@@ -35003,9 +35344,14 @@ impl<'m> DynVm<'m> {
                         Err(e) => return Err(e),
                     }
                 }
-                ByteInst::Yield => {
+                ByteInst::Yield | ByteInst::Await => {
+                    let is_await = matches!(inst, ByteInst::Await);
                     let v = stack.pop().ok_or("D0 stack underflow")?;
-                    let id = self.active_gen.ok_or("D0 yield outside generator")?;
+                    let id = self.active_gen.ok_or(if is_await {
+                        "D0 await outside async frame"
+                    } else {
+                        "D0 yield outside generator"
+                    })?;
                     if let Some(st) = self.gen_states.get_mut(&id) {
                         st.locals = std::mem::take(&mut locals);
                         st.stack = std::mem::take(&mut stack);
@@ -35014,7 +35360,11 @@ impl<'m> DynVm<'m> {
                         st.mapped_args = mapped_args.take();
                         st.started = true;
                     }
-                    return Err(DynFlow::Yield(v));
+                    return Err(if is_await {
+                        DynFlow::Await(v)
+                    } else {
+                        DynFlow::Yield(v)
+                    });
                 }
                 ByteInst::YieldDelegate => {
                     let iterable = stack.pop().ok_or("D0 stack underflow")?;

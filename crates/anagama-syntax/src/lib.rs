@@ -4233,7 +4233,7 @@ fn async_desugar(ctx: &mut Ctx, name: &str, body: Vec<Stmt>) -> Option<Vec<Stmt>
 
 fn convert_function(ctx: &mut Ctx, f: &Function<'_>) -> Option<FunctionDecl> {
     let name = f.id.as_ref().map(|i| i.name.to_string())?;
-    if f.generator && f.r#async {
+    if f.generator && f.r#async && ctx.async_lowering != AsyncLowering::KeepAwait {
         // Recorded PAH58: an async generator needs await-suspension
         // inside the resumable generator frame. `await` is desugared
         // here into promise-chain segments (async_desugar), while a
@@ -6078,7 +6078,7 @@ fn super_ctor_call(ctx: &mut Ctx, args: Vec<Expr>) -> Option<Expr> {
 /// Convert one class method body into a function expression (Batch
 /// PAH51). Class bodies are always strict code.
 fn convert_class_method(ctx: &mut Ctx, f: &Function<'_>, span: oxc_span::Span) -> Option<Expr> {
-    if f.generator && f.r#async {
+    if f.generator && f.r#async && ctx.async_lowering != AsyncLowering::KeepAwait {
         ctx.err("async generator class methods unsupported in subset");
         return None;
     }
@@ -6117,7 +6117,9 @@ fn convert_class_method(ctx: &mut Ctx, f: &Function<'_>, span: oxc_span::Span) -
         strict: true,
         source,
     };
-    Some(if f.generator {
+    Some(if f.generator && is_async {
+        Expr::AsyncFnExpr(Box::new(Expr::GeneratorFnExpr(Box::new(fe))))
+    } else if f.generator {
         Expr::GeneratorFnExpr(Box::new(fe))
     } else if is_async {
         Expr::AsyncFnExpr(Box::new(fe))
@@ -7949,7 +7951,7 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                     return None;
                 }
             };
-            if f.generator && f.r#async {
+            if f.generator && f.r#async && ctx.async_lowering != AsyncLowering::KeepAwait {
                 ctx.err("async generator function declarations unsupported in subset");
                 return None;
             }
@@ -8485,7 +8487,7 @@ fn object_key_expr(ctx: &mut Ctx, key: &PropertyKey<'_>) -> Option<Expr> {
 /// Convert an object-literal method/get/set function to a function
 /// expression (Batch HT/PAH53). Non-arrow so `this` binds at call sites.
 fn convert_method_fn(ctx: &mut Ctx, f: &Function<'_>, span: oxc_span::Span) -> Option<Expr> {
-    if f.generator && f.r#async {
+    if f.generator && f.r#async && ctx.async_lowering != AsyncLowering::KeepAwait {
         ctx.err("async generator method in object literal unsupported");
         return None;
     }
@@ -8528,7 +8530,9 @@ fn convert_method_fn(ctx: &mut Ctx, f: &Function<'_>, span: oxc_span::Span) -> O
         strict,
         source: ctx.span_text(span),
     };
-    Some(if f.generator {
+    Some(if f.generator && is_async {
+        Expr::AsyncFnExpr(Box::new(Expr::GeneratorFnExpr(Box::new(fe))))
+    } else if f.generator {
         Expr::GeneratorFnExpr(Box::new(fe))
     } else if is_async {
         Expr::AsyncFnExpr(Box::new(fe))
@@ -9790,7 +9794,7 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
             Box::new(convert_expr(ctx, &c.alternate)?),
         )),
         Expression::FunctionExpression(f) => {
-            if f.generator && f.r#async {
+            if f.generator && f.r#async && ctx.async_lowering != AsyncLowering::KeepAwait {
                 ctx.err("async generator function expressions unsupported in subset");
                 return None;
             }
@@ -9836,7 +9840,9 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                 strict,
                 source,
             };
-            let fn_expr = if f.generator {
+            let fn_expr = if f.generator && is_async {
+                Expr::AsyncFnExpr(Box::new(Expr::GeneratorFnExpr(Box::new(fn_expr))))
+            } else if f.generator {
                 Expr::GeneratorFnExpr(Box::new(fn_expr))
             } else if is_async {
                 Expr::AsyncFnExpr(Box::new(fn_expr))

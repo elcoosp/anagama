@@ -130,7 +130,7 @@ These are deliberate, documented gaps, not regressions:
   so microtask order matches Node, finally included. Past the call-depth
   bound the synchronous prefix is deferred (recorded trade). `for await...of`
   is desugared on D0 (async iterables preferred, steps awaited, iterator
-  closed); async generators remain unsupported.
+  closed), and async generators run as frames with a request queue.
 - **T0 oracle**: no closures, no `this` for ordinary methods, limited `Map`/`Set`
   construction from user iterators.
 - **D1**: some union positions still explicit Errs (e.g. VoidNum into `Arr{Num}`);
