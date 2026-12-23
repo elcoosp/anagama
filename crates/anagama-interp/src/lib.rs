@@ -69,12 +69,17 @@ impl ArrVal {
 #[derive(Debug, Clone)]
 pub struct MapVal {
     pub entries: Vec<(Value, Value)>,
+    /// WeakMap: no size, no iteration (the oracle keeps strong refs;
+    /// GC behavior is not observable in T0).
+    pub weak: bool,
 }
 
 /// T0 Set storage: insertion-ordered unique values (SameValueZero).
 #[derive(Debug, Clone)]
 pub struct SetVal {
     pub entries: Vec<Value>,
+    /// WeakSet: no size, no iteration.
+    pub weak: bool,
 }
 
 /// T0-only `CollIter` mode: which collection view an iterator walks.
@@ -1083,8 +1088,18 @@ impl Value {
             Value::Str(s) => s.clone(),
             Value::Fn(_) => "function".into(),
             Value::Iter(_) => "[object Iterator]".into(),
-            Value::Map(_) => "[object Map]".into(),
-            Value::Set(_) => "[object Set]".into(),
+            Value::Map(m) => if m.borrow().weak {
+                "[object WeakMap]"
+            } else {
+                "[object Map]"
+            }
+            .into(),
+            Value::Set(s) => if s.borrow().weak {
+                "[object WeakSet]"
+            } else {
+                "[object Set]"
+            }
+            .into(),
             Value::Obj { .. } | Value::ObjRt { .. } => "[object Object]".into(),
             Value::Arr(a) => a
                 .borrow()
@@ -1501,6 +1516,23 @@ impl<'m> Vm<'m> {
             other => other.clone(),
         };
         let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Void);
+        // Weak collections expose only get/set/has/delete (Map) or
+        // add/has/delete (Set).
+        match &recv {
+            Value::Map(m)
+                if m.borrow().weak && !matches!(method, "get" | "set" | "has" | "delete") =>
+            {
+                return Err(format!(
+                    "TypeError: WeakMap.prototype.{method} is not a function"
+                ));
+            }
+            Value::Set(s) if s.borrow().weak && !matches!(method, "add" | "has" | "delete") => {
+                return Err(format!(
+                    "TypeError: WeakSet.prototype.{method} is not a function"
+                ));
+            }
+            _ => {}
+        }
         match &recv {
             Value::Map(m) => match method {
                 "get" => {
@@ -1786,12 +1818,16 @@ impl<'m> Vm<'m> {
                 Ok(Some(self.rt_decode(*rref, off as u32, &fty)))
             }
             // PAH60: `.size` on an `any`-typed Map/Set stays dispatched.
-            Value::Map(m) if name == "size" => {
-                Ok(Some(Value::Num(m.borrow().entries.len() as f64)))
-            }
-            Value::Set(s) if name == "size" => {
-                Ok(Some(Value::Num(s.borrow().entries.len() as f64)))
-            }
+            Value::Map(m) if name == "size" => Ok(Some(if m.borrow().weak {
+                Value::Void
+            } else {
+                Value::Num(m.borrow().entries.len() as f64)
+            })),
+            Value::Set(s) if name == "size" => Ok(Some(if s.borrow().weak {
+                Value::Void
+            } else {
+                Value::Num(s.borrow().entries.len() as f64)
+            })),
             Value::Arr(a) => Ok(a.borrow().prop(name)),
             Value::Fn(cl) => Ok(cl
                 .props
@@ -3059,7 +3095,8 @@ impl<'m> Vm<'m> {
                     self.close_iter(&it)?;
                 }
             }
-            Op::MapNew { init } => {
+            Op::MapNew { init } | Op::WeakMapNew { init } => {
+                let weak = matches!(&inst.op, Op::WeakMapNew { .. });
                 let mut entries: Vec<(Value, Value)> = Vec::new();
                 if let Some(id) = init {
                     let v = vals[*id as usize].clone();
@@ -3097,9 +3134,13 @@ impl<'m> Vm<'m> {
                         Ok(())
                     })?;
                 }
-                set(Value::Map(Rc::new(RefCell::new(MapVal { entries }))), vals);
+                set(
+                    Value::Map(Rc::new(RefCell::new(MapVal { entries, weak }))),
+                    vals,
+                );
             }
-            Op::SetNew { init } => {
+            Op::SetNew { init } | Op::WeakSetNew { init } => {
+                let weak = matches!(&inst.op, Op::WeakSetNew { .. });
                 let mut entries: Vec<Value> = Vec::new();
                 if let Some(id) = init {
                     let v = vals[*id as usize].clone();
@@ -3110,11 +3151,23 @@ impl<'m> Vm<'m> {
                         Ok(())
                     })?;
                 }
-                set(Value::Set(Rc::new(RefCell::new(SetVal { entries }))), vals);
+                set(
+                    Value::Set(Rc::new(RefCell::new(SetVal { entries, weak }))),
+                    vals,
+                );
             }
             Op::CollSize(c) => {
                 let v = vals[*c as usize].clone();
                 let n = match &v {
+                    // WeakMap/WeakSet have no `size` (undefined, not 0).
+                    Value::Map(m) if m.borrow().weak => {
+                        set(Value::Void, vals);
+                        return Ok(());
+                    }
+                    Value::Set(s) if s.borrow().weak => {
+                        set(Value::Void, vals);
+                        return Ok(());
+                    }
                     Value::Map(m) => m.borrow().entries.len(),
                     Value::Set(s) => s.borrow().entries.len(),
                     other => {
@@ -3240,6 +3293,13 @@ impl<'m> Vm<'m> {
             }
             Op::CollIter { coll, mode } => {
                 let c = vals[*coll as usize].clone();
+                if matches!(&c, Value::Map(m) if m.borrow().weak)
+                    || matches!(&c, Value::Set(s) if s.borrow().weak)
+                {
+                    return Err(
+                        "TypeError: WeakMap/WeakSet is not iterable (no entries method)".into(),
+                    );
+                }
                 let target = match &c {
                     Value::Map(m) => IterTarget::Map(
                         m.clone(),
@@ -4999,6 +5059,39 @@ console.log(t.codePointAt(1));
              console.log(s.size);\n",
         );
         assert_eq!(lines, vec!["nan", "zero", "obj", "undefined", "2"]);
+    }
+
+    #[test]
+    fn weakmap_weakset_subset() {
+        // WeakMap/WeakSet: member ops work, size is undefined and there is
+        // no iteration (Node's WeakMap prototype has neither).
+        let (_, lines) = run_src_native(
+            "const k = {};\n\
+             const wm = new WeakMap();\n\
+             wm.set(k, 42);\n\
+             console.log(wm.get(k));\n\
+             console.log(wm.has(k));\n\
+             console.log(wm.size);\n\
+             wm.delete(k);\n\
+             console.log(wm.has(k));\n\
+             const ws = new WeakSet();\n\
+             ws.add(k);\n\
+             console.log(ws.has(k));\n\
+             console.log(String(wm));\n\
+             console.log(String(ws));\n",
+        );
+        assert_eq!(
+            lines,
+            vec![
+                "42",
+                "true",
+                "undefined",
+                "false",
+                "true",
+                "[object WeakMap]",
+                "[object WeakSet]"
+            ]
+        );
     }
 
     #[test]

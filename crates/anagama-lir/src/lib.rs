@@ -1125,6 +1125,8 @@ fn lower_inst(
         }
         T::MapNew { .. }
         | T::SetNew { .. }
+        | T::WeakMapNew { .. }
+        | T::WeakSetNew { .. }
         | T::CollSize(_)
         | T::MapGet { .. }
         | T::MapSet { .. }

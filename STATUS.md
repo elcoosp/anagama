@@ -6441,6 +6441,15 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     `for await` remain unsupported; the desugar is kept for T0/D1. See
     docs/async-frames.md.
 
+1074. **T0 WeakMap/WeakSet**: the sealed tier rejected `new WeakMap()` with the
+    generic "new expressions unsupported" error. WeakMap/WeakSet now construct
+    through WeakMapNew/WeakSetNew TIR ops reusing the Map/Set value storage
+    with a `weak` flag: member ops (get/set/has/delete, add/has/delete) work,
+    `.size` is undefined (not 0), iteration and the other methods are a
+    TypeError, and `String(wm)` is "[object WeakMap]" (the oracle keeps strong
+    references; GC is not observable in T0). Test
+    `weakmap_weakset_subset`.
+
 1014. **Class source in toString** (swarm fntostring2): the class
     constructor keeps the whole class source slice; FE0C prefers a stored
     source over the `class Name {}` brand (brand still drives the guard

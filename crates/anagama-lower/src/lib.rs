@@ -121,6 +121,12 @@ fn resolve_ty(
             if name == "Set" {
                 return Ty::Set;
             }
+            if name == "WeakMap" {
+                return Ty::Map;
+            }
+            if name == "WeakSet" {
+                return Ty::Set;
+            }
             let _ = resolved;
             Ty::Any
         }
@@ -1035,6 +1041,22 @@ impl<'a> FnLower<'a> {
                 {
                     Ty::Set
                 }
+                // WeakMap/WeakSet share the collection surface; the
+                // runtime hides size and iteration for the weak ones.
+                Expr::Ident(n)
+                    if n == "WeakMap"
+                        && env_get(env, n).is_none()
+                        && !self.sigs.contains_key(n) =>
+                {
+                    Ty::Map
+                }
+                Expr::Ident(n)
+                    if n == "WeakSet"
+                        && env_get(env, n).is_none()
+                        && !self.sigs.contains_key(n) =>
+                {
+                    Ty::Set
+                }
                 Expr::Ident(n) if is_error_ctor(n) => {
                     let cause = self.error_cause_ty(env, args);
                     Ty::Obj(self.error_shape(cause))
@@ -1414,6 +1436,12 @@ impl<'a> FnLower<'a> {
                     }
                     if name == "Set" {
                         return self.lower_new_set(env, args);
+                    }
+                    if name == "WeakMap" {
+                        return self.lower_new_weakmap(env, args);
+                    }
+                    if name == "WeakSet" {
+                        return self.lower_new_weakset(env, args);
                     }
                 }
                 if !is_error_ctor(name) {
@@ -2532,6 +2560,62 @@ impl<'a> FnLower<'a> {
                 Ok(self.emit(Op::SetNew { init: Some(init) }, true))
             }
             None => Ok(self.emit(Op::SetNew { init: None }, true)),
+        }
+    }
+
+    /// T0-only `new WeakMap(init)`: like Map but without size/iteration.
+    fn lower_new_weakmap(&mut self, env: &mut Env, args: &[Expr]) -> Result<u32, String> {
+        if args.len() > 1 {
+            return Err("WeakMap constructor expects at most 1 arg in sealed tier".into());
+        }
+        match args.first() {
+            Some(Expr::ArrayLit(pairs)) => {
+                let map = self.emit(Op::WeakMapNew { init: None }, true);
+                for p in pairs {
+                    let Expr::ArrayLit(kv) = p else {
+                        return Err(
+                            "new WeakMap array initializer elements must be [key, value] literals in sealed tier"
+                                .into(),
+                        );
+                    };
+                    if kv.len() != 2 {
+                        return Err(
+                            "new WeakMap entry must have exactly 2 elements in sealed tier".into(),
+                        );
+                    }
+                    let key = self.lower_expr(env, &kv[0], None)?;
+                    let val = self.lower_expr(env, &kv[1], None)?;
+                    self.emit(Op::MapSet { map, key, val }, false);
+                }
+                Ok(map)
+            }
+            Some(a) => {
+                let init = self.lower_expr(env, a, None)?;
+                Ok(self.emit(Op::WeakMapNew { init: Some(init) }, true))
+            }
+            None => Ok(self.emit(Op::WeakMapNew { init: None }, true)),
+        }
+    }
+
+    /// T0-only `new WeakSet(init)`.
+    fn lower_new_weakset(&mut self, env: &mut Env, args: &[Expr]) -> Result<u32, String> {
+        if args.len() > 1 {
+            return Err("WeakSet constructor expects at most 1 arg in sealed tier".into());
+        }
+        match args.first() {
+            Some(Expr::ArrayLit(items)) => {
+                let set = self.emit(Op::WeakSetNew { init: None }, true);
+                for item in items {
+                    let val = self.lower_expr(env, item, None)?;
+                    self.emit(Op::SetAdd { set, val }, false);
+                }
+                Ok(set)
+            }
+            Some(a) => {
+                let init = self.lower_expr(env, a, None)?;
+                Ok(self.emit(Op::WeakSetNew { init: Some(init) }, true))
+            }
+            None => Ok(self.emit(Op::WeakSetNew { init: None }, true)),
         }
     }
 

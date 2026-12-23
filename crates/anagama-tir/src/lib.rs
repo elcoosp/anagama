@@ -160,6 +160,14 @@ pub enum Op {
     SetNew {
         init: Option<u32>,
     },
+    /// T0-only WeakMap/WeakSet: a Map/Set without size or iteration
+    /// (the oracle keeps strong references; GC is not observable).
+    WeakMapNew {
+        init: Option<u32>,
+    },
+    WeakSetNew {
+        init: Option<u32>,
+    },
     CollSize(u32),
     MapGet {
         map: u32,
@@ -901,7 +909,10 @@ fn collect_used(op: &Op, out: &mut Vec<u32>) {
         Op::ObjectNew { values, .. } | Op::ArrayNew { values } => {
             out.extend(values.iter().copied())
         }
-        Op::MapNew { init } | Op::SetNew { init } => {
+        Op::MapNew { init }
+        | Op::SetNew { init }
+        | Op::WeakMapNew { init }
+        | Op::WeakSetNew { init } => {
             if let Some(i) = init {
                 out.push(*i);
             }
