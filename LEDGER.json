@@ -5331,6 +5331,12 @@
       "value": "PAH61 async rewrite completed: labeled break/continue targeting an awaited outer loop from nested inner loops lower to the outer loop's break/continue flags plus break propagation; the nested-continuation chain keeps await at one microtask (d0-async-await-tick-order), the function promise resolves at the return site (d0-async-return-tick), loop exits inline the following statements (d0-async-loop-exit-tick, d0-async-while-exit-tick), and the D0 VM trampolines a near-limit seg0 call as a Job::Seg0 microtask (marker param __await_seg0_), so 300-deep await delegation stays under MAX_CALL_DEPTH. Top-level function declarations are initialized ahead of the first await (d0-async-fn-decl-hoisting). Gate green: fmt, clippy -D warnings, check, workspace lib tests 580, test262 29, differential 24, corpus 490, docs.",
       "unit": "bool",
       "source": "STATUS.md row 1062; crates/anagama-syntax/src/lib.rs; workspace gate 2026-12-22"
+    },
+    {
+      "name": "async_frames_d0",
+      "value": "D0 async functions run as native resumable frames driven by promises: await lowers to a suspension, a promise reaction resumes the frame in the same job, and try/finally, labels and breaks are ordinary bytecode, so microtask order matches Node. The promise-chain desugar remains for tiers without frame support (T0/D1); async generators and for await stay unsupported.",
+      "unit": "bool",
+      "source": "STATUS row 1073; docs/async-frames.md; crates/anagama-lower-dyn/src/lib.rs"
     }
   ],
   "perf": {

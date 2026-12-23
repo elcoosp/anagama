@@ -11,10 +11,10 @@ integration suites pass (test262 29, differential 24, corpus 490).
 
 PAH61 ran a parallel wave: RegExp look-around/backreferences, D1 Error
 `.cause`, a closure-capture shadowing fix, corpus round 50, test262
-expansion, and T0-oracle groundwork. The async labeled-jump rewrite that the
-wave left parked is now completed (STATUS row 1062): labeled jumps from
-nested loops to an awaited outer loop lower to flags + break propagation,
-and the segment chain keeps the D0 seg0 trampoline.
+expansion, and T0-oracle groundwork. The async rewrite the wave left parked
+is now completed and superseded: D0 runs async functions as native
+resumable frames (STATUS row 1073, docs/async-frames.md), with `await`
+suspending the frame and `try/finally`/labels/breaks as ordinary bytecode.
 
 ## 2. What landed in PAH61
 
@@ -125,12 +125,11 @@ These are deliberate, documented gaps, not regressions:
   and the backtracking engine, and `\q{...}` string classes lower to
   alternations on the fast path; string properties and set operations on
   property escapes are explicit errors.
-- **Async transform**: labeled jumps from nested loops to an awaited outer
-  loop are supported (flags + break propagation), each await costs one
-  microtask, an async function's promise settles when its return executes,
-  and loop exits run their following statements in the same microtask;
-  only awaited try/finally continuations can still land one microtask
-  later than Node relative to independent chains.
+- **Async transform**: D0 runs async functions as native frames (await
+  suspends the frame; try/finally, labels and breaks are ordinary bytecode),
+  so microtask order matches Node, finally included. Past the call-depth
+  bound the synchronous prefix is deferred (recorded trade). Async
+  generators and `for await` remain unsupported.
 - **T0 oracle**: no closures, no `this` for ordinary methods, limited `Map`/`Set`
   construction from user iterators, no WeakMap/WeakSet.
 - **D1**: some union positions still explicit Errs (e.g. VoidNum into `Arr{Num}`);
@@ -149,7 +148,7 @@ These are deliberate, documented gaps, not regressions:
 
 ## 8. Counts at handoff
 
-- Claims: 882 (`LEDGER.json`, 0 dupes, PAH61 closeout + async labeled-jump completion)
+- Claims: 883 (`LEDGER.json`, 0 dupes, PAH61 closeout + async frames)
 - Crates: 25 in the 27 envelope
 - Corpus: 490 libs (432 run, 58 pinned Err, 0 recorded divergent runs)
 - test262: 286 D0 cases + 70 typed cases

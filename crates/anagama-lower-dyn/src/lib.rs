@@ -354,6 +354,9 @@ pub struct DynFn {
     /// Generator template: calling it allocates a resumable frame
     /// instead of running the body (PAH57).
     pub generator: bool,
+    /// Async frame template: the frame is driven by a promise instead of
+    /// being handed to JS as a generator object (async-frames design).
+    pub async_fn: bool,
     pub code: Vec<ByteInst>,
 }
 
@@ -486,6 +489,8 @@ struct Lower {
     /// Next finally site id (per function: each frame has its own
     /// completion slots).
     finally_sites: u32,
+    /// Lowering an async frame body: `await` lowers to a suspension.
+    in_async: bool,
 }
 
 struct LoopCtx {
@@ -686,6 +691,7 @@ impl Lower {
         arrow: bool,
         strict: bool,
         generator: bool,
+        is_async: bool,
         self_name: Option<&str>,
         source: Option<String>,
     ) -> Vec<String> {
@@ -767,6 +773,7 @@ impl Lower {
             errors: Vec::new(),
             handler_depth: 0,
             finally_sites: 0,
+            in_async: is_async,
         };
         // Batch LM: var inits before defaults (hoisted reads
         // yield undefined); params/captures excluded.
@@ -810,7 +817,8 @@ impl Lower {
             strict,
             home_exports: None,
             source,
-            generator,
+            generator: generator || is_async,
+            async_fn: is_async,
             code: sub.code,
         };
         self.templates.borrow_mut().push((template_idx, tmpl));
@@ -1073,10 +1081,18 @@ impl Lower {
             Expr::Hole => {
                 self.emit(ByteInst::ConstHole);
             }
-            Expr::Await(_) => {
-                self.errors
-                    .push("D0: await outside straight-line async desugar unsupported".into());
-                self.emit(ByteInst::ConstVoid);
+            Expr::Await(inner) => {
+                if self.in_async {
+                    // Async frame: the awaited value is yielded to the
+                    // driver, which resumes with the value or throws the
+                    // rejection at this point.
+                    self.expr(inner);
+                    self.emit(ByteInst::Yield);
+                } else {
+                    self.errors
+                        .push("D0: await outside an async function unsupported".into());
+                    self.emit(ByteInst::ConstVoid);
+                }
             }
             Expr::Sequence(exprs) => {
                 // Batch FT: evaluate all but the last for effect.
@@ -2304,6 +2320,7 @@ impl Lower {
                     *arrow,
                     *strict,
                     false,
+                    false,
                     name.as_deref(),
                     source.clone(),
                 );
@@ -2328,12 +2345,43 @@ impl Lower {
                         *arrow,
                         *strict,
                         true,
+                        false,
                         name.as_deref(),
                         source.clone(),
                     );
                 } else {
                     self.errors
                         .push("D0: generator wrapper around a non-function".into());
+                    self.emit(ByteInst::ConstVoid);
+                }
+            }
+            Expr::AsyncFnExpr(inner) => {
+                if let Expr::FnExpr {
+                    params,
+                    body,
+                    rest,
+                    defaults,
+                    arrow,
+                    strict,
+                    name,
+                    source,
+                } = &**inner
+                {
+                    self.closure_expr(
+                        params,
+                        body,
+                        *rest,
+                        defaults,
+                        *arrow,
+                        *strict,
+                        false,
+                        true,
+                        name.as_deref(),
+                        source.clone(),
+                    );
+                } else {
+                    self.errors
+                        .push("D0: async wrapper around a non-function".into());
                     self.emit(ByteInst::ConstVoid);
                 }
             }
@@ -2534,6 +2582,7 @@ impl Lower {
                 defaults,
                 strict,
                 generator,
+                is_async,
                 source,
             } = &s.kind
             {
@@ -2545,6 +2594,7 @@ impl Lower {
                     false,
                     *strict,
                     *generator,
+                    *is_async,
                     Some(name),
                     source.clone(),
                 );
@@ -2619,6 +2669,7 @@ impl Lower {
                     defaults,
                     strict,
                     generator,
+                    is_async,
                     source,
                 } = &s.kind
                 {
@@ -2630,6 +2681,7 @@ impl Lower {
                         false,
                         *strict,
                         *generator,
+                        *is_async,
                         Some(name),
                         source.clone(),
                     );
@@ -3172,6 +3224,7 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
                          body: &[Stmt],
                          strict: bool,
                          generator: bool,
+                         is_async: bool,
                          source: Option<String>,
                          fn_index: &HashMap<String, u32>|
      -> DynFn {
@@ -3220,6 +3273,7 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
             errors: Vec::new(),
             handler_depth: 0,
             finally_sites: 0,
+            in_async: is_async,
         };
         // Batch LM: var inits before defaults.
         lo.emit_var_inits(body, &tmpl_params);
@@ -3239,7 +3293,8 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
             strict,
             home_exports: None,
             source,
-            generator,
+            generator: generator || is_async,
+            async_fn: is_async,
             locals: lo.locals.clone(),
             cell_locals: lo
                 .locals
@@ -3259,6 +3314,7 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
             &f.body,
             f.strict,
             f.generator,
+            f.is_async,
             f.source.clone(),
             &fn_index,
         ));
@@ -3271,6 +3327,7 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
             vec![],
             &module.toplevel,
             module.strict,
+            false,
             false,
             None,
             &fn_index,
@@ -3354,6 +3411,7 @@ fn free_vars(body: &[Stmt], params: &[String], fn_index: &HashMap<String, u32>) 
             | Expr::TypeCast(a, _) => walk_expr(a, bound, free, fn_index),
             Expr::IncDec { name, .. } => use_name(name, bound, free, fn_index),
             Expr::Delete(e) => walk_expr(e, bound, free, fn_index),
+            Expr::Await(e) => walk_expr(e, bound, free, fn_index),
             Expr::Typeof(e) | Expr::TemplateString(e) => walk_expr(e, bound, free, fn_index),
             Expr::LogicalAssign { target, value, .. } => {
                 walk_expr(target, bound, free, fn_index);
@@ -3584,6 +3642,7 @@ fn captured_names(body: &[Stmt], fn_index: &HashMap<String, u32>) -> Vec<String>
         match e {
             Expr::Spread(e) => walk_expr(e, acc, fn_index),
             Expr::Delete(e) => walk_expr(e, acc, fn_index),
+            Expr::Await(e) => walk_expr(e, acc, fn_index),
             Expr::Typeof(e) | Expr::TemplateString(e) => walk_expr(e, acc, fn_index),
             Expr::LogicalAssign { target, value, .. } => {
                 walk_expr(target, acc, fn_index);
@@ -3973,6 +4032,8 @@ struct GenState {
     running: bool,
     /// Active `yield*` delegate iterator while suspended inside one.
     delegate: Option<Value>,
+    /// Async frame: the promise settled when the frame completes.
+    result_key: Option<usize>,
 }
 
 /// One pending resume of a generator frame, consumed by the exec
@@ -8134,6 +8195,13 @@ enum Job {
         key: usize,
         fv: Value,
         argv: Vec<Value>,
+    },
+    /// Resume a suspended async frame after its awaited promise
+    /// settled (`thrown`: resume by throwing the value at the await).
+    AsyncResume {
+        frame: usize,
+        value: Value,
+        thrown: bool,
     },
     /// Array.fromAsync progress step (PAH59): advance the state keyed
     /// by the result promise id.
@@ -12606,6 +12674,25 @@ impl<'m> DynVm<'m> {
         cl: &anagama_interp::ClosureVal,
         argv: &[Value],
     ) -> Result<Value, DynFlow> {
+        if matches!(cl.func, 0xFFFF_FEB4 | 0xFFFF_FEB5) {
+            // Async frame await callbacks: captures = [frame id].
+            // Queue a resume with the settled value or reason.
+            let id = cl
+                .captures
+                .borrow()
+                .first()
+                .and_then(|v| match v {
+                    Value::Num(n) => Some(*n as usize),
+                    _ => None,
+                })
+                .unwrap_or(0);
+            self.microtasks.push_back(Job::AsyncResume {
+                frame: id,
+                value: argv.first().cloned().unwrap_or(Value::Void),
+                thrown: cl.func == 0xFFFF_FEB5,
+            });
+            return Ok(Value::Void);
+        }
         if cl.func == 0xFFFF_FEAE {
             // Internal AbortSignal.any() source listener: captures =
             // [composite signal, source signal]. The abort event is
@@ -12680,6 +12767,9 @@ impl<'m> DynVm<'m> {
                 ),
                 _ => Self::arr_value(bytes.into_iter().map(|b| Value::Num(b as f64)).collect()),
             });
+        }
+        if matches!(cl.func, 0xFFFF_FEB4 | 0xFFFF_FEB5) {
+            return self.async_resume_callback(cl, argv);
         }
         if cl.func == 0xFFFF_FFC9 || cl.func == 0xFFFF_FFCA {
             let target = cl.captures.borrow().first().cloned().unwrap_or(Value::Void);
@@ -21247,6 +21337,17 @@ impl<'m> DynVm<'m> {
                     work.push(fv.clone());
                     work.extend(argv.iter().cloned());
                 }
+                Job::AsyncResume { frame, value, .. } => {
+                    if let Some(st) = self.gen_states.get(frame) {
+                        if let Some(k) = st.result_key {
+                            Self::promise_reach(k, &mut promise_keep, &mut promise_queue);
+                        }
+                        work.extend(st.locals.iter().cloned());
+                        work.extend(st.stack.iter().cloned());
+                        work.extend(st.argv.iter().cloned());
+                    }
+                    work.push(value.clone());
+                }
                 Job::FromAsyncStep { key } => {
                     // The queued step will settle the result promise and
                     // still needs its state (source items, mapFn, ...).
@@ -25522,6 +25623,9 @@ impl<'m> DynVm<'m> {
                 &[Value::Str(format!("{} is not a function", fv.to_display()))],
             )));
         };
+        if matches!(cl.func, 0xFFFF_FEB4 | 0xFFFF_FEB5) {
+            return self.async_resume_callback(cl, argv);
+        }
         if cl.func == 0xFFFF_FFC9 || cl.func == 0xFFFF_FFCA {
             let target = cl.captures.borrow().first().cloned().unwrap_or(Value::Void);
             if let Some(k) = self.promise_target_key(&target) {
@@ -26392,6 +26496,7 @@ impl<'m> DynVm<'m> {
                 done: false,
                 running: false,
                 delegate: None,
+                result_key: None,
             },
         );
         let obj = self.empty_obj();
@@ -26481,6 +26586,11 @@ impl<'m> DynVm<'m> {
                 self.throw_class_str("TypeError: Generator method called on incompatible receiver")
             );
         };
+        self.gen_step_id(id, kind)
+    }
+
+    /// Resume frame `id` until it yields, returns or throws.
+    fn gen_step_id(&mut self, id: usize, kind: GenIncoming) -> Result<Value, DynFlow> {
         let (started, done, running) = match self.gen_states.get(&id) {
             Some(st) => (st.started, st.done, st.running),
             None => {
@@ -26555,6 +26665,130 @@ impl<'m> DynVm<'m> {
                 Err(e)
             }
         }
+    }
+
+    /// Await callback (`FEB4` fulfilled value, `FEB5` rejection reason).
+    /// Captures = [frame id]. The frame resumes inside the promise
+    /// reaction job, exactly like Node's await continuation (queueing a
+    /// second job would add a microtask per await).
+    fn async_resume_callback(
+        &mut self,
+        cl: &anagama_interp::ClosureVal,
+        argv: &[Value],
+    ) -> Result<Value, DynFlow> {
+        let id = cl
+            .captures
+            .borrow()
+            .first()
+            .and_then(|v| match v {
+                Value::Num(n) => Some(*n as usize),
+                _ => None,
+            })
+            .unwrap_or(0);
+        let value = argv.first().cloned().unwrap_or(Value::Void);
+        let incoming = if cl.func == 0xFFFF_FEB5 {
+            GenIncoming::Throw(value)
+        } else {
+            GenIncoming::Next(value)
+        };
+        self.async_step(id, incoming)?;
+        Ok(Value::Void)
+    }
+
+    /// Start an async frame: create the result promise and the frame,
+    /// then run it until the first await. Near the depth bound the first
+    /// step is deferred to a microtask (the recorded sync-prefix
+    /// divergence, same trade as the seg0 trampoline).
+    fn start_async(
+        &mut self,
+        f: &DynFn,
+        locals: Vec<Value>,
+        argv: &[Value],
+        callee: Option<Value>,
+    ) -> Result<Value, DynFlow> {
+        let pobj = self.new_promise();
+        let pk = self.promise_key(&pobj).unwrap_or(0);
+        let id = self.next_gen_id;
+        self.next_gen_id += 1;
+        self.gen_states.insert(
+            id,
+            GenState {
+                func: f.clone(),
+                argv: argv.to_vec(),
+                callee,
+                locals,
+                stack: Vec::new(),
+                handlers: HandlerStack::new(),
+                pc: 0,
+                mapped_args: None,
+                started: false,
+                done: false,
+                running: false,
+                delegate: None,
+                result_key: Some(pk),
+            },
+        );
+        if self.depth.saturating_add(EXECUTOR_DEPTH_MARGIN) >= self.depth_limit {
+            self.microtasks.push_back(Job::AsyncResume {
+                frame: id,
+                value: Value::Void,
+                thrown: false,
+            });
+        } else {
+            self.async_step(id, GenIncoming::Next(Value::Void))?;
+        }
+        Ok(pobj)
+    }
+
+    /// One step of an async frame: route a suspension to an await or a
+    /// completion to the result promise.
+    fn async_step(&mut self, id: usize, incoming: GenIncoming) -> Result<(), DynFlow> {
+        let r = self.gen_step_id(id, incoming);
+        let Some(result_key) = self.gen_states.get(&id).and_then(|st| st.result_key) else {
+            return Ok(());
+        };
+        match r {
+            Ok(res) => {
+                let done = truthy(&self.field_get_value(&res, "done"));
+                let value = self.field_get_value(&res, "value");
+                if done {
+                    self.gen_states.remove(&id);
+                    self.resolve_promise(result_key, value);
+                } else {
+                    self.async_frame_await(id, result_key, value)?;
+                }
+                Ok(())
+            }
+            Err(DynFlow::Throw(v)) => {
+                self.gen_states.remove(&id);
+                self.reject_promise(result_key, v);
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Await `value` for frame `id`: one reaction on `PromiseResolve(v)`
+    /// resumes the frame with the value or throws the rejection into it.
+    fn async_frame_await(
+        &mut self,
+        id: usize,
+        result_key: usize,
+        value: Value,
+    ) -> Result<(), DynFlow> {
+        let q = match self.builtin_dispatch(0xFFFF_FFD5, &[value]) {
+            Ok(v) => v,
+            Err(DynFlow::Throw(tv)) => {
+                self.gen_states.remove(&id);
+                self.reject_promise(result_key, tv);
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
+        let on_ok = Self::fn_with_captures(0xFFFF_FEB4, vec![Value::Num(id as f64)]);
+        let on_err = Self::fn_with_captures(0xFFFF_FEB5, vec![Value::Num(id as f64)]);
+        self.then_impl(&q, on_ok, on_err)?;
+        Ok(())
     }
 
     /// Allocate a lazy RegExp String Iterator (PAH53) for
@@ -29827,6 +30061,19 @@ impl<'m> DynVm<'m> {
                     Err(e) => Err(e),
                 }
             }
+            Job::AsyncResume {
+                frame,
+                value,
+                thrown,
+            } => {
+                let incoming = if thrown {
+                    GenIncoming::Throw(value)
+                } else {
+                    GenIncoming::Next(value)
+                };
+                self.async_step(frame, incoming)?;
+                Ok(())
+            }
             Job::Seg0 { key, fv, argv } => {
                 match self.call_fn_value(&fv, &argv) {
                     Ok(v) => self.resolve_promise(key, v),
@@ -30686,6 +30933,7 @@ impl<'m> DynVm<'m> {
                 home_exports: None,
                 source: None,
                 generator: false,
+                async_fn: false,
                 code: vec![ByteInst::LoadGlobal(gbase + gi as u32), ByteInst::Return],
             });
             let getter = Value::Fn(Rc::new(anagama_interp::ClosureVal {
@@ -31285,6 +31533,12 @@ impl<'m> DynVm<'m> {
         argv: &[Value],
         callee: Option<Value>,
     ) -> Result<Value, DynFlow> {
+        // Async frame: the call creates the result promise and starts (or
+        // defers) the frame. A pending gen_resume means the frame is being
+        // resumed by its own driver.
+        if f.async_fn && self.gen_resume.is_none() {
+            return self.start_async(f, locals, argv, callee);
+        }
         // PAH57: calling a generator never runs its body - it allocates
         // a suspended frame. A pending gen_resume means the frame is
         // being resumed by its own driver, so it runs normally.
@@ -40606,6 +40860,7 @@ console.log(r.w);
                 home_exports: None,
                 source: None,
                 generator: false,
+                async_fn: false,
                 code: vec![ByteInst::LoadLocal(3), ByteInst::Return],
             }],
             globals: vec![],
@@ -40633,6 +40888,7 @@ console.log(r.w);
                 home_exports: None,
                 source: None,
                 generator: false,
+                async_fn: false,
                 code: vec![
                     ByteInst::ConstNum(1.0),
                     ByteInst::StoreLocal(2),
@@ -40665,6 +40921,7 @@ console.log(r.w);
                 home_exports: None,
                 source: None,
                 generator: false,
+                async_fn: false,
                 code: vec![ByteInst::LoadLocal(0), ByteInst::Return],
             }],
             globals: vec![],

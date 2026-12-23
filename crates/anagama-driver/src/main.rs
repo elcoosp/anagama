@@ -41,7 +41,9 @@ fn real_main() -> ExitCode {
         }
     };
     if cmd == "run" && flag("--tier").as_deref() == Some("d0") {
-        let outcome = anagama_syntax::parse_source_with_path(&source, std::path::Path::new(&file));
+        // D0 runs async functions as native frames (await kept).
+        let outcome =
+            anagama_syntax::parse_source_with_path_keep_await(&source, std::path::Path::new(&file));
         let hard: Vec<&String> = outcome
             .errors
             .iter()

@@ -6285,7 +6285,7 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     segment-chain lowering's promise boundaries; removing them needs a
     structural redesign (promise-free async frames with VM suspend/resume
     like generators, or a completion-record finally) rather than another
-    local rewrite.
+    local rewrite. Resolved 2026-12-23 by native async frames (row 1073).
 
 1063. **Top-level function declarations across async segments**: a
     function declaration at the top level of an async body was
@@ -6421,6 +6421,25 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     the named-groups object; a callback throw unwinds to the surrounding
     handler); is-date matches Node and flips to run (432 run / 58 Err /
     0 diff). Test `d0-regexp-replace`.
+
+1073. **Native async frames (D0)**: async functions no longer lower to
+    promise-chain segments on D0. `anagama-syntax` has an `AsyncLowering`
+    mode (`parse_source_keep_await`, `parse_source_with_path_keep_await`)
+    that keeps `await` nodes and marks the function async (an `AsyncFnExpr`
+    wrapper for expressions, an `is_async` flag for declarations).
+    `anagama-lower-dyn` lowers such a function to a resumable frame
+    (`async_fn` template, `await` -> `Yield`) and the VM drives it: the call
+    creates the result promise, `PromiseResolve` awaits one value, and the
+    promise reaction resumes the frame in the same job with the value or by
+    throwing the rejection at the await (so native catch/finally run). The
+    first step defers to a microtask near the depth bound. One reaction per
+    await, no segment arrows or completion cells; try/finally, labels,
+    breaks and continues match Node exactly (the D0 Node-compared async
+    suite, including the finally ordering cases, passes). `Expr::Await` was
+    also missing from the capture/free-variable walkers, which broke
+    captures in async-desugared nested closures. Async generators and
+    `for await` remain unsupported; the desugar is kept for T0/D1. See
+    docs/async-frames.md.
 
 1014. **Class source in toString** (swarm fntostring2): the class
     constructor keeps the whole class source slice; FE0C prefers a stored

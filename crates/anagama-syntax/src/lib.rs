@@ -204,6 +204,9 @@ pub enum Expr {
     /// shorthand): wraps the ordinary [`Expr::FnExpr`] the converter
     /// built; D0 lowers it to a resumable frame.
     GeneratorFnExpr(Box<Expr>),
+    /// Async function expression kept with its `await`s (async-frame
+    /// lowering): wraps the [`Expr::FnExpr`] the converter built.
+    AsyncFnExpr(Box<Expr>),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -274,6 +277,9 @@ pub enum StmtKind {
         /// Generator declaration (`function* name(...)`).
         #[serde(default)]
         generator: bool,
+        /// Async function kept with its `await`s (async-frame lowering).
+        #[serde(default)]
+        is_async: bool,
         /// Original source slice (`function name(...) {...}`).
         source: Option<String>,
     },
@@ -325,6 +331,9 @@ pub struct FunctionDecl {
     /// frame; other tiers reject it.
     #[serde(default)]
     pub generator: bool,
+    /// Async function kept with its `await`s (async-frame lowering).
+    #[serde(default)]
+    pub is_async: bool,
     /// Original source slice (Function.prototype.toString).
     pub source: Option<String>,
 }
@@ -431,9 +440,20 @@ pub enum ForOfLowering {
     NativeProtocol,
 }
 
+/// How `async` functions are lowered. `Desugar` is the promise-chain CPS
+/// transform; `KeepAwait` leaves `await` nodes and marks the function
+/// async so the D0 VM runs it as a promise-backed frame.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum AsyncLowering {
+    #[default]
+    Desugar,
+    KeepAwait,
+}
+
 struct Ctx {
     next_id: u32,
     for_of: ForOfLowering,
+    async_lowering: AsyncLowering,
     /// Converter recursion depth (Batch DY): deeply nested
     /// expressions/statements (e.g. 3000-term binop chains)
     /// overflowed the native stack before this guard existed.
@@ -1030,6 +1050,17 @@ pub fn parse_source(source: &str) -> ParseOutcome {
     parse_source_with_for_of(source, ForOfLowering::IteratorProtocol)
 }
 
+/// Parse keeping `async` functions as async frames (`await` nodes kept)
+/// for the D0 VM's native frame driver.
+pub fn parse_source_keep_await(source: &str) -> ParseOutcome {
+    parse_source_with_type_opts(
+        source,
+        SourceType::ts(),
+        ForOfLowering::IteratorProtocol,
+        AsyncLowering::KeepAwait,
+    )
+}
+
 /// Parse with an explicit `for-of` desugar flavor (PAH51): the D1/LIR
 /// subset passes [`ForOfLowering::IndexLoop`] to keep the legacy index
 /// loop it can lower.
@@ -1112,12 +1143,31 @@ pub fn parse_source_with_module_kind(
     kind: PathModuleKind,
     for_of: ForOfLowering,
 ) -> ParseOutcome {
+    parse_source_with_module_kind_opts(source, kind, for_of, AsyncLowering::Desugar)
+}
+
+fn parse_source_with_module_kind_opts(
+    source: &str,
+    kind: PathModuleKind,
+    for_of: ForOfLowering,
+    async_lowering: AsyncLowering,
+) -> ParseOutcome {
     let source_type = match kind {
         PathModuleKind::Unambiguous => SourceType::ts(),
         PathModuleKind::Module => SourceType::ts().with_module(true),
         PathModuleKind::CommonJs => SourceType::ts().with_commonjs(true),
     };
-    parse_source_with_type(source, source_type, for_of)
+    parse_source_with_type_opts(source, source_type, for_of, async_lowering)
+}
+
+/// Path-implied source type keeping `async` functions as frames (D0).
+pub fn parse_source_with_path_keep_await(source: &str, path: &std::path::Path) -> ParseOutcome {
+    parse_source_with_module_kind_opts(
+        source,
+        module_kind_for_path(path),
+        ForOfLowering::IteratorProtocol,
+        AsyncLowering::KeepAwait,
+    )
 }
 
 fn parse_source_with_type(
@@ -1125,11 +1175,21 @@ fn parse_source_with_type(
     source_type: SourceType,
     for_of: ForOfLowering,
 ) -> ParseOutcome {
+    parse_source_with_type_opts(source, source_type, for_of, AsyncLowering::Desugar)
+}
+
+fn parse_source_with_type_opts(
+    source: &str,
+    source_type: SourceType,
+    for_of: ForOfLowering,
+    async_lowering: AsyncLowering,
+) -> ParseOutcome {
     let allocator = Allocator::default();
     let ret = Parser::new(&allocator, source, source_type).parse();
     let mut ctx = Ctx {
         next_id: 0,
         for_of,
+        async_lowering,
         errors: Vec::new(),
         scopes: vec![Vec::new()],
         scope_seq: 0,
@@ -4063,6 +4123,7 @@ fn async_desugar(ctx: &mut Ctx, name: &str, body: Vec<Stmt>) -> Option<Vec<Stmt>
                 defaults,
                 strict,
                 generator,
+                is_async: _,
                 source,
             } => {
                 let fe = Expr::FnExpr {
@@ -4253,7 +4314,8 @@ fn convert_function(ctx: &mut Ctx, f: &Function<'_>) -> Option<FunctionDecl> {
         }
         None => Vec::new(),
     };
-    if f.r#async {
+    let is_async = f.r#async && ctx.async_lowering == AsyncLowering::KeepAwait;
+    if f.r#async && !is_async {
         body = async_desugar(ctx, &name, body)?;
     }
     if ret.is_none() {
@@ -4275,6 +4337,7 @@ fn convert_function(ctx: &mut Ctx, f: &Function<'_>) -> Option<FunctionDecl> {
         exported: false,
         strict,
         generator: f.generator,
+        is_async,
         source,
     })
 }
@@ -6037,7 +6100,8 @@ fn convert_class_method(ctx: &mut Ctx, f: &Function<'_>, span: oxc_span::Span) -
         }
         None => Vec::new(),
     };
-    if f.r#async {
+    let is_async = f.r#async && ctx.async_lowering == AsyncLowering::KeepAwait;
+    if f.r#async && !is_async {
         body = async_desugar(ctx, "<method>", body)?;
     }
     ctx.pop_scope();
@@ -6055,6 +6119,8 @@ fn convert_class_method(ctx: &mut Ctx, f: &Function<'_>, span: oxc_span::Span) -
     };
     Some(if f.generator {
         Expr::GeneratorFnExpr(Box::new(fe))
+    } else if is_async {
+        Expr::AsyncFnExpr(Box::new(fe))
     } else {
         fe
     })
@@ -6300,6 +6366,7 @@ fn build_class_constructor(
             defaults,
             strict: true,
             generator: false,
+            is_async: false,
             // The constructor's source slice is the whole class text:
             // Function.prototype.toString on a class prints the class,
             // not the constructor method.
@@ -7848,7 +7915,8 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                     .collect(),
                 None => Vec::new(),
             };
-            if f.r#async {
+            let is_async = f.r#async && ctx.async_lowering == AsyncLowering::KeepAwait;
+            if f.r#async && !is_async {
                 body = async_desugar(ctx, &name, body)?;
             }
             ctx.pop_scope();
@@ -7862,6 +7930,7 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                 defaults,
                 strict,
                 generator: f.generator,
+                is_async,
                 source,
             }
         }
@@ -8387,7 +8456,8 @@ fn convert_method_fn(ctx: &mut Ctx, f: &Function<'_>, span: oxc_span::Span) -> O
         }
         None => Vec::new(),
     };
-    if f.r#async {
+    let is_async = f.r#async && ctx.async_lowering == AsyncLowering::KeepAwait;
+    if f.r#async && !is_async {
         body = async_desugar(ctx, "<method>", body)?;
     }
     ctx.pop_scope();
@@ -8404,6 +8474,8 @@ fn convert_method_fn(ctx: &mut Ctx, f: &Function<'_>, span: oxc_span::Span) -> O
     };
     Some(if f.generator {
         Expr::GeneratorFnExpr(Box::new(fe))
+    } else if is_async {
+        Expr::AsyncFnExpr(Box::new(fe))
     } else {
         fe
     })
@@ -8512,7 +8584,8 @@ fn hoist_object_method(
         }
         None => Vec::new(),
     };
-    if f.r#async {
+    let is_async = f.r#async && ctx.async_lowering == AsyncLowering::KeepAwait;
+    if f.r#async && !is_async {
         body = async_desugar(ctx, "<method>", body)?;
     }
     if let Some(name) = &this_name {
@@ -8540,6 +8613,7 @@ fn hoist_object_method(
         exported: false,
         strict,
         generator: false,
+        is_async,
         source,
     });
     Some(Expr::Ident(name))
@@ -9689,7 +9763,8 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                 }
                 None => Vec::new(),
             };
-            if f.r#async {
+            let is_async = f.r#async && ctx.async_lowering == AsyncLowering::KeepAwait;
+            if f.r#async && !is_async {
                 body = async_desugar(ctx, "<fn-expr>", body)?;
             }
             ctx.pop_scope();
@@ -9707,6 +9782,8 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
             };
             let fn_expr = if f.generator {
                 Expr::GeneratorFnExpr(Box::new(fn_expr))
+            } else if is_async {
+                Expr::AsyncFnExpr(Box::new(fn_expr))
             } else {
                 fn_expr
             };
@@ -9770,13 +9847,14 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                     None => Vec::new(),
                 },
             };
-            if a.r#async {
+            let is_async = a.r#async && ctx.async_lowering == AsyncLowering::KeepAwait;
+            if a.r#async && !is_async {
                 body = async_desugar(ctx, "<arrow>", body)?;
             }
             ctx.pop_scope();
             ctx.strict = outer_strict;
             let source = ctx.span_text(a.span);
-            Some(Expr::FnExpr {
+            let e = Expr::FnExpr {
                 params,
                 body,
                 rest,
@@ -9785,6 +9863,11 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                 name: None,
                 strict,
                 source,
+            };
+            Some(if is_async {
+                Expr::AsyncFnExpr(Box::new(e))
+            } else {
+                e
             })
         }
         Expression::ParenthesizedExpression(p) => convert_expr(ctx, &p.expression),

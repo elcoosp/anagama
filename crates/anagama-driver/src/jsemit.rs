@@ -168,6 +168,31 @@ pub fn emit_expr(e: &Expr) -> String {
             }
             other => emit_expr(other),
         },
+        Expr::AsyncFnExpr(inner) => match &**inner {
+            Expr::FnExpr {
+                params,
+                body,
+                rest,
+                defaults,
+                arrow,
+                ..
+            } => {
+                let mut inner = String::new();
+                emit_stmts(body, 1, &mut inner);
+                if *arrow {
+                    format!(
+                        "async ({}) => {{\n{inner}  }}",
+                        param_list(params, *rest, defaults)
+                    )
+                } else {
+                    format!(
+                        "async function ({}) {{\n{inner}  }}",
+                        param_list(params, *rest, defaults)
+                    )
+                }
+            }
+            other => emit_expr(other),
+        },
         Expr::Yield { argument, delegate } => match argument {
             Some(a) => {
                 let star = if *delegate { "* " } else { " " };

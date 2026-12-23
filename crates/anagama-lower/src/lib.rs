@@ -1041,7 +1041,7 @@ impl<'a> FnLower<'a> {
                 }
                 _ => Ty::Any,
             },
-            Expr::FnExpr { .. } | Expr::GeneratorFnExpr(_) => Ty::Any,
+            Expr::FnExpr { .. } | Expr::GeneratorFnExpr(_) | Expr::AsyncFnExpr(_) => Ty::Any,
             // Generator suspension has no sealed representation.
             Expr::Yield { .. } => Ty::Any,
         }
@@ -1098,6 +1098,9 @@ impl<'a> FnLower<'a> {
             ),
             Expr::GeneratorFnExpr(_) => Err(
                 "generator function expression unsupported in sealed tier (D0 only)".into(),
+            ),
+            Expr::AsyncFnExpr(_) => Err(
+                "async function expression unsupported in sealed tier (D0 only)".into(),
             ),
             Expr::RegExp { .. } => {
                 Err("regex literals unsupported in sealed tier (D0 only, Batch FT)".into())
@@ -4342,7 +4345,9 @@ fn scan_undef_expr(e: &Expr, has_cp: &mut bool, calls: &mut BTreeSet<String>) {
             }
             scan_undef_stmts(body, has_cp, calls);
         }
-        Expr::GeneratorFnExpr(inner) => scan_undef_expr(inner, has_cp, calls),
+        Expr::GeneratorFnExpr(inner) | Expr::AsyncFnExpr(inner) => {
+            scan_undef_expr(inner, has_cp, calls)
+        }
         Expr::Yield { argument, .. } => {
             if let Some(a) = argument {
                 scan_undef_expr(a, has_cp, calls);

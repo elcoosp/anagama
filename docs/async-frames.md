@@ -1,7 +1,8 @@
 # Async frames: a native suspension design
 
-_Status: design. Date 2026-12-23. Supersedes the promise-chain segment
-desugar described in STATUS rows 1025/1003/1062 for the D0 tier._
+_Status: implemented for D0 (STATUS row 1073). Design dated 2026-12-23;
+supersedes the promise-chain segment desugar described in STATUS rows
+1025/1003/1062 for the D0 tier._
 
 ## Problem
 
@@ -121,6 +122,16 @@ stays.
   O(awaits x segments) and stops paying a promise hop per control-flow
   boundary. No benchmark is claimed until measured; the existing A/A
   methodology in STATUS applies.
+
+## Implementation status
+
+Steps 1-4 landed: `AsyncLowering` in the front end, `async_fn` templates with
+`await` lowered to a suspension, the promise driver with in-job resumes,
+`Expr::Await` in the capture/free-variable walkers, and the D0 tier switched to
+the frame path. The Node-compared D0 async suite passes, including the
+try/finally and break interleavings that motivated the redesign. Async
+generators and `for await` remain out, and the depth-bound sync-prefix
+divergence is unchanged.
 
 ## Implementation plan (each step keeps the tree green)
 

@@ -16305,6 +16305,7 @@ console.log(typeof g);
             home_exports: None,
             source: None,
             generator: false,
+            async_fn: false,
             code: vec![
                 crate::ByteInst::ConstNum(1.0),
                 crate::ByteInst::ConstNum(2.0),

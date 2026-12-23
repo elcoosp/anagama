@@ -2424,7 +2424,9 @@ fn d0_subset_vs_node() {
     let dir = std::env::temp_dir().join(format!("anagama-d0-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     for (name, src) in D0_CASES {
-        let outcome = anagama_syntax::parse_source(src);
+        // D0 uses native async frames: keep `await` nodes instead of the
+        // promise-chain desugar.
+        let outcome = anagama_syntax::parse_source_keep_await(src);
         let hard: Vec<_> = outcome
             .errors
             .iter()
@@ -2495,7 +2497,9 @@ fn d0_host_sim_determinism() {
 #[test]
 fn d0_async_delegation_depth_trampoline() {
     let src = "async function down(n) { if (n > 0) { await down(n - 1); } return n; }\ndown(300).then((v) => console.log(\"done\" + v));\nconsole.log(\"sync\");\n";
-    let outcome = anagama_syntax::parse_source(src);
+    // Native async frames (D0): the synchronous delegation prefix is
+    // trampolined near the depth bound.
+    let outcome = anagama_syntax::parse_source_keep_await(src);
     let m = anagama_lower_dyn::lower_dyn(&outcome.module).unwrap();
     let mut vm = anagama_lower_dyn::DynVm::new(&m);
     vm.call("main", &[]).unwrap();
