@@ -6474,6 +6474,14 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     through `@@asyncIterator` (itself). Test `d0-async-generators`. Other
     tiers still reject async generators.
 
+1078. **String.prototype.concat / localeCompare**: `concat` was routed to
+    the array method arm (a string receiver errored), and `localeCompare` did
+    not exist. Both are implemented (concat ToStrings its arguments;
+    localeCompare is code-point order, without ICU tailoring) and listed as
+    first-class string methods. Test `d0-string-concat-locale`. Corpus:
+    tiny-invariant and css-what match Node and flip to run (434 run / 56 Err /
+    0 diff).
+
 1014. **Class source in toString** (swarm fntostring2): the class
     constructor keeps the whole class source slice; FE0C prefers a stored
     source over the `class Name {}` brand (brand still drives the guard
