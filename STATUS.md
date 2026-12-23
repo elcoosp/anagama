@@ -6273,11 +6273,13 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     loop's exit path (condition false or break) when no enclosing tail
     follows, so they run in the same microtask as the last body
     continuation (`d0-async-loop-exit-tick`, `d0-async-while-exit-tick`).
-    Recorded remains: awaited try/finally continuations can still land
-    one microtask later than Node relative to independent chains (the
-    try chain's handlers are reactions), and a break that exits a loop
-    with an inlined rest can still settle the function promise a tick
-    late. Gate green (fmt, clippy -D warnings, check, workspace lib tests
+    A rest thunk without awaits runs its statements directly (a chain
+    would adopt the completion value again), so a break out of a loop
+    with an inlined rest settles the function promise in the same
+    continuation (`d0-async-break-exit-tick`). Recorded remains: awaited
+    try/finally continuations can still land one microtask later than
+    Node relative to independent chains (the try chain's handlers are
+    reactions). Gate green (fmt, clippy -D warnings, check, workspace lib tests
     580, test262 29, differential 24, corpus 490, docs). Escalated
     2026-12-22: the last tick differences are inherent to the
     segment-chain lowering's promise boundaries; removing them needs a

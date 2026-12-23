@@ -2049,8 +2049,19 @@ fn rest_thunk(
     rest_name: &str,
     ret: &AsyncReturn,
 ) -> Option<Stmt> {
-    let (rest_chain, rest_frame) = chain_from_stmts(ctx, name, rest, top_decls, ret)?;
-    frame_decls.extend(rest_frame);
+    // Without awaits, run the rest directly in the thunk: returning the
+    // chain's promise would adopt the completion value an extra time and
+    // settle the function promise a tick late.
+    let body = if rest.iter().any(stmt_contains_await) {
+        let (rest_chain, rest_frame) = chain_from_stmts(ctx, name, rest, top_decls, ret)?;
+        frame_decls.extend(rest_frame);
+        vec![Stmt {
+            id: ctx.id(),
+            kind: StmtKind::Return(Some(rest_chain)),
+        }]
+    } else {
+        rest
+    };
     Some(Stmt {
         id: ctx.id(),
         kind: StmtKind::VarDecl {
@@ -2058,10 +2069,7 @@ fn rest_thunk(
             ty: None,
             init: Expr::FnExpr {
                 params: Vec::new(),
-                body: vec![Stmt {
-                    id: ctx.id(),
-                    kind: StmtKind::Return(Some(rest_chain)),
-                }],
+                body,
                 rest: None,
                 defaults: Vec::new(),
                 arrow: true,

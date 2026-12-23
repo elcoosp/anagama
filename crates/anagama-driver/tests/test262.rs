@@ -1727,6 +1727,12 @@ const D0_CASES: &[(&str, &str)] = &[
         "function F() {}\nconst s = new Proxy(F, {});\nconsole.log(s[Symbol.hasInstance] === Function.prototype[Symbol.hasInstance]);\nconsole.log(Reflect.get(F, Symbol.hasInstance) === Function.prototype[Symbol.hasInstance]);\n",
     ),
     (
+        // A break out of a loop with an inlined rest resolves the function
+        // promise in the same continuation. Node: after0 / t1 / res0 / t2
+        "d0-async-break-exit-tick",
+        "async function f() { let n = 0; outer: for (let i = 0; i < 3; i++) { await 0; for (let j = 0; j < 3; j++) { if (j === 1) break outer; } n++; } console.log(\"after\" + n); return n; }\nf().then(v => console.log(\"res\" + v)); Promise.resolve().then(() => console.log(\"t1\")).then(() => console.log(\"t2\"));\n",
+    ),
+    (
         // Awaited for-in visits keys live: a key deleted before it is
         // reached is skipped; string-index enumeration is unchanged.
         // Node: ac / 012
