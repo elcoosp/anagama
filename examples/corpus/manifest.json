@@ -553,11 +553,9 @@
         "5",
         "undefined"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "D0 step limit exceeded (fuel)"
-      ],
-      "losses": "PAH61: look-around/backreferences landed; the probe now fails later with the pinned error."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Flipped to run: the Object.prototype anchor is now the real Object.prototype and for-in enumerates it, so the probe terminates with Node-matching output instead of the step limit."
     },
     {
       "name": "es6-error",
@@ -2017,11 +2015,9 @@
         "2",
         "undefined"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "D0 step limit exceeded (fuel)"
-      ],
-      "losses": "PAH61: look-around/backreferences landed; the probe now fails later with the pinned error."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Flipped to run: the Object.prototype anchor is now the real Object.prototype and for-in enumerates it, so the probe terminates with Node-matching output instead of the step limit."
     },
     {
       "name": "lodash.zipobject",

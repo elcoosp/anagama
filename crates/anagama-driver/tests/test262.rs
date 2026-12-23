@@ -1685,6 +1685,13 @@ const D0_CASES: &[(&str, &str)] = &[
         "function H() {}\nconsole.log(typeof H[Symbol.hasInstance]);\nconsole.log(typeof Function.prototype[Symbol.hasInstance]);\nconsole.log(\"prototype\" in H, \"nope\" in H);\nconsole.log(H.call === Function.prototype.call);\nconsole.log(Object.getPrototypeOf(H) === Function.prototype);\n",
     ),
     (
+        // Intrinsic bootstrap: Object.prototype is the root (null
+        // prototype) and Function.prototype is a callable function
+        // object inheriting from it. Node: function true true true 0
+        "d0-intrinsic-prototype-bootstrap",
+        "console.log(typeof Function.prototype, Object.getPrototypeOf(Object.prototype) === null, Object.getPrototypeOf({}) === Object.prototype, Object.getPrototypeOf(Function.prototype) === Object.prototype, Function.prototype.length);\n",
+    ),
+    (
         // Reflect.get and a proxy's default get walk a function's
         // implicit prototype. Node: true true
         "d0-function-proxy-get-identity",

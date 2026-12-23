@@ -8946,6 +8946,13 @@ impl<'m> DynVm<'m> {
         let o = vm.empty_obj();
         vm.exports_cells.push(Rc::new(RefCell::new(o)));
         vm.exports_stack.push(0);
+        // Bootstrap the Object prototype first: every later
+        // ensure_proto anchors to it, so it must not be created after a
+        // stale placeholder.
+        let oc = vm.builtin_object();
+        if let Value::Fn(cl) = &oc {
+            let _ = vm.ensure_proto(cl);
+        }
         vm
     }
 
@@ -10166,11 +10173,6 @@ impl<'m> DynVm<'m> {
         let mut cur = self.proto_link_of(v);
         for _ in 0..16 {
             let Some(p) = cur else { break };
-            if let Some(anchor) = &self.object_proto
-                && dyn_eq(&p, anchor)
-            {
-                break;
-            }
             let fields: Vec<(String, Value)> = match &p {
                 Value::Obj { shape, fields } => {
                     let names = self.shape_names(shape.get());
@@ -12173,18 +12175,19 @@ impl<'m> DynVm<'m> {
         // Batch PAD (S5): Error subtype prototypes chain to
         // Error.prototype (whose own proto is the anchor), so
         // `new TypeError() instanceof Error` holds.
-        if self.object_proto.is_none() {
-            let q = self.empty_obj();
-            self.object_proto = Some(q);
-        }
-        let anchor = if (0xFFFF_FF91..=0xFFFF_FF95).contains(&cl.func) || cl.func == 0xFFFF_FE54 {
+        let anchor = if cl.func == u32::MAX {
+            // Object.prototype is the root: its [[Prototype]] is null
+            // and it is the anchor every other prototype chains to.
+            self.object_proto = Some(v.clone());
+            Value::Null
+        } else if (0xFFFF_FF91..=0xFFFF_FF95).contains(&cl.func) || cl.func == 0xFFFF_FE54 {
             let ecl = match self.error_ctor(0) {
                 Value::Fn(ecl) => ecl,
                 _ => unreachable!("error_ctor returns sentinel Fn"),
             };
             self.ensure_proto(&ecl)
         } else {
-            self.object_proto.clone().unwrap()
+            self.object_proto_value()
         };
         self.set_proto_link(&v, anchor);
         // Error.prototype.toString (inherited by every error class).
@@ -13252,6 +13255,10 @@ impl<'m> DynVm<'m> {
                 }
                 #[allow(unreachable_code)]
                 return Ok(Value::Num(0.0));
+            }
+            0xFFFF_FEB1 => {
+                // Function.prototype itself: callable, returns undefined.
+                return Ok(Value::Void);
             }
             0xFFFF_FE37 => {
                 // Function.prototype[@@hasInstance](O): argv is
@@ -19681,8 +19688,9 @@ impl<'m> DynVm<'m> {
                 } else {
                     // Inherited read: walk from Function.prototype.
                     // Functions must not inherit through their own
-                    // `.prototype` object.
-                    let mut cur = self.fn_ctor_proto();
+                    // `.prototype` object; an explicit [[Prototype]]
+                    // link (Function.prototype itself) wins.
+                    let mut cur = self.proto_link_of(obj).or_else(|| self.fn_ctor_proto());
                     let mut found = Value::Void;
                     for _ in 0..16 {
                         let Some(p) = cur else { break };
@@ -25212,6 +25220,14 @@ impl<'m> DynVm<'m> {
     /// Object fast path above; Object.create(Array.prototype) has an
     /// explicit link).
     fn implicit_proto(&mut self, v: &Value) -> Option<Value> {
+        if matches!(v, Value::Fn(cl) if cl.func == 0xFFFF_FEB1) {
+            // Function.prototype inherits from Object.prototype.
+            if self.object_proto.is_none() {
+                let q = self.empty_obj();
+                self.object_proto = Some(q);
+            }
+            return self.object_proto.clone();
+        }
         let ctor = match v {
             Value::Arr(_) => self.builtin_array(),
             Value::Fn(_) => self.function_ctor(),
@@ -28892,10 +28908,22 @@ impl<'m> DynVm<'m> {
         }
         let v = Self::sentinel_fn(0xFFFF_FF4D);
         self.closure_cache0.insert(0xFFFF_FF4D, v.clone());
-        let proto = match &v {
-            Value::Fn(cl) => self.ensure_proto(cl),
-            _ => self.empty_obj(),
-        };
+        // Function.prototype is itself a callable function object
+        // (typeof "function") whose [[Prototype]] is Object.prototype,
+        // not Function.prototype.
+        let proto = self.sentinel_cached(0xFFFF_FEB1);
+        if let Value::Fn(cl) = &v {
+            *cl.proto.borrow_mut() = Some(proto.clone());
+        }
+        if self.proto_link_of(&proto).is_none() {
+            if self.object_proto.is_none() {
+                let q = self.empty_obj();
+                self.object_proto = Some(q);
+            }
+            let anchor = self.object_proto.clone().unwrap();
+            self.set_proto_link(&proto, anchor);
+        }
+        let _ = self.dyn_field_set(&proto, "constructor", v.clone());
         for (name, code) in [
             ("call", 0xFFFF_FF71u32),
             ("apply", 0xFFFF_FF70),
@@ -35162,13 +35190,20 @@ impl<'m> DynVm<'m> {
                                 None => stack.push(Value::Void),
                             }
                         }
-                        Value::Fn(_) => {
-                            // Batch PAH22: function arity incl. bound
-                            // length rule (mirrors FieldGet Fn length).
-                            match self.fn_arity(&v) {
-                                Some(n) => stack.push(Value::Num(n as f64)),
-                                None => stack.push(Value::Void),
-                            }
+                        Value::Fn(cl) => {
+                            // Mirrors FieldGet Fn length: own slot first,
+                            // then the template arity, then 0 - never
+                            // Function.prototype.length.
+                            let own = cl
+                                .props
+                                .borrow()
+                                .iter()
+                                .rev()
+                                .find(|(n, _)| n == "length")
+                                .map(|(_, x)| x.clone());
+                            stack.push(own.unwrap_or_else(|| {
+                                Value::Num(self.fn_arity(&v).unwrap_or(0) as f64)
+                            }));
                         }
                         // Batch PAH2: null/undefined .length throws.
                         Value::Null | Value::Void | Value::Tdz => {

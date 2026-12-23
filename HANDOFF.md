@@ -153,6 +153,6 @@ These are deliberate, documented gaps, not regressions:
 
 - Claims: 882 (`LEDGER.json`, 0 dupes, PAH61 closeout + async labeled-jump completion)
 - Crates: 25 in the 27 envelope
-- Corpus: 490 libs (428 run, 60 pinned Err, 2 recorded divergent runs)
+- Corpus: 490 libs (430 run, 58 pinned Err, 2 recorded divergent runs)
 - test262: 286 D0 cases + 70 typed cases
 - lower-dyn lib tests: 378; workspace lib tests: 580 (PAH61 + async labeled-jump test)

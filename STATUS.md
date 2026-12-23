@@ -6379,6 +6379,23 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     is still an ordinary object (no callable typeof, no own
     length/caller/arguments).
 
+1071. **Intrinsic prototype bootstrap**: ensure_proto anchored every builtin
+    prototype to a placeholder object created before the real
+    Object.prototype; Object.prototype itself chained to that placeholder, and
+    Function.prototype was an ordinary object. Object.prototype is now created
+    eagerly at VM construction and is the root ([[Prototype]] null), every
+    prototype chains to it, Function.prototype is a callable sentinel
+    inheriting from it, and for-in walks into Object.prototype (builtin
+    members are filtered as sentinels). `typeof Function.prototype` is
+    "function", `Function.prototype.length` is 0, and
+    `Object.getPrototypeOf(Object.prototype)` is null like Node. Three corpus
+    libs previously pinned on the step limit now run with Node-matching output
+    (typeof, lodash.pickby, lodash.omit; corpus 430 run / 58 Err / 2 diff).
+    Test `d0-intrinsic-prototype-bootstrap`. Recorded remains:
+    Function.prototype's caller/arguments accessors and own-key order; for-in
+    over a function still misses inherited keys when no proto link has been
+    materialized.
+
 1014. **Class source in toString** (swarm fntostring2): the class
     constructor keeps the whole class source slice; FE0C prefers a stored
     source over the `class Name {}` brand (brand still drives the guard
