@@ -8001,11 +8001,9 @@
         "Invariant failed: boom",
         "ok"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "D0 array method concat on non-array value"
-      ],
-      "losses": "String.prototype.concat is not in the D0 builtin slice (only Array concat); runtime Err. The Node probe itself is valid upstream behavior."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Flipped to run: String.prototype.concat is implemented, so the probe matches Node."
     },
     {
       "name": "is-docker",
@@ -8786,11 +8784,9 @@
         "[[{\"type\":\"tag\",\"name\":\"a\",\"namespace\":null},{\"type\":\"attribute\",\"name\":\"class\",\"action\":\"element\",\"value\":\"b\",\"namespace\":null,\"ignoreCase\":\"quirks\"},{\"type\":\"attribute\",\"name\":\"id\",\"action\":\"equals\",\"value\":\"c\",\"namespace\":null,\"ignoreCase\":\"quirks\"},{\"type\":\"attribute\",\"name\":\"href\",\"action\":\"equals\",\"value\":\"x\",\"namespace\":null,\"ignoreCase\":null},{\"type\":\"child\"},{\"type\":\"tag\",\"name\":\"span\",\"namespace\":null}]]",
         "a.b#c[href=\"x\"] > span"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "D0 array method concat on non-array value"
-      ],
-      "losses": "D0 host array method `concat` receives a non-array value in css-what's token accumulation."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Flipped to run: String.prototype.concat is implemented, so the probe matches Node."
     },
     {
       "name": "events",

@@ -1721,6 +1721,13 @@ const D0_CASES: &[(&str, &str)] = &[
         "console.log(\"abcabc\".replace(/b/g, \"X\"));\nconsole.log(\"abc\".replace(/b/, \"[$&]\"));\nconsole.log(\"ab\".replace(/(a)(b)/, \"$2$1\"));\nconsole.log(\"x-y\".replace(/(?<l>x)-(?<r>y)/, \"$<r>$<l>\"));\nconsole.log(\"aaa\".replace(/a*/g, \"-\"));\nconsole.log(\"a1b2\".replace(/([a-z])(\\d)/g, (m, l, d) => l.toUpperCase() + d));\ntry { \"a\".replace(/a/, () => { throw new Error(\"boom\"); }); } catch (e) { console.log(\"caught \" + e.message); }\n",
     ),
     (
+        // String.prototype.concat (also routed through the array method
+        // arm) and localeCompare's code-point order.
+        // Node: -1 1 0 / abcdef x1true
+        "d0-string-concat-locale",
+        "console.log(\"a\".localeCompare(\"b\"), \"b\".localeCompare(\"a\"), \"a\".localeCompare(\"a\"));\nconsole.log(\"ab\".concat(\"cd\", \"ef\"), \"x\".concat(1, true));\n",
+    ),
+    (
         // v-flag set operations with property escapes in the backtracking
         // engine (a backreference/look-ahead forces it).
         // Node: -1 -2 / abc / -1 / ab

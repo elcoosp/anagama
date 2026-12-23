@@ -1703,6 +1703,8 @@ impl Lower {
                             | "substring"
                             | "replace"
                             | "replaceAll"
+                            | "localeCompare"
+                            | "concat"
                             | "match"
                             | "matchAll"
                             | "search"
@@ -7057,6 +7059,8 @@ fn is_str_method_name(n: &str) -> bool {
             | "substring"
             | "replace"
             | "replaceAll"
+            | "localeCompare"
+            | "concat"
             | "match"
             | "matchAll"
             | "search"
@@ -7233,6 +7237,28 @@ fn str_method_value(
         "toLowerCase" => {
             arity(0..=0)?;
             Value::Str(s.to_lowercase())
+        }
+        // Simple code-point order (no locale tailoring): matches Node
+        // for ASCII and the default "sort" ordering; ICU collation for
+        // non-ASCII stays a recorded subset edge.
+        "localeCompare" => {
+            arity(1..=1)?;
+            let other = arg_str(0)?;
+            Value::Num(match s.cmp(&other) {
+                std::cmp::Ordering::Less => -1.0,
+                std::cmp::Ordering::Equal => 0.0,
+                std::cmp::Ordering::Greater => 1.0,
+            })
+        }
+        "concat" => {
+            let mut out = s.to_string();
+            for a in args {
+                out.push_str(&match a {
+                    Value::Str(x) => x.clone(),
+                    other => other.to_display(),
+                });
+            }
+            Value::Str(out)
         }
         // Locale variants: the locale argument is ignored
         // (recorded subset) - default-locale behavior matches
@@ -32515,6 +32541,12 @@ impl<'m> DynVm<'m> {
                     Err(e) => return Err(e),
                 },
                 Value::Str(s) if method == "includes" => {
+                    let r = str_method_value(self, s, &method, &argv);
+                    self.push_str_result(stack, handlers, pc, r)?;
+                }
+                // `concat` is dispatched as an array method first; on a
+                // string receiver it is String.prototype.concat.
+                Value::Str(s) if method == "concat" => {
                     let r = str_method_value(self, s, &method, &argv);
                     self.push_str_result(stack, handlers, pc, r)?;
                 }
