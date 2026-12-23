@@ -1718,7 +1718,7 @@ const D0_CASES: &[(&str, &str)] = &[
         // replacement: g flag, $&, $n, $<name>, empty matches.
         // Node: aXcaXc / a[b]c / ba / yx / --
         "d0-regexp-replace",
-        "console.log(\"abcabc\".replace(/b/g, \"X\"));\nconsole.log(\"abc\".replace(/b/, \"[$&]\"));\nconsole.log(\"ab\".replace(/(a)(b)/, \"$2$1\"));\nconsole.log(\"x-y\".replace(/(?<l>x)-(?<r>y)/, \"$<r>$<l>\"));\nconsole.log(\"aaa\".replace(/a*/g, \"-\"));\n",
+        "console.log(\"abcabc\".replace(/b/g, \"X\"));\nconsole.log(\"abc\".replace(/b/, \"[$&]\"));\nconsole.log(\"ab\".replace(/(a)(b)/, \"$2$1\"));\nconsole.log(\"x-y\".replace(/(?<l>x)-(?<r>y)/, \"$<r>$<l>\"));\nconsole.log(\"aaa\".replace(/a*/g, \"-\"));\nconsole.log(\"a1b2\".replace(/([a-z])(\\d)/g, (m, l, d) => l.toUpperCase() + d));\ntry { \"a\".replace(/a/, () => { throw new Error(\"boom\"); }); } catch (e) { console.log(\"caught \" + e.message); }\n",
     ),
     (
         // Reflect.get and a proxy's default get walk a function's

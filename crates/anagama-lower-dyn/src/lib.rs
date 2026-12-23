@@ -12458,6 +12458,65 @@ impl<'m> DynVm<'m> {
         }
     }
 
+    /// `s.replace(re, fn)`: RegExp pattern with a function replacement.
+    /// Each match calls `fn(match, groups..., offset, string[, groups])`
+    /// and its result is ToString'd into the output. Returns None when
+    /// the call is not that shape. Throws from the callback propagate.
+    fn str_replace_regexp_fn(&mut self, s: &str, argv: &[Value]) -> Result<Option<Value>, DynFlow> {
+        let Some((pattern, flags)) = argv.first().and_then(Self::regex_of) else {
+            return Ok(None);
+        };
+        let Some(f) = argv.get(1).filter(|v| matches!(v, Value::Fn(_))).cloned() else {
+            return Ok(None);
+        };
+        let re = match anagama_interp::regex::compile(&pattern, &flags) {
+            Ok(r) => r,
+            Err(e) => return Err(DynFlow::Error(e)),
+        };
+        let global = flags.contains('g');
+        let mut state_flags = flags.clone();
+        if global && !state_flags.contains('g') {
+            state_flags.push('g');
+        }
+        let (caps, _) = anagama_interp::regex::collect_caps(&re, s, &state_flags, 0);
+        let mut out = String::new();
+        let mut last = 0usize;
+        for c in caps {
+            let Some((ms, me)) = c.span(0) else { continue };
+            out.push_str(&anagama_interp::regex::unit_slice(s, last, ms));
+            let mut args: Vec<Value> = Vec::new();
+            for i in 0..c.len() {
+                args.push(match c.get(i) {
+                    Some(g) => Value::Str(g.to_string()),
+                    None => Value::Void,
+                });
+            }
+            args.push(Value::Num(ms as f64));
+            args.push(Value::Str(s.to_string()));
+            if let Some(groups) = anagama_interp::regex::named_groups(&re, &c) {
+                let o = self.empty_obj();
+                for (k, v) in groups {
+                    let val = match v {
+                        Some(x) => Value::Str(x),
+                        None => Value::Void,
+                    };
+                    let _ = self.dyn_field_set(&o, &k, val);
+                }
+                args.push(o);
+            }
+            let r = self.call_fn_value(&f, &args)?;
+            let rs = self.to_string_vm(&r)?;
+            out.push_str(&rs);
+            last = me;
+        }
+        out.push_str(&anagama_interp::regex::unit_slice(
+            s,
+            last,
+            anagama_interp::regex::utf16_len(s),
+        ));
+        Ok(Some(Value::Str(out)))
+    }
+
     /// Regex exec/match wrapper: the shared engine builds the match
     /// array, then named captures become the `groups` object (which
     /// needs this VM's shape table).
@@ -35689,36 +35748,20 @@ impl<'m> DynVm<'m> {
                             }
                         }
                         let result = if matches!(repl, Value::Fn(_)) {
-                            let mut out = String::new();
-                            let mut last = 0usize;
-                            for caps in &caps_list {
-                                let (ms, me) = caps.span(0).unwrap();
-                                out.push_str(&anagama_interp::regex::unit_slice(&s, last, ms));
-                                let mut cargs: Vec<Value> = Vec::new();
-                                for i in 0..caps.len() {
-                                    match caps.get(i) {
-                                        Some(g) => cargs.push(Value::Str(g.to_string())),
-                                        None => cargs.push(Value::Void),
-                                    }
+                            // Shared with the other call shapes: unwinds a
+                            // callback throw to the surrounding handler.
+                            match self.str_replace_regexp_fn(&s, &argv) {
+                                Ok(Some(v)) => {
+                                    stack.push(v);
+                                    continue;
                                 }
-                                cargs.push(Value::Num(ms as f64));
-                                cargs.push(Value::Str(s.clone()));
-                                // Named groups are passed as a trailing
-                                // object, only when the pattern has them.
-                                if let Some(named) = anagama_interp::regex::named_groups(&re, caps)
-                                {
-                                    cargs.push(self.make_groups_obj(named));
+                                Ok(None) => String::new(),
+                                Err(DynFlow::Throw(tv)) => {
+                                    unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                                    continue;
                                 }
-                                let rv = self.call_fn_value(&repl, &cargs)?;
-                                out.push_str(&rv.to_display());
-                                last = me;
+                                Err(e) => return Err(e),
                             }
-                            out.push_str(&anagama_interp::regex::unit_slice(
-                                &s,
-                                last,
-                                anagama_interp::regex::utf16_len(&s),
-                            ));
-                            out
                         } else if let Value::Str(tmpl) = &repl {
                             // Batch NP: per-match JS $-expansion
                             // ($$, $&, $n, $`, $', $<name>) instead
@@ -35815,6 +35858,20 @@ impl<'m> DynVm<'m> {
                     }
                     match &recv {
                         Value::Str(s) => {
+                            if method == "replace" {
+                                match self.str_replace_regexp_fn(s, &argv) {
+                                    Ok(Some(v)) => {
+                                        stack.push(v);
+                                        continue;
+                                    }
+                                    Ok(None) => {}
+                                    Err(DynFlow::Throw(tv)) => {
+                                        unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                                        continue;
+                                    }
+                                    Err(e) => return Err(e),
+                                }
+                            }
                             let r = str_method_value(self, s, &method, &argv);
                             self.push_str_result(&mut stack, &mut handlers, &mut pc, r)?;
                         }
@@ -36050,6 +36107,20 @@ impl<'m> DynVm<'m> {
                     }
                     match &recv {
                         Value::Str(s) => {
+                            if method == "replace" {
+                                match self.str_replace_regexp_fn(s, &argv) {
+                                    Ok(Some(v)) => {
+                                        stack.push(v);
+                                        continue;
+                                    }
+                                    Ok(None) => {}
+                                    Err(DynFlow::Throw(tv)) => {
+                                        unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                                        continue;
+                                    }
+                                    Err(e) => return Err(e),
+                                }
+                            }
                             let r = str_method_value(self, s, &method, &argv);
                             self.push_str_result(&mut stack, &mut handlers, &mut pc, r)?;
                         }
