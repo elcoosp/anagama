@@ -3200,15 +3200,9 @@
         "true",
         "{\"a\":{\"c\":2},\"d\":[null,2,3]}"
       ],
-      "expected_anagama": "diff",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
-      "losses": "PAH61: look-around landed so the probe runs, but D0 still diverges from Node (see expected_anagama_output vs expected_node_output). Recorded, not hidden.",
-      "expected_anagama_output": [
-        "true",
-        "{\"a\":{\"c\":2},\"d\":[1,2,3]}",
-        "true",
-        "{\"a\":{\"c\":2},\"d\":[1,2,3]}"
-      ]
+      "losses": "Flipped to run: delete of a canonical index string on an array now clears the element, so the probe matches Node."
     },
     {
       "name": "lodash.unzipwith",
@@ -5219,57 +5213,11 @@
         "date-invalid:true",
         "regexp:false"
       ],
-      "expected_anagama": "diff",
-      "expected_err_substrings": [],
-      "losses": "PAH61: look-around landed so the probe runs, but D0 still diverges from Node (see expected_anagama_output vs expected_node_output). Recorded, not hidden.",
-      "expected_anagama_output": [
-        "typeof:function",
-        "length:1",
-        "valid-slash:true",
-        "valid-dash:true",
-        "valid-2digit:true",
-        "valid-readme1:true",
-        "valid-readme2:true",
-        "valid-readme3:true",
-        "valid-dot:true",
-        "boundary-1digityear:true",
-        "boundary-4digit:true",
-        "invalid-5digityear:false",
-        "invalid-3digitmid:false",
-        "invalid-alpha:false",
-        "invalid-mixed:false",
-        "invalid-plainnumstr:false",
-        "empty:false",
-        "space-only:false",
-        "padded-valid:false",
-        "trailing-space:false",
-        "time-suffix:true",
-        "time-suffix-12:true",
-        "missing-arg:ERR:TypeError:Cannot read properties of undefined (reading 'replace')",
-        "extra-arg:true",
-        "num-int:false",
-        "num-float:false",
-        "num-1234:false",
-        "num-zero:false",
-        "num-nan:false",
-        "num-inf:false",
-        "num-neg:false",
-        "bool-true:false",
-        "bool-false:false",
-        "null:ERR:TypeError:Cannot read properties of null (reading 'replace')",
-        "undefined:ERR:TypeError:Cannot read properties of undefined (reading 'replace')",
-        "obj-empty:false",
-        "array-empty:false",
-        "array-datestring:true",
-        "function:false",
-        "string-object-valid:false",
-        "string-object-invalid:false",
-        "symbol:false",
-        "date-epoch:true",
-        "date-valid:true",
-        "date-invalid:true",
-        "regexp:false"
-      ]
+      "expected_anagama": "err",
+      "expected_err_substrings": [
+        "D0 string method replace with RegExp pattern unsupported (subset)"
+      ],
+      "losses": "String wrapper methods now forward to String.prototype, so the probe gets past the Date/string checks and stops at the recorded subset limit: String.prototype.replace with a RegExp pattern is not implemented."
     },
     {
       "name": "is-module",

@@ -9826,6 +9826,14 @@ impl<'m> DynVm<'m> {
             }
             return Ok(ok);
         }
+        // A canonical index string names an array element, not a named
+        // property: `delete a["0"]` clears the element like `delete a[0]`.
+        if matches!(idx, Value::Str(_))
+            && matches!(obj, Value::Arr(_))
+            && let Some(i) = anagama_interp::array_index_of(idx)
+        {
+            return self.dyn_delete_index(obj, &Value::Num(i as f64));
+        }
         match (obj, idx) {
             (Value::Arr(a), Value::Num(n)) => {
                 let i = *n as usize;
@@ -12636,11 +12644,26 @@ impl<'m> DynVm<'m> {
                 .map(|v| v.to_display())
                 .unwrap_or_default();
             let recv = argv.first().cloned().unwrap_or(Value::Void);
-            let Value::Str(s) = recv else {
-                return Err(format!(
-                    "TypeError: String.prototype.{name} called on incompatible receiver"
-                )
-                .into());
+            let s = match &recv {
+                Value::Str(s) => s.clone(),
+                // A String wrapper object forwards to its primitive.
+                _ if self.string_wrapper_len(&recv).is_some() => {
+                    match self.prim_slot_default(&recv, "valueOf") {
+                        Some(Value::Str(s)) => s,
+                        _ => {
+                            return Err(format!(
+                                "TypeError: String.prototype.{name} called on incompatible receiver"
+                            )
+                            .into());
+                        }
+                    }
+                }
+                _ => {
+                    return Err(format!(
+                        "TypeError: String.prototype.{name} called on incompatible receiver"
+                    )
+                    .into());
+                }
             };
             return Ok(str_method_value(self, &s, &name, &argv[1..])?);
         }
@@ -33164,9 +33187,15 @@ impl<'m> DynVm<'m> {
                     let recv = stack.pop().ok_or("D0 stack underflow")?;
                     if let Some((pattern, flags)) = Self::regex_of(&recv) {
                         let arg0 = argv.first().cloned().unwrap_or(Value::Void);
-                        let subject = match &arg0 {
-                            Value::Str(s) => s.clone(),
-                            other => other.to_display(),
+                        // ToString: wrapper objects forward to their
+                        // primitive, symbols throw a TypeError.
+                        let subject = match self.to_string_vm(&arg0) {
+                            Ok(s) => s,
+                            Err(DynFlow::Throw(tv)) => {
+                                unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                                continue;
+                            }
+                            Err(e) => return Err(e),
                         };
                         // Batch GE: lastIndex read/update (g/y).
                         // Non-global, non-sticky regexes ignore it.
@@ -35761,6 +35790,16 @@ impl<'m> DynVm<'m> {
                         }
                         continue;
                     }
+                    // A String wrapper object forwards String.prototype
+                    // methods to its primitive value.
+                    if self.string_wrapper_len(&recv).is_some()
+                        && is_str_method_name(&method)
+                        && let Some(Value::Str(s)) = self.prim_slot_default(&recv, "valueOf")
+                    {
+                        let r = str_method_value(self, &s, &method, &argv);
+                        self.push_str_result(&mut stack, &mut handlers, &mut pc, r)?;
+                        continue;
+                    }
                     match &recv {
                         Value::Str(s) => {
                             let r = str_method_value(self, s, &method, &argv);
@@ -36705,14 +36744,24 @@ impl<'m> DynVm<'m> {
                             // link (Batch HF): the anchor's
                             // hasOwnProperty/toString still read
                             // through (`{}.hasOwnProperty` idiom).
-                            let v = self.proto_lookup(&obj, &name, 0);
+                            let mut v = self.proto_lookup(&obj, &name, 0);
                             // Batch PAB3: shared anchor fallback
                             // (PAB2 canonical singletons).
-                            let v = if matches!(v, Value::Void) {
-                                self.obj_anchor_fallback(&obj, &name).unwrap_or(v)
-                            } else {
-                                v
-                            };
+                            if matches!(v, Value::Void) {
+                                v = self.obj_anchor_fallback(&obj, &name).unwrap_or(v);
+                            }
+                            // A String wrapper object exposes
+                            // String.prototype's methods (the primitive
+                            // receiver path is intercepted by name).
+                            if matches!(v, Value::Void)
+                                && self.string_wrapper_len(&obj).is_some()
+                                && is_str_method_name(&name)
+                            {
+                                v = Self::fn_with_captures(
+                                    0xFFFF_FE30,
+                                    vec![Value::Str(name.clone())],
+                                );
+                            }
                             // Batch HY/PAD: inherited accessor getter;
                             // setter-only inherited reads Void.
                             match accessor_parts(&v) {

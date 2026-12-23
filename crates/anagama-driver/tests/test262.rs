@@ -1706,6 +1706,14 @@ const D0_CASES: &[(&str, &str)] = &[
         "Function.prototype.foo = 1;\nfunction G() {}\nconst ks = [];\nfor (const k in G) ks.push(k);\nconsole.log(ks.sort().join(\",\"));\ndelete Function.prototype.foo;\nconst ks2 = [];\nfor (const k in G) ks2.push(k);\nconsole.log(ks2.length);\n",
     ),
     (
+        // String wrapper objects forward String.prototype methods, RegExp
+        // test/subject coercion is ToString (symbols throw), and a
+        // canonical index string deletes an array element.
+        // Node: abc AxC / true / sym:TypeError / true [null,2,3]
+        "d0-string-wrapper-and-index-delete",
+        "const s = new String(\"AbC\");\nconsole.log(s.toLowerCase(), s.replace(\"b\", \"x\"));\nconsole.log(/C/.test(s));\ntry { console.log(/x/.test(Symbol(\"x\"))); } catch (e) { console.log(\"sym:\" + e.name); }\nconst a = [1, 2, 3];\nconst k = \"0\";\nconsole.log(delete a[k], JSON.stringify(a));\n",
+    ),
+    (
         // Reflect.get and a proxy's default get walk a function's
         // implicit prototype. Node: true true
         "d0-function-proxy-get-identity",
