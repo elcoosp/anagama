@@ -6411,7 +6411,11 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     prop. Test `d0-string-wrapper-and-index-delete`. Corpus: is-date now
     reaches the recorded regex-replace subset limit (re-pinned) and
     lodash.unset matches Node, flipping to run (431 run / 59 Err / 0 diff).
-    Recorded remains: String.prototype.replace with a RegExp pattern.
+    Follow-up: String.prototype.replace with a RegExp pattern and a string
+    replacement now works (g flag, `$&`, `$n`, `$<name>`, empty matches) via
+    the regex crate's host replace; is-date matches Node and flips to run
+    (432 run / 58 Err / 0 diff). Test `d0-regexp-replace`. Recorded remains:
+    a function replacement for a RegExp pattern.
 
 1014. **Class source in toString** (swarm fntostring2): the class
     constructor keeps the whole class source slice; FE0C prefers a stored

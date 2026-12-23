@@ -5213,11 +5213,9 @@
         "date-invalid:true",
         "regexp:false"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "D0 string method replace with RegExp pattern unsupported (subset)"
-      ],
-      "losses": "String wrapper methods now forward to String.prototype, so the probe gets past the Date/string checks and stops at the recorded subset limit: String.prototype.replace with a RegExp pattern is not implemented."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Flipped to run: String wrapper methods forward to String.prototype and String.prototype.replace handles RegExp patterns with string replacements, so the probe matches Node."
     },
     {
       "name": "is-module",

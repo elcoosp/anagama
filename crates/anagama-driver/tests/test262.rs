@@ -1714,6 +1714,13 @@ const D0_CASES: &[(&str, &str)] = &[
         "const s = new String(\"AbC\");\nconsole.log(s.toLowerCase(), s.replace(\"b\", \"x\"));\nconsole.log(/C/.test(s));\ntry { console.log(/x/.test(Symbol(\"x\"))); } catch (e) { console.log(\"sym:\" + e.name); }\nconst a = [1, 2, 3];\nconst k = \"0\";\nconsole.log(delete a[k], JSON.stringify(a));\n",
     ),
     (
+        // String.prototype.replace with a RegExp pattern and a string
+        // replacement: g flag, $&, $n, $<name>, empty matches.
+        // Node: aXcaXc / a[b]c / ba / yx / --
+        "d0-regexp-replace",
+        "console.log(\"abcabc\".replace(/b/g, \"X\"));\nconsole.log(\"abc\".replace(/b/, \"[$&]\"));\nconsole.log(\"ab\".replace(/(a)(b)/, \"$2$1\"));\nconsole.log(\"x-y\".replace(/(?<l>x)-(?<r>y)/, \"$<r>$<l>\"));\nconsole.log(\"aaa\".replace(/a*/g, \"-\"));\n",
+    ),
+    (
         // Reflect.get and a proxy's default get walk a function's
         // implicit prototype. Node: true true
         "d0-function-proxy-get-identity",

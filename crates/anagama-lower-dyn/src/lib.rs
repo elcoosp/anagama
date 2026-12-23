@@ -7099,14 +7099,27 @@ fn str_method_value(
         ))));
     }
     if matches!(method, "replace")
-        && args
-            .first()
-            .map(|a| DynVm::regex_of(a).is_some())
-            .unwrap_or(false)
+        && let Some((pattern, flags)) = args.first().and_then(DynVm::regex_of)
     {
-        return Err(format!(
-            "D0 string method {method} with RegExp pattern unsupported (subset)"
-        ));
+        // RegExp pattern: string replacement with JS substitution
+        // patterns ($&, $1, $`, $', $<name>, $$). A function
+        // replacement needs a per-match VM call and stays unsupported.
+        let repl = match args.get(1) {
+            Some(Value::Str(r)) => r.clone(),
+            _ => {
+                return Err(format!(
+                    "D0 string method {method} with RegExp pattern: non-string replacement unsupported (subset)"
+                ));
+            }
+        };
+        return anagama_interp::regex::host_replace(
+            &pattern,
+            &flags,
+            s,
+            &repl,
+            flags.contains('g'),
+        )
+        .map(Value::Str);
     }
     let arity = |want: std::ops::RangeInclusive<usize>| -> Result<(), String> {
         if want.contains(&args.len()) {
