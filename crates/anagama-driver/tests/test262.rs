@@ -1700,6 +1700,12 @@ const D0_CASES: &[(&str, &str)] = &[
         "function G() {}\ntry { console.log(G.caller); } catch (e) { console.log(\"G:\" + e.name); }\nconst arrow = () => 1;\ntry { console.log(arrow.caller); } catch (e) { console.log(\"arrow:\" + e.name); }\ntry { console.log(Function.prototype.arguments); } catch (e) { console.log(\"proto:\" + e.name); }\nconst d = Object.getOwnPropertyDescriptor(Function.prototype, \"caller\");\nconsole.log(d.configurable, d.enumerable, typeof d.get);\n",
     ),
     (
+        // for-in over a function walks Function.prototype, and own
+        // properties on function objects are deletable. Node: foo / 0
+        "d0-function-forin-delete",
+        "Function.prototype.foo = 1;\nfunction G() {}\nconst ks = [];\nfor (const k in G) ks.push(k);\nconsole.log(ks.sort().join(\",\"));\ndelete Function.prototype.foo;\nconst ks2 = [];\nfor (const k in G) ks2.push(k);\nconsole.log(ks2.length);\n",
+    ),
+    (
         // Reflect.get and a proxy's default get walk a function's
         // implicit prototype. Node: true true
         "d0-function-proxy-get-identity",

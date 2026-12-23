@@ -6395,10 +6395,12 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     accessors are installed on Function.prototype (non-enumerable,
     configurable): sloppy non-arrow functions read null, module/strict
     functions and arrows throw TypeError (`d0-function-caller-arguments`).
-    Recorded remains: Function.prototype's own-key order and duplicate
-    virtual name/length entries in getOwnPropertyNames; for-in over a
-    function still misses inherited keys when no proto link has been
-    materialized.
+    for-in over a function now materializes its implicit proto link and
+    enumerates inherited keys, and own properties on function objects are
+    deletable (`d0-function-forin-delete`); Function.prototype name/length
+    are non-enumerable like Node. Recorded remains: Function.prototype's
+    own-key order and duplicate virtual name/length entries in
+    getOwnPropertyNames.
 
 1014. **Class source in toString** (swarm fntostring2): the class
     constructor keeps the whole class source slice; FE0C prefers a stored

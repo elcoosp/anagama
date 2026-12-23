@@ -9807,6 +9807,11 @@ impl<'m> DynVm<'m> {
                 true
             }
             Value::Str(_) => true,
+            Value::Fn(cl) => {
+                // Own property slots on function objects.
+                cl.props.borrow_mut().retain(|(n, _)| n != name);
+                true
+            }
             _ => return Err("D0 delete on unsupported value".into()),
         };
         self.remove_prop_attrs(obj, name);
@@ -24976,6 +24981,18 @@ impl<'m> DynVm<'m> {
         }
     }
 
+    /// `forin_names`, materializing a function's implicit prototype
+    /// link first so inherited enumerable keys are enumerated.
+    fn forin_names_mut(&mut self, v: &Value) -> Vec<String> {
+        if matches!(v, Value::Fn(_))
+            && self.proto_link_of(v).is_none()
+            && let Some(p) = self.implicit_proto(v)
+        {
+            self.set_proto_link(v, p);
+        }
+        self.forin_names(v)
+    }
+
     /// Enumerable string keys for `for-in` over a proxy: own keys via
     /// the traps, then the prototype chain ([[GetPrototypeOf]]).
     fn proxy_forin_names(&mut self, p: &Value) -> Result<Vec<String>, DynFlow> {
@@ -28958,6 +28975,17 @@ impl<'m> DynVm<'m> {
         // Function.prototype's own name/length (Node: "" and 0).
         let _ = self.dyn_field_set(&proto, "name", Value::Str(String::new()));
         let _ = self.dyn_field_set(&proto, "length", Value::Num(0.0));
+        for n in ["name", "length"] {
+            self.set_prop_attrs(
+                &proto,
+                n,
+                PropAttrs {
+                    writable: false,
+                    enumerable: false,
+                    configurable: true,
+                },
+            );
+        }
         // Legacy caller/arguments accessors (Node: non-enumerable,
         // configurable; sloppy functions read null, strict/arrow throw).
         let mut av = anagama_interp::ArrVal::new(vec![
@@ -35439,7 +35467,7 @@ impl<'m> DynVm<'m> {
                         Value::Str(s) => anagama_interp::utf16_len(s) as f64,
                         // Batch NS: own + inherited enumerable keys.
                         Value::Obj { .. } | Value::ObjRt { .. } | Value::Fn(_) => {
-                            self.forin_names(&v).len() as f64
+                            self.forin_names_mut(&v).len() as f64
                         }
                         // Batch HH: for-in over primitives/null/
                         // undefined enumerates zero keys (wrapper
@@ -35504,7 +35532,7 @@ impl<'m> DynVm<'m> {
                         Value::Str(_) => idx.to_string(),
                         Value::Obj { .. } | Value::ObjRt { .. } | Value::Fn(_) => {
                             // Batch NS: own + inherited enumerable keys.
-                            let names = self.forin_names(&coll);
+                            let names = self.forin_names_mut(&coll);
                             match names.get(idx as usize) {
                                 Some(n) => n.clone(),
                                 None => return Err("D0 for-in key index out of range".into()),
