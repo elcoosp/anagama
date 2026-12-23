@@ -4621,11 +4621,9 @@
         "str-obj:string",
         "num-obj:number"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "D0 string method toLowerCase on non-string value"
-      ],
-      "losses": "Load-time Err: primitive .constructor / Function .name unmodeled (property read on a primitive is now undefined instead of a fatal, Batch PAH9), so type.toLowerCase() gets a non-string. Subset gap recorded."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Flipped to run: Function .name is answered virtually for every function (String's constructor name included) and Function.prototype has its own name, so the probe no longer crashes in toLowerCase."
     },
     {
       "name": "has-values",

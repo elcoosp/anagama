@@ -6367,6 +6367,16 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     a block and `continue outer` would be rejected as a non-loop label).
     Test `d0-async-labeled-in-try`.
 
+1070. **Function names and Function.prototype.name**: `.name` on a function is
+    always answered virtually (own slot, then the display/source-name tables,
+    then "") instead of falling through to the prototype; String's constructor
+    name is modeled like every other sentinel (the old exclusion existed only
+    to keep a corpus pin). Function.prototype carries its own `name` (""). The
+    pinned `typeof` corpus lib now matches Node and flipped from Err to run
+    (corpus: 428 run / 60 Err / 2 diff). Recorded remains: Function.prototype
+    is still an ordinary object (no callable typeof, no own
+    length/caller/arguments).
+
 1014. **Class source in toString** (swarm fntostring2): the class
     constructor keeps the whole class source slice; FE0C prefers a stored
     source over the `class Name {}` brand (brand still drives the guard

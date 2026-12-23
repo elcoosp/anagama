@@ -19649,6 +19649,17 @@ impl<'m> DynVm<'m> {
             Value::Fn(cl) => {
                 if name == "prototype" {
                     cl.proto.borrow().clone().unwrap_or(Value::Void)
+                } else if name == "name" {
+                    // Virtual: never inherit Function.prototype.name.
+                    cl.props
+                        .borrow()
+                        .iter()
+                        .rev()
+                        .find(|(n, _)| n == name)
+                        .map(|(_, v)| v.clone())
+                        .unwrap_or_else(|| {
+                            Value::Str(self.fn_display_name(obj).unwrap_or_default())
+                        })
                 } else if let Some((_, v)) = cl
                     .props
                     .borrow()
@@ -22079,17 +22090,8 @@ impl<'m> DynVm<'m> {
         }
         // The source-name table already names every installed sentinel;
         // `.name` uses it as the fallback so the two surfaces agree.
-        // Recorded subset: String's constructor name stays unmodeled -
-        // the pinned `typeof` corpus probe reads `String.name` and then
-        // calls `.toLowerCase()` on it, so naming it would flip that
-        // lib from its pinned load-time Error to running.
-        let fallback = if cl.func == 0xFFFF_FF48 {
-            None
-        } else {
-            Self::sentinel_source_name(cl.func)
-        };
         Self::sentinel_fn_name(cl.func)
-            .or(fallback)
+            .or_else(|| Self::sentinel_source_name(cl.func))
             .map(|s| s.to_string())
     }
 
@@ -28894,6 +28896,8 @@ impl<'m> DynVm<'m> {
             let f = self.sentinel_cached(code);
             let _ = self.dyn_field_set(&proto, name, f);
         }
+        // Function.prototype's own name (Node: "").
+        let _ = self.dyn_field_set(&proto, "name", Value::Str(String::new()));
         // Function.prototype[@@hasInstance] is the ordinary hasInstance
         // algorithm, non-writable/non-configurable: assigning
         // `G[Symbol.hasInstance] = fn` is rejected by [[Set]] instead of
@@ -36324,10 +36328,11 @@ impl<'m> DynVm<'m> {
                                 stack.push(v);
                                 continue;
                             }
-                            if let Some(nm) = self.fn_display_name(&obj) {
-                                stack.push(Value::Str(nm));
-                                continue;
-                            }
+                            // Always answer: the virtual name must not
+                            // fall through to Function.prototype.name.
+                            let nm = self.fn_display_name(&obj).unwrap_or_default();
+                            stack.push(Value::Str(nm));
+                            continue;
                         }
                         if name == "groupBy" && cl.func == 0xFFFF_FFEB {
                             // Batch NP: Map.groupBy static.
