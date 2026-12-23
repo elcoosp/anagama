@@ -1816,14 +1816,67 @@ struct BtAssert {
     icase: bool,
 }
 
+/// Membership predicate of a v-mode class set expression (nested
+/// classes, `&&`, `--`, negation) over code points.
+#[derive(Debug, Clone)]
+enum ClassExpr {
+    Ranges(Vec<(u32, u32)>),
+    /// Property escape as (negated, `^\p{Name}$`).
+    Prop(bool, regex::Regex),
+    Or(Box<ClassExpr>, Box<ClassExpr>),
+    And(Box<ClassExpr>, Box<ClassExpr>),
+    Sub(Box<ClassExpr>, Box<ClassExpr>),
+    Not(Box<ClassExpr>),
+}
+
+impl ClassExpr {
+    fn contains(&self, c: u32) -> bool {
+        match self {
+            ClassExpr::Ranges(r) => r.iter().any(|&(a, b)| a <= c && c <= b),
+            ClassExpr::Prop(neg, re) => match char::from_u32(c) {
+                Some(ch) => {
+                    let mut buf = [0u8; 4];
+                    re.is_match(ch.encode_utf8(&mut buf)) != *neg
+                }
+                None => false,
+            },
+            ClassExpr::Or(a, b) => a.contains(c) || b.contains(c),
+            ClassExpr::And(a, b) => a.contains(c) && b.contains(c),
+            ClassExpr::Sub(a, b) => a.contains(c) && !b.contains(c),
+            ClassExpr::Not(a) => !a.contains(c),
+        }
+    }
+}
+
+/// Convert a parsed class (plain union or already an expression) into
+/// a membership expression, folding its negation.
+fn class_expr_of(c: BtClass) -> ClassExpr {
+    if let Some(e) = c.expr {
+        return *e;
+    }
+    let mut e = ClassExpr::Ranges(c.ranges.clone());
+    for (neg, re) in &c.props {
+        e = ClassExpr::Or(Box::new(e), Box::new(ClassExpr::Prop(*neg, re.clone())));
+    }
+    if c.negated {
+        ClassExpr::Not(Box::new(e))
+    } else {
+        e
+    }
+}
+
 /// A JS character class in the engine's symbol space: a union of code
-/// point ranges and property escapes, optionally negated.
+/// point ranges and property escapes, optionally negated, or a full
+/// predicate expression for v-mode set notation.
 #[derive(Debug, Clone)]
 struct BtClass {
     negated: bool,
     ranges: Vec<(u32, u32)>,
     /// Property escapes as (negated, `^\p{Name}$`).
     props: Vec<(bool, regex::Regex)>,
+    /// v-mode set expression; when present it is the membership
+    /// predicate (and `negated` is already folded in).
+    expr: Option<Box<ClassExpr>>,
 }
 
 impl BtClass {
@@ -1832,10 +1885,14 @@ impl BtClass {
             negated: false,
             ranges: Vec::new(),
             props: Vec::new(),
+            expr: None,
         }
     }
 
     fn raw_contains(&self, c: u32) -> bool {
+        if let Some(e) = &self.expr {
+            return e.contains(c);
+        }
         if self.ranges.iter().any(|&(a, b)| a <= c && c <= b) {
             return true;
         }
@@ -1860,143 +1917,6 @@ impl BtClass {
             return self.contains(c);
         }
         bt_case_variants(c).iter().any(|&v| self.contains(v))
-    }
-}
-
-// ---------- v-flag class set arithmetic ----------
-
-fn bt_norm_ranges(mut r: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
-    r.sort_unstable();
-    let mut out: Vec<(u32, u32)> = Vec::new();
-    for (a, b) in r {
-        if let Some(last) = out.last_mut()
-            && a <= last.1.saturating_add(1)
-        {
-            last.1 = last.1.max(b);
-            continue;
-        }
-        out.push((a, b));
-    }
-    out
-}
-
-fn bt_range_intersect(a: &[(u32, u32)], b: &[(u32, u32)]) -> Vec<(u32, u32)> {
-    let mut out = Vec::new();
-    let (mut i, mut j) = (0, 0);
-    while i < a.len() && j < b.len() {
-        let lo = a[i].0.max(b[j].0);
-        let hi = a[i].1.min(b[j].1);
-        if lo <= hi {
-            out.push((lo, hi));
-        }
-        if a[i].1 < b[j].1 {
-            i += 1;
-        } else {
-            j += 1;
-        }
-    }
-    out
-}
-
-fn bt_range_subtract(a: &[(u32, u32)], b: &[(u32, u32)]) -> Vec<(u32, u32)> {
-    let mut out = Vec::new();
-    for &(lo, hi) in a {
-        let mut cur = lo;
-        let mut dead = false;
-        for &(blo, bhi) in b {
-            if bhi < cur {
-                continue;
-            }
-            if blo > hi {
-                break;
-            }
-            if blo > cur {
-                out.push((cur, blo - 1));
-            }
-            if bhi >= hi {
-                dead = true;
-                break;
-            }
-            cur = bhi + 1;
-        }
-        if !dead && cur <= hi {
-            out.push((cur, hi));
-        }
-    }
-    out
-}
-
-fn bt_complement(r: &[(u32, u32)]) -> Vec<(u32, u32)> {
-    let r = bt_norm_ranges(r.to_vec());
-    let mut out = Vec::new();
-    let mut cur: u32 = 0;
-    for &(a, b) in &r {
-        if a > cur {
-            out.push((cur, a - 1));
-        }
-        if b >= 0x10FFFF {
-            return out;
-        }
-        cur = b + 1;
-    }
-    if cur <= 0x10FFFF {
-        out.push((cur, 0x10FFFF));
-    }
-    out
-}
-
-/// Ranges of a class operand, materializing a negated one. Property
-/// escapes cannot be represented in set arithmetic (they are regex
-/// predicates, not ranges), so they are an explicit error there.
-fn bt_materialize(c: &BtClass) -> Result<Vec<(u32, u32)>, String> {
-    if !c.props.is_empty() {
-        return Err("SyntaxError: v-flag set operation on property escapes unsupported in backtracking engine".to_string());
-    }
-    let r = bt_norm_ranges(c.ranges.clone());
-    Ok(if c.negated { bt_complement(&r) } else { r })
-}
-
-/// Union of two class operands. A negated operand is materialized to
-/// ranges first (properties in a negated operand stay unsupported).
-fn bt_union(a: BtClass, b: BtClass) -> Result<BtClass, String> {
-    let (mut ranges, mut props) = if a.negated {
-        (bt_materialize(&a)?, Vec::new())
-    } else {
-        (a.ranges, a.props)
-    };
-    let (br, bp) = if b.negated {
-        (bt_materialize(&b)?, Vec::new())
-    } else {
-        (b.ranges, b.props)
-    };
-    ranges.extend(br);
-    props.extend(bp);
-    Ok(BtClass {
-        negated: false,
-        ranges: bt_norm_ranges(ranges),
-        props,
-    })
-}
-
-fn bt_set_op(intersect: bool, a: BtClass, b: BtClass) -> Result<BtClass, String> {
-    let ar = bt_materialize(&a)?;
-    let br = bt_materialize(&b)?;
-    Ok(BtClass {
-        negated: false,
-        ranges: if intersect {
-            bt_range_intersect(&ar, &br)
-        } else {
-            bt_range_subtract(&ar, &br)
-        },
-        props: Vec::new(),
-    })
-}
-
-fn bt_range_class(a: u32, b: u32) -> BtClass {
-    BtClass {
-        negated: false,
-        ranges: vec![(a, b)],
-        props: Vec::new(),
     }
 }
 
@@ -2939,7 +2859,7 @@ impl<'a> BtParser<'a> {
             }
         }
         enum Part {
-            Set(BtClass),
+            Set(ClassExpr),
             And,
             Sub,
         }
@@ -2956,7 +2876,7 @@ impl<'a> BtParser<'a> {
                     k += 1;
                 }
                 VTok::Dash => {
-                    parts.push(Part::Set(bt_range_class('-' as u32, '-' as u32)));
+                    parts.push(Part::Set(ClassExpr::Ranges(vec![('-' as u32, '-' as u32)])));
                     k += 1;
                 }
                 VTok::Unit(a) => {
@@ -2966,32 +2886,32 @@ impl<'a> BtParser<'a> {
                         && let VTok::Unit(b) = toks[k + 2]
                     {
                         if a <= b {
-                            parts.push(Part::Set(bt_range_class(a, b)));
+                            parts.push(Part::Set(ClassExpr::Ranges(vec![(a, b)])));
                         } else if self.unicode {
                             return Err("SyntaxError: range out of order in class".to_string());
                         }
                         k += 3;
                         continue;
                     }
-                    parts.push(Part::Set(bt_range_class(a, a)));
+                    parts.push(Part::Set(ClassExpr::Ranges(vec![(a, a)])));
                     k += 1;
                 }
                 VTok::Set(cl) => {
-                    parts.push(Part::Set(cl.clone()));
+                    parts.push(Part::Set(class_expr_of(cl.clone())));
                     k += 1;
                 }
             }
         }
         // Left fold: union binds tighter than && / --.
-        let mut result: Option<BtClass> = None;
+        let mut result: Option<ClassExpr> = None;
         let mut pending: Option<bool> = None; // true = &&, false = --
-        let mut run: Option<BtClass> = None;
+        let mut run: Option<ClassExpr> = None;
         for p in parts {
             match p {
-                Part::Set(c) => {
+                Part::Set(e) => {
                     run = Some(match run.take() {
-                        Some(r) => bt_union(r, c)?,
-                        None => c,
+                        Some(r) => ClassExpr::Or(Box::new(r), Box::new(e)),
+                        None => e,
                     });
                 }
                 Part::And | Part::Sub => {
@@ -3002,7 +2922,13 @@ impl<'a> BtParser<'a> {
                         );
                     };
                     result = Some(match result.take() {
-                        Some(prev) => bt_set_op(pending.unwrap_or(true), prev, r)?,
+                        Some(prev) => {
+                            if pending.unwrap_or(true) {
+                                ClassExpr::And(Box::new(prev), Box::new(r))
+                            } else {
+                                ClassExpr::Sub(Box::new(prev), Box::new(r))
+                            }
+                        }
                         None => r,
                     });
                     pending = Some(is_and);
@@ -3013,13 +2939,24 @@ impl<'a> BtParser<'a> {
             return Err("SyntaxError: invalid set operation in character class".to_string());
         };
         let mut out = match result.take() {
-            Some(prev) => bt_set_op(pending.unwrap_or(true), prev, r)?,
+            Some(prev) => {
+                if pending.unwrap_or(true) {
+                    ClassExpr::And(Box::new(prev), Box::new(r))
+                } else {
+                    ClassExpr::Sub(Box::new(prev), Box::new(r))
+                }
+            }
             None => r,
         };
         if negated {
-            out.negated = !out.negated;
+            out = ClassExpr::Not(Box::new(out));
         }
-        Ok(out)
+        Ok(BtClass {
+            negated: false,
+            ranges: Vec::new(),
+            props: Vec::new(),
+            expr: Some(Box::new(out)),
+        })
     }
 
     fn parse_class(&mut self) -> Result<BtClass, String> {
@@ -3105,6 +3042,7 @@ impl<'a> BtParser<'a> {
             negated,
             ranges,
             props,
+            expr: None,
         })
     }
 

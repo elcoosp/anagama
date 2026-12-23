@@ -1721,6 +1721,13 @@ const D0_CASES: &[(&str, &str)] = &[
         "console.log(\"abcabc\".replace(/b/g, \"X\"));\nconsole.log(\"abc\".replace(/b/, \"[$&]\"));\nconsole.log(\"ab\".replace(/(a)(b)/, \"$2$1\"));\nconsole.log(\"x-y\".replace(/(?<l>x)-(?<r>y)/, \"$<r>$<l>\"));\nconsole.log(\"aaa\".replace(/a*/g, \"-\"));\nconsole.log(\"a1b2\".replace(/([a-z])(\\d)/g, (m, l, d) => l.toUpperCase() + d));\ntry { \"a\".replace(/a/, () => { throw new Error(\"boom\"); }); } catch (e) { console.log(\"caught \" + e.message); }\n",
     ),
     (
+        // v-flag set operations with property escapes in the backtracking
+        // engine (a backreference/look-ahead forces it).
+        // Node: -1 -2 / abc / -1 / ab
+        "d0-regexp-v-set-props-bt",
+        "console.log(\"a1 b2\".replace(/([\\p{ASCII}&&\\p{Letter}])\\1?/gv, \"-\"));\nconsole.log(\"abc\".replace(/([[a-c]--\\p{Lowercase}])(?=.)/gv, \"-\"));\nconsole.log(\"A1\".replace(/([\\p{Letter}--[a-z]])(?=.)/gv, \"-\"));\nconsole.log(\"ab\".replace(/([\\p{ASCII}--\\p{Letter}])(?=.)/gv, \"-\"));\n",
+    ),
+    (
         // Reflect.get and a proxy's default get walk a function's
         // implicit prototype. Node: true true
         "d0-function-proxy-get-identity",

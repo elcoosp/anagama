@@ -6321,10 +6321,10 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     evaluates `&&`/`--` over code-point ranges
     (`d0-regexp-v-set-bt`). A fast-path class mixing `\q{...}` strings with
     other members lowers to the alternation of its strings plus the
-    remaining class (`d0-regexp-v-string-class`). Recorded remains: string
-    properties are not implemented, and set operations whose operands are
-    property escapes (a regex predicate is not a range) are explicit
-    errors.
+    remaining class (`d0-regexp-v-string-class`). Backtracking classes are a
+    predicate expression tree, so set operations work with property escapes
+    too (`d0-regexp-v-set-props-bt`). Recorded remains: string properties
+    are not implemented.
 
 1066. **await in a super logical assignment**: `super.x ||= await v` inside an
     async method left the await inside the desugared IIFE arrow, which the
