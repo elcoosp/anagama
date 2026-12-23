@@ -254,46 +254,63 @@ enum ClassTok {
     Dash,
 }
 
-/// Parse a v-flag class that consists only of `\q{...}` string items,
-/// e.g. `[\q{ab|cd}\q{x}]`. Returns the flattened alternatives and the
-/// index just past the closing `]`. `None` when the class has any other
-/// member (mixed character/string classes stay unsupported).
-fn q_class_alternatives(chars: &[char], start: usize) -> Option<(Vec<String>, usize)> {
+/// Parse a v-flag class containing `\q{...}` string items (and no nested
+/// class). Returns the flattened string alternatives, the remaining class
+/// text (other members, still in class syntax), and the index just past
+/// the closing `]`. `None` for a negated or nested set, or no `\q`.
+fn v_class_strings(chars: &[char], start: usize) -> Option<(Vec<String>, String, usize)> {
     let mut i = start + 1;
+    if chars.get(i) == Some(&'^') {
+        return None;
+    }
     let mut alts: Vec<String> = Vec::new();
+    let mut rest = String::new();
     let mut any = false;
     while i < chars.len() {
-        if chars[i] == ']' {
-            return any.then_some((alts, i + 1));
-        }
-        if chars[i] == '\\' && chars.get(i + 1) == Some(&'q') && chars.get(i + 2) == Some(&'{') {
-            any = true;
-            i += 3;
-            let mut cur = String::new();
-            while i < chars.len() && chars[i] != '}' {
-                if chars[i] == '\\' && i + 1 < chars.len() {
-                    cur.push(match chars[i + 1] {
-                        'n' => '\n',
-                        'r' => '\r',
-                        't' => '\t',
-                        e => e,
-                    });
-                    i += 2;
-                } else if chars[i] == '|' {
-                    alts.push(std::mem::take(&mut cur));
-                    i += 1;
+        match chars[i] {
+            ']' => {
+                return any.then_some((alts, rest, i + 1));
+            }
+            '[' => return None,
+            '\\' => {
+                if chars.get(i + 1) == Some(&'q') && chars.get(i + 2) == Some(&'{') {
+                    any = true;
+                    i += 3;
+                    let mut cur = String::new();
+                    while i < chars.len() && chars[i] != '}' {
+                        if chars[i] == '\\' && i + 1 < chars.len() {
+                            cur.push(match chars[i + 1] {
+                                'n' => '\n',
+                                'r' => '\r',
+                                't' => '\t',
+                                e => e,
+                            });
+                            i += 2;
+                        } else if chars[i] == '|' {
+                            alts.push(std::mem::take(&mut cur));
+                            i += 1;
+                        } else {
+                            cur.push(chars[i]);
+                            i += 1;
+                        }
+                    }
+                    if i >= chars.len() {
+                        return None;
+                    }
+                    alts.push(cur);
+                    i += 1; // `}`
                 } else {
-                    cur.push(chars[i]);
-                    i += 1;
+                    rest.push(chars[i]);
+                    if let Some(c) = chars.get(i + 1) {
+                        rest.push(*c);
+                    }
+                    i += 2;
                 }
             }
-            if i >= chars.len() {
-                return None; // unterminated \q{
+            c => {
+                rest.push(c);
+                i += 1;
             }
-            alts.push(cur);
-            i += 1; // `}`
-        } else {
-            return None;
         }
     }
     None
@@ -1202,13 +1219,19 @@ pub fn compile(pattern: &str, flags: &str) -> Result<JsRegex, String> {
                         // made only of `\q` items is a set of strings,
                         // which the regex crate cannot express as a
                         // class; lower it to an alternation.
-                        if vflag && let Some((alts, next)) = q_class_alternatives(&chars, i) {
+                        if vflag && let Some((alts, rest, next)) = v_class_strings(&chars, i) {
                             fixed.push_str("(?:");
                             for (k, a) in alts.iter().enumerate() {
                                 if k > 0 {
                                     fixed.push('|');
                                 }
                                 fixed.push_str(&regex::escape(a));
+                            }
+                            if !rest.is_empty() {
+                                fixed.push('|');
+                                fixed.push('[');
+                                fixed.push_str(&rest);
+                                fixed.push(']');
                             }
                             fixed.push(')');
                             i = next;

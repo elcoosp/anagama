@@ -1668,7 +1668,7 @@ const D0_CASES: &[(&str, &str)] = &[
         // v-flag \q{...} string disjunction (a class of strings lowers to
         // an alternation). Node: - - x / -- / -c
         "d0-regexp-v-string-class",
-        "console.log(\"ab cd x\".replace(/[\\q{ab|cd}]/gv, \"-\"));\nconsole.log(\"ab\".replace(/[\\q{a|b}]*/gv, \"-\"));\nconsole.log(\"abc\".replace(/[\\q{ab|cd}]+/gv, \"-\"));\n",
+        "console.log(\"ab cd x\".replace(/[\\q{ab|cd}]/gv, \"-\"));\nconsole.log(\"ab\".replace(/[\\q{a|b}]*/gv, \"-\"));\nconsole.log(\"abc\".replace(/[\\q{ab|cd}]+/gv, \"-\"));\nconsole.log(\"ab x\".replace(/[\\q{ab}x]/gv, \"-\"));\nconsole.log(\"bc\".match(/[b\\q{bc}]/v)[0]);\n",
     ),
     (
         // await in the RHS of a super logical assignment: the desugared
