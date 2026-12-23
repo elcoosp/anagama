@@ -1747,6 +1747,13 @@ const D0_CASES: &[(&str, &str)] = &[
         "async function f() { const o = { a: 1, b: 2, c: 3 }; let s = \"\"; for (const k in o) { await 0; if (k === \"a\") delete o.b; s += k; } return s; }\nf().then(v => console.log(v));\nasync function g() { let s = \"\"; for (const ch in \"xyz\") { await 0; s += ch; } return s; }\ng().then(v => console.log(v));\n",
     ),
     (
+        // for await...of: sync iterables (values awaited, promises unwrapped),
+        // async iterables, destructuring, break closing the iterator and
+        // error propagation. Node: 123 / 10,20, / closed / a 1 / b 2 / caught boom
+        "d0-for-await-of",
+        "async function main2() {\n  let s = \"\";\n  for await (const x of [1, Promise.resolve(2), 3]) s += x;\n  console.log(s);\n  const ai = { i: 0, [Symbol.asyncIterator]() { return this; }, next() { this.i++; return Promise.resolve(this.i <= 2 ? { value: this.i * 10, done: false } : { done: true }); }, return() { console.log(\"closed\"); return Promise.resolve({ done: true }); } };\n  let t = \"\";\n  for await (const v of ai) t += v + \",\";\n  console.log(t);\n  for await (const x of ai) { break; }\n  for await (const [k, v] of [[\"a\", 1], [\"b\", 2]]) console.log(k, v);\n  try { for await (const z of [1]) { throw new Error(\"boom\"); } } catch (e) { console.log(\"caught \" + e.message); }\n}\nmain2();\n",
+    ),
+    (
         // A labeled awaited loop inside try/finally still segments
         // (stmt_contains_await descends through the label), and a label
         // on a desugared for-of stays on its loop so `continue outer` is

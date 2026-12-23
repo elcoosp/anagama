@@ -128,8 +128,9 @@ These are deliberate, documented gaps, not regressions:
 - **Async transform**: D0 runs async functions as native frames (await
   suspends the frame; try/finally, labels and breaks are ordinary bytecode),
   so microtask order matches Node, finally included. Past the call-depth
-  bound the synchronous prefix is deferred (recorded trade). Async
-  generators and `for await` remain unsupported.
+  bound the synchronous prefix is deferred (recorded trade). `for await...of`
+  is desugared on D0 (async iterables preferred, steps awaited, iterator
+  closed); async generators remain unsupported.
 - **T0 oracle**: no closures, no `this` for ordinary methods, limited `Map`/`Set`
   construction from user iterators.
 - **D1**: some union positions still explicit Errs (e.g. VoidNum into `Arr{Num}`);

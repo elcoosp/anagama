@@ -6456,6 +6456,14 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     separator as earlier ones ("1 2 x", matching Node). Test
     `console_log_joins_arguments_with_spaces`.
 
+1076. **for await...of**: previously an explicit error. On D0 (async frames)
+    it now desugars like the sync for-of but prefixed: the collection is held
+    in a temp, `@@asyncIterator` is preferred over `@@iterator`, each
+    `next()` result is awaited, each step value is awaited (AsyncFromSync for
+    sync iterables), and the exit path awaits `return()`. Break/return/throw
+    still close the iterator. Non-frame tiers keep the explicit error. Test
+    `d0-for-await-of`. Async generators remain unsupported.
+
 1014. **Class source in toString** (swarm fntostring2): the class
     constructor keeps the whole class source slice; FE0C prefers a stored
     source over the `class Name {}` brand (brand still drives the guard
