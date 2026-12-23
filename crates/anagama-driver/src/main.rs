@@ -705,12 +705,16 @@ fn native_link(obj_path: &str, outdir: &str, stem: &str) -> Result<u64, String> 
         "pub use anagama_cg_clif::host::*;\n",
     )
     .map_err(|e| e.to_string())?;
+    // Absolute: cargo resolves a relative CARGO_TARGET_DIR against the
+    // shim's cwd, which would double a relative outdir (out/host-shim/
+    // out/host-shim/target) and leave the archive path linked below empty.
+    let shim_target = std::path::absolute(shim.join("target")).map_err(|e| e.to_string())?;
     let st = std::process::Command::new("cargo")
         .args(["build", "--release"])
         .current_dir(&shim)
         // Pin the shim target dir: an inherited CARGO_TARGET_DIR would
         // move the archive away from the path linked below.
-        .env("CARGO_TARGET_DIR", shim.join("target"))
+        .env("CARGO_TARGET_DIR", shim_target)
         .status()
         .map_err(|e| format!("cargo build host shim: {e}"))?;
     if !st.success() {
