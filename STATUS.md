@@ -6450,6 +6450,12 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     references; GC is not observable in T0). Test
     `weakmap_weakset_subset`.
 
+1075. **T0 console.log argument joining**: the last argument was printed with
+    `newline=true`, which skipped the separator, so `console.log(1, 2, "x")`
+    printed "1 2x". The final argument now gets the same single-space
+    separator as earlier ones ("1 2 x", matching Node). Test
+    `console_log_joins_arguments_with_spaces`.
+
 1014. **Class source in toString** (swarm fntostring2): the class
     constructor keeps the whole class source slice; FE0C prefers a stored
     source over the `class Name {}` brand (brand still drives the guard

@@ -3889,6 +3889,11 @@ impl<'m> Vm<'m> {
             Op::Print { value, newline } => {
                 let s = vals[*value as usize].to_display();
                 if *newline {
+                    // The final argument still needs the separator
+                    // between it and earlier ones on the same line.
+                    if !partial.is_empty() {
+                        partial.push(' ');
+                    }
                     partial.push_str(&s);
                     let line = std::mem::take(partial);
                     if let Some(h) = self.host.as_mut() {
@@ -5059,6 +5064,16 @@ console.log(t.codePointAt(1));
              console.log(s.size);\n",
         );
         assert_eq!(lines, vec!["nan", "zero", "obj", "undefined", "2"]);
+    }
+
+    #[test]
+    fn console_log_joins_arguments_with_spaces() {
+        // Node joins console.log arguments with one space, including the
+        // last one before the newline.
+        let (_, lines) = run_src_native(
+            "console.log(1, 2, \"x\");\nconsole.log(\"a\");\nconsole.log(\"p\", \"q\");\n",
+        );
+        assert_eq!(lines, vec!["1 2 x", "a", "p q"]);
     }
 
     #[test]

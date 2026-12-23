@@ -131,7 +131,7 @@ These are deliberate, documented gaps, not regressions:
   bound the synchronous prefix is deferred (recorded trade). Async
   generators and `for await` remain unsupported.
 - **T0 oracle**: no closures, no `this` for ordinary methods, limited `Map`/`Set`
-  construction from user iterators, no WeakMap/WeakSet.
+  construction from user iterators.
 - **D1**: some union positions still explicit Errs (e.g. VoidNum into `Arr{Num}`);
   `.cause` is tracked for locals in straight-line code only (not globals, loops,
   mixed kinds on one payload, or caught Errors); no multi-line stack traces.
