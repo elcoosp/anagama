@@ -6403,6 +6403,16 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     constructor, apply, bind, call, toString, arguments, caller, then the
     @@hasInstance symbol; no duplicate virtual entries).
 
+1072. **String wrappers, RegExp subject coercion, index delete**: String
+    wrapper objects forward String.prototype methods (both property reads and
+    method calls), RegExp test/exec coerce the subject with ToString (a Symbol
+    throws a TypeError; wrappers forward to their primitive), and deleting a
+    canonical index string on an array clears the element instead of a named
+    prop. Test `d0-string-wrapper-and-index-delete`. Corpus: is-date now
+    reaches the recorded regex-replace subset limit (re-pinned) and
+    lodash.unset matches Node, flipping to run (431 run / 59 Err / 0 diff).
+    Recorded remains: String.prototype.replace with a RegExp pattern.
+
 1014. **Class source in toString** (swarm fntostring2): the class
     constructor keeps the whole class source slice; FE0C prefers a stored
     source over the `class Name {}` brand (brand still drives the guard
