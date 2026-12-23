@@ -19649,6 +19649,15 @@ impl<'m> DynVm<'m> {
             Value::Fn(cl) => {
                 if name == "prototype" {
                     cl.proto.borrow().clone().unwrap_or(Value::Void)
+                } else if name == "length" {
+                    // Virtual: never inherit Function.prototype.length.
+                    cl.props
+                        .borrow()
+                        .iter()
+                        .rev()
+                        .find(|(n, _)| n == name)
+                        .map(|(_, v)| v.clone())
+                        .unwrap_or_else(|| Value::Num(self.fn_arity(obj).unwrap_or(0) as f64))
                 } else if name == "name" {
                     // Virtual: never inherit Function.prototype.name.
                     cl.props
@@ -28896,8 +28905,9 @@ impl<'m> DynVm<'m> {
             let f = self.sentinel_cached(code);
             let _ = self.dyn_field_set(&proto, name, f);
         }
-        // Function.prototype's own name (Node: "").
+        // Function.prototype's own name/length (Node: "" and 0).
         let _ = self.dyn_field_set(&proto, "name", Value::Str(String::new()));
+        let _ = self.dyn_field_set(&proto, "length", Value::Num(0.0));
         // Function.prototype[@@hasInstance] is the ordinary hasInstance
         // algorithm, non-writable/non-configurable: assigning
         // `G[Symbol.hasInstance] = fn` is rejected by [[Set]] instead of
@@ -36294,10 +36304,19 @@ impl<'m> DynVm<'m> {
                             stack.push(p);
                             continue;
                         }
-                        if name == "length"
-                            && let Some(n) = self.fn_arity(&obj)
-                        {
-                            stack.push(Value::Num(n as f64));
+                        if name == "length" {
+                            // Always answer: never inherit
+                            // Function.prototype.length.
+                            let own = cl
+                                .props
+                                .borrow()
+                                .iter()
+                                .rev()
+                                .find(|(n, _)| n == &name)
+                                .map(|(_, v)| v.clone());
+                            stack.push(own.unwrap_or_else(|| {
+                                Value::Num(self.fn_arity(&obj).unwrap_or(0) as f64)
+                            }));
                             continue;
                         }
                         if name == "__proto__" {

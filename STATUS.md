@@ -6371,7 +6371,9 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     always answered virtually (own slot, then the display/source-name tables,
     then "") instead of falling through to the prototype; String's constructor
     name is modeled like every other sentinel (the old exclusion existed only
-    to keep a corpus pin). Function.prototype carries its own `name` (""). The
+    to keep a corpus pin). Function.prototype carries its own `name` ("") and
+    `length` (0); both reads stay virtual on functions so they never shadow a
+    builtin's real value. The
     pinned `typeof` corpus lib now matches Node and flipped from Err to run
     (corpus: 428 run / 60 Err / 2 diff). Recorded remains: Function.prototype
     is still an ordinary object (no callable typeof, no own
