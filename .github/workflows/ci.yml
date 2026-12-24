@@ -22,18 +22,22 @@ jobs:
         id: fmt
         continue-on-error: true
         run: cargo fmt --all --check
+      - name: install whizzler (drop-in cargo accelerator)
+        run: |
+          curl -fsSL https://github.com/WhizzleWhizzle/whizzler/releases/latest/download/install.sh | sh
+          echo "$HOME/.whizzler/bin" >> "$GITHUB_PATH"
       - name: clippy -D warnings
         id: clippy
         continue-on-error: true
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: whizzler clippy --workspace --all-targets -- -D warnings
       - name: cargo check (LLVM off, no V8)
         id: check
         continue-on-error: true
-        run: cargo check --workspace
+        run: whizzler check --workspace
       - name: unit tests (V8-free/LLVM-free)
         id: test
         continue-on-error: true
-        run: cargo test --workspace --lib
+        run: whizzler test --workspace --lib
       - name: docs zero-width check
         id: docs
         continue-on-error: true
@@ -76,7 +80,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.100.1"
+      - name: install whizzler (drop-in cargo accelerator)
+        if: runner.os != 'Windows'
+        run: |
+          curl -fsSL https://github.com/WhizzleWhizzle/whizzler/releases/latest/download/install.sh | sh
+          echo "$HOME/.whizzler/bin" >> "$GITHUB_PATH"
+      - run: whizzler test --workspace
+        if: runner.os != 'Windows'
       - run: cargo test --workspace
+        if: runner.os == 'Windows'
       - run: cargo bench --workspace --no-run
 
   weekly-update:
