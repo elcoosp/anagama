@@ -60,7 +60,10 @@
 //! plus an optional options argument of any kind, whose `cause` is not
 //! modeled). One kind covers every class, so a catch variable may hold any
 //! of them; `.name`/`.message` read the payload, and `String(e)`/template
-//! text/whole-Error print use `name` or `name: message`. `.stack` follows
+//! text/whole-Error print use `name` or `name: message`. `.cause` is
+//! tracked per payload cell (locals, module globals across functions,
+//! loops, caught Errors, and loosened/thrown pair causes via payload
+//! slots 5/6); `.stack` follows
 //! Node's accessor: the first access formats the then-current name/message
 //! and caches it, later accesses (after `e.name = ...`) return the cached
 //! text, and `e.stack = <string>` overwrites it; only the first line is
@@ -72,12 +75,9 @@
 //! primitives. `.name = ...`/`.message = ...` stores update the payload,
 //! so `String(e)` follows. The Error constructors are recognized as
 //! direct callees of `LoadBuiltin` and through a local/global holding one
-//! (`let C = Error; new C(...)`). Recorded gaps: `.cause` reads/stores
-//! (a read site cannot recover the stored value's static kind: the
-//! payload is homogeneous, typed per instruction, and D1 has no dynamic
-//! kind dispatch, so an arbitrary cause cannot be reloaded), non-string
-//! `.name`/`.message`/`.stack` stores (same reason: the slots reload as
-//! Str), `var`-declared constructor locals (the general union-local gap),
+//! (`let C = Error; new C(...)`). Recorded gaps: non-string
+//! `.name`/`.message`/`.stack` stores (the slots reload as Str),
+//! `var`-declared constructor locals (the general union-local gap),
 //! Node's multi-line stack trace, and `console.log(e)` not populating
 //! the stack cache (print uses the first line directly).
 //!
@@ -110,16 +110,21 @@
 //! function table (LIR CALL_INDIRECT) across RefVm, Cranelift,
 //! copy-and-patch stencils, and wasm. Function values flow through
 //! locals, globals, direct-call args and unanimous returns; `typeof` is
-//! "function" and truthiness is always true. Phase 2 adds by-value
-//! immutable captures: a capturing closure's runtime payload is a heap
-//! env array `[fnptr, c0, ..]`, template capture params follow the
-//! declared params, capture kinds are inferred unanimously from
-//! creation sites, and CALL_INDIRECT appends the loaded captures after
-//! the declared call args. Mutable/live-binding captures (reassigned or
-//! late-initialized cell locals, ReboxLocal, BindCapture) stay explicit
-//! Errs, as do printing or comparing function values and mixed capture
-//! kinds; function identity through the func-index representation is
-//! not modeled (recorded gap).
+//! "function", truthiness is always true, printing uses Node's
+//! `[Function: name]` / `[Function (anonymous)]` format, and strict
+//! equality compares template identity (zero-capture) or env pointer
+//! identity (capturing). Phase 3 captures are heap cells `[flag, elem]`
+//! shared with the template's capture locals: a capturing closure's
+//! runtime payload is `[fnptr, cell0, ..]`, so writes through any alias
+//! are live bindings (including hoisted nested fn declarations that
+//! capture before initialization, per-iteration ReboxLocal/Keep and
+//! BindCapture self/mutual recursion). Capture kinds are inferred from
+//! creation sites and compatible unions widen (Num/Str -> NumStr,
+//! Num/Void -> VoidNum, Obj/Null -> ObjNull, Bool/Num/ArrIdx ->
+//! PhiBool/ArrIdx); truly mixed families, non-Num ArrIdx captures and
+//! NumStr union returns stay explicit Errs. Zero-capture closure fresh
+//! identity remains a recorded gap (the func-index representation
+//! shares one value).
 //!
 //! Non-participating captures use the undefined Ptr sentinel
 //! (UNDEF_STR = -1): a Str checked get records flag 0 for it (typeof,
@@ -142,7 +147,7 @@
 use crate::{ByteInst, DynFn, DynModule};
 use anagama_lir::{Inst as LInst, LBlock, LShape, LTerm, LTy, LirFunction, LirModule, op};
 use anagama_syntax::BinOpKind;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Scalar element kind of a (possibly nested) D1 array.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -372,6 +377,10 @@ struct ErrorCell {
     /// When the cause is itself a tracked Error, its cell (so
     /// `e.cause.message` keeps the inner payload's field knowledge).
     cause_cell: Option<usize>,
+    /// Cause kinds stored through tracked stores (uniformity check).
+    assigned: Vec<Kind>,
+    /// Cross-fn module-global cause seed: a call does not drop it.
+    global_seed: bool,
 }
 
 /// Full per-fn lowering output (Batch EH).
@@ -387,6 +396,9 @@ type LowerFullOut = (
     std::collections::HashMap<u32, Kind>,
     std::collections::HashSet<u32>,
     CaptureSites,
+    std::collections::HashMap<u32, Kind>,
+    bool,
+    std::collections::HashMap<u32, Kind>,
 );
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -550,6 +562,28 @@ struct FnLower {
     /// only trusted for straight-line reads: a loop can re-execute an
     /// already-lowered read after a later store changed the payload.
     cause_reads_ok: bool,
+    /// D1 closures Phase 3: local indices backed by heap cells (all cell
+    /// locals: `f.cell_locals` plus every capture param, whose env slot
+    /// is always a cell pointer). Single-slot cells hold the payload;
+    /// pair-backed kinds use `[flag, elem]`.
+    cell_locals: HashSet<u32>,
+    /// SSA ids pushed by `LoadCell` (cell pointers, not values).
+    cell_ptrs: HashSet<u32>,
+    /// Template display names by function index (function printing).
+    fn_names: Vec<String>,
+    /// PAH61: module-global index -> Error payload cell it currently holds.
+    global_cell: HashMap<u32, usize>,
+    /// Catch block -> Error payload cell thrown into it (unanimous only).
+    catch_cells: HashMap<usize, Option<usize>>,
+    /// Module-global index -> stored Error cause kind (cross-fn seed).
+    global_store_cause: HashMap<u32, Kind>,
+    /// Current bytecode pc being lowered (inclusive index).
+    cur_pc: usize,
+    /// A LoadCell read a local whose kind was not yet known (re-probe).
+    unknown_loadcell: bool,
+    /// Local kinds seen at LoadCell (compared with the final map to
+    /// detect a live binding whose kind later widened).
+    cell_load_seen: HashMap<u32, Kind>,
 }
 
 impl FnLower {
@@ -599,22 +633,56 @@ impl FnLower {
     }
     fn load_local_kind(&mut self, i: u32) -> Result<(), String> {
         let k = self.local_kinds.get(&i).copied().unwrap_or(Kind::Num);
-        if matches!(
-            k,
-            Kind::ArrIdx | Kind::PhiBool | Kind::ObjNull { .. } | Kind::NumStr | Kind::VoidNum
-        ) {
-            // Reconstruct an ArrIdx/PhiBool/ObjNull/NumStr/VoidNum handle from the stored pair.
-            let pair = *self
-                .local_idx_pairs
-                .get(&i)
-                .ok_or("D1 internal: ArrIdx local without pair")?;
+        if Self::pair_kind(k) {
+            let default_ek = match k {
+                Kind::ObjNull { shape } => Kind::Obj { shape },
+                _ => Kind::Num,
+            };
+            let (flag, elem, ek) = if self.cell_locals.contains(&i) {
+                let cell = self.cell_ptr_of(i);
+                let cell_ek = if k == Kind::NumStr {
+                    Kind::NumStr
+                } else {
+                    default_ek
+                };
+                let (flag, elem) = self.cell_get_pair(cell, cell_ek);
+                (flag, elem, default_ek)
+            } else {
+                // Reconstruct an ArrIdx/PhiBool/ObjNull/NumStr/VoidNum
+                // handle from the stored pair (preserving the element kind).
+                let (fs, es, pek) = *self
+                    .local_idx_pairs
+                    .get(&i)
+                    .ok_or("D1 internal: pair local without pair")?;
+                let elem_ty = if k == Kind::NumStr {
+                    LTy::I64
+                } else {
+                    Self::pair_elem_ty(pek)
+                };
+                (
+                    self.load_local_typed(fs, LTy::I64),
+                    self.load_local_typed(es, elem_ty),
+                    pek,
+                )
+            };
+            let (nf, ne) = match self.local_idx_pairs.get(&i) {
+                Some((f, e, _)) => (*f, *e),
+                None => self.alloc_tmp_pair()?,
+            };
+            self.store_local(nf, flag);
+            self.store_local(ne, elem);
+            self.local_idx_pairs.insert(i, (nf, ne, ek));
             let dummy = self.alloc();
-            self.idx_results.insert(dummy, pair);
+            self.idx_results.insert(dummy, (nf, ne, ek));
             self.push_k(dummy, k);
             return Ok(());
         }
-        let ty = kind_lty(k);
-        let v = self.load_local_typed(i, ty);
+        let v = if self.cell_locals.contains(&i) {
+            let cell = self.cell_ptr_of(i);
+            self.cell_get_scalar(cell, k)
+        } else {
+            self.load_local_typed(i, kind_lty(k))
+        };
         if let Some(class) = self.local_err_ctor.get(&i).copied() {
             // PAH58: the loaded SSA again denotes the ctor.
             self.err_ctor.insert(v, class);
@@ -813,7 +881,7 @@ impl FnLower {
     /// change it), so the slot starts empty with flag 0. PAH61: every
     /// payload gets a tracking cell whose cause starts as undefined.
     fn new_error_value(&mut self, name: u32, msg: u32, class: &str) -> u32 {
-        let arr = self.fresh(op::ALLOC_ARR, LTy::Ptr, 0, 0, 0, 0, 6);
+        let arr = self.fresh(op::ALLOC_ARR, LTy::Ptr, 0, 0, 0, 0, 8);
         let i0 = self.const_i(0);
         self.emit(LInst::new(
             op::STORE_ARR,
@@ -874,10 +942,36 @@ impl FnLower {
         ));
         // PAH61: a fresh payload's cause is undefined; the cell lets a
         // later cause store/read through any alias stay kind-exact.
+        // Slot 6 holds a pair-backed cause's element payload.
+        let i5 = self.const_i(5);
+        let zf = self.const_f(0.0);
+        self.emit(LInst::new(
+            op::STORE_ARR,
+            LTy::F64,
+            u32::MAX,
+            arr,
+            i5,
+            zf,
+            0,
+            0,
+        ));
+        let i6 = self.const_i(6);
+        self.emit(LInst::new(
+            op::STORE_ARR,
+            LTy::F64,
+            u32::MAX,
+            arr,
+            i6,
+            zf,
+            0,
+            0,
+        ));
         let cell = self.error_cells.len();
         self.error_cells.push(ErrorCell {
             cause: Some(Kind::Void),
             cause_cell: None,
+            assigned: Vec::new(),
+            global_seed: false,
         });
         self.value_cell.insert(arr, cell);
         arr
@@ -997,8 +1091,10 @@ impl FnLower {
     /// name/message/stack reads keep working).
     fn invalidate_error_cells(&mut self) {
         for c in &mut self.error_cells {
-            c.cause = None;
-            c.cause_cell = None;
+            if !c.global_seed {
+                c.cause = None;
+                c.cause_cell = None;
+            }
         }
     }
     /// PAH61: `.cause` slot payload type for a statically known kind.
@@ -1025,27 +1121,68 @@ impl FnLower {
         kval: Kind,
         fname: &str,
     ) -> Result<(), String> {
-        if Self::cause_slot_ty(kval).is_none() {
-            return Err(format!(
-                "D1 v0: Error cause store kind {kval:?} unsupported in {fname}"
+        if Self::pair_kind(kval) {
+            let (fs, es, ek) = *self
+                .idx_results
+                .get(&val)
+                .ok_or("D1 internal: pair cause without slots")?;
+            if kval == Kind::ArrIdx && ek != Kind::Num {
+                return Err(format!(
+                    "D1 v0: Error cause store ArrIdx elem kind {ek:?} unsupported in {fname}"
+                ));
+            }
+            let flag = self.load_local_typed(fs, LTy::I64);
+            let elem_ty = if kval == Kind::NumStr {
+                LTy::I64
+            } else {
+                Self::pair_elem_ty(ek)
+            };
+            let elem = self.load_local_typed(es, elem_ty);
+            let i5 = self.const_i(5);
+            self.emit(LInst::new(
+                op::STORE_ARR,
+                LTy::I64,
+                u32::MAX,
+                ev,
+                i5,
+                flag,
+                0,
+                0,
+            ));
+            let i6 = self.const_i(6);
+            self.emit(LInst::new(
+                op::STORE_ARR,
+                elem_ty,
+                u32::MAX,
+                ev,
+                i6,
+                elem,
+                0,
+                0,
+            ));
+        } else {
+            if Self::cause_slot_ty(kval).is_none() {
+                return Err(format!(
+                    "D1 v0: Error cause store kind {kval:?} unsupported in {fname}"
+                ));
+            }
+            let stored = if kval == Kind::Void {
+                self.const_f(0.0)
+            } else {
+                val
+            };
+            let i5 = self.const_i(5);
+            self.emit(LInst::new(
+                op::STORE_ARR,
+                LTy::Void,
+                u32::MAX,
+                ev,
+                i5,
+                stored,
+                0,
+                0,
             ));
         }
-        let stored = if kval == Kind::Void {
-            self.const_f(0.0)
-        } else {
-            val
-        };
-        let i5 = self.const_i(5);
-        self.emit(LInst::new(
-            op::STORE_ARR,
-            LTy::Void,
-            u32::MAX,
-            ev,
-            i5,
-            stored,
-            0,
-            0,
-        ));
         let val_cell = if kval == Kind::Error {
             self.cell_of(val)
         } else {
@@ -1055,6 +1192,7 @@ impl FnLower {
             Some(c) => {
                 self.error_cells[c].cause = Some(kval);
                 self.error_cells[c].cause_cell = val_cell;
+                self.error_cells[c].assigned.push(kval);
             }
             None => self.invalidate_error_cells(),
         }
@@ -1063,11 +1201,6 @@ impl FnLower {
     /// PAH61: read `.cause` when its kind is statically known. A loop can
     /// re-execute this read after a later store, so reads Err there.
     fn error_cause_get(&mut self, ev: u32, fname: &str) -> Result<(u32, Kind), String> {
-        if !self.cause_reads_ok {
-            return Err(format!(
-                "D1 v0: Error field cause read in a fn with a loop unsupported in {fname}"
-            ));
-        }
         let Some(cell) = self.cell_of(ev) else {
             return Err(format!("D1 v0: Error field cause unsupported in {fname}"));
         };
@@ -1076,8 +1209,54 @@ impl FnLower {
                 "D1 v0: Error field cause kind unknown at this point in {fname}"
             ));
         };
+        if !self.cause_reads_ok {
+            // A loop can re-execute this read after a later store. It is
+            // safe when every recorded store to this payload uses the
+            // same non-Void kind (no other kind can ever be loaded).
+            let uniform =
+                k != Kind::Void && self.error_cells[cell].assigned.iter().all(|x| *x == k);
+            if !uniform {
+                return Err(format!(
+                    "D1 v0: Error field cause read in a fn with a loop unsupported in {fname}"
+                ));
+            }
+        }
         if k == Kind::Void {
             return Ok((self.const_f(0.0), Kind::Void));
+        }
+        if Self::pair_kind(k) {
+            if k == Kind::ArrIdx {
+                let ek = self.error_cells[cell]
+                    .assigned
+                    .first()
+                    .copied()
+                    .unwrap_or(Kind::ArrIdx);
+                if ek == Kind::ArrIdx {
+                    // element kind is Num for pair-backed causes
+                }
+            }
+            let i5 = self.const_i(5);
+            let flag = self.fresh(op::LOAD_ARR, LTy::I64, ev, i5, 0, 0, 0);
+            let i6 = self.const_i(6);
+            let elem_ty = if k == Kind::NumStr {
+                LTy::I64
+            } else {
+                Self::pair_elem_ty(match k {
+                    Kind::ObjNull { shape } => Kind::Obj { shape },
+                    _ => Kind::Num,
+                })
+            };
+            let elem = self.fresh(op::LOAD_ARR, elem_ty, ev, i6, 0, 0, 0);
+            let (fs, es) = self.alloc_tmp_pair()?;
+            self.store_local(fs, flag);
+            self.store_local(es, elem);
+            let ek = match k {
+                Kind::ObjNull { shape } => Kind::Obj { shape },
+                _ => Kind::Num,
+            };
+            let dummy = self.alloc();
+            self.idx_results.insert(dummy, (fs, es, ek));
+            return Ok((dummy, k));
         }
         let ty = Self::cause_slot_ty(k)
             .ok_or_else(|| format!("D1 internal: cause kind {k:?} without a slot type"))?;
@@ -1186,6 +1365,21 @@ impl FnLower {
             _ => Err(format!("D1 v0: Error message kind {k:?} unsupported")),
         }
     }
+    /// Node's console.log display for a function value: named
+    /// declarations format `[Function: name]`, anonymous closure
+    /// templates `[Function (anonymous)]`.
+    fn fn_display(&self, func: u32) -> String {
+        let name = self
+            .fn_names
+            .get(func as usize)
+            .map(String::as_str)
+            .unwrap_or("");
+        if name.is_empty() || name.starts_with("__closure_") || name.starts_with("__anagama") {
+            "[Function (anonymous)]".to_string()
+        } else {
+            format!("[Function: {name}]")
+        }
+    }
     /// PAH57: string form of a scalar value for multi-argument print
     /// (Node joins console.log arguments with one space).
     fn print_str_of(&mut self, v: u32, k: Kind, fname: &str) -> Result<u32, String> {
@@ -1199,6 +1393,7 @@ impl FnLower {
             Kind::Void => Ok(self.const_str("undefined")),
             Kind::Null => Ok(self.const_str("null")),
             Kind::Error => self.display_error(v),
+            Kind::Fn { func, .. } => Ok(self.const_str(&self.fn_display(func))),
             _ => Err(format!(
                 "D1 v0: multi-arg print of kind {k:?} unsupported in {fname}"
             )),
@@ -1413,6 +1608,260 @@ impl FnLower {
             0,
         ));
     }
+    /// D1 closures Phase 3: pair-backed kinds live in two cell slots
+    /// `[flag, elem]`; scalar/ptr kinds use slot 0 only.
+    fn pair_kind(k: Kind) -> bool {
+        matches!(
+            k,
+            Kind::ArrIdx | Kind::PhiBool | Kind::ObjNull { .. } | Kind::NumStr | Kind::VoidNum
+        )
+    }
+    fn pair_elem_ty(ek: Kind) -> LTy {
+        if ek == Kind::NumStr {
+            LTy::I64
+        } else if matches!(
+            ek,
+            Kind::Str | Kind::IdxStr | Kind::Arr { .. } | Kind::Obj { .. } | Kind::Regex(_)
+        ) {
+            LTy::Ptr
+        } else {
+            LTy::F64
+        }
+    }
+    fn new_cell(&mut self) -> u32 {
+        let cell = self.fresh(op::ALLOC_ARR, LTy::Ptr, 0, 0, 0, 0, 2);
+        let i0 = self.const_i(0);
+        let z = self.const_f(0.0);
+        self.emit(LInst::new(
+            op::STORE_ARR,
+            LTy::F64,
+            u32::MAX,
+            cell,
+            i0,
+            z,
+            0,
+            0,
+        ));
+        let i1 = self.const_i(1);
+        self.emit(LInst::new(
+            op::STORE_ARR,
+            LTy::F64,
+            u32::MAX,
+            cell,
+            i1,
+            z,
+            0,
+            0,
+        ));
+        cell
+    }
+    fn cell_ptr_of(&mut self, i: u32) -> u32 {
+        self.load_local_typed(i, LTy::Ptr)
+    }
+    fn cell_put_scalar(&mut self, cell: u32, v: u32, k: Kind) {
+        let i0 = self.const_i(0);
+        self.emit(LInst::new(
+            op::STORE_ARR,
+            kind_lty(k),
+            u32::MAX,
+            cell,
+            i0,
+            v,
+            0,
+            0,
+        ));
+    }
+    fn cell_put_pair(&mut self, cell: u32, flag_v: u32, elem_v: u32, ek: Kind) {
+        let i0 = self.const_i(0);
+        self.emit(LInst::new(
+            op::STORE_ARR,
+            LTy::I64,
+            u32::MAX,
+            cell,
+            i0,
+            flag_v,
+            0,
+            0,
+        ));
+        let i1 = self.const_i(1);
+        self.emit(LInst::new(
+            op::STORE_ARR,
+            Self::pair_elem_ty(ek),
+            u32::MAX,
+            cell,
+            i1,
+            elem_v,
+            0,
+            0,
+        ));
+    }
+    fn cell_get_scalar(&mut self, cell: u32, k: Kind) -> u32 {
+        let i0 = self.const_i(0);
+        self.fresh(op::LOAD_ARR, kind_lty(k), cell, i0, 0, 0, 0)
+    }
+    fn cell_get_pair(&mut self, cell: u32, ek: Kind) -> (u32, u32) {
+        let i0 = self.const_i(0);
+        let flag = self.fresh(op::LOAD_ARR, LTy::I64, cell, i0, 0, 0, 0);
+        let i1 = self.const_i(1);
+        let elem = self.fresh(op::LOAD_ARR, Self::pair_elem_ty(ek), cell, i1, 0, 0, 0);
+        (flag, elem)
+    }
+    /// Fresh cell from a stack value (scalar or pair handle).
+    fn cell_from_value(&mut self, v: u32, k: Kind) -> Result<u32, String> {
+        let cell = self.new_cell();
+        if Self::pair_kind(k) {
+            let (fs, es, ek) = *self
+                .idx_results
+                .get(&v)
+                .ok_or("D1 internal: pair value without slots")?;
+            let flag = self.load_local_typed(fs, LTy::I64);
+            let elem_ty = if k == Kind::NumStr {
+                LTy::I64
+            } else {
+                Self::pair_elem_ty(ek)
+            };
+            let elem = self.load_local_typed(es, elem_ty);
+            self.cell_put_pair(cell, flag, elem, ek);
+        } else {
+            self.cell_put_scalar(cell, v, k);
+        }
+        Ok(cell)
+    }
+    /// Read the value stored in a cell (scalar SSA or reconstructed pair
+    /// handle) with its recorded kind.
+    fn cell_read_value(&mut self, cell: u32, k: Kind) -> Result<(u32, Kind), String> {
+        if Self::pair_kind(k) {
+            let ek = match k {
+                Kind::ObjNull { shape } => Kind::Obj { shape },
+                Kind::NumStr => Kind::Num,
+                Kind::ArrIdx | Kind::PhiBool | Kind::VoidNum => Kind::Num,
+                _ => Kind::Num,
+            };
+            let cell_ek = if k == Kind::NumStr { Kind::NumStr } else { ek };
+            let (flag, elem) = self.cell_get_pair(cell, cell_ek);
+            let (fs, es) = self.alloc_tmp_pair()?;
+            self.store_local(fs, flag);
+            self.store_local(es, elem);
+            let dummy = self.alloc();
+            self.idx_results.insert(dummy, (fs, es, ek));
+            Ok((dummy, k))
+        } else {
+            let v = self.cell_get_scalar(cell, k);
+            Ok((v, k))
+        }
+    }
+    /// Convert a stack capture value to the cell representation for the
+    /// template's inferred capture kind, including the supported
+    /// union widenings (Num/Str -> NumStr, Num/Void -> VoidNum,
+    /// Obj/Null -> ObjNull, Num/Bool/ArrIdx(Num) -> PhiBool/ArrIdx).
+    fn capture_cell_for(
+        &mut self,
+        v: u32,
+        k: Kind,
+        expected: Kind,
+        fname: &str,
+    ) -> Result<u32, String> {
+        if self.cell_ptrs.remove(&v) {
+            if k == expected {
+                return Ok(v);
+            }
+            let (val, vk) = self.cell_read_value(v, k)?;
+            return self.capture_cell_for(val, vk, expected, fname);
+        }
+        if k == expected {
+            if Self::pair_kind(k) && k == Kind::ArrIdx {
+                let (_, _, ek) = *self
+                    .idx_results
+                    .get(&v)
+                    .ok_or("D1 internal: ArrIdx without slots")?;
+                if ek != Kind::Num {
+                    return Err(format!(
+                        "D1 v0: closure ArrIdx capture with elem kind {ek:?} unsupported in {fname}"
+                    ));
+                }
+            }
+            return self.cell_from_value(v, k);
+        }
+        let cell = self.new_cell();
+        match (expected, k) {
+            (Kind::NumStr, Kind::Num) => {
+                let one = self.const_i(1);
+                let bits = self.bitcast(v, LTy::I64)?;
+                self.cell_put_pair(cell, one, bits, Kind::Num);
+            }
+            (Kind::NumStr, Kind::Str | Kind::IdxStr) => {
+                let three = self.const_i(3);
+                let bits = self.bitcast(v, LTy::I64)?;
+                self.cell_put_pair(cell, three, bits, Kind::Num);
+            }
+            (Kind::VoidNum, Kind::Num) => {
+                let one = self.const_i(1);
+                self.cell_put_pair(cell, one, v, Kind::Num);
+            }
+            (Kind::VoidNum, Kind::Void) => {
+                let zero = self.const_i(0);
+                let nan = self.const_f(f64::NAN);
+                self.cell_put_pair(cell, zero, nan, Kind::Num);
+            }
+            (Kind::ObjNull { .. }, Kind::Obj { .. }) => {
+                let one = self.const_i(1);
+                self.cell_put_pair(cell, one, v, Kind::Obj { shape: 0 });
+            }
+            (Kind::ObjNull { .. }, Kind::Null) => {
+                let zero = self.const_i(0);
+                self.cell_put_pair(cell, zero, zero, Kind::Obj { shape: 0 });
+            }
+            (Kind::PhiBool, Kind::Bool) => {
+                let two = self.const_i(2);
+                self.cell_put_pair(cell, two, v, Kind::Num);
+            }
+            (Kind::PhiBool, Kind::Num) => {
+                let one = self.const_i(1);
+                self.cell_put_pair(cell, one, v, Kind::Num);
+            }
+            (Kind::PhiBool | Kind::ArrIdx, Kind::ArrIdx) => {
+                let (fs, es, ek) = *self
+                    .idx_results
+                    .get(&v)
+                    .ok_or("D1 internal: ArrIdx without slots")?;
+                if ek != Kind::Num {
+                    return Err(format!(
+                        "D1 v0: closure ArrIdx capture with elem kind {ek:?} unsupported in {fname}"
+                    ));
+                }
+                let flag = self.load_local_typed(fs, LTy::I64);
+                let elem = self.load_local_typed(es, LTy::F64);
+                self.cell_put_pair(cell, flag, elem, Kind::Num);
+            }
+            (Kind::ArrIdx, Kind::Num) => {
+                let one = self.const_i(1);
+                self.cell_put_pair(cell, one, v, Kind::Num);
+            }
+            _ => {
+                return Err(format!(
+                    "D1 v0: closure capture kind mismatch ({k:?} vs expected {expected:?}) unsupported in {fname}"
+                ));
+            }
+        }
+        Ok(cell)
+    }
+    /// Write a scalar local (through its cell for cell locals).
+    fn write_local_scalar(&mut self, i: u32, v: u32, k: Kind) {
+        if self.cell_locals.contains(&i) {
+            let cell = self.cell_ptr_of(i);
+            self.cell_put_scalar(cell, v, k);
+        } else {
+            self.store_local(i, v);
+        }
+    }
+    /// Mirror a pair-backed local store into its cell when it is a cell
+    /// local (temp pair slots keep working as the read cache).
+    fn write_local_pair_cell(&mut self, i: u32, flag_v: u32, elem_v: u32, ek: Kind) {
+        if self.cell_locals.contains(&i) {
+            let cell = self.cell_ptr_of(i);
+            self.cell_put_pair(cell, flag_v, elem_v, ek);
+        }
+    }
     fn pop(&mut self) -> Result<u32, String> {
         Ok(self.pop_k()?.0)
     }
@@ -1541,6 +1990,11 @@ impl FnLower {
     /// caller may redirect `cur_block` when the throw is conditional
     /// (the RegExp constructor's runtime flag check).
     fn emit_throw(&mut self, v: u32, k: Kind, fname: &str) -> Result<(), String> {
+        let thrown_cell = if k == Kind::Error {
+            self.cell_of(v)
+        } else {
+            None
+        };
         if k == Kind::NumStr {
             return Err(format!("D1 v0: Num|Str union throw unsupported in {fname}"));
         }
@@ -1568,6 +2022,12 @@ impl FnLower {
             // (dummy of the thrown kind), record the handler snapshot,
             // branch like strict.
             if let Some((catch_block, height)) = self.handlers.last().copied() {
+                if k == Kind::Error {
+                    let e = self.catch_cells.entry(catch_block).or_insert(thrown_cell);
+                    if *e != thrown_cell {
+                        *e = None;
+                    }
+                }
                 let dv = match k {
                     Kind::Str | Kind::IdxStr => self.const_str(""),
                     Kind::Arr { .. } => self.fresh(op::ALLOC_ARR, LTy::Ptr, 0, 0, 0, 0, 0),
@@ -1620,6 +2080,12 @@ impl FnLower {
                 packed_flag,
             ));
             if let Some((catch_block, height)) = self.handlers.pop() {
+                if k == Kind::Error {
+                    let e = self.catch_cells.entry(catch_block).or_insert(thrown_cell);
+                    if *e != thrown_cell {
+                        *e = None;
+                    }
+                }
                 let lv = self.fresh(op::LOAD_GLOBAL, vty, 0, 0, 0, 0, packed_val);
                 let zero_f = self.const_f(0.0);
                 self.emit(LInst::new(
@@ -2904,27 +3370,39 @@ fn infer_capture_assign(
                 ));
             }
             for (pos, k) in ks.iter().enumerate() {
-                if matches!(
-                    k,
-                    Kind::ArrIdx
-                        | Kind::PhiBool
-                        | Kind::NumStr
-                        | Kind::ObjNull { .. }
-                        | Kind::VoidNum
-                ) {
-                    return Err(format!(
-                        "D1 v0: unsupported closure capture kind {k:?} (capture {pos} of {}) in {caller}",
-                        m.functions[fi].name
-                    ));
-                }
                 match assign[pos] {
                     None => assign[pos] = Some(*k),
                     Some(prev) if prev == *k => {}
                     Some(prev) => {
-                        return Err(format!(
-                            "D1 v0: mixed closure capture kinds {prev:?} vs {k:?} at capture {pos} of {} in {caller}",
-                            m.functions[fi].name
-                        ));
+                        let widened = if let Some(w) = numstr_marker_kind(prev, *k) {
+                            Some(w)
+                        } else if let Some(w) = objnull_marker_kind(prev, *k) {
+                            Some(w)
+                        } else if let Some(w) = voidnum_marker_kind(prev, *k) {
+                            Some(w)
+                        } else if matches!(
+                            (prev, *k),
+                            (Kind::PhiBool, Kind::Bool | Kind::Num | Kind::ArrIdx)
+                                | (Kind::Bool | Kind::Num | Kind::ArrIdx, Kind::PhiBool)
+                        ) {
+                            Some(Kind::PhiBool)
+                        } else if matches!(
+                            (prev, *k),
+                            (Kind::ArrIdx, Kind::Num) | (Kind::Num, Kind::ArrIdx)
+                        ) {
+                            Some(Kind::ArrIdx)
+                        } else {
+                            None
+                        };
+                        match widened {
+                            Some(w) => assign[pos] = Some(w),
+                            None => {
+                                return Err(format!(
+                                    "D1 v0: mixed closure capture kinds {prev:?} vs {k:?} at capture {pos} of {} in {caller}",
+                                    m.functions[fi].name
+                                ));
+                            }
+                        }
                     }
                 }
             }
@@ -3446,34 +3924,59 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
     let mut fn_throw_kinds: std::collections::HashMap<u32, Vec<Kind>> =
         std::collections::HashMap::new();
     let mut ret_assign: std::collections::HashMap<u32, Kind> = std::collections::HashMap::new();
+    let empty_local_kinds: HashMap<u32, Kind> = HashMap::new();
+    let mut local_kind_seeds: Vec<HashMap<u32, Kind>> = vec![HashMap::new(); m.functions.len()];
+    let mut any_unknown_loadcell = false;
+    let mut merged_global_error_cause: HashMap<u32, Kind> = HashMap::new();
     for (fi, f) in m.functions.iter().enumerate() {
         let params = vec![Kind::Num; f.params.len()];
         let caps = vec![Kind::Num; capture_counts[fi] as usize];
-        let (func, _temps, kinds, sites, ret_kinds, probe_used, gsk, thr_kinds, ge1, gx1, csites) =
-            lower_fn_full(
-                m,
-                f,
-                LowerSeeds {
-                    seed_kinds: &empty,
-                    param_kinds: &params,
-                    capture_kinds: &caps,
-                    callee_capture_kinds: &empty_captures,
-                    probe: true,
-                    call_ret_kinds: &std::collections::HashMap::new(),
-                    own_ret_kind: Kind::Num,
-                    callee_param_kinds: &std::collections::HashMap::new(),
-                    globals_id,
-                    global_kinds: Vec::new(),
-                    pass_a: true,
-                    global_elem_kinds: Vec::new(),
-                    regex_lits: &regex_lits,
-                    global_exec: &merged_global_exec,
-                    exc_kinds: std::collections::HashMap::new(),
-                    exc_sets: std::collections::HashMap::new(),
-                    exc_kind: None,
-                },
-            )?;
+        let (
+            func,
+            _temps,
+            kinds,
+            sites,
+            ret_kinds,
+            probe_used,
+            gsk,
+            thr_kinds,
+            ge1,
+            gx1,
+            csites,
+            lk,
+            unk,
+            gsc,
+        ) = lower_fn_full(
+            m,
+            f,
+            LowerSeeds {
+                seed_kinds: &empty,
+                local_kinds_seed: &empty_local_kinds,
+                global_error_cause: &merged_global_error_cause,
+                param_kinds: &params,
+                capture_kinds: &caps,
+                callee_capture_kinds: &empty_captures,
+                probe: true,
+                call_ret_kinds: &std::collections::HashMap::new(),
+                own_ret_kind: Kind::Num,
+                callee_param_kinds: &std::collections::HashMap::new(),
+                globals_id,
+                global_kinds: Vec::new(),
+                pass_a: true,
+                global_elem_kinds: Vec::new(),
+                regex_lits: &regex_lits,
+                global_exec: &merged_global_exec,
+                exc_kinds: std::collections::HashMap::new(),
+                exc_sets: std::collections::HashMap::new(),
+                exc_kind: None,
+            },
+        )?;
         all_capture_sites.extend(csites);
+        local_kind_seeds[fi] = lk;
+        any_unknown_loadcell |= unk;
+        for (gi, ck) in gsc {
+            merged_global_error_cause.insert(gi, ck);
+        }
         for (gi, gk) in gsk {
             // Batch PM/PS: concrete kinds win over Num placeholders;
             // ArrIdx/PhiBool pair markers win over every other kind
@@ -3499,6 +4002,12 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                     merged_global_kinds.insert(gi, Kind::VoidNum);
                     merged_global_elem_kinds.insert(gi, Kind::Num);
                 }
+                // An uninitialized global (Void store) narrows to the
+                // concrete kind stored later.
+                Some(prev) if *prev == Kind::Void && gk != Kind::Void => {
+                    merged_global_kinds.insert(gi, gk);
+                }
+                Some(_) if gk == Kind::Void => {}
                 Some(prev)
                     if *prev != gk
                         && *prev != Kind::Num
@@ -3712,6 +4221,7 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
             && merged_global_kinds.is_empty()
             && all_throw_kinds.is_empty()
             && !any_nonnum_capture
+            && !any_unknown_loadcell
         {
             if let Some(name) = probe_used_fns.first() {
                 return Err(format!(
@@ -3779,34 +4289,61 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
             let mut round_captures: Vec<(u32, Vec<Kind>, String)> = Vec::new();
             for (fi, f) in m.functions.iter().enumerate() {
                 let own_ret = ret_assign.get(&(fi as u32)).copied().unwrap_or(Kind::Num);
-                let (_func, _t, pkinds, psites, ret_kinds, _p, gsk2, _thr, ge2, gx2, pcaps) =
-                    lower_fn_full(
-                        m,
-                        f,
-                        LowerSeeds {
-                            seed_kinds: &merged,
-                            param_kinds: &cur_params[fi],
-                            capture_kinds: &cur_captures[fi],
-                            callee_capture_kinds: &callee_captures,
-                            probe: true,
-                            call_ret_kinds: &ret_assign,
-                            own_ret_kind: own_ret,
-                            callee_param_kinds: &callee_params,
-                            globals_id,
-                            global_kinds: global_seed.clone(),
-                            pass_a: false,
-                            global_elem_kinds: elem_seed.clone(),
-                            regex_lits: &regex_lits,
-                            global_exec: &merged_global_exec,
-                            exc_kinds: fn_exc_kinds.clone(),
-                            exc_sets: fn_exc_sets.clone(),
-                            exc_kind: module_exc_kind,
-                        },
-                    )?;
+                let (
+                    _func,
+                    _t,
+                    pkinds,
+                    psites,
+                    ret_kinds,
+                    _p,
+                    gsk2,
+                    _thr,
+                    ge2,
+                    gx2,
+                    pcaps,
+                    plk,
+                    punk,
+                    pgsc,
+                ) = lower_fn_full(
+                    m,
+                    f,
+                    LowerSeeds {
+                        seed_kinds: &merged,
+                        local_kinds_seed: &local_kind_seeds[fi],
+                        global_error_cause: &merged_global_error_cause,
+                        param_kinds: &cur_params[fi],
+                        capture_kinds: &cur_captures[fi],
+                        callee_capture_kinds: &callee_captures,
+                        probe: true,
+                        call_ret_kinds: &ret_assign,
+                        own_ret_kind: own_ret,
+                        callee_param_kinds: &callee_params,
+                        globals_id,
+                        global_kinds: global_seed.clone(),
+                        pass_a: false,
+                        global_elem_kinds: elem_seed.clone(),
+                        regex_lits: &regex_lits,
+                        global_exec: &merged_global_exec,
+                        exc_kinds: fn_exc_kinds.clone(),
+                        exc_sets: fn_exc_sets.clone(),
+                        exc_kind: module_exc_kind,
+                    },
+                )?;
                 for (callee, ks) in psites {
                     round_sites.push((callee, ks, f.name.clone()));
                 }
                 round_captures.extend(pcaps);
+                if local_kind_seeds[fi] != plk {
+                    local_kind_seeds[fi] = plk;
+                    changed = true;
+                }
+                any_unknown_loadcell |= punk;
+                for (gi, ck) in pgsc {
+                    if merged_global_error_cause.get(&gi).copied() != Some(ck) {
+                        merged_global_error_cause.insert(gi, ck);
+                        changed = true;
+                    }
+                }
                 for (sid, ks) in pkinds {
                     match merged.entry(sid) {
                         std::collections::hash_map::Entry::Vacant(e) => {
@@ -3879,6 +4416,10 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                         // Batch PS: pair markers win (stores convert);
                         // the string-index dummy placeholder ArrIdx is
                         // the same marker, so IdxStr stores pair-convert.
+                        Some(prev) if *prev == Kind::Void && *gk != Kind::Void => {
+                            merged_global_kinds.insert(*gi, *gk);
+                        }
+                        Some(_) if *gk == Kind::Void => {}
                         Some(prev)
                             if *prev != *gk
                                 && *prev != Kind::Num
@@ -3992,29 +4533,32 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
         let merged_before_strict = merged.len();
         for (fi, f) in m.functions.iter().enumerate() {
             let own_ret = ret_assign.get(&(fi as u32)).copied().unwrap_or(Kind::Num);
-            let (func, _t, kinds, _s, ret_kinds, _p, _g, _thr, _ge3, gx3, _cs) = lower_fn_full(
-                m,
-                f,
-                LowerSeeds {
-                    seed_kinds: &merged,
-                    param_kinds: &param_assign[fi],
-                    capture_kinds: &capture_assign[fi],
-                    callee_capture_kinds: &callee_captures,
-                    probe: false,
-                    call_ret_kinds: &ret_assign,
-                    own_ret_kind: own_ret,
-                    callee_param_kinds: &callee_params,
-                    globals_id,
-                    global_kinds: global_seed.clone(),
-                    pass_a: false,
-                    global_elem_kinds: elem_seed.clone(),
-                    regex_lits: &regex_lits,
-                    global_exec: &merged_global_exec,
-                    exc_kinds: fn_exc_kinds.clone(),
-                    exc_sets: fn_exc_sets.clone(),
-                    exc_kind: module_exc_kind,
-                },
-            )?;
+            let (func, _t, kinds, _s, ret_kinds, _p, _g, _thr, _ge3, gx3, _cs, _lk3, _unk3, _gsc3) =
+                lower_fn_full(
+                    m,
+                    f,
+                    LowerSeeds {
+                        seed_kinds: &merged,
+                        local_kinds_seed: &local_kind_seeds[fi],
+                        global_error_cause: &merged_global_error_cause,
+                        param_kinds: &param_assign[fi],
+                        capture_kinds: &capture_assign[fi],
+                        callee_capture_kinds: &callee_captures,
+                        probe: false,
+                        call_ret_kinds: &ret_assign,
+                        own_ret_kind: own_ret,
+                        callee_param_kinds: &callee_params,
+                        globals_id,
+                        global_kinds: global_seed.clone(),
+                        pass_a: false,
+                        global_elem_kinds: elem_seed.clone(),
+                        regex_lits: &regex_lits,
+                        global_exec: &merged_global_exec,
+                        exc_kinds: fn_exc_kinds.clone(),
+                        exc_sets: fn_exc_sets.clone(),
+                        exc_kind: module_exc_kind,
+                    },
+                )?;
             for (sid, ks) in &kinds {
                 match merged.get(sid) {
                     Some(prev) if prev != ks => {
@@ -4135,29 +4679,34 @@ pub fn lower_fn_report(module: &DynModule, f: &DynFn) -> Result<(LirFunction, u3
     let empty_captures: std::collections::HashMap<u32, Vec<Kind>> =
         std::collections::HashMap::new();
     let no_globals = std::collections::HashSet::new();
-    let (func, temps, _kinds, _sites, _rets, _probe, _g, _thr, _ge, _gx, _cs) = lower_fn_full(
-        module,
-        f,
-        LowerSeeds {
-            seed_kinds: &empty,
-            param_kinds: &params,
-            capture_kinds: &caps,
-            callee_capture_kinds: &empty_captures,
-            probe: false,
-            call_ret_kinds: &std::collections::HashMap::new(),
-            own_ret_kind: Kind::Num,
-            callee_param_kinds: &std::collections::HashMap::new(),
-            globals_id: 0,
-            global_kinds: Vec::new(),
-            global_elem_kinds: Vec::new(),
-            regex_lits: &[],
-            global_exec: &no_globals,
-            pass_a: false,
-            exc_kinds: std::collections::HashMap::new(),
-            exc_sets: std::collections::HashMap::new(),
-            exc_kind: None,
-        },
-    )?;
+    let empty_local_kinds: HashMap<u32, Kind> = HashMap::new();
+    let empty_global_cause: HashMap<u32, Kind> = HashMap::new();
+    let (func, temps, _kinds, _sites, _rets, _probe, _g, _thr, _ge, _gx, _cs, _lk, _unk, _gsc) =
+        lower_fn_full(
+            module,
+            f,
+            LowerSeeds {
+                seed_kinds: &empty,
+                local_kinds_seed: &empty_local_kinds,
+                global_error_cause: &empty_global_cause,
+                param_kinds: &params,
+                capture_kinds: &caps,
+                callee_capture_kinds: &empty_captures,
+                probe: false,
+                call_ret_kinds: &std::collections::HashMap::new(),
+                own_ret_kind: Kind::Num,
+                callee_param_kinds: &std::collections::HashMap::new(),
+                globals_id: 0,
+                global_kinds: Vec::new(),
+                global_elem_kinds: Vec::new(),
+                regex_lits: &[],
+                global_exec: &no_globals,
+                pass_a: false,
+                exc_kinds: std::collections::HashMap::new(),
+                exc_sets: std::collections::HashMap::new(),
+                exc_kind: None,
+            },
+        )?;
     Ok((func, temps))
 }
 
@@ -4165,6 +4714,12 @@ pub fn lower_fn_report(module: &DynModule, f: &DynFn) -> Result<(LirFunction, u3
 /// module-level LShape construction (Batch EE).
 struct LowerSeeds<'a> {
     seed_kinds: &'a ObjKindMap,
+    /// Previous pass local kinds (Phase 3: lets a hoisted closure
+    /// capture a local whose store comes later in bytecode order).
+    local_kinds_seed: &'a HashMap<u32, Kind>,
+    /// Module-global index -> Error cause kind known from another
+    /// function's Error store (cross-fn `.cause` tracking).
+    global_error_cause: &'a HashMap<u32, Kind>,
     param_kinds: &'a [Kind],
     /// D1 closures Phase 2: inferred capture kinds for THIS
     /// template's capture params (after the declared params).
@@ -4254,22 +4809,17 @@ fn lower_fn_full(
             f.locals.len()
         ));
     }
-    for j in 0..ncaptures {
-        let idx = (decl_params + j) as u32;
-        if f.code.iter().any(|inst| {
-            matches!(
-                inst,
-                ByteInst::StoreLocal(k)
-                    | ByteInst::ReboxLocal(k)
-                    | ByteInst::ReboxLocalKeep(k)
-                    if *k == idx
-            )
-        }) {
-            return Err(format!(
-                "D1 v0: mutable closure capture unsupported in {} (capture {idx} reassigned)",
-                f.name
-            ));
+    let mut cell_locals: HashSet<u32> = HashSet::new();
+    for (i, is_cell) in f.cell_locals.iter().enumerate() {
+        if *is_cell {
+            cell_locals.insert(i as u32);
         }
+    }
+    // D1 closures Phase 3: every capture param arrives as a cell pointer
+    // (the creator boxes immutable captures and shares live-binding
+    // cells), so the template always treats it as a cell local.
+    for j in 0..ncaptures {
+        cell_locals.insert((decl_params + j) as u32);
     }
     let mut lo = FnLower {
         consts: Vec::new(),
@@ -4281,7 +4831,37 @@ fn lower_fn_full(
         locals_arr: 0,
         stack: Vec::new(),
         kinds: Vec::new(),
-        local_kinds: HashMap::new(),
+        local_kinds: {
+            // Only deferred captures (a LoadCell lowered before the
+            // local's store, e.g. a hoisted nested fn declaration) need
+            // the previous pass's kind; other locals keep the ordinary
+            // in-order kind tracking so probe placeholders cannot leak.
+            let deferred = |i: u32| {
+                let lc = f
+                    .code
+                    .iter()
+                    .position(|inst| matches!(inst, ByteInst::LoadCell(k) if *k == i));
+                let st = f.code.iter().position(|inst| {
+                    matches!(
+                        inst,
+                        ByteInst::StoreLocal(k) | ByteInst::StoreLocalDecl(k) if *k == i
+                    )
+                });
+                match (lc, st) {
+                    (Some(a), Some(b)) => a < b,
+                    (Some(_), None) => true,
+                    _ => false,
+                }
+            };
+            seeds
+                .local_kinds_seed
+                .iter()
+                .filter(|(i, _)| {
+                    deferred(**i) || f.cell_locals.get(**i as usize).copied().unwrap_or(false)
+                })
+                .map(|(i, k)| (*i, *k))
+                .collect()
+        },
         tmp_base: f.locals.len().max(eff_params) as u32,
         tmp_used: 0,
         resume: None,
@@ -4337,7 +4917,28 @@ fn lower_fn_full(
             ByteInst::Jump(t) | ByteInst::JumpIfFalse(t) => *t as usize <= pc,
             _ => false,
         }),
+        cell_locals,
+        cell_ptrs: HashSet::new(),
+        fn_names: module.functions.iter().map(|g| g.name.clone()).collect(),
+        global_cell: HashMap::new(),
+        catch_cells: HashMap::new(),
+        global_store_cause: HashMap::new(),
+        cur_pc: 0,
+        unknown_loadcell: false,
+        cell_load_seen: HashMap::new(),
     };
+    // Cross-function global Error payloads: create a synthetic cell
+    // per global so `.cause` reads in a loader fn have a known kind.
+    for (gi, ck) in seeds.global_error_cause {
+        let cell = lo.error_cells.len();
+        lo.error_cells.push(ErrorCell {
+            cause: Some(*ck),
+            cause_cell: None,
+            assigned: vec![*ck],
+            global_seed: true,
+        });
+        lo.global_cell.insert(*gi, cell);
+    }
     // entry block: allocate locals array + store params
     lo.blocks.push(LBlock {
         param_tys: vec![],
@@ -4360,10 +4961,32 @@ fn lower_fn_full(
             lo.local_kinds.insert((decl_params + j) as u32, *k);
         }
     }
+    // A declared parameter captured by a nested closure is boxed into a
+    // cell at entry (the bytecode then reads/writes through the cell).
+    for (i, k) in seeds.param_kinds.iter().enumerate() {
+        if lo.cell_locals.contains(&(i as u32)) {
+            let pv = lo.load_local_typed(i as u32, kind_lty(*k));
+            let cell = if FnLower::pair_kind(*k) {
+                lo.new_cell()
+            } else {
+                let c = lo.new_cell();
+                lo.cell_put_scalar(c, pv, *k);
+                c
+            };
+            lo.store_local(i as u32, cell);
+        }
+    }
+    // Cell locals declared in this frame start as fresh cells.
+    for i in eff_params..f.locals.len() {
+        if lo.cell_locals.contains(&(i as u32)) {
+            let cell = lo.new_cell();
+            lo.store_local(i as u32, cell);
+        }
+    }
     // Void|Num params arrive as their F64 payload plus a flag word in
     // the per-position transfer slot (written by ByteInst::Call).
     for (i, k) in seeds.param_kinds.iter().enumerate() {
-        if *k == Kind::VoidNum {
+        if *k == Kind::VoidNum && !lo.cell_locals.contains(&(i as u32)) {
             let pv = lo.load_local_typed(i as u32, LTy::F64);
             let idx = lo.transfer_slot(1 + i)?;
             let flag = lo.load_transfer(idx);
@@ -4403,15 +5026,15 @@ fn lower_fn_full(
         };
         lo.stack.clear();
         lo.kinds.clear();
-        // PAH61: past the first block a local may hold any payload (join),
-        // so cause cells are dropped: the tracked region is the current
-        // straight-line segment.
-        if *bi != 0 {
-            lo.error_cells.clear();
-            lo.value_cell.clear();
-            lo.local_cell.clear();
-        }
         lo.init_phi(bi + 1)?;
+        // A caught Error keeps the payload cell of the throw site when
+        // every throw into this catch block is the same allocation.
+        if let Some(Some(c)) = lo.catch_cells.get(&(bi + 1)).copied()
+            && lo.kinds.last() == Some(&Kind::Error)
+            && let Some(&top) = lo.stack.last()
+        {
+            lo.value_cell.insert(top, c);
+        }
         // Catch entry with no recorded predecessor (empty try body, or
         // probe pass where call dispatches are skipped): seed the
         // thrown slot so StoreLocalDecl pops a defined SSA (Batch FJ).
@@ -4440,6 +5063,7 @@ fn lower_fn_full(
         let mut terminated = false;
         while pc < *end_pc {
             let inst = &f.code[pc];
+            lo.cur_pc = pc;
             pc += 1;
             match inst {
                 ByteInst::ConstNum(n) => {
@@ -4491,43 +5115,30 @@ fn lower_fn_full(
                     lo.load_local_kind(*i)?;
                 }
                 ByteInst::LoadCell(i) => {
-                    // D1 closures Phase 2: a cell local that is never
-                    // reassigned in this frame is an immutable capture
-                    // and may be read by value at the creation site.
-                    // A reassigned local is a live binding (Phase 3).
-                    if f.code.iter().any(|inst| {
-                        matches!(
-                            inst,
-                            ByteInst::StoreLocal(k)
-                                | ByteInst::ReboxLocal(k)
-                                | ByteInst::ReboxLocalKeep(k)
-                                if k == i
-                        )
-                    }) {
+                    // D1 closures Phase 3: a captured local is a heap
+                    // cell, so the closure captures the cell itself
+                    // (live binding: writes through any alias or later
+                    // in this frame are visible to every closure).
+                    if !lo.cell_locals.contains(i) {
                         return Err(format!(
-                            "D1 v0: mutable closure capture unsupported in {} (local {i} reassigned)",
+                            "D1 v0: LoadCell on non-cell local {i} unsupported in {}",
                             f.name
                         ));
                     }
-                    // Hoisted nested fn declarations create their closure
-                    // before the captured local's initialization runs; a
-                    // by-value snapshot would capture the pre-init slot.
-                    // That live-binding shape stays an explicit Err.
-                    let cur = pc - 1;
-                    if f.code.iter().enumerate().any(|(j, inst)| {
-                        j > cur
-                            && matches!(
-                                inst,
-                                ByteInst::StoreLocal(k) | ByteInst::StoreLocalDecl(k)
-                                if k == i
-                            )
-                    }) {
-                        return Err(format!(
-                            "D1 v0: live-binding closure capture unsupported in {} (local {i} initialized after closure creation)",
-                            f.name
-                        ));
-                    }
-                    lo.load_local_kind(*i)?;
+                    let k = match lo.local_kinds.get(i).copied() {
+                        Some(k) => k,
+                        None => {
+                            // A hoisted nested fn creation runs before
+                            // the captured local's store: the next pass
+                            // seeds the kind learned from that store.
+                            lo.unknown_loadcell = true;
+                            Kind::Num
+                        }
+                    };
+                    let cell = lo.load_local_typed(*i, LTy::Ptr);
+                    lo.cell_ptrs.insert(cell);
+                    lo.cell_load_seen.insert(*i, k);
+                    lo.push_k(cell, k);
                 }
                 ByteInst::StoreLocal(i) | ByteInst::StoreLocalDecl(i) => {
                     let (v, k) = lo.pop_k()?;
@@ -4628,6 +5239,7 @@ fn lower_fn_full(
                         };
                         lo.store_local(nf, flag_v);
                         lo.store_local(ne, elem_v);
+                        lo.write_local_pair_cell(*i, flag_v, elem_v, Kind::Obj { shape });
                         lo.local_kinds.insert(*i, Kind::ObjNull { shape });
                         lo.local_idx_pairs.insert(*i, (nf, ne, Kind::Obj { shape }));
                         continue;
@@ -4647,6 +5259,7 @@ fn lower_fn_full(
                         let flag = lo.const_i(if k == Kind::Num { 1 } else { 3 });
                         lo.store_local(nf, flag);
                         lo.store_local(ne, v);
+                        lo.write_local_pair_cell(*i, flag, v, Kind::Num);
                         lo.local_kinds.insert(*i, Kind::NumStr);
                         lo.local_idx_pairs.insert(*i, (nf, ne, Kind::Num));
                         continue;
@@ -4681,6 +5294,7 @@ fn lower_fn_full(
                         };
                         lo.store_local(nf, flag_v);
                         lo.store_local(ne, elem_v);
+                        lo.write_local_pair_cell(*i, flag_v, elem_v, Kind::Num);
                         lo.local_kinds.insert(*i, Kind::VoidNum);
                         lo.local_idx_pairs.insert(*i, (nf, ne, Kind::Num));
                         continue;
@@ -4698,6 +5312,7 @@ fn lower_fn_full(
                         let flag = lo.const_i(if k == Kind::Num { 1 } else { 2 });
                         lo.store_local(nf, flag);
                         lo.store_local(ne, v);
+                        lo.write_local_pair_cell(*i, flag, v, Kind::Num);
                         lo.local_idx_pairs.insert(*i, (nf, ne, Kind::Num));
                         continue;
                     }
@@ -4739,11 +5354,12 @@ fn lower_fn_full(
                             },
                         );
                         lo.store_local(ne, elem);
+                        lo.write_local_pair_cell(*i, flag, elem, ek);
                         lo.local_kinds.insert(*i, k);
                         lo.local_idx_pairs.insert(*i, (nf, ne, ek));
                     } else {
                         lo.local_kinds.insert(*i, k);
-                        lo.store_local(*i, v);
+                        lo.write_local_scalar(*i, v, k);
                         if k == Kind::IdxStr
                             && let Some((sv, iv)) = lo.charat_sites.get(&v).copied()
                         {
@@ -5753,6 +6369,47 @@ fn lower_fn_full(
                                 lo.push_k(v, rk);
                             }
                         }
+                        continue;
+                    }
+                    if matches!(binop, BinOpKind::Eq | BinOpKind::Ne)
+                        && matches!(kx, Kind::Fn { .. })
+                        && matches!(ky, Kind::Fn { .. })
+                    {
+                        let same = match (kx, ky) {
+                            (
+                                Kind::Fn {
+                                    func: fa,
+                                    ncaptures: na,
+                                },
+                                Kind::Fn {
+                                    func: fb,
+                                    ncaptures: nb,
+                                },
+                            ) => {
+                                if na == 0 && nb == 0 {
+                                    if fa == fb {
+                                        lo.const_f(1.0)
+                                    } else {
+                                        lo.const_f(0.0)
+                                    }
+                                } else if na > 0 && nb > 0 {
+                                    let xi = lo.bitcast(x, LTy::I64)?;
+                                    let yi = lo.bitcast(y, LTy::I64)?;
+                                    let c = lo.fresh(op::CMP_I, LTy::I64, xi, yi, 0, 0, 0);
+                                    lo.fresh(op::TO_NUM_I, LTy::F64, c, 0, 0, 0, 0)
+                                } else {
+                                    lo.const_f(0.0)
+                                }
+                            }
+                            _ => unreachable!(),
+                        };
+                        let res = if *binop == BinOpKind::Ne {
+                            let one = lo.const_f(1.0);
+                            lo.fresh(op::SUB_F, LTy::F64, one, same, 0, 0, 0)
+                        } else {
+                            same
+                        };
+                        lo.push_k(res, Kind::Bool);
                         continue;
                     }
                     lo.no_str("binop operand", kx)?;
@@ -6797,10 +7454,12 @@ fn lower_fn_full(
                             };
                             let zero = lo.const_i(0);
                             let fp = lo.fresh(op::LOAD_ARR, LTy::I64, callee, zero, 0, 0, 0);
-                            for (k, ek) in caps.iter().enumerate() {
+                            for (k, _ek) in caps.iter().enumerate() {
+                                // Phase 3: every env capture slot is a
+                                // heap cell pointer shared with the
+                                // template's capture local.
                                 let idx = lo.const_i((k + 1) as i64);
-                                let cv =
-                                    lo.fresh(op::LOAD_ARR, kind_lty(*ek), callee, idx, 0, 0, 0);
+                                let cv = lo.fresh(op::LOAD_ARR, LTy::Ptr, callee, idx, 0, 0, 0);
                                 lo.pool.push(cv);
                             }
                             fp
@@ -6881,9 +7540,12 @@ fn lower_fn_full(
                             },
                         );
                     } else {
-                        // D1 closures Phase 2: by-value captures. Pop the
-                        // capture values, record their kinds for unanimous
-                        // inference, then build the heap env `[fnptr, ..]`.
+                        // D1 closures Phase 3: captures are heap cells
+                        // shared with the template's capture locals.
+                        // Pop the capture values, record their underlying
+                        // kinds for unanimous inference, convert each to
+                        // the template's expected kind (union widenings
+                        // included), then build `[fnptr, cell0, ..]`.
                         let mut caps = Vec::new();
                         for _ in 0..*ncaptures {
                             caps.push(lo.pop_k()?);
@@ -6892,21 +7554,33 @@ fn lower_fn_full(
                         let kinds: Vec<Kind> = caps.iter().map(|(_, k)| *k).collect();
                         lo.capture_sites
                             .push((*func, kinds.clone(), f.name.clone()));
+                        let expected = lo.callee_capture_kinds.get(func).cloned();
                         if !lo.probe_obj {
-                            let expected = lo.callee_capture_kinds.get(func).ok_or_else(|| {
-                                format!(
+                            let Some(exp) = &expected else {
+                                return Err(format!(
                                     "D1 v0: unresolved closure capture kinds for function {func} in {}",
                                     f.name
-                                )
-                            })?;
-                            if expected.len() != *ncaptures as usize
-                                || expected.as_slice() != kinds.as_slice()
-                            {
+                                ));
+                            };
+                            if exp.len() != *ncaptures as usize {
                                 return Err(format!(
-                                    "D1 v0: closure capture kind mismatch in {} (func {func}: expected {expected:?}, got {kinds:?})",
+                                    "D1 v0: closure template {func} capture arity {} vs fn kind {ncaptures} in {}",
+                                    exp.len(),
                                     f.name
                                 ));
                             }
+                        }
+                        let mut cells = Vec::new();
+                        for (i, (cv, ck)) in caps.iter().enumerate() {
+                            let want = if lo.probe_obj {
+                                *ck
+                            } else {
+                                expected
+                                    .as_ref()
+                                    .and_then(|e| e.get(i).copied())
+                                    .unwrap_or(*ck)
+                            };
+                            cells.push(lo.capture_cell_for(*cv, *ck, want, &f.name)?);
                         }
                         let env = lo.fresh(op::ALLOC_ARR, LTy::Ptr, 0, 0, 0, 0, 1 + *ncaptures);
                         let fnptr = lo.fresh(op::CONST_FN, LTy::I64, 0, 0, 0, 0, *func);
@@ -6921,7 +7595,7 @@ fn lower_fn_full(
                             0,
                             0,
                         ));
-                        for (i, (cv, _)) in caps.iter().enumerate() {
+                        for (i, cv) in cells.iter().enumerate() {
                             let idx = lo.const_i((i + 1) as i64);
                             lo.emit(LInst::new(
                                 op::STORE_ARR,
@@ -6953,10 +7627,72 @@ fn lower_fn_full(
                         },
                     );
                 }
-                ByteInst::BindCapture { .. } => {
-                    return Err(format!(
-                        "D1 v0: closure captures unsupported in {}: BindCapture",
-                        f.name
+                ByteInst::ReboxLocal(i) => {
+                    // Per-iteration binding: replace the local's cell with
+                    // a fresh empty cell (earlier closures keep the old).
+                    if !lo.cell_locals.contains(i) {
+                        return Err(format!(
+                            "D1 v0: ReboxLocal on non-cell local {i} unsupported in {}",
+                            f.name
+                        ));
+                    }
+                    let cell = lo.new_cell();
+                    lo.store_local(*i, cell);
+                }
+                ByteInst::ReboxLocalKeep(i) => {
+                    // Fresh cell carrying the current value; earlier
+                    // closures keep the previous iteration's cell.
+                    if !lo.cell_locals.contains(i) {
+                        return Err(format!(
+                            "D1 v0: ReboxLocalKeep on non-cell local {i} unsupported in {}",
+                            f.name
+                        ));
+                    }
+                    lo.load_local_kind(*i)?;
+                    let (v, k) = lo.pop_k()?;
+                    let cell = lo.cell_from_value(v, k)?;
+                    lo.store_local(*i, cell);
+                }
+                ByteInst::BindCapture {
+                    target,
+                    capture,
+                    value_local,
+                } => {
+                    // Patch a hoisted closure's env capture slot (self /
+                    // mutual recursion). Target and value are loaded
+                    // through cells when those locals are boxed; the
+                    // capture slot receives a cell pointer.
+                    lo.load_local_kind(*target)?;
+                    let (env, tk) = lo.pop_k()?;
+                    let Kind::Fn { ncaptures, .. } = tk else {
+                        return Err(format!(
+                            "D1 v0: BindCapture target is non-function in {}",
+                            f.name
+                        ));
+                    };
+                    if *capture >= ncaptures {
+                        return Err(format!(
+                            "D1 v0: BindCapture slot {} out of range in {}",
+                            capture, f.name
+                        ));
+                    }
+                    let cell = if lo.cell_locals.contains(value_local) {
+                        lo.load_local_typed(*value_local, LTy::Ptr)
+                    } else {
+                        lo.load_local_kind(*value_local)?;
+                        let (vv, vk) = lo.pop_k()?;
+                        lo.cell_from_value(vv, vk)?
+                    };
+                    let idx = lo.const_i((1 + *capture) as i64);
+                    lo.emit(LInst::new(
+                        op::STORE_ARR,
+                        LTy::Ptr,
+                        u32::MAX,
+                        env,
+                        idx,
+                        cell,
+                        0,
+                        0,
                     ));
                 }
                 ByteInst::StrCall { method, argc } => {
@@ -9933,9 +10669,17 @@ fn lower_fn_full(
                                     ));
                                 }
                                 Kind::Fn { func, .. } => {
-                                    return Err(format!(
-                                        "D1 v0: printing a function value unsupported in {} (func {func})",
-                                        f.name
+                                    let text = lo.fn_display(func);
+                                    let s = lo.const_str(&text);
+                                    lo.emit(LInst::new(
+                                        op::PRINT_STR,
+                                        LTy::Void,
+                                        u32::MAX,
+                                        s,
+                                        0,
+                                        0,
+                                        0,
+                                        0,
                                     ));
                                 }
                             }
@@ -10113,6 +10857,11 @@ fn lower_fn_full(
                     if lo.global_exec.contains(i) {
                         lo.exec_sites.insert(v);
                     }
+                    if k == Kind::Error
+                        && let Some(c) = lo.global_cell.get(i).copied()
+                    {
+                        lo.value_cell.insert(v, c);
+                    }
                     lo.push_k(v, k);
                 }
                 ByteInst::StoreGlobal(i) => {
@@ -10143,6 +10892,8 @@ fn lower_fn_full(
                             // placeholders against concrete kinds.
                             // Batch PT2: Obj x Null synthesizes ObjNull.
                             if !(lo.probe_obj && (*prev == Kind::Num || k == Kind::Num))
+                                && *prev != Kind::Void
+                                && k != Kind::Void
                                 && objnull_marker_kind(*prev, k).is_none()
                                 && numstr_marker_kind(*prev, k).is_none()
                                 && voidnum_marker_kind(*prev, k).is_none()
@@ -10165,7 +10916,8 @@ fn lower_fn_full(
                                 .or_else(|| voidnum_marker_kind(*prev, k))
                             {
                                 Some(mk) => mk,
-                                None if *prev == Kind::Num => k,
+                                None if *prev == Kind::Num || *prev == Kind::Void => k,
+                                None if k == Kind::Void => *prev,
                                 None => *prev,
                             }
                         }
@@ -10173,6 +10925,23 @@ fn lower_fn_full(
                         None => k,
                     };
                     lo.global_store_kinds.insert(*i, rec);
+                    if k == Kind::Error {
+                        match lo.cell_of(v) {
+                            Some(c) => {
+                                if let Some(ck) = lo.error_cells[c].cause
+                                    && ck != Kind::Void
+                                {
+                                    lo.global_store_cause.insert(*i, ck);
+                                }
+                                lo.global_cell.insert(*i, c);
+                            }
+                            None => {
+                                lo.global_cell.remove(i);
+                            }
+                        }
+                    } else {
+                        lo.global_cell.remove(i);
+                    }
                     if let Kind::ObjNull { shape } = rec {
                         lo.global_store_elem_kinds.insert(*i, Kind::Obj { shape });
                     }
@@ -10379,7 +11148,7 @@ fn lower_fn_full(
                         .unwrap_or(Kind::Num);
                     // Batch PJ: the probe pass is exploratory (seeds
                     // refresh between rounds); strict enforces.
-                    if seed_k != k && !lo.probe_obj {
+                    if seed_k != k && !lo.probe_obj && k != Kind::Void && seed_k != Kind::Void {
                         return Err(format!(
                             "D1 v0: global {i} store kind mismatch (seed {seed_k:?} vs {k:?}) in {}",
                             f.name
@@ -10822,6 +11591,16 @@ fn lower_fn_full(
     let throw_kinds = std::mem::take(&mut lo.throw_kinds);
     let global_exec = std::mem::take(&mut lo.global_exec);
     let capture_sites = std::mem::take(&mut lo.capture_sites);
+    let local_kinds_out = lo.local_kinds.clone();
+    let mut unknown_loadcell = lo.unknown_loadcell;
+    if lo
+        .cell_load_seen
+        .iter()
+        .any(|(i, k)| local_kinds_out.get(i).copied().unwrap_or(Kind::Num) != *k)
+    {
+        unknown_loadcell = true;
+    }
+    let global_store_cause = std::mem::take(&mut lo.global_store_cause);
     Ok((
         LirFunction {
             name: f.name.clone(),
@@ -10829,8 +11608,9 @@ fn lower_fn_full(
                 .param_kinds
                 .iter()
                 .copied()
-                .chain(seeds.capture_kinds.iter().copied())
                 .map(kind_lty)
+                // Phase 3: capture params are shared cell pointers.
+                .chain(seeds.capture_kinds.iter().map(|_| LTy::Ptr))
                 .collect(),
             ret: kind_lty(seeds.own_ret_kind),
             blocks: lo.blocks,
@@ -10849,6 +11629,9 @@ fn lower_fn_full(
         global_store_elem_kinds,
         global_exec,
         capture_sites,
+        local_kinds_out,
+        unknown_loadcell,
+        global_store_cause,
     ))
 }
 
@@ -12750,6 +13533,43 @@ h();
         // stored with two different kinds, and a caught Error stay
         // unsupported (they lower to an explicit D1 Err).
         d1_string_backends(src, "42\nwhy\nin\n");
+    }
+
+    #[test]
+    fn d1_error_cause_beyond_locals() {
+        // D1 Error `.cause` beyond straight-line locals: module globals
+        // (also across a function boundary), loops, caught Errors, and a
+        // widened Num|Str cause on one payload. Node-verified.
+        let src = r#"let g;
+function makeGlobal() { g = new Error("g", { cause: 7 }); }
+function globalsCase() { makeGlobal(); console.log(g.cause); }
+function loopCase() {
+  for (let i = 0; i < 3; i++) {
+    const e = new Error("x", { cause: i });
+    console.log(e.cause);
+  }
+}
+function caughtCase() {
+  try { throw new Error("c", { cause: 9 }); } catch (e) { console.log(e.cause); }
+}
+function mixedCase() {
+  const x = 0 ? 2 : "s";
+  const e = new Error("m");
+  e.cause = x;
+  console.log(e.cause);
+  console.log(typeof e.cause);
+  const y = 1 ? 2 : "s";
+  const f = new Error("n");
+  f.cause = y;
+  console.log(f.cause);
+  console.log(typeof f.cause);
+}
+globalsCase();
+loopCase();
+caughtCase();
+mixedCase();
+"#;
+        d1_string_backends(src, "7\n0\n1\n2\n9\ns\nstring\n2\nnumber\n");
     }
 
     #[test]
@@ -15834,14 +16654,65 @@ console.log(s + 1);
         let mut vm = anagama_lir::RefVm::new(&lir);
         vm.call("outer", &[]).unwrap();
         assert_eq!(vm.output, d0.output);
-        // A hoisted nested fn declaration captures the local before its
-        // initializer runs; that live-binding shape stays an explicit Err.
+        // Phase 3: a hoisted nested fn declaration captures the local
+        // before its initializer runs; the shared cell sees the later
+        // store, matching D0.
         let out = anagama_syntax::parse_source(
             "function outer() { let n = 1; function get() { return n; } console.log(get()); }\n",
         );
         let dynm = crate::lower_dyn(&out.module).unwrap();
-        let e = lower_dyn_to_lir(&dynm).unwrap_err();
-        assert!(e.contains("live-binding closure capture"), "got: {e}");
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm = anagama_lir::RefVm::new(&lir);
+        vm.call("outer", &[]).unwrap();
+        assert_eq!(vm.output, vec!["1"]);
+    }
+
+    #[test]
+    fn d1_capture_phase3_cells() {
+        // D1 closures Phase 3: live-binding captures share heap cells.
+        // Covers counters, writes in and out of the closure, hoisted
+        // nested declarations capturing before initialization, mutual
+        // recursion through BindCapture, and per-iteration loop cells.
+        let src = r#"function counter() { let n = 0; function inc() { n = n + 1; return n; } return inc; }
+function f1() { const c = counter(); console.log(c()); console.log(c()); }
+function f2() { let x = 1; const g = () => { x = x + 1; return x; }; console.log(g()); console.log(x); }
+function f3() { let x = 1; const g = () => x; x = 2; console.log(g()); }
+function f4() { function get() { return n; } let n = 1; console.log(get()); n = 2; console.log(get()); }
+function f5() {
+  function even(n) { return n === 0 ? 1 : odd(n - 1); }
+  function odd(n) { return n === 0 ? 0 : even(n - 1); }
+  console.log(even(6));
+  console.log(even(5));
+}
+function f6() { let total = 0; for (let i = 0; i < 4; i++) { total = total + (() => i)(); } console.log(total); }
+f1(); f2(); f3(); f4(); f5(); f6();
+"#;
+        d1_string_backends(src, "1\n2\n2\n2\n2\n1\n2\n1\n0\n6\n");
+    }
+
+    #[test]
+    fn d1_capture_pair_kinds_and_function_values() {
+        // Pair-backed capture kinds (VoidNum, ArrIdx) and a live binding
+        // widened to NumStr, plus function-value printing and identity.
+        let src = r#"function p1() { const s = "ab"; const x = s.codePointAt(0); const g = () => x; console.log(g()); }
+function p2() { const a = [10, 20]; const x = a[1]; const g = () => x; console.log(g()); }
+function p3() { let x = 1; const g = () => { console.log(x); console.log(typeof x); }; g(); x = "s"; g(); }
+function p4() {
+  function hi() { return 1; }
+  console.log(hi);
+  const d = () => 1;
+  console.log(d);
+  console.log(hi === hi);
+  const a = () => 1;
+  const b = () => 1;
+  console.log(a === b);
+}
+p1(); p2(); p3(); p4();
+"#;
+        d1_string_backends(
+            src,
+            "97\n20\n1\nnumber\ns\nstring\n[Function: hi]\n[Function (anonymous)]\ntrue\nfalse\n",
+        );
     }
 
     #[test]
@@ -17026,8 +17897,10 @@ console.log(s + 1);
             default_export_named: false,
             is_module: false,
         };
+        // Phase 3: Num x Str widens to the NumStr union capture kind;
+        // the resulting union return is still an explicit Err.
         let e = lower_dyn_to_lir(&m).unwrap_err();
-        assert!(e.contains("mixed closure capture kinds"), "got: {e}");
+        assert!(e.contains("Num|Str union return"), "got: {e}");
     }
 
     #[test]
@@ -17388,28 +18261,57 @@ console.log(s + 1);
                 "stencil mismatch for {src}"
             );
         }
-        // Mutable/live-binding captures stay explicit Errs (Phase 3):
-        // reassigning the captured binding in the closure or after
-        // creation cannot be snapshotted by value.
+        // Phase 3: mutable/live-binding captures share a heap cell, so
+        // writes inside the closure and after creation stay visible.
+        let live_cases = [
+            "function f() { let x = 1; const g = () => { x = x + 1; return x; }; console.log(g()); console.log(g()); }\n",
+            "function f() { let x = 1; const g = () => x; x = 2; console.log(g()); }\n",
+            "function f() { let x = 1; function get() { return x; } console.log(get()); x = 2; console.log(get()); }\n",
+            "function f() { const g = (() => { let n = 0; return () => { n = n + 1; return n; }; })(); console.log(g()); console.log(g()); }\n",
+        ];
+        for src in live_cases {
+            let out = anagama_syntax::parse_source(src);
+            let dynm = crate::lower_dyn(&out.module).unwrap();
+            let lir = lower_dyn_to_lir(&dynm).unwrap();
+            let mut vm = anagama_lir::RefVm::new(&lir);
+            vm.call("f", &[]).unwrap();
+            let want = vm.output.join("\n") + "\n";
+            let _guard = print_lock();
+            let captured = anagama_cg_clif::host::capture_prints();
+            let mut cc = anagama_cg_clif::ClifBackend.compile(&lir).unwrap();
+            let _ = cc.call("f", &[]);
+            anagama_cg_clif::host::stop_capture();
+            assert_eq!(
+                captured.lock().unwrap().as_str(),
+                want,
+                "Clif mismatch for {src}"
+            );
+            drop(_guard);
+        }
+        // Phase 3: function values print with Node's format and strict
+        // equality compares identity (named templates by index, capturing
+        // closures by env pointer).
+        let shown = "function f() { function hi() { return 1; } const d = () => 1; console.log(hi); console.log(d); console.log(hi === hi); console.log(d === d); const a = () => 1; const b = () => 1; console.log(a === b); }\n";
+        let out = anagama_syntax::parse_source(shown);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm = anagama_lir::RefVm::new(&lir);
+        vm.call("f", &[]).unwrap();
+        assert_eq!(
+            vm.output,
+            vec![
+                "[Function: hi]",
+                "[Function (anonymous)]",
+                "true",
+                "true",
+                "false"
+            ]
+        );
         let err_of = |src: &str| -> String {
             let out = anagama_syntax::parse_source(src);
             let dynm = crate::lower_dyn(&out.module).unwrap();
             lower_dyn_to_lir(&dynm).unwrap_err()
         };
-        let e = err_of(
-            "function f() { let x = 1; const g = () => { x = x + 1; return x; }; return g(); }\n",
-        );
-        assert!(e.contains("mutable closure capture"), "got: {e}");
-        let e = err_of("function f() { let x = 1; const g = () => x; x = 2; return g(); }\n");
-        assert!(e.contains("mutable closure capture"), "got: {e}");
-        // Function value printing/equality stay explicit Errs (the
-        // func-index representation does not model fresh identity).
-        let e = err_of("function f() { const a = (x) => x + 1; console.log(a); }\n");
-        assert!(e.contains("printing a function"), "got: {e}");
-        let e = err_of(
-            "function f() { const a = (x) => x + 1; const b = (x) => x + 1; console.log(a === b); }\n",
-        );
-        assert!(!e.is_empty(), "function equality must Err");
         // Mixed function values at one indirect call site have no
         // unanimous param kind: keep an explicit Err, never a placeholder.
         let e = err_of(
@@ -17427,12 +18329,10 @@ console.log(s + 1);
             let dynm = crate::lower_dyn(&out.module).unwrap();
             lower_dyn_to_lir(&dynm).unwrap_err()
         };
-        // Mutable/live-binding closures remain an explicit Err in
-        // D1 (Phase 3); immutable by-value captures are Phase 2.
-        let e = err_of(
-            "function f() { let x = 1; const g = () => { x = x + 1; return x; }; return g(); }\n",
-        );
-        assert!(e.contains("mutable closure capture"), "got: {e}");
+        // Returning a Num|Str union placeholder out of a closure remains
+        // an explicit Err (union returns are tracked for VoidNum only).
+        let e = err_of("function f() { let x = 1; const g = () => x; x = \"s\"; return g(); }\n");
+        assert!(e.contains("Num|Str union return"), "got: {e}");
         // Constructors (`new` -> NewCallValue) remain unsupported
         // in D1 (plain object literals are Batch EE; `this` flow
         // through constructor calls is not tracked).
@@ -17443,12 +18343,12 @@ console.log(s + 1);
         // arguments object.
         let e = err_of("function f() { return arguments.length; }\n");
         assert!(!e.is_empty(), "arguments must Err in D1");
-        // Live-binding captured locals (reassignment) stay explicit
-        // Errs, naming the mutable capture rather than mis-snapshotting.
+        // A captured array checked-get with a non-Num element kind stays
+        // an explicit Err (the capture cell only models Num ArrIdx).
         let e = err_of(
-            "function f() { let o = {x: 1}; const g = () => { o = {x: 2}; return o.x; }; return g(); }\n",
+            "function f() { const a = [{x: 1}]; const x = a[0]; const g = () => x.x; return g(); }\n",
         );
-        assert!(e.contains("mutable closure capture"), "got: {e}");
+        assert!(e.contains("checked-get kind"), "got: {e}");
         // delete (also pinned by d1_delete_err_and_shift_mask).
         let e = err_of("function f() { const a = [1, 2]; delete a[0]; return a[0]; }\n");
         assert!(e.contains("Delete") || e.contains("delete"), "got: {e}");

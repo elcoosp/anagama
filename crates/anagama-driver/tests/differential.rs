@@ -1644,11 +1644,48 @@ fn d1_closure_captures_tiers_match_node() {
             );
         }
     }
-    // Mutable/live-binding captures remain an explicit D1 Err.
-    let file = dir.join("mutable.js");
+    // D1 closures Phase 3: mutable/live-binding captures share heap
+    // cells, including hoisted nested fn declarations that capture a
+    // local before its initializer, mutual recursion via BindCapture,
+    // per-iteration loop cells, and pair/union capture kinds.
+    let live_sources = [
+        "function make() { let n = 0; function inc() { n = n + 1; return n; } return inc; }\nconst c = make();\nconsole.log(c());\nconsole.log(c());\n",
+        "function f() { let x = 1; const g = () => { x = x + 1; return x; }; console.log(g()); console.log(x); }\nf();\n",
+        "function f() { let x = 1; const g = () => x; x = 2; console.log(g()); }\nf();\n",
+        "function f() { function get() { return n; } let n = 1; console.log(get()); n = 2; console.log(get()); }\nf();\n",
+        "function f() { function even(n) { return n === 0 ? 1 : odd(n - 1); } function odd(n) { return n === 0 ? 0 : even(n - 1); } console.log(even(6)); console.log(even(5)); }\nf();\n",
+        "function f() { let t = 0; for (let i = 0; i < 4; i++) { t = t + (() => i)(); } console.log(t); }\nf();\n",
+        "function f() { const s = \"ab\"; const x = s.codePointAt(0); const g = () => x; console.log(g()); }\nf();\n",
+        "function f() { let x = 1; const g = () => { console.log(x); console.log(typeof x); }; g(); x = \"s\"; g(); }\nf();\n",
+        "function make() { const k = 1; return () => k; }\nfunction f() { const a = make(); const b = make(); console.log(a === b); console.log(a === a); }\nf();\n",
+        "function hi() { return 1; }\nconsole.log(hi);\nconsole.log(hi === hi);\n",
+    ];
+    for (i, src) in live_sources.iter().enumerate() {
+        let file = dir.join(format!("live{i}.js"));
+        std::fs::write(&file, src).unwrap();
+        let d1 = run_tier(&file, "d1");
+        let d0 = run_tier(&file, "d0");
+        assert_eq!(d1, d0, "live case {i}: d1 vs d0");
+        if let Some(node) = node_path() {
+            let out = Command::new(node).arg(&file).output().unwrap();
+            assert!(
+                out.status.success(),
+                "node live case {i}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                d1,
+                String::from_utf8_lossy(&out.stdout),
+                "live case {i}: d1 vs node"
+            );
+        }
+    }
+    // Function values remain an explicit Err when mixed at one indirect
+    // call site (no unanimous parameter kind).
+    let file = dir.join("mixedcn.js");
     std::fs::write(
         &file,
-        "function make() { let n = 0; return () => { n = n + 1; return n; }; }\nconsole.log(make()());\n",
+        "function apply(f, x) { return f(x); }\nfunction g() { console.log(apply((x) => x + 1, 1)); console.log(apply((x) => x * 2, 2)); }\ng();\n",
     )
     .unwrap();
     let out = Command::new(bin)
@@ -1657,10 +1694,59 @@ fn d1_closure_captures_tiers_match_node() {
         .unwrap();
     assert!(!out.status.success());
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("mutable closure capture"),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
+        !String::from_utf8_lossy(&out.stderr).is_empty(),
+        "mixed callee kinds must Err"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn d1_error_cause_globals_loops_caught_match_node() {
+    // D1 Error `.cause` beyond straight-line locals: module globals
+    // (including across a function boundary), loops, caught Errors, and
+    // a Num|Str cause widened on one payload.
+    let bin = env!("CARGO_BIN_EXE_anagama");
+    let dir = std::env::temp_dir().join(format!("anagama-d1-cause-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sources = [
+        "let g;\nfunction set() { g = new Error(\"x\", { cause: 7 }); }\nfunction f() { set(); console.log(g.cause); }\nf();\n",
+        "function f() { for (let i = 0; i < 3; i++) { const e = new Error(\"x\", { cause: i }); console.log(e.cause); } }\nf();\n",
+        "function f() { try { throw new Error(\"c\", { cause: 9 }); } catch (e) { console.log(e.cause); } }\nf();\n",
+        "function f() { const x = 0 ? 2 : \"s\"; const e = new Error(\"m\"); e.cause = x; console.log(e.cause); console.log(typeof e.cause); }\nf();\n",
+    ];
+    let run_tier = |file: &std::path::Path, tier: &str| {
+        let out = Command::new(bin)
+            .args(["run", file.to_str().unwrap(), "--tier", tier])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "--tier {tier} {}: {}",
+            file.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    for (i, src) in sources.iter().enumerate() {
+        let file = dir.join(format!("cause{i}.js"));
+        std::fs::write(&file, src).unwrap();
+        let d1 = run_tier(&file, "d1");
+        let d0 = run_tier(&file, "d0");
+        assert_eq!(d1, d0, "cause case {i}: d1 vs d0");
+        if let Some(node) = node_path() {
+            let out = Command::new(node).arg(&file).output().unwrap();
+            assert!(
+                out.status.success(),
+                "node cause case {i}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                d1,
+                String::from_utf8_lossy(&out.stdout),
+                "cause case {i}: d1 vs node"
+            );
+        }
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
