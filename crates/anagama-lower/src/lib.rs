@@ -485,14 +485,11 @@ impl<'a> FnLower<'a> {
             else {
                 continue;
             };
-            if rest.is_some() {
-                return Err("rest parameters unsupported in sealed nested functions".into());
-            }
             if !names.iter().any(|n| n == name) {
                 continue;
             }
-            let summary = self.fn_ret_summary(env, params, defaults, body);
-            let f = self.lower_nested_fn(env, params, defaults, body)?;
+            let summary = self.fn_ret_summary(env, params, defaults, body, None);
+            let f = self.lower_nested_fn(env, params, defaults, body, *rest)?;
             let (_, box_id) = env_get(env, name).ok_or_else(|| format!("missing {name}"))?;
             // The declared name now carries the function type with its
             // summarised return type, so calls can infer their result.
@@ -1229,7 +1226,7 @@ impl<'a> FnLower<'a> {
                 defaults,
                 ..
             } => {
-                let ret = self.fn_ret_summary(env, params, defaults, body);
+                let ret = self.fn_ret_summary(env, params, defaults, body, None);
                 Ty::Fn(Box::new(ret))
             }
             Expr::GeneratorFnExpr(_) | Expr::AsyncFnExpr(_) => Ty::Any,
@@ -1249,12 +1246,16 @@ impl<'a> FnLower<'a> {
         params: &[String],
         defaults: &[Option<Expr>],
         body: &[Stmt],
+        param_tys: Option<&[Ty]>,
     ) -> Ty {
         let mut env = outer.clone();
         for (i, p) in params.iter().enumerate() {
-            let ty = match defaults.get(i).and_then(|d| d.as_ref()) {
-                Some(d) => self.infer(&env, d),
-                None => Ty::Any,
+            let ty = match param_tys.and_then(|ts| ts.get(i)) {
+                Some(t) => t.clone(),
+                None => match defaults.get(i).and_then(|d| d.as_ref()) {
+                    Some(d) => self.infer(&env, d),
+                    None => Ty::Any,
+                },
             };
             env_set(&mut env, p, ty, u32::MAX);
         }
@@ -1354,7 +1355,7 @@ impl<'a> FnLower<'a> {
                     body,
                     ..
                 } => {
-                    let t = self.fn_ret_summary(env, params, defaults, body);
+                    let t = self.fn_ret_summary(env, params, defaults, body, None);
                     env_set(env, name, Ty::Fn(Box::new(t)), u32::MAX);
                 }
                 StmtKind::Throw(e) | StmtKind::ExprStmt(e) => {
@@ -1786,12 +1787,7 @@ impl<'a> FnLower<'a> {
                 rest,
                 defaults,
                 ..
-            } => {
-                if rest.is_some() {
-                    return Err("rest parameters unsupported in sealed function expressions".into());
-                }
-                self.lower_nested_fn(env, params, defaults, body)
-            }
+            } => self.lower_nested_fn(env, params, defaults, body, *rest),
             Expr::Ternary(c, t, f) => self.lower_ternary(env, c, t, f, expected),
             Expr::Logical { and, left, right } => {
                 self.lower_logical(env, *and, left, right, expected)
@@ -3820,6 +3816,7 @@ impl<'a> FnLower<'a> {
                     Op::CallValue {
                         func: fv,
                         args: vals,
+                        this: Some(ov),
                     },
                     true,
                 ));
@@ -3872,6 +3869,7 @@ impl<'a> FnLower<'a> {
                 Op::CallValue {
                     func: f,
                     args: vals,
+                    this: None,
                 },
                 true,
             ));
@@ -4040,6 +4038,7 @@ impl<'a> FnLower<'a> {
                         Op::CallValue {
                             func: f,
                             args: vals,
+                            this: None,
                         },
                         true,
                     ));
@@ -4086,6 +4085,7 @@ impl<'a> FnLower<'a> {
                 Op::CallValue {
                     func: f,
                     args: vals,
+                    this: None,
                 },
                 true,
             ));
@@ -4202,20 +4202,25 @@ impl<'a> FnLower<'a> {
         params: &[String],
         defaults: &[Option<Expr>],
         body: &[Stmt],
+        rest: Option<usize>,
     ) -> Result<u32, String> {
         let seq = self.nested_seq.get();
         self.nested_seq.set(seq + 1);
         let name = format!("__nested_{seq}");
-        let ret_summary = self.fn_ret_summary(env, params, defaults, body);
+        let ret_summary = self.fn_ret_summary(env, params, defaults, body, None);
         // A parameter with a default takes the default's type (unannotated
         // function-value parameters stay Any otherwise).
         let mut param_tys: Vec<Ty> = Vec::new();
         let mut probe = env.clone();
         for (i, n) in params.iter().enumerate() {
-            let ty = match defaults.get(i).and_then(|d| d.as_ref()) {
+            let mut ty = match defaults.get(i).and_then(|d| d.as_ref()) {
                 Some(d) => self.infer(&probe, d),
                 None => Ty::Any,
             };
+            if rest == Some(i) && !matches!(ty, Ty::Arr(_)) {
+                let elem = if ty == Ty::Any { Ty::Any } else { ty };
+                ty = Ty::Arr(Box::new(elem));
+            }
             env_set(&mut probe, n, ty.clone(), u32::MAX);
             param_tys.push(ty);
         }
@@ -4326,6 +4331,7 @@ impl<'a> FnLower<'a> {
             blocks,
             value_count,
             slots,
+            rest,
         };
         self.pending_fns.borrow_mut().push((name.clone(), f));
         Ok(self.emit(
@@ -4374,7 +4380,12 @@ impl<'a> FnLower<'a> {
                 is_var,
             } => {
                 let declared = ty.as_ref().map(|t| self.resolve(t));
-                let vty = declared.clone().unwrap_or_else(|| self.infer(env, init));
+                let init_ty = self.infer(env, init);
+                let vty = match declared.clone() {
+                    Some(Ty::Any) if matches!(init_ty, Ty::Fn(_)) => init_ty,
+                    Some(t) => t,
+                    None => init_ty,
+                };
                 // A binding captured by a nested closure lives in a
                 // one-element box so both sides observe updates. The box is
                 // published before the initializer runs so a named function
@@ -4442,6 +4453,12 @@ impl<'a> FnLower<'a> {
                     Expr::Ident(name) => {
                         let (ty, _) = env_get(env, name)
                             .ok_or_else(|| format!("assign to unknown {name}"))?;
+                        let value_ty = self.infer(env, value);
+                        let ty = if ty == Ty::Any && matches!(value_ty, Ty::Fn(_)) {
+                            value_ty
+                        } else {
+                            ty
+                        };
                         let v = self.lower_expr(env, value, Some(&ty))?;
                         self.write_ident(env, name, ty, v);
                     }
@@ -5299,12 +5316,7 @@ pub fn lower_module(
                 "generator functions unsupported in sealed tier (D0 only)".to_string(),
             ]);
         }
-        if f.rest.is_some() {
-            return Err(vec![
-                "rest parameters unsupported in sealed tier (D0 only)".to_string(),
-            ]);
-        }
-        let (ptys, ret) = match resolved.functions.get(&f.name) {
+        let (mut ptys, ret) = match resolved.functions.get(&f.name) {
             Some(sig) => {
                 let ptys: Vec<Ty> = sig
                     .params
@@ -5331,9 +5343,52 @@ pub fn lower_module(
                 (ptys, ret)
             }
         };
+        while ptys.len() < f.params.len() {
+            ptys.push(Ty::Any);
+        }
+        if let Some(ri) = f.rest
+            && let Some(t) = ptys.get_mut(ri)
+            && !matches!(t, Ty::Arr(_))
+        {
+            let elem = if *t == Ty::Any { Ty::Any } else { t.clone() };
+            *t = Ty::Arr(Box::new(elem));
+        }
         sigs.insert(f.name.clone(), (ptys, ret));
     }
     sigs.insert("main".into(), (vec![], Ty::Void));
+    let undef_fns = undef_return_fns(syntax);
+    // T0 oracle: refine an `any`-declared function return when the body
+    // syntactically summarises to one concrete type (e.g. a factory that
+    // returns an arrow), so calls through that value keep a usable type.
+    loop {
+        let mut changed = false;
+        for f in &syntax.functions {
+            let Some((ptys, ret)) = sigs.get(&f.name).cloned() else {
+                continue;
+            };
+            if ret != Ty::Any {
+                continue;
+            }
+            let summary = top_fn_ret_summary(
+                syntax,
+                resolved,
+                &mut sb,
+                &sigs,
+                &undef_fns,
+                &f.name,
+                &ptys,
+                &f.defaults,
+                &f.body,
+            );
+            if summary != Ty::Any && summary != Ty::Void {
+                sigs.insert(f.name.clone(), (ptys, summary));
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
 
     let mut errors: Vec<String> = Vec::new();
     let mut functions: Vec<Function> = Vec::new();
@@ -5342,7 +5397,6 @@ pub fn lower_module(
     let pending_fns: std::rc::Rc<std::cell::RefCell<Vec<(String, Function)>>> =
         std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let nested_seq: std::rc::Rc<std::cell::Cell<u32>> = std::rc::Rc::new(std::cell::Cell::new(0));
-    let undef_fns = undef_return_fns(syntax);
     for f in &syntax.functions {
         let (params, ret) = sigs[&f.name].clone();
         match lower_function(
@@ -5388,6 +5442,7 @@ pub fn lower_module(
                             blocks: vec![],
                             value_count: 0,
                             slots: 0,
+                            rest: None,
                         },
                     ));
                 }
@@ -5982,6 +6037,61 @@ fn captured_by_nested(params: &[String], body: &[Stmt]) -> BTreeSet<String> {
     caps
 }
 
+/// Syntactic return summary for a top-level function when its declared
+/// type is `any`: infer the body with the declared parameter types.
+#[allow(clippy::too_many_arguments)]
+fn top_fn_ret_summary(
+    syntax: &SyntaxModule,
+    resolved: &anagama_types::ResolvedTypes,
+    sb: &mut ShapeBuilder,
+    sigs: &BTreeMap<String, (Vec<Ty>, Ty)>,
+    undef_fns: &BTreeSet<String>,
+    name: &str,
+    param_tys: &[Ty],
+    defaults: &[Option<Expr>],
+    body: &[Stmt],
+) -> Ty {
+    let param_names: Vec<String> = syntax
+        .function(name)
+        .map(|f| f.params.iter().map(|(n, _)| n.clone()).collect())
+        .unwrap_or_default();
+    let pending_fns = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let nested_seq = std::rc::Rc::new(std::cell::Cell::new(0));
+    let mut lower = FnLower {
+        syntax,
+        resolved,
+        sb,
+        sigs,
+        blocks: vec![Block {
+            params: vec![],
+            param_ids: vec![],
+            insts: vec![],
+            term: Terminator::Return(None),
+        }],
+        cur: 0,
+        next_id: param_names.len() as u32,
+        ret_ty: Ty::Any,
+        loops: Vec::new(),
+        undef_vals: BTreeSet::new(),
+        undef_flags: BTreeMap::new(),
+        marker_id: None,
+        undef_fns,
+        slots: 0,
+        slot_stack: Vec::new(),
+        handler_depth: 0,
+        finally_sites: 0,
+        pending_resumes: Vec::new(),
+        lex_scopes: Vec::new(),
+        captured: BTreeSet::new(),
+        cells: BTreeMap::new(),
+        preboxed: BTreeSet::new(),
+        pending_fns,
+        nested_seq,
+    };
+    let outer: Env = Vec::new();
+    lower.fn_ret_summary(&outer, &param_names, defaults, body, Some(param_tys))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn lower_function(
     syntax: &SyntaxModule,
@@ -6035,8 +6145,24 @@ fn lower_function(
         pending_fns: pending_fns.clone(),
         nested_seq: nested_seq.clone(),
     };
+    let rest = if name == "main" {
+        None
+    } else {
+        syntax.function(name).and_then(|f| f.rest)
+    };
+    let mut ptys: Vec<Ty> = param_tys.to_vec();
+    while ptys.len() < param_names.len() {
+        ptys.push(Ty::Any);
+    }
+    if let Some(ri) = rest
+        && let Some(t) = ptys.get_mut(ri)
+        && !matches!(t, Ty::Arr(_))
+    {
+        let elem = if *t == Ty::Any { Ty::Any } else { t.clone() };
+        *t = Ty::Arr(Box::new(elem));
+    }
     let mut env: Env = Vec::new();
-    for (i, (n, ty)) in param_names.iter().zip(param_tys.iter()).enumerate() {
+    for (i, (n, ty)) in param_names.iter().zip(ptys.iter()).enumerate() {
         let id = i as u32;
         if lower.captured.contains(n) {
             let box_id = lower.emit(Op::ArrayNew { values: vec![id] }, true);
@@ -6076,14 +6202,12 @@ fn lower_function(
     let value_count = lower.next_id;
     Ok(Function {
         name: name.to_string(),
-        params: param_names
-            .into_iter()
-            .zip(param_tys.iter().cloned())
-            .collect(),
+        params: param_names.into_iter().zip(ptys.iter().cloned()).collect(),
         ret: ret_ty,
         blocks: lower.blocks,
         value_count,
         slots: lower.slots,
+        rest,
     })
 }
 

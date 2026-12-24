@@ -1844,9 +1844,15 @@ impl<'m> Vm<'m> {
     }
 
     /// PAH53: call a T0 function value. In T0 a `Value::Fn` carries the
-    /// index of a TIR function (no captures, no `this`); extra arguments
-    /// are ignored like JS.
-    fn call_fn_value(&mut self, f: &Value, args: &[Value]) -> Result<Value, String> {
+    /// index of a TIR function; extra arguments are ignored like JS.
+    /// `this` is passed to a callee whose leading parameter is the
+    /// hoisted-method receiver (`__this_*`); otherwise it is dropped.
+    fn call_fn_value(
+        &mut self,
+        f: &Value,
+        args: &[Value],
+        this: Option<&Value>,
+    ) -> Result<Value, String> {
         let f = match f {
             Value::Cell(c) => c.borrow().clone(),
             other => other.clone(),
@@ -1865,15 +1871,31 @@ impl<'m> Vm<'m> {
         }
         // Captured boxes follow the declared parameters in the callee's
         // parameter list; user arguments beyond the declared arity are
-        // ignored like JS.
+        // ignored like JS unless a rest parameter collects them.
         let caps = cl.captures.borrow().clone();
         let declared = func.params.len().saturating_sub(caps.len());
-        let n = args.len().min(declared);
-        let mut argv: Vec<Value> = args[..n].to_vec();
+        let wants_this = func
+            .params
+            .first()
+            .map(|(n, _)| n.starts_with("__this_"))
+            .unwrap_or(false);
+        let mut argv: Vec<Value> = Vec::with_capacity(declared + caps.len());
+        if wants_this {
+            argv.push(this.cloned().unwrap_or(Value::Void));
+        }
+        let base = argv.len();
+        let fixed_end = func.rest.unwrap_or(declared);
+        let take = fixed_end.saturating_sub(base).min(args.len());
+        argv.extend_from_slice(&args[..take]);
         argv.resize(declared, Value::Void);
+        let rest_tail: Option<Vec<Value>> = if func.rest.is_some() {
+            Some(args[take..].to_vec())
+        } else {
+            None
+        };
         argv.extend(caps);
         self.depth += 1;
-        let r = self.exec_function(&func, &argv);
+        let r = self.exec_function(&func, &argv, rest_tail.as_deref());
         self.depth -= 1;
         r
     }
@@ -1889,26 +1911,7 @@ impl<'m> Vm<'m> {
         this: Value,
         args: &[Value],
     ) -> Result<Value, String> {
-        let callee = match f {
-            Value::Cell(c) => c.borrow().clone(),
-            other => other.clone(),
-        };
-        let wants_this = match &callee {
-            Value::Fn(cl) => self
-                .module
-                .functions
-                .get(cl.func as usize)
-                .and_then(|func| func.params.first())
-                .map(|(n, _)| n.starts_with("__this_"))
-                .unwrap_or(false),
-            _ => false,
-        };
-        let mut argv: Vec<Value> = Vec::with_capacity(args.len() + 1);
-        if wants_this {
-            argv.push(this);
-        }
-        argv.extend_from_slice(args);
-        self.call_fn_value(&callee, &argv)
+        self.call_fn_value(f, args, Some(&this))
     }
 
     /// Stable id for an object-like value (primitives have none).
@@ -2453,7 +2456,7 @@ impl<'m> Vm<'m> {
             .ok_or_else(|| format!("no function {name}"))?
             .clone();
         self.depth += 1;
-        let r = self.exec_function(&f, args);
+        let r = self.exec_function(&f, args, None);
         self.depth -= 1;
         r
     }
@@ -2462,10 +2465,20 @@ impl<'m> Vm<'m> {
         &mut self,
         f: &anagama_tir::Function,
         args: &[Value],
+        rest_tail: Option<&[Value]>,
     ) -> Result<Value, String> {
         let mut vals: Vec<Value> = vec![Value::Void; f.value_count as usize];
-        for (i, a) in args.iter().enumerate() {
+        let n = args.len().min(f.value_count as usize);
+        for (i, a) in args.iter().take(n).enumerate() {
             vals[i] = a.clone();
+        }
+        if let Some(ri) = f.rest {
+            let tail: Vec<Value> = match rest_tail {
+                Some(t) => t.to_vec(),
+                None if args.len() > ri => args[ri..].to_vec(),
+                None => Vec::new(),
+            };
+            vals[ri] = Value::Arr(Rc::new(RefCell::new(ArrVal::new(tail))));
         }
         let mut slots: Vec<Value> = vec![Value::Void; f.slots as usize];
         let mut handlers = HandlerStack::default();
@@ -3402,10 +3415,11 @@ impl<'m> Vm<'m> {
                 });
                 set(Value::Fn(cl), vals);
             }
-            Op::CallValue { func, args } => {
+            Op::CallValue { func, args, this } => {
                 let f = vals[*func as usize].clone();
                 let argv: Vec<Value> = args.iter().map(|id| vals[*id as usize].clone()).collect();
-                let r = self.call_fn_value(&f, &argv)?;
+                let this_v = this.map(|id| vals[id as usize].clone());
+                let r = self.call_fn_value(&f, &argv, this_v.as_ref())?;
                 set(r, vals);
             }
             Op::StrConcat(a, b) => {

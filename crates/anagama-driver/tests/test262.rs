@@ -1103,6 +1103,26 @@ const T0_CLOSURE_CASES: &[(&str, &str)] = &[
         "const isEven = (n: number) => n % 2 === 0;\nconsole.log(isEven(2) ? \"even\" : \"odd\");\nconsole.log(isEven(3) ? \"even\" : \"odd\");\nconst box = { f: (x: number) => x + 1 };\nconsole.log(box.f(2) === 3 ? \"ok\" : \"bad\");\nconsole.log(((x: number) => x * 2)(4) === 8);\nfunction inner(n: number): string { function dbl(v: number): number { return v * 2; } return dbl(n) > 5 ? \"hi\" : \"lo\"; }\nconsole.log(inner(3), inner(2));\n",
     ),
     (
+        "t0-rest-nested",
+        "function outer(a: number): number {\n  function sum(first: number, ...rest: number[]): number { return first + rest.length * 10 + rest[0] + rest[1]; }\n  const f = (...xs: number[]) => xs.length * 100 + xs[0];\n  const g = function(a: number, b: number = 2, ...xs: number[]): number { return a + b + xs.length; };\n  return sum(1, 2, 3) + f(4, 5) + g(1) + a;\n}\nconsole.log(outer(0));\nfunction top(a: number, ...rest: number[]): number { return a + rest.length + rest[0]; }\nconsole.log(top(1, 2, 3));\n",
+    ),
+    (
+        "t0-rest-method",
+        "const o = { tag: 10, sum(...xs: number[]) { let t = this.tag; for (const x of xs) { t = t + x; } return t; } };\nconsole.log(o.sum(1, 2, 3));\nconsole.log(o.sum());\n",
+    ),
+    (
+        "t0-method-this",
+        "const o = { x: 5, y: 7, sum() { return this.x + this.y; }, scaled(k: number) { return this.sum() * k; } };\nconsole.log(o.sum(), o.scaled(2));\nconst p = { n: 10, double: function(): number { return this.n * 2; } };\nconsole.log(p.double());\nconst c = { n: 1, inc() { this.n = this.n + 1; return this.n; }, getter() { return () => this.n; } };\nconsole.log(c.inc(), c.n);\nconst g = c.getter();\nconsole.log(g(), c.inc());\n",
+    ),
+    (
+        "t0-map-set-user-iter",
+        "const iterable = { i: 0, [Symbol.iterator]() { return this; }, next() { this.i = this.i + 1; return { value: this.i, done: this.i > 3 }; } };\nconst s = new Set(iterable);\nconsole.log(s.size, s.has(2), s.has(9));\nfor (const v of s) { console.log(v); }\nconst pairs = { i: 0, [Symbol.iterator]() { return this; }, next() { this.i = this.i + 1; return { value: [this.i, this.i * 10], done: this.i > 2 }; } };\nconst m = new Map(pairs);\nconsole.log(m.size, m.get(1), m.get(2));\n",
+    ),
+    (
+        "t0-fnval-propagated",
+        "function makeCheck(lim: number): any { return (x: number) => x > lim; }\nconst chk: any = makeCheck(0);\nconsole.log(chk(1) ? \"y\" : \"n\");\nconsole.log(chk(-1) ? \"y\" : \"n\");\nconst add = (a: number) => (b: number) => a + b;\nconst a5 = add(5);\nconsole.log(a5(2) + 1);\nconst box = { f: (n: number) => n * 3 };\nconsole.log(box.f(2) + 1);\nconst arr: any[] = [(x: number) => x - 1];\nconsole.log(arr[0](10) - 1);\nfunction makePrefix(): any { return (s: string = \"\") => s + \"!\"; }\nconst pfx: any = makePrefix();\nconsole.log(pfx(\"hi\") + \"\");\nconsole.log(pfx(\"hi\") === \"hi!\");\n",
+    ),
+    (
         "t0-closure-array-return",
         "function outer2(): any[] {\n  let n: number = 1;\n  const fn = (x: number = n + 1) => { n = n + 2; return x; };\n  return [fn, () => n];\n}\nconst pair: any[] = outer2();\nconst f0: any = pair[0];\nconst f1: any = pair[1];\nconsole.log(f0(), f0(), f1());\n",
     ),
@@ -1111,10 +1131,12 @@ const T0_CLOSURE_CASES: &[(&str, &str)] = &[
 fn erase_ts_annotations(src: &str) -> String {
     src.lines()
         .map(|l| {
-            l.replace(": number", "")
+            l.replace(": number[]", "")
+                .replace(": string[]", "")
+                .replace(": any[]", "")
+                .replace(": number", "")
                 .replace(": string", "")
                 .replace(": boolean", "")
-                .replace(": any[]", "")
                 .replace(": any", "")
                 .replace(": void", "")
         })
@@ -1131,9 +1153,12 @@ fn t0_closures_vs_node() {
     let mut failures: Vec<String> = Vec::new();
     for (name, ts) in T0_CLOSURE_CASES {
         // Function values are T0-only ops, so the pipeline is built through
-        // TIR (the LIR conversion deliberately rejects them).
-        let outcome =
-            anagama_syntax::parse_source_with_for_of(ts, anagama_syntax::ForOfLowering::IndexLoop);
+        // TIR (the LIR conversion deliberately rejects them), with the same
+        // native iterator-protocol desugar as compile_tir_source.
+        let outcome = anagama_syntax::parse_source_with_for_of(
+            ts,
+            anagama_syntax::ForOfLowering::NativeProtocol,
+        );
         let mut hard: Vec<String> = outcome.errors.to_vec();
         let resolved = anagama_types::best_effort(ts, &outcome.module);
         let tir = match anagama_lower::lower_module(&outcome.module, &resolved) {

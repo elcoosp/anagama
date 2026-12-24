@@ -8867,28 +8867,20 @@ fn convert_method_fn(ctx: &mut Ctx, f: &Function<'_>, span: oxc_span::Span) -> O
     })
 }
 
-/// Is `key` one of the iterator-protocol methods whose JS call passes the
-/// iterator (or iterable) as `this`?
-fn iterator_method_key(key: &str) -> bool {
-    matches!(key, "__sym_iterator" | "next" | "return" | "throw")
-}
-
 /// PAH54: hoist an object-literal method (or non-arrow function-expression
 /// value) into a top-level T0 function and return a reference to it. The
 /// sealed TIR tier has no function-value expression, but it does represent
 /// a top-level function used as a value (`FnRef`), so this keeps the method
 /// callable through an object field.
 ///
-/// For the iterator-protocol keys (`@@iterator`, `next`, `return`,
-/// `throw`) the method's `this` is carried by a leading `__this` parameter:
-/// syntax rewrites `this` in the body to that parameter and `this_ty` gives
-/// it the literal's static shape, while the T0 interpreter passes the
-/// iterator/iterable as the first argument when it drives the protocol.
-/// Without a static shape the field reads would be untyped, so the shape is
-/// inferred syntactically from the literal's fields.
+/// Every ordinary method (and function-expression value) carries `this` as
+/// a leading `__this` parameter: syntax rewrites `this` in the body to that
+/// parameter and `this_ty` gives it the literal's static shape, while a
+/// member call (`o.m()`) passes the receiver and a detached call passes
+/// undefined. The same parameter is how T0 drives the iterator protocol.
 fn hoist_object_method(
     ctx: &mut Ctx,
-    key: &str,
+    _key: &str,
     f: &Function<'_>,
     span: oxc_span::Span,
     this_ty: Option<TyExpr>,
@@ -8943,7 +8935,7 @@ fn hoist_object_method(
         defaults.push(None);
         params.push((rname, rty));
     }
-    let bind_this = this_ty.is_some() && iterator_method_key(key);
+    let bind_this = this_ty.is_some();
     let this_name = if bind_this {
         let raw = format!("__this_{}", ctx.id());
         let name = ctx.declare(&raw);
@@ -9991,11 +9983,7 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                         if ctx.for_of == ForOfLowering::NativeProtocol
                             && let Expression::FunctionExpression(func) = &prop.value
                         {
-                            let this_ty = if iterator_method_key(&key) {
-                                Some(object_literal_shape_ty(ctx, &o.properties))
-                            } else {
-                                None
-                            };
+                            let this_ty = Some(object_literal_shape_ty(ctx, &o.properties));
                             let e = hoist_object_method(ctx, &key, func, prop.span, this_ty)?;
                             fields.push((key, e));
                             continue;
@@ -10032,11 +10020,7 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                         if ctx.for_of == ForOfLowering::NativeProtocol
                             && acc_kind == oxc_ast::ast::ObjectMethodKind::Method
                         {
-                            let this_ty = if iterator_method_key(&key) {
-                                Some(object_literal_shape_ty(ctx, &o.properties))
-                            } else {
-                                None
-                            };
+                            let this_ty = Some(object_literal_shape_ty(ctx, &o.properties));
                             let e =
                                 hoist_object_method(ctx, &key, &prop.value, prop.span, this_ty)?;
                             fields.push((key, e));

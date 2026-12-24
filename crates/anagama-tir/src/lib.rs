@@ -231,10 +231,14 @@ pub enum Op {
     },
     /// PAH53: call a function value held in `func` (T0 only; the callee is
     /// resolved at run time, so this is the indirect call the sealed LIR
-    /// tier rejects). `this` binding is not part of the T0 subset.
+    /// tier rejects). `this` carries the receiver for a member call
+    /// (`o.m()`); a callee that expects a receiver takes it as its leading
+    /// `__this_*` parameter.
     CallValue {
         func: u32,
         args: Vec<u32>,
+        #[serde(default)]
+        this: Option<u32>,
     },
     StrConcat(u32, u32),
     StrEq(u32, u32),
@@ -574,6 +578,10 @@ pub struct Function {
     /// tiers carry these through block params instead).
     #[serde(default)]
     pub slots: u32,
+    /// Index of a rest parameter in `params` (T0-only): the runtime binds
+    /// it to an array of the arguments past the fixed parameters.
+    #[serde(default)]
+    pub rest: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -663,6 +671,11 @@ pub fn validate(m: &Module) -> Result<(), Vec<String>> {
         if f.blocks.is_empty() {
             errs.push(format!("{}: no blocks", f.name));
             continue;
+        }
+        if let Some(ri) = f.rest
+            && ri >= f.params.len()
+        {
+            errs.push(format!("{}: rest index {ri} >= params", f.name));
         }
         // Param ids occupy [0, params.len()); dsts must be < value_count, dense not required.
         let known_ty = |id: u32| -> bool { id < f.value_count };
@@ -915,7 +928,11 @@ fn collect_used(op: &Op, out: &mut Vec<u32>) {
         | Op::NumPred(a, _)
         | Op::IsError(a)
         | Op::Print { value: a, .. } => out.push(*a),
-        Op::Call { args, .. } | Op::CallValue { args, .. } => out.extend(args.iter().copied()),
+        Op::Call { args, .. } => out.extend(args.iter().copied()),
+        Op::CallValue { args, this, .. } => {
+            out.extend(args.iter().copied());
+            out.extend(this.iter().copied());
+        }
         Op::ClosureNew { captures, .. } => out.extend(captures.iter().copied()),
         Op::FnRef { .. } => {}
         Op::FieldGet { obj, .. } => out.push(*obj),

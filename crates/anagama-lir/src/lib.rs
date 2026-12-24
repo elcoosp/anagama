@@ -462,6 +462,13 @@ pub fn lower_module(m: &anagama_tir::Module) -> Result<LirModule, Vec<String>> {
         .collect();
     let mut functions = Vec::new();
     for f in &m.functions {
+        if f.rest.is_some() {
+            errors.push(format!(
+                "{}: rest parameters are T0-only (run --tier t0; D0 for dynamic tiers)",
+                f.name
+            ));
+            continue;
+        }
         match lower_function(m, f, &fn_index) {
             Ok(lf) => functions.push(lf),
             Err(e) => errors.push(format!("{}: {e}", f.name)),
