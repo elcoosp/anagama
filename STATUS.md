@@ -6482,6 +6482,20 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     tiny-invariant and css-what match Node and flip to run (434 run / 56 Err /
     0 diff).
 
+1079. **T0 function expressions, arrows and nested function declarations**:
+    the sealed tier rejected `function () {}` values. Function expressions
+    and arrows now lower to nested TIR functions; captured locals live in
+    one-element boxes shared by the enclosing and nested frames
+    (`ClosureNew` carries the boxes as trailing capture parameters), so
+    mutation, parameter capture, nested capture chains, per-iteration
+    `for (let ...)` bindings, try/catch captures and named-function
+    recursion all match Node. Nested function declarations are hoisted
+    into boxed closures at function entry. Calls work through locals,
+    object fields, array elements, IIFEs and call results; function
+    identity uses `PtrEq` and `typeof` folds to "function" (`Ty::Fn`).
+    The sealed LIR tier keeps rejecting function values as T0-only. Test
+    `t0_closures_vs_node` covers 17 cases vs Node.
+
 1014. **Class source in toString** (swarm fntostring2): the class
     constructor keeps the whole class source slice; FE0C prefers a stored
     source over the `class Name {}` brand (brand still drives the guard

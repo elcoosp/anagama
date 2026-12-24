@@ -23,6 +23,9 @@ pub enum Ty {
     /// T0-only native iterator; the payload is the item type the for-of
     /// desugar sees through `__t0_iter_value`.
     Iter(Box<Ty>),
+    /// T0-only function value (function expression or top-level function
+    /// reference). Produced by `ClosureNew`/`FnRef`; never reaches LIR.
+    Fn,
 }
 
 impl Ty {
@@ -215,6 +218,14 @@ pub enum Op {
     /// no closures, no captures). `name` is the TIR function name.
     FnRef {
         name: String,
+    },
+    /// A fresh function value for a function expression: `name` is the TIR
+    /// function and `captures` are the boxed outer bindings passed to its
+    /// trailing capture parameters. Unlike `FnRef`, each evaluation yields
+    /// a distinct function identity.
+    ClosureNew {
+        name: String,
+        captures: Vec<u32>,
     },
     /// PAH53: call a function value held in `func` (T0 only; the callee is
     /// resolved at run time, so this is the indirect call the sealed LIR
@@ -903,6 +914,7 @@ fn collect_used(op: &Op, out: &mut Vec<u32>) {
         | Op::IsError(a)
         | Op::Print { value: a, .. } => out.push(*a),
         Op::Call { args, .. } | Op::CallValue { args, .. } => out.extend(args.iter().copied()),
+        Op::ClosureNew { captures, .. } => out.extend(captures.iter().copied()),
         Op::FnRef { .. } => {}
         Op::FieldGet { obj, .. } => out.push(*obj),
         Op::FieldSet { obj, val, .. } => out.extend([*obj, *val]),

@@ -281,6 +281,9 @@ struct LoopCtx {
     exit: usize,
     exit_vars: Vec<String>,
     update: Option<Stmt>,
+    /// `for (let ...)` bindings that are captured by closures: the loop
+    /// carries their unboxed values and creates a fresh box per iteration.
+    rebox: Vec<String>,
     /// T0 exception handlers active when the loop was entered: a
     /// break/continue from a deeper try region must unwind through
     /// them (running finalizers) before jumping.
@@ -328,6 +331,21 @@ struct FnLower<'a> {
     pending_resumes: Vec<(usize, usize, Vec<String>)>,
     /// T0 lexical scopes nested inside exception regions (see [`LexScope`]).
     lex_scopes: Vec<LexScope>,
+    /// Names captured by nested function expressions in this body: their
+    /// bindings are boxed in one-element arrays so nested closures share
+    /// live bindings with the enclosing function.
+    captured: BTreeSet<String>,
+    /// Names currently bound to a capture box (a boxed local or an
+    /// incoming capture parameter) and the boxed value's type.
+    cells: BTreeMap<String, Ty>,
+    /// Captured locals whose box was allocated at function entry; their
+    /// declaration statement stores into that box instead of a new one.
+    preboxed: BTreeSet<String>,
+    /// Nested function bodies generated for function expressions, drained
+    /// by lower_module after the top-level functions.
+    pending_fns: std::rc::Rc<std::cell::RefCell<Vec<(String, Function)>>>,
+    /// Shared counter for unique nested function names.
+    nested_seq: std::rc::Rc<std::cell::Cell<u32>>,
 }
 
 enum Flow {
@@ -389,6 +407,130 @@ impl<'a> FnLower<'a> {
             .find(|(n, _)| n == name)
             .map(|(_, s)| *s)
             .filter(|s| *s != u32::MAX)
+    }
+
+    /// Read an identifier's value, unwrapping its capture box when the
+    /// binding is boxed for a nested closure.
+    fn read_ident(&mut self, name: &str, id: u32) -> u32 {
+        let base = match self.slot_of(name) {
+            Some(slot) => self.emit(Op::SlotGet { slot }, true),
+            None => id,
+        };
+        if self.cells.contains_key(name) {
+            let zero = self.emit(Op::ConstNum(0.0), true);
+            self.emit(
+                Op::ArrayGet {
+                    arr: base,
+                    idx: zero,
+                },
+                true,
+            )
+        } else {
+            base
+        }
+    }
+
+    /// Function-entry prelude: allocate boxes for captured locals (so
+    /// hoisted nested function declarations close over the same bindings
+    /// their declarations later initialize) and instantiate nested
+    /// function declarations (JS hoisting).
+    fn hoist_entry(&mut self, env: &mut Env, body: &[Stmt]) -> Result<(), String> {
+        let mut decls = Vec::new();
+        collect_var_decl_all(body, &mut decls);
+        for name in decls {
+            if self.captured.contains(&name) && env_get(env, &name).is_none() {
+                let undef = self.emit(Op::ConstUndef, true);
+                let box_id = self.emit(
+                    Op::ArrayNew {
+                        values: vec![undef],
+                    },
+                    true,
+                );
+                self.cells.insert(name.clone(), Ty::Any);
+                self.preboxed.insert(name.clone());
+                env_set(env, &name, Ty::Any, box_id);
+            }
+        }
+        let mut fns: Vec<Stmt> = Vec::new();
+        collect_fn_decls(body, &mut fns);
+        // First pass: bind every declared name to a box, so mutual
+        // recursion captures boxes that already exist.
+        let mut names: Vec<String> = Vec::new();
+        for st in &fns {
+            if let StmtKind::FnDecl { name, .. } = &st.kind
+                && env_get(env, name).is_none()
+            {
+                let undef = self.emit(Op::ConstUndef, true);
+                let box_id = self.emit(
+                    Op::ArrayNew {
+                        values: vec![undef],
+                    },
+                    true,
+                );
+                self.cells.insert(name.clone(), Ty::Any);
+                env_set(env, name, Ty::Any, box_id);
+                names.push(name.clone());
+            }
+        }
+        // Second pass: build each function value and store it in its box.
+        for st in &fns {
+            let StmtKind::FnDecl {
+                name,
+                params,
+                body,
+                rest,
+                defaults,
+                ..
+            } = &st.kind
+            else {
+                continue;
+            };
+            if rest.is_some() || defaults.iter().any(|d| d.is_some()) {
+                return Err(
+                    "rest/default parameters unsupported in sealed nested functions".into(),
+                );
+            }
+            if !names.iter().any(|n| n == name) {
+                continue;
+            }
+            let f = self.lower_nested_fn(env, params, defaults, body)?;
+            let (_, box_id) = env_get(env, name).ok_or_else(|| format!("missing {name}"))?;
+            let zero = self.emit(Op::ConstNum(0.0), true);
+            self.emit(
+                Op::ArraySet {
+                    arr: box_id,
+                    idx: zero,
+                    val: f,
+                },
+                false,
+            );
+        }
+        Ok(())
+    }
+
+    /// Write an identifier, updating its capture box when boxed. A boxed
+    /// binding keeps the box as its env value; only the boxed cell changes.
+    fn write_ident(&mut self, env: &mut Env, name: &str, ty: Ty, value: u32) {
+        if self.cells.contains_key(name) {
+            let box_id = match self.slot_of(name) {
+                Some(slot) => self.emit(Op::SlotGet { slot }, true),
+                None => env_get(env, name).map(|(_, i)| i).unwrap_or(value),
+            };
+            let zero = self.emit(Op::ConstNum(0.0), true);
+            self.emit(
+                Op::ArraySet {
+                    arr: box_id,
+                    idx: zero,
+                    val: value,
+                },
+                false,
+            );
+        } else {
+            if let Some(slot) = self.slot_of(name) {
+                self.emit(Op::SlotSet { slot, value }, false);
+            }
+            env_set(env, name, ty, value);
+        }
     }
 
     /// Shadow a name's slot for a lexical binding (a catch parameter):
@@ -627,8 +769,13 @@ impl<'a> FnLower<'a> {
                 } else if matches!(n.as_str(), "NaN" | "Infinity") && env_get(env, n).is_none() {
                     // Batch OJ: global numeric constants.
                     Ty::Num
+                } else if let Some((t, _)) = env_get(env, n) {
+                    t
+                } else if self.sigs.contains_key(n) {
+                    // A top-level function used as a value.
+                    Ty::Fn
                 } else {
-                    env_get(env, n).map(|(t, _)| t).unwrap_or(Ty::Any)
+                    Ty::Any
                 }
             }
             Expr::BinOp(op, a, b) => match op {
@@ -1063,7 +1210,8 @@ impl<'a> FnLower<'a> {
                 }
                 _ => Ty::Any,
             },
-            Expr::FnExpr { .. } | Expr::GeneratorFnExpr(_) | Expr::AsyncFnExpr(_) => Ty::Any,
+            Expr::FnExpr { .. } => Ty::Fn,
+            Expr::GeneratorFnExpr(_) | Expr::AsyncFnExpr(_) => Ty::Any,
             // Generator suspension has no sealed representation.
             Expr::Yield { .. } => Ty::Any,
         }
@@ -1101,6 +1249,7 @@ impl<'a> FnLower<'a> {
             Ty::Bool | Ty::Obj(_) | Ty::Arr(_) | Ty::Union(_) => {
                 self.emit(Op::ConstBool(false), true)
             }
+            Ty::Fn => self.emit(Op::ConstUndef, true),
             _ => self.emit(Op::ConstNum(0.0), true),
         }
     }
@@ -1185,10 +1334,7 @@ impl<'a> FnLower<'a> {
                     Ok(self.emit(Op::ConstUndef, true))
                 } else {
                     match env_get(env, name) {
-                        Some((_, id)) => match self.slot_of(name) {
-                            Some(slot) => Ok(self.emit(Op::SlotGet { slot }, true)),
-                            None => Ok(id),
-                        },
+                        Some((_, id)) => Ok(self.read_ident(name, id)),
                         // PAH53: a top-level function used as a value is a
                         // T0 function reference (no captures).
                         None if self.sigs.contains_key(name) => {
@@ -1244,7 +1390,7 @@ impl<'a> FnLower<'a> {
                         let zero = self.emit(Op::ConstNum(0.0), true);
                         Ok(self.emit(Op::Cmp(CmpOp::Eq, len, zero), true))
                     }
-                    Ty::Obj(_) | Ty::Arr(_) => {
+                    Ty::Obj(_) | Ty::Arr(_) | Ty::Fn => {
                         let _cv = self.lower_expr(env, x, None)?;
                         Ok(self.emit(Op::ConstBool(false), true))
                     }
@@ -1262,10 +1408,7 @@ impl<'a> FnLower<'a> {
             } => {
                 let (ty, old) =
                     env_get(env, name).ok_or_else(|| format!("unknown identifier {name}"))?;
-                let old = match self.slot_of(name) {
-                    Some(slot) => self.emit(Op::SlotGet { slot }, true),
-                    None => old,
-                };
+                let old = self.read_ident(name, old);
                 let one = self.emit(Op::ConstNum(delta.abs()), true);
                 let binop = if *delta >= 0.0 {
                     BinOp::Add
@@ -1273,10 +1416,7 @@ impl<'a> FnLower<'a> {
                     BinOp::Sub
                 };
                 let nv = self.emit(Op::BinOp(binop, old, one), true);
-                if let Some(slot) = self.slot_of(name) {
-                    self.emit(Op::SlotSet { slot, value: nv }, false);
-                }
-                env_set(env, name, ty, nv);
+                self.write_ident(env, name, ty, nv);
                 Ok(if *prefix { nv } else { old })
             }
             Expr::BinOp(op, a, b) => self.lower_binop(env, *op, a, b),
@@ -1403,6 +1543,7 @@ impl<'a> FnLower<'a> {
                     Ty::Str => Ok(self.emit(Op::ConstStr("string".into()), true)),
                     Ty::Bool => Ok(self.emit(Op::ConstStr("boolean".into()), true)),
                     Ty::Obj(_) | Ty::Arr(_) => Ok(self.emit(Op::ConstStr("object".into()), true)),
+                    Ty::Fn => Ok(self.emit(Op::ConstStr("function".into()), true)),
                     Ty::Void => Ok(self.emit(Op::ConstStr("undefined".into()), true)),
                     Ty::Null => Ok(self.emit(Op::ConstStr("object".into()), true)),
                     Ty::Union(ms)
@@ -1491,8 +1632,20 @@ impl<'a> FnLower<'a> {
                     true,
                 ))
             }
-            Expr::FnExpr { .. } => {
-                Err("function values unsupported in sealed tier (D0 dynamic tier only)".into())
+            Expr::FnExpr {
+                params,
+                body,
+                rest,
+                defaults,
+                ..
+            } => {
+                if rest.is_some() || defaults.iter().any(|d| d.is_some()) {
+                    return Err(
+                        "rest/default parameters unsupported in sealed function expressions"
+                            .into(),
+                    );
+                }
+                self.lower_nested_fn(env, params, defaults, body)
             }
             Expr::Ternary(c, t, f) => self.lower_ternary(env, c, t, f, expected),
             Expr::Logical { and, left, right } => {
@@ -1806,8 +1959,8 @@ impl<'a> FnLower<'a> {
                 });
             }
             if op == BinOpKind::Eq || op == BinOpKind::Ne {
-                let a_obj = matches!(ta, Ty::Obj(_) | Ty::Arr(_));
-                let b_obj = matches!(tb, Ty::Obj(_) | Ty::Arr(_));
+                let a_obj = matches!(ta, Ty::Obj(_) | Ty::Arr(_) | Ty::Fn);
+                let b_obj = matches!(tb, Ty::Obj(_) | Ty::Arr(_) | Ty::Fn);
                 if a_obj && b_obj {
                     let x = self.lower_expr(env, a, None)?;
                     let y = self.lower_expr(env, b, None)?;
@@ -2067,7 +2220,7 @@ impl<'a> FnLower<'a> {
                 let zero = self.emit(Op::ConstNum(0.0), true);
                 Ok(self.emit(Op::Cmp(CmpOp::Ne, len, zero), true))
             }
-            Ty::Obj(_) | Ty::Arr(_) => {
+            Ty::Obj(_) | Ty::Arr(_) | Ty::Fn => {
                 let _cv = self.lower_expr(env, cond, None)?;
                 Ok(self.emit(Op::ConstBool(true), true))
             }
@@ -2418,7 +2571,7 @@ impl<'a> FnLower<'a> {
                 let zero = self.emit(Op::ConstNum(0.0), true);
                 Ok(self.emit(Op::Cmp(CmpOp::Ne, len, zero), true))
             }
-            Ty::Obj(_) | Ty::Arr(_) => Ok(self.emit(Op::ConstBool(true), true)),
+            Ty::Obj(_) | Ty::Arr(_) | Ty::Fn => Ok(self.emit(Op::ConstBool(true), true)),
             Ty::Null | Ty::Void => Ok(self.emit(Op::ConstBool(false), true)),
             t => Err(format!(
                 "logical operand of {t:?} unsupported in sealed tier"
@@ -2917,7 +3070,7 @@ impl<'a> FnLower<'a> {
                 }
                 if matches!(
                     (&ta, &tb),
-                    (Ty::Obj(_), Ty::Obj(_)) | (Ty::Arr(_), Ty::Arr(_))
+                    (Ty::Obj(_), Ty::Obj(_)) | (Ty::Arr(_), Ty::Arr(_)) | (Ty::Fn, Ty::Fn)
                 ) {
                     let x = self.lower_expr(env, &args[0], None)?;
                     let y = self.lower_expr(env, &args[1], None)?;
@@ -3498,11 +3651,11 @@ impl<'a> FnLower<'a> {
             }
             // PAH53: calling a function value stored in an object field
             // (T0 user iterator protocol: `iter.next()`,
-            // `iterable[Symbol.iterator]()`). Only Any-typed fields are
+            // `iterable[Symbol.iterator]()`). Any/Fn-typed fields are
             // treated as callable; anything else keeps the Err below.
             let oty = self.infer(env, obj);
             if let Ty::Obj(sid) = oty
-                && self.sb.shape(sid).field_ty(m) == Some(Ty::Any)
+                && matches!(self.sb.shape(sid).field_ty(m), Some(Ty::Any | Ty::Fn))
             {
                 let off = self.sb.shape(sid).offset(m).unwrap() as u32;
                 let ov = self.lower_expr(env, obj, None)?;
@@ -3559,6 +3712,24 @@ impl<'a> FnLower<'a> {
                 ));
             }
             return Err(format!("method call .{m} unsupported in M1 subset"));
+        }
+        // A local binding holding a function value takes precedence over
+        // globals and top-level functions of the same name.
+        if let Expr::Ident(name) = callee
+            && env_get(env, name).is_some()
+        {
+            let f = self.lower_expr(env, callee, None)?;
+            let mut vals = Vec::new();
+            for a in args {
+                vals.push(self.lower_expr(env, a, None)?);
+            }
+            return Ok(self.emit(
+                Op::CallValue {
+                    func: f,
+                    args: vals,
+                },
+                true,
+            ));
         }
         if let Expr::Ident(name) = callee {
             if !self.sigs.contains_key(name) {
@@ -3713,6 +3884,21 @@ impl<'a> FnLower<'a> {
                 return Ok(self.emit(Op::NumPred(v, pred), true));
             }
             let Some((ptys, ret)) = self.sigs.get(name).cloned() else {
+                // A local holding a function value: call it dynamically.
+                if env_get(env, name).is_some() {
+                    let f = self.lower_expr(env, callee, None)?;
+                    let mut vals = Vec::new();
+                    for a in args {
+                        vals.push(self.lower_expr(env, a, None)?);
+                    }
+                    return Ok(self.emit(
+                        Op::CallValue {
+                            func: f,
+                            args: vals,
+                        },
+                        true,
+                    ));
+                }
                 return Err(format!("call to unknown function {name}"));
             };
             let mut vals = Vec::new();
@@ -3742,7 +3928,150 @@ impl<'a> FnLower<'a> {
             }
             return Ok(id);
         }
+        // A callable expression (IIFE, a call returning a function, a
+        // function held in an array): lower the callee to a value and
+        // call dynamically. Member callees keep their own dispatch paths.
+        if !matches!(callee, Expr::Member(..)) {
+            let f = self.lower_expr(env, callee, None)?;
+            let mut vals = Vec::new();
+            for a in args {
+                vals.push(self.lower_expr(env, a, None)?);
+            }
+            return Ok(self.emit(
+                Op::CallValue {
+                    func: f,
+                    args: vals,
+                },
+                true,
+            ));
+        }
         Err("unsupported callee".into())
+    }
+
+    /// Lower a function expression into a nested TIR function and return
+    /// its fresh function value (`ClosureNew`). Outer locals free in the
+    /// body are captured by reference: the enclosing function keeps them
+    /// in one-element boxes and passes those boxes as trailing capture
+    /// parameters.
+    fn lower_nested_fn(
+        &mut self,
+        env: &mut Env,
+        params: &[String],
+        _defaults: &[Option<Expr>],
+        body: &[Stmt],
+    ) -> Result<u32, String> {
+        let seq = self.nested_seq.get();
+        self.nested_seq.set(seq + 1);
+        let name = format!("__nested_{seq}");
+        // Free variables of the body that name enclosing locals become
+        // captures; top-level functions and builtins resolve on their own.
+        let free = fn_expr_free_vars(params, _defaults, body);
+        let mut cap_names: Vec<(String, Ty)> = Vec::new();
+        let mut cap_boxes: Vec<u32> = Vec::new();
+        for cap in &free {
+            if params.iter().any(|p| p == cap) {
+                continue;
+            }
+            let Some((ty, id)) = env_get(env, cap) else {
+                continue;
+            };
+            if !self.cells.contains_key(cap) {
+                return Err(format!(
+                    "capture of local {cap} unsupported in sealed function expressions"
+                ));
+            }
+            let box_id = match self.slot_of(cap) {
+                Some(slot) => self.emit(Op::SlotGet { slot }, true),
+                None => id,
+            };
+            cap_names.push((cap.clone(), ty));
+            cap_boxes.push(box_id);
+        }
+        let sub_captured = captured_by_nested(params, body);
+        let sub_next_id = (params.len() + cap_names.len()) as u32;
+        let mut sub = FnLower {
+            syntax: self.syntax,
+            resolved: self.resolved,
+            sb: &mut *self.sb,
+            sigs: self.sigs,
+            blocks: vec![Block {
+                params: vec![],
+                param_ids: vec![],
+                insts: vec![],
+                term: Terminator::Return(None),
+            }],
+            cur: 0,
+            next_id: sub_next_id,
+            ret_ty: Ty::Any,
+            loops: Vec::new(),
+            undef_vals: BTreeSet::new(),
+            undef_flags: BTreeMap::new(),
+            marker_id: None,
+            undef_fns: self.undef_fns,
+            slots: 0,
+            slot_stack: Vec::new(),
+            handler_depth: 0,
+            finally_sites: 0,
+            pending_resumes: Vec::new(),
+            lex_scopes: Vec::new(),
+            captured: sub_captured,
+            cells: BTreeMap::new(),
+            preboxed: BTreeSet::new(),
+            pending_fns: self.pending_fns.clone(),
+            nested_seq: self.nested_seq.clone(),
+        };
+        let mut env: Env = Vec::new();
+        for (i, n) in params.iter().enumerate() {
+            let id = i as u32;
+            if sub.captured.contains(n) {
+                let box_id = sub.emit(Op::ArrayNew { values: vec![id] }, true);
+                sub.cells.insert(n.clone(), Ty::Any);
+                env.push((n.clone(), (Ty::Any, box_id)));
+            } else {
+                env.push((n.clone(), (Ty::Any, id)));
+            }
+        }
+        let mut tir_params: Vec<(String, Ty)> =
+            params.iter().map(|n| (n.clone(), Ty::Any)).collect();
+        for (ci, (cap, ty)) in cap_names.iter().enumerate() {
+            let id = (params.len() + ci) as u32;
+            env.push((cap.clone(), (ty.clone(), id)));
+            sub.cells.insert(cap.clone(), ty.clone());
+            tir_params.push((format!("__cap_{cap}"), ty.clone()));
+        }
+        sub.hoist_entry(&mut env, body)?;
+        sub.lower_stmts(&mut env, body)?;
+        let targets: Vec<usize> = sub
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| matches!(b.term, Terminator::Return(None)))
+            .map(|(i, _)| i)
+            .collect();
+        for bi in targets {
+            sub.cur = bi;
+            let d = sub.default_const(&Ty::Any);
+            sub.blocks[bi].term = Terminator::Return(Some(d));
+        }
+        let value_count = sub.next_id;
+        let slots = sub.slots;
+        let blocks = std::mem::take(&mut sub.blocks);
+        let f = Function {
+            name: name.clone(),
+            params: tir_params,
+            ret: Ty::Any,
+            blocks,
+            value_count,
+            slots,
+        };
+        self.pending_fns.borrow_mut().push((name.clone(), f));
+        Ok(self.emit(
+            Op::ClosureNew {
+                name,
+                captures: cap_boxes,
+            },
+            true,
+        ))
     }
 
     fn lower_stmts(&mut self, env: &mut Env, stmts: &[Stmt]) -> Result<Flow, String> {
@@ -3769,10 +4098,9 @@ impl<'a> FnLower<'a> {
             StmtKind::SharedInit { .. } => {
                 Err("async segment desugar is unsupported in sealed tier (use D0)".into())
             }
-            StmtKind::FnDecl { .. } => Err(
-                "nested function declarations unsupported in sealed tier (use top-level functions)"
-                    .into(),
-            ),
+            // Nested function declarations are hoisted at function entry
+            // by `hoist_entry`; the statement itself is a no-op.
+            StmtKind::FnDecl { .. } => Ok(Flow::Falls),
             StmtKind::Labeled { .. } | StmtKind::LabeledBreak(_) | StmtKind::LabeledContinue(_) => {
                 Err("labeled statements unsupported in sealed tier (use D0)".into())
             }
@@ -3784,6 +4112,54 @@ impl<'a> FnLower<'a> {
             } => {
                 let declared = ty.as_ref().map(|t| self.resolve(t));
                 let vty = declared.clone().unwrap_or_else(|| self.infer(env, init));
+                // A binding captured by a nested closure lives in a
+                // one-element box so both sides observe updates. The box is
+                // published before the initializer runs so a named function
+                // expression can capture its own binding, unless a box was
+                // already allocated at function entry for hoisted closures.
+                if self.captured.contains(name) {
+                    if !is_var {
+                        self.shadow_lex(env, name);
+                    }
+                    let reused = if self.preboxed.remove(name) && self.loops.is_empty() {
+                        env_get(env, name)
+                            .map(|(_, i)| i)
+                            .filter(|_| self.cells.contains_key(name))
+                    } else {
+                        None
+                    };
+                    let box_id = match reused {
+                        Some(b) => b,
+                        None => {
+                            let undef = self.emit(Op::ConstUndef, true);
+                            let b = self.emit(
+                                Op::ArrayNew {
+                                    values: vec![undef],
+                                },
+                                true,
+                            );
+                            self.cells.insert(name.clone(), vty.clone());
+                            if let Some(slot) = self.slot_of(name) {
+                                self.emit(Op::SlotSet { slot, value: b }, false);
+                            }
+                            env_set(env, name, vty.clone(), b);
+                            b
+                        }
+                    };
+                    let v = self.lower_expr(env, init, Some(&vty))?;
+                    let zero = self.emit(Op::ConstNum(0.0), true);
+                    self.emit(
+                        Op::ArraySet {
+                            arr: box_id,
+                            idx: zero,
+                            val: v,
+                        },
+                        false,
+                    );
+                    self.cells.insert(name.clone(), vty.clone());
+                    env_set(env, name, vty, box_id);
+                    return Ok(Flow::Falls);
+                }
                 let v = self.lower_expr(env, init, Some(&vty))?;
                 // A lexical declaration that collides with a slot-backed
                 // outer binding shadows it for the rest of the block
@@ -3791,6 +4167,7 @@ impl<'a> FnLower<'a> {
                 if !is_var {
                     self.shadow_lex(env, name);
                 }
+                self.cells.remove(name);
                 if let Some(slot) = self.slot_of(name) {
                     self.emit(Op::SlotSet { slot, value: v }, false);
                 }
@@ -3803,10 +4180,7 @@ impl<'a> FnLower<'a> {
                         let (ty, _) = env_get(env, name)
                             .ok_or_else(|| format!("assign to unknown {name}"))?;
                         let v = self.lower_expr(env, value, Some(&ty))?;
-                        if let Some(slot) = self.slot_of(name) {
-                            self.emit(Op::SlotSet { slot, value: v }, false);
-                        }
-                        env_set(env, name, ty, v);
+                        self.write_ident(env, name, ty, v);
                     }
                     Expr::Member(obj, field) => {
                         let oty = self.infer(env, obj);
@@ -3884,7 +4258,7 @@ impl<'a> FnLower<'a> {
             }
             StmtKind::Block(ss) => self.lower_stmts(env, ss),
             StmtKind::If { cond, then, els } => self.lower_if(env, cond, then, els),
-            StmtKind::While { cond, body } => self.lower_while(env, cond, body, None),
+            StmtKind::While { cond, body } => self.lower_while(env, cond, body, None, vec![]),
             StmtKind::For {
                 init,
                 cond,
@@ -3892,7 +4266,30 @@ impl<'a> FnLower<'a> {
                 body,
             } => {
                 self.lower_stmt(env, init)?;
-                self.lower_while(env, cond, body, Some((**update).clone()))
+                // `let` loop heads captured by closures get a fresh binding
+                // per iteration (JS per-iteration environment).
+                fn let_names(s: &Stmt, out: &mut Vec<String>) {
+                    match &s.kind {
+                        StmtKind::VarDecl {
+                            name,
+                            is_var: false,
+                            ..
+                        } => out.push(name.clone()),
+                        StmtKind::Block(ss) => {
+                            for x in ss {
+                                let_names(x, out);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let mut names = Vec::new();
+                let_names(init, &mut names);
+                let rebox: Vec<String> = names
+                    .into_iter()
+                    .filter(|n| self.captured.contains(n))
+                    .collect();
+                self.lower_while(env, cond, body, Some((**update).clone()), rebox)
             }
             StmtKind::Throw(e) => {
                 let v = self.lower_expr(env, e, None)?;
@@ -3934,13 +4331,26 @@ impl<'a> FnLower<'a> {
                 self.cur = catch_b;
                 let mut env_c = self.region_env(&pre);
                 let shadow = self.shadow_slot(param.as_ref());
+                let saved_cell = param
+                    .as_ref()
+                    .and_then(|p| self.cells.get(p).cloned().map(|t| (p.clone(), t)));
+                if let Some((p, _)) = &saved_cell {
+                    self.cells.remove(p);
+                }
                 if let Some(p) = param {
-                    let ev = self.emit(Op::CatchValue, true);
+                    let mut ev = self.emit(Op::CatchValue, true);
+                    if self.captured.contains(p) {
+                        ev = self.emit(Op::ArrayNew { values: vec![ev] }, true);
+                        self.cells.insert(p.clone(), Ty::Any);
+                    }
                     env_set(&mut env_c, p, Ty::Any, ev);
                 }
                 let fc = self.lower_stmts(&mut env_c, catch_body)?;
                 if shadow {
                     self.slot_stack.pop();
+                }
+                if let Some((p, t)) = saved_cell {
+                    self.cells.insert(p, t);
                 }
                 let catch_falls = matches!(fc, Flow::Falls);
                 let catch_end = self.cur;
@@ -4022,11 +4432,15 @@ impl<'a> FnLower<'a> {
                         unwind_to: ctx.handler_depth,
                     });
                 } else {
-                    let args: Vec<u32> = ctx
-                        .exit_vars
-                        .iter()
-                        .map(|n| env_get(env, n).map(|(_, i)| i).unwrap_or(0))
-                        .collect();
+                    let mut args: Vec<u32> = Vec::new();
+                    for n in &ctx.exit_vars {
+                        let id = env_get(env, n).map(|(_, i)| i).unwrap_or(0);
+                        if ctx.rebox.iter().any(|r| r == n) {
+                            args.push(self.read_ident(n, id));
+                        } else {
+                            args.push(id);
+                        }
+                    }
                     self.branch_cur(ctx.exit, args);
                 }
                 self.fresh_unreachable();
@@ -4048,11 +4462,15 @@ impl<'a> FnLower<'a> {
                         unwind_to: ctx.handler_depth,
                     });
                 } else {
-                    let args: Vec<u32> = ctx
-                        .header_vars
-                        .iter()
-                        .map(|n| env_get(env, n).map(|(_, i)| i).unwrap_or(0))
-                        .collect();
+                    let mut args: Vec<u32> = Vec::new();
+                    for n in &ctx.header_vars {
+                        let id = env_get(env, n).map(|(_, i)| i).unwrap_or(0);
+                        if ctx.rebox.iter().any(|r| r == n) {
+                            args.push(self.read_ident(n, id));
+                        } else {
+                            args.push(id);
+                        }
+                    }
                     self.branch_cur(ctx.header, args);
                 }
                 self.fresh_unreachable();
@@ -4144,6 +4562,7 @@ impl<'a> FnLower<'a> {
         cond: &Expr,
         body: &[Stmt],
         update: Option<Stmt>,
+        rebox: Vec<String>,
     ) -> Result<Flow, String> {
         let mut assigned = scan_assigned(body);
         if let Some(up) = &update {
@@ -4151,6 +4570,11 @@ impl<'a> FnLower<'a> {
                 if !assigned.contains(&n) {
                     assigned.push(n);
                 }
+            }
+        }
+        for n in &rebox {
+            if !assigned.contains(n) {
+                assigned.push(n.clone());
             }
         }
         let pre = env.clone();
@@ -4161,11 +4585,20 @@ impl<'a> FnLower<'a> {
         let htys: Vec<Ty> = hvars.iter().map(|n| env_get(&pre, n).unwrap().0).collect();
         let (header_b, header_ids) = self.new_block(htys.clone());
         let (exit_b, exit_ids) = self.new_block(htys.clone());
-        let entry_args: Vec<u32> = hvars.iter().map(|n| env_get(&pre, n).unwrap().1).collect();
+        let mut entry_args: Vec<u32> = Vec::new();
+        for n in &hvars {
+            let id = env_get(&pre, n).unwrap().1;
+            if rebox.iter().any(|r| r == n) {
+                entry_args.push(self.read_ident(n, id));
+            } else {
+                entry_args.push(id);
+            }
+        }
         self.branch_cur(header_b, entry_args);
         // PAH55: the header phi inherits the entry value's tag.
         for (i, n) in hvars.iter().enumerate() {
-            if self.undef_vals.contains(&env_get(&pre, n).unwrap().1) {
+            let id = env_get(&pre, n).unwrap().1;
+            if self.undef_vals.contains(&id) {
                 self.mark_undef(header_ids[i]);
             }
         }
@@ -4175,8 +4608,18 @@ impl<'a> FnLower<'a> {
         for (i, n) in hvars.iter().enumerate() {
             env_set(&mut env_h, n, htys[i].clone(), header_ids[i]);
         }
+        // The header carries the unboxed values of per-iteration `let`
+        // bindings; conditions read them directly, with no capture box yet.
+        let saved_cells: Vec<(String, Ty)> = rebox
+            .iter()
+            .filter_map(|n| self.cells.remove(n).map(|t| (n.clone(), t)))
+            .collect();
         // Batch PAH3 (D1): materialize Num/Str conditions.
-        let c = self.materialize_cond(&mut env_h, cond)?;
+        let cond_res = self.materialize_cond(&mut env_h, cond);
+        for (n, t) in saved_cells {
+            self.cells.insert(n, t);
+        }
+        let c = cond_res?;
         let (body_b, _) = self.new_block(vec![]);
         self.set_term(Terminator::CondBranch {
             cond: c,
@@ -4192,24 +4635,52 @@ impl<'a> FnLower<'a> {
         // body
         self.cur = body_b;
         let mut env_b = env_h.clone();
+        for (i, n) in hvars.iter().enumerate() {
+            if rebox.iter().any(|r| r == n) {
+                // Fresh per-iteration binding: box this iteration's value.
+                let raw = header_ids[i];
+                let box_id = self.emit(Op::ArrayNew { values: vec![raw] }, true);
+                env_set(&mut env_b, n, htys[i].clone(), box_id);
+                self.cells.insert(n.clone(), htys[i].clone());
+            }
+        }
         self.loops.push(LoopCtx {
             header: header_b,
             header_vars: hvars.clone(),
             exit: exit_b,
             exit_vars: hvars.clone(),
             update: update.clone(),
+            rebox: rebox.clone(),
             handler_depth: self.handler_depth,
         });
         let flow = self.lower_stmts(&mut env_b, body)?;
         self.loops.pop();
         if matches!(flow, Flow::Falls) {
+            // Per-iteration bindings: the update expression runs in a
+            // fresh copy, so closures made in the body keep the value
+            // they saw (JS `for (let ...)` semantics).
+            if !rebox.is_empty() {
+                for n in &rebox {
+                    if let Some((ty, id)) = env_get(&env_b, n) {
+                        let val = self.read_ident(n, id);
+                        let box_id = self.emit(Op::ArrayNew { values: vec![val] }, true);
+                        self.cells.insert(n.clone(), ty.clone());
+                        env_set(&mut env_b, n, ty, box_id);
+                    }
+                }
+            }
             if let Some(up) = &update {
                 self.lower_stmt(&mut env_b, up)?;
             }
-            let args: Vec<u32> = hvars
-                .iter()
-                .map(|n| env_get(&env_b, n).map(|(_, i)| i).unwrap_or(0))
-                .collect();
+            let mut args: Vec<u32> = Vec::new();
+            for n in &hvars {
+                let id = env_get(&env_b, n).map(|(_, i)| i).unwrap_or(0);
+                if rebox.iter().any(|r| r == n) {
+                    args.push(self.read_ident(n, id));
+                } else {
+                    args.push(id);
+                }
+            }
             self.branch_cur(header_b, args);
             // PAH55: the back edge feeds the header phi; propagate its tag.
             for (i, n) in hvars.iter().enumerate() {
@@ -4225,7 +4696,20 @@ impl<'a> FnLower<'a> {
             if self.undef_vals.contains(&header_ids[i]) {
                 self.mark_undef(exit_ids[i]);
             }
-            env_set(env, n, htys[i].clone(), exit_ids[i]);
+            if rebox.iter().any(|r| r == n) {
+                // Re-wrap the final value so a boxed name keeps its env
+                // invariant after the loop.
+                let box_id = self.emit(
+                    Op::ArrayNew {
+                        values: vec![exit_ids[i]],
+                    },
+                    true,
+                );
+                self.cells.insert(n.clone(), htys[i].clone());
+                env_set(env, n, htys[i].clone(), box_id);
+            } else {
+                env_set(env, n, htys[i].clone(), exit_ids[i]);
+            }
         }
         Ok(Flow::Falls)
     }
@@ -4595,6 +5079,11 @@ pub fn lower_module(
 
     let mut errors: Vec<String> = Vec::new();
     let mut functions: Vec<Function> = Vec::new();
+    // Nested function bodies generated while lowering function
+    // expressions (closure-conversion slice).
+    let pending_fns: std::rc::Rc<std::cell::RefCell<Vec<(String, Function)>>> =
+        std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let nested_seq: std::rc::Rc<std::cell::Cell<u32>> = std::rc::Rc::new(std::cell::Cell::new(0));
     let undef_fns = undef_return_fns(syntax);
     for f in &syntax.functions {
         let (params, ret) = sigs[&f.name].clone();
@@ -4608,6 +5097,8 @@ pub fn lower_module(
             &f.body,
             &params,
             ret.clone(),
+            &pending_fns,
+            &nested_seq,
         ) {
             Ok(fn_) => functions.push(fn_),
             Err(e) => errors.push(format!("{}: {e}", f.name)),
@@ -4624,6 +5115,8 @@ pub fn lower_module(
             &syntax.toplevel,
             &[],
             Ty::Void,
+            &pending_fns,
+            &nested_seq,
         ) {
             Ok(mut mf) => {
                 // main only included if there is top-level code or no functions declare it.
@@ -4644,6 +5137,10 @@ pub fn lower_module(
             Err(e) => errors.push(format!("main: {e}")),
         }
     }
+    // Drain nested function bodies (lowering one may enqueue more).
+    while let Some((_, f)) = pending_fns.borrow_mut().pop() {
+        functions.push(f);
+    }
     if errors.is_empty() {
         Ok(TirModule {
             shapes: sb.shapes,
@@ -4652,6 +5149,556 @@ pub fn lower_module(
     } else {
         Err(errors)
     }
+}
+
+/// `var`-declared names in a function body (function-scoped, hoisted).
+fn collect_var_names(stmts: &[Stmt], out: &mut Vec<String>) {
+    for s in stmts {
+        match &s.kind {
+            StmtKind::VarDecl {
+                name, is_var: true, ..
+            } => {
+                if !out.iter().any(|n| n == name) {
+                    out.push(name.clone());
+                }
+            }
+            StmtKind::If { then, els, .. } => {
+                collect_var_names(then, out);
+                collect_var_names(els, out);
+            }
+            StmtKind::While { body, .. } => collect_var_names(body, out),
+            StmtKind::For {
+                init, update, body, ..
+            } => {
+                collect_var_names(std::slice::from_ref(init.as_ref()), out);
+                collect_var_names(std::slice::from_ref(update.as_ref()), out);
+                collect_var_names(body, out);
+            }
+            StmtKind::ForIn {
+                name, is_var, body, ..
+            } => {
+                if *is_var && !out.iter().any(|n| n == name) {
+                    out.push(name.clone());
+                }
+                collect_var_names(body, out);
+            }
+            StmtKind::Block(ss) => collect_var_names(ss, out),
+            StmtKind::TryCatch {
+                body, catch_body, ..
+            } => {
+                collect_var_names(body, out);
+                collect_var_names(catch_body, out);
+            }
+            StmtKind::TryFinally { body, finalizer } => {
+                collect_var_names(body, out);
+                collect_var_names(finalizer, out);
+            }
+            StmtKind::Labeled { body, .. } => {
+                collect_var_names(std::slice::from_ref(body.as_ref()), out)
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Every name bound in a function body (any declaration kind; nested
+/// function bodies are separate scopes and are skipped).
+fn collect_bound_names(stmts: &[Stmt], out: &mut Vec<String>) {
+    for s in stmts {
+        match &s.kind {
+            StmtKind::VarDecl { name, .. } => {
+                if !out.iter().any(|n| n == name) {
+                    out.push(name.clone());
+                }
+            }
+            StmtKind::FnDecl { name, .. } => {
+                if !out.iter().any(|n| n == name) {
+                    out.push(name.clone());
+                }
+            }
+            StmtKind::ForIn { name, body, .. } => {
+                if !out.iter().any(|n| n == name) {
+                    out.push(name.clone());
+                }
+                collect_bound_names(body, out);
+            }
+            StmtKind::If { then, els, .. } => {
+                collect_bound_names(then, out);
+                collect_bound_names(els, out);
+            }
+            StmtKind::While { body, .. } => collect_bound_names(body, out),
+            StmtKind::For {
+                init, update, body, ..
+            } => {
+                collect_bound_names(std::slice::from_ref(init.as_ref()), out);
+                collect_bound_names(std::slice::from_ref(update.as_ref()), out);
+                collect_bound_names(body, out);
+            }
+            StmtKind::Block(ss) => collect_bound_names(ss, out),
+            StmtKind::Labeled { body, .. } => {
+                collect_bound_names(std::slice::from_ref(body.as_ref()), out)
+            }
+            StmtKind::TryCatch {
+                body,
+                param,
+                catch_body,
+            } => {
+                collect_bound_names(body, out);
+                if let Some(p) = param
+                    && !out.iter().any(|n| n == p)
+                {
+                    out.push(p.clone());
+                }
+                collect_bound_names(catch_body, out);
+            }
+            StmtKind::TryFinally { body, finalizer } => {
+                collect_bound_names(body, out);
+                collect_bound_names(finalizer, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Every `VarDecl` name in a function body (any declaration kind), not
+/// descending into nested function expressions.
+fn collect_var_decl_all(stmts: &[Stmt], out: &mut Vec<String>) {
+    for s in stmts {
+        match &s.kind {
+            StmtKind::VarDecl { name, .. } => {
+                if !out.iter().any(|n| n == name) {
+                    out.push(name.clone());
+                }
+            }
+            StmtKind::If { then, els, .. } => {
+                collect_var_decl_all(then, out);
+                collect_var_decl_all(els, out);
+            }
+            StmtKind::While { body, .. } => collect_var_decl_all(body, out),
+            StmtKind::For {
+                init, update, body, ..
+            } => {
+                collect_var_decl_all(std::slice::from_ref(init.as_ref()), out);
+                collect_var_decl_all(std::slice::from_ref(update.as_ref()), out);
+                collect_var_decl_all(body, out);
+            }
+            StmtKind::ForIn { name, body, .. } => {
+                if !out.iter().any(|n| n == name) {
+                    out.push(name.clone());
+                }
+                collect_var_decl_all(body, out);
+            }
+            StmtKind::Block(ss) => collect_var_decl_all(ss, out),
+            StmtKind::Labeled { body, .. } => {
+                collect_var_decl_all(std::slice::from_ref(body.as_ref()), out)
+            }
+            StmtKind::TryCatch {
+                body, catch_body, ..
+            } => {
+                collect_var_decl_all(body, out);
+                collect_var_decl_all(catch_body, out);
+            }
+            StmtKind::TryFinally { body, finalizer } => {
+                collect_var_decl_all(body, out);
+                collect_var_decl_all(finalizer, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// All nested `FnDecl` statements in a function body (hoisted).
+fn collect_fn_decls(stmts: &[Stmt], out: &mut Vec<Stmt>) {
+    for s in stmts {
+        match &s.kind {
+            StmtKind::FnDecl { .. } => out.push(s.clone()),
+            StmtKind::If { then, els, .. } => {
+                collect_fn_decls(then, out);
+                collect_fn_decls(els, out);
+            }
+            StmtKind::While { body, .. } => collect_fn_decls(body, out),
+            StmtKind::For {
+                init, update, body, ..
+            } => {
+                collect_fn_decls(std::slice::from_ref(init.as_ref()), out);
+                collect_fn_decls(std::slice::from_ref(update.as_ref()), out);
+                collect_fn_decls(body, out);
+            }
+            StmtKind::ForIn { body, .. } => collect_fn_decls(body, out),
+            StmtKind::Block(ss) => collect_fn_decls(ss, out),
+            StmtKind::Labeled { body, .. } => {
+                collect_fn_decls(std::slice::from_ref(body.as_ref()), out)
+            }
+            StmtKind::TryCatch {
+                body, catch_body, ..
+            } => {
+                collect_fn_decls(body, out);
+                collect_fn_decls(catch_body, out);
+            }
+            StmtKind::TryFinally { body, finalizer } => {
+                collect_fn_decls(body, out);
+                collect_fn_decls(finalizer, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn free_name(name: &str, bound: &[String], free: &mut Vec<String>) {
+    if !bound.iter().any(|b| b == name) && !free.iter().any(|f| f == name) {
+        free.push(name.to_string());
+    }
+}
+
+/// Free identifiers of an expression; nested function expressions
+/// contribute their own transitive free list.
+fn free_expr(e: &Expr, bound: &mut Vec<String>, free: &mut Vec<String>) {
+    match e {
+        Expr::Ident(n) => free_name(n, bound, free),
+        Expr::Num(_)
+        | Expr::BigInt(_)
+        | Expr::Str(_)
+        | Expr::Bool(_)
+        | Expr::Hole
+        | Expr::RegExp { .. } => {}
+        Expr::BinOp(_, a, b) => {
+            free_expr(a, bound, free);
+            free_expr(b, bound, free);
+        }
+        Expr::UnaryNeg(a)
+        | Expr::UnaryPlus(a)
+        | Expr::UnaryNot(a)
+        | Expr::UnaryBitNot(a)
+        | Expr::Typeof(a)
+        | Expr::TypeCast(a, _)
+        | Expr::TemplateString(a)
+        | Expr::Spread(a)
+        | Expr::Delete(a)
+        | Expr::Await(a) => free_expr(a, bound, free),
+        Expr::IncDec { name, .. } => free_name(name, bound, free),
+        Expr::IncDecMember { obj, key, .. } => {
+            free_expr(obj, bound, free);
+            if let MemberKey::Index(i) = key {
+                free_expr(i, bound, free);
+            }
+        }
+        Expr::Call(c, args) | Expr::New(c, args) => {
+            free_expr(c, bound, free);
+            for a in args {
+                free_expr(a, bound, free);
+            }
+        }
+        Expr::Member(o, _) => free_expr(o, bound, free),
+        Expr::Index(o, i) => {
+            free_expr(o, bound, free);
+            free_expr(i, bound, free);
+        }
+        Expr::ObjectLit(fs) => {
+            for (_, v) in fs {
+                free_expr(v, bound, free);
+            }
+        }
+        Expr::ArrayLit(es) | Expr::Sequence(es) => {
+            for e in es {
+                free_expr(e, bound, free);
+            }
+        }
+        Expr::Ternary(a, b, c) => {
+            free_expr(a, bound, free);
+            free_expr(b, bound, free);
+            free_expr(c, bound, free);
+        }
+        Expr::Logical { left, right, .. } => {
+            free_expr(left, bound, free);
+            free_expr(right, bound, free);
+        }
+        Expr::LogicalAssign { target, value, .. } | Expr::AssignVal(target, value) => {
+            free_expr(target, bound, free);
+            free_expr(value, bound, free);
+        }
+        Expr::Yield { argument, .. } => {
+            if let Some(a) = argument {
+                free_expr(a, bound, free);
+            }
+        }
+        Expr::FnExpr {
+            params,
+            body,
+            defaults,
+            ..
+        } => {
+            for n in fn_expr_free_vars(params, defaults, body) {
+                free_name(&n, bound, free);
+            }
+        }
+        Expr::GeneratorFnExpr(inner) | Expr::AsyncFnExpr(inner) => free_expr(inner, bound, free),
+    }
+}
+
+fn free_stmts(stmts: &[Stmt], bound: &mut Vec<String>, free: &mut Vec<String>) {
+    for s in stmts {
+        match &s.kind {
+            StmtKind::VarDecl { name, init, .. } => {
+                free_expr(init, bound, free);
+                if !bound.iter().any(|b| b == name) {
+                    bound.push(name.clone());
+                }
+            }
+            StmtKind::Assign { target, value } => {
+                free_expr(value, bound, free);
+                free_expr(target, bound, free);
+            }
+            StmtKind::ExprStmt(e) | StmtKind::Return(Some(e)) => free_expr(e, bound, free),
+            StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => {}
+            StmtKind::LabeledBreak(_) | StmtKind::LabeledContinue(_) => {}
+            StmtKind::If { cond, then, els } => {
+                free_expr(cond, bound, free);
+                free_stmts(then, bound, free);
+                free_stmts(els, bound, free);
+            }
+            StmtKind::While { cond, body } => {
+                free_expr(cond, bound, free);
+                free_stmts(body, bound, free);
+            }
+            StmtKind::For {
+                init,
+                cond,
+                update,
+                body,
+            } => {
+                free_stmts(std::slice::from_ref(init.as_ref()), bound, free);
+                free_expr(cond, bound, free);
+                free_stmts(body, bound, free);
+                free_stmts(std::slice::from_ref(update.as_ref()), bound, free);
+            }
+            StmtKind::ForIn {
+                name, coll, body, ..
+            } => {
+                free_expr(coll, bound, free);
+                if !bound.iter().any(|b| b == name) {
+                    bound.push(name.clone());
+                }
+                free_stmts(body, bound, free);
+            }
+            StmtKind::Block(ss) => free_stmts(ss, bound, free),
+            StmtKind::Labeled { body, .. } => {
+                free_stmts(std::slice::from_ref(body.as_ref()), bound, free)
+            }
+            StmtKind::FnDecl {
+                name,
+                params,
+                body,
+                defaults,
+                ..
+            } => {
+                let mut inner_bound = params.clone();
+                let mut inner_free = Vec::new();
+                for d in defaults.iter().flatten() {
+                    free_expr(d, &mut inner_bound, &mut inner_free);
+                }
+                free_stmts(body, &mut inner_bound, &mut inner_free);
+                for n in inner_free {
+                    free_name(&n, bound, free);
+                }
+                if !bound.iter().any(|b| b == name) {
+                    bound.push(name.clone());
+                }
+            }
+            StmtKind::Throw(e) => free_expr(e, bound, free),
+            StmtKind::SharedInit { name, value } => {
+                free_expr(value, bound, free);
+                free_name(name, bound, free);
+            }
+            StmtKind::TryCatch {
+                body,
+                param,
+                catch_body,
+            } => {
+                free_stmts(body, bound, free);
+                let depth = bound.len();
+                if let Some(p) = param {
+                    bound.push(p.clone());
+                }
+                free_stmts(catch_body, bound, free);
+                bound.truncate(depth);
+            }
+            StmtKind::TryFinally { body, finalizer } => {
+                free_stmts(body, bound, free);
+                free_stmts(finalizer, bound, free);
+            }
+        }
+    }
+}
+
+/// Free variables of a function expression body (parameters bound; `var`
+/// declarations hoisted to function scope).
+fn fn_expr_free_vars(params: &[String], defaults: &[Option<Expr>], body: &[Stmt]) -> Vec<String> {
+    let mut bound: Vec<String> = params.to_vec();
+    let mut free: Vec<String> = Vec::new();
+    for d in defaults.iter().flatten() {
+        free_expr(d, &mut bound, &mut free);
+    }
+    let mut vars = Vec::new();
+    collect_var_names(body, &mut vars);
+    for v in vars {
+        if !bound.iter().any(|b| b == &v) {
+            bound.push(v);
+        }
+    }
+    free_stmts(body, &mut bound, &mut free);
+    free
+}
+
+/// Names bound in this function (parameters or local declarations) that
+/// a nested function expression captures.
+fn captured_by_nested(params: &[String], body: &[Stmt]) -> BTreeSet<String> {
+    let mut own: Vec<String> = params.to_vec();
+    collect_bound_names(body, &mut own);
+    let mut caps: BTreeSet<String> = BTreeSet::new();
+    fn scan_expr(e: &Expr, own: &[String], caps: &mut BTreeSet<String>) {
+        match e {
+            Expr::FnExpr {
+                params,
+                body,
+                defaults,
+                ..
+            } => {
+                for n in fn_expr_free_vars(params, defaults, body) {
+                    if own.iter().any(|o| o == &n) {
+                        caps.insert(n);
+                    }
+                }
+            }
+            Expr::GeneratorFnExpr(inner) | Expr::AsyncFnExpr(inner) => scan_expr(inner, own, caps),
+            Expr::BinOp(_, a, b) => {
+                scan_expr(a, own, caps);
+                scan_expr(b, own, caps);
+            }
+            Expr::UnaryNeg(a)
+            | Expr::UnaryPlus(a)
+            | Expr::UnaryNot(a)
+            | Expr::UnaryBitNot(a)
+            | Expr::Typeof(a)
+            | Expr::TypeCast(a, _)
+            | Expr::TemplateString(a)
+            | Expr::Spread(a)
+            | Expr::Delete(a)
+            | Expr::Await(a) => scan_expr(a, own, caps),
+            Expr::IncDecMember { obj, key, .. } => {
+                scan_expr(obj, own, caps);
+                if let MemberKey::Index(i) = key {
+                    scan_expr(i, own, caps);
+                }
+            }
+            Expr::Call(c, args) | Expr::New(c, args) => {
+                scan_expr(c, own, caps);
+                for a in args {
+                    scan_expr(a, own, caps);
+                }
+            }
+            Expr::Member(o, _) => scan_expr(o, own, caps),
+            Expr::Index(o, i) => {
+                scan_expr(o, own, caps);
+                scan_expr(i, own, caps);
+            }
+            Expr::ObjectLit(fs) => {
+                for (_, v) in fs {
+                    scan_expr(v, own, caps);
+                }
+            }
+            Expr::ArrayLit(es) | Expr::Sequence(es) => {
+                for e in es {
+                    scan_expr(e, own, caps);
+                }
+            }
+            Expr::Ternary(a, b, c) => {
+                scan_expr(a, own, caps);
+                scan_expr(b, own, caps);
+                scan_expr(c, own, caps);
+            }
+            Expr::Logical { left, right, .. } => {
+                scan_expr(left, own, caps);
+                scan_expr(right, own, caps);
+            }
+            Expr::LogicalAssign { target, value, .. } | Expr::AssignVal(target, value) => {
+                scan_expr(target, own, caps);
+                scan_expr(value, own, caps);
+            }
+            Expr::Yield {
+                argument: Some(a), ..
+            } => scan_expr(a, own, caps),
+            _ => {}
+        }
+    }
+    fn scan_stmts(stmts: &[Stmt], own: &[String], caps: &mut BTreeSet<String>) {
+        for s in stmts {
+            match &s.kind {
+                StmtKind::VarDecl { init, .. } => scan_expr(init, own, caps),
+                StmtKind::Assign { target, value } => {
+                    scan_expr(target, own, caps);
+                    scan_expr(value, own, caps);
+                }
+                StmtKind::ExprStmt(e) | StmtKind::Return(Some(e)) | StmtKind::Throw(e) => {
+                    scan_expr(e, own, caps)
+                }
+                StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => {}
+                StmtKind::LabeledBreak(_) | StmtKind::LabeledContinue(_) => {}
+                StmtKind::If { cond, then, els } => {
+                    scan_expr(cond, own, caps);
+                    scan_stmts(then, own, caps);
+                    scan_stmts(els, own, caps);
+                }
+                StmtKind::While { cond, body } => {
+                    scan_expr(cond, own, caps);
+                    scan_stmts(body, own, caps);
+                }
+                StmtKind::For {
+                    init,
+                    cond,
+                    update,
+                    body,
+                } => {
+                    scan_stmts(std::slice::from_ref(init.as_ref()), own, caps);
+                    scan_expr(cond, own, caps);
+                    scan_stmts(body, own, caps);
+                    scan_stmts(std::slice::from_ref(update.as_ref()), own, caps);
+                }
+                StmtKind::ForIn { coll, body, .. } => {
+                    scan_expr(coll, own, caps);
+                    scan_stmts(body, own, caps);
+                }
+                StmtKind::Block(ss) => scan_stmts(ss, own, caps),
+                StmtKind::Labeled { body, .. } => {
+                    scan_stmts(std::slice::from_ref(body.as_ref()), own, caps)
+                }
+                StmtKind::TryCatch {
+                    body, catch_body, ..
+                } => {
+                    scan_stmts(body, own, caps);
+                    scan_stmts(catch_body, own, caps);
+                }
+                StmtKind::TryFinally { body, finalizer } => {
+                    scan_stmts(body, own, caps);
+                    scan_stmts(finalizer, own, caps);
+                }
+                StmtKind::SharedInit { value, .. } => scan_expr(value, own, caps),
+                StmtKind::FnDecl {
+                    params,
+                    body,
+                    defaults,
+                    ..
+                } => {
+                    for n in fn_expr_free_vars(params, defaults, body) {
+                        if own.iter().any(|o| o == &n) {
+                            caps.insert(n);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    scan_stmts(body, &own, &mut caps);
+    caps
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4665,6 +5712,8 @@ fn lower_function(
     body: &[Stmt],
     param_tys: &[Ty],
     ret_ty: Ty,
+    pending_fns: &std::rc::Rc<std::cell::RefCell<Vec<(String, Function)>>>,
+    nested_seq: &std::rc::Rc<std::cell::Cell<u32>>,
 ) -> Result<Function, String> {
     let param_names: Vec<String> = if name == "main" {
         vec![]
@@ -4674,13 +5723,6 @@ fn lower_function(
             .map(|f| f.params.iter().map(|(n, _)| n.clone()).collect())
             .unwrap_or_default()
     };
-    let mut blocks = vec![Block {
-        params: vec![],
-        param_ids: vec![],
-        insts: vec![],
-        term: Terminator::Return(None),
-    }];
-    let _ = &mut blocks;
     let mut lower = FnLower {
         syntax,
         resolved,
@@ -4706,11 +5748,24 @@ fn lower_function(
         finally_sites: 0,
         pending_resumes: Vec::new(),
         lex_scopes: Vec::new(),
+        captured: captured_by_nested(&param_names, body),
+        cells: BTreeMap::new(),
+        preboxed: BTreeSet::new(),
+        pending_fns: pending_fns.clone(),
+        nested_seq: nested_seq.clone(),
     };
     let mut env: Env = Vec::new();
     for (i, (n, ty)) in param_names.iter().zip(param_tys.iter()).enumerate() {
-        env.push((n.clone(), (ty.clone(), i as u32)));
+        let id = i as u32;
+        if lower.captured.contains(n) {
+            let box_id = lower.emit(Op::ArrayNew { values: vec![id] }, true);
+            lower.cells.insert(n.clone(), ty.clone());
+            env.push((n.clone(), (ty.clone(), box_id)));
+        } else {
+            env.push((n.clone(), (ty.clone(), id)));
+        }
     }
+    lower.hoist_entry(&mut env, body)?;
     lower.lower_stmts(&mut env, body)?;
     // Epilogue: every placeholder Return(None) in a non-void function (fallthrough
     // and unreachable tails) becomes a default return; verifier requires it.

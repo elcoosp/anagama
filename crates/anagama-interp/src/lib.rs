@@ -1863,9 +1863,16 @@ impl<'m> Vm<'m> {
         if self.depth > 4096 {
             return Err("call depth exceeded".into());
         }
-        let n = args.len().min(func.params.len());
+        // Captured boxes follow the declared parameters in the callee's
+        // parameter list; user arguments beyond the declared arity are
+        // ignored like JS.
+        let caps = cl.captures.borrow().clone();
+        let declared = func.params.len().saturating_sub(caps.len());
+        let n = args.len().min(declared);
+        let mut argv: Vec<Value> = args[..n].to_vec();
+        argv.extend(caps);
         self.depth += 1;
-        let r = self.exec_function(&func, &args[..n]);
+        let r = self.exec_function(&func, &argv);
         self.depth -= 1;
         r
     }
@@ -3373,6 +3380,27 @@ impl<'m> Vm<'m> {
                 };
                 set(Value::Fn(cl), vals);
             }
+            Op::ClosureNew { name, captures } => {
+                // A function expression evaluates to a fresh function value
+                // carrying its boxed captures (JS identity per evaluation).
+                let idx = self
+                    .module
+                    .functions
+                    .iter()
+                    .position(|f| &f.name == name)
+                    .ok_or_else(|| format!("no function {name}"))? as u32;
+                let caps: Vec<Value> = captures
+                    .iter()
+                    .map(|id| vals[*id as usize].clone())
+                    .collect();
+                let cl = Rc::new(ClosureVal {
+                    func: idx,
+                    proto: Rc::new(RefCell::new(None)),
+                    props: Rc::new(RefCell::new(Vec::new())),
+                    captures: Rc::new(RefCell::new(caps)),
+                });
+                set(Value::Fn(cl), vals);
+            }
             Op::CallValue { func, args } => {
                 let f = vals[*func as usize].clone();
                 let argv: Vec<Value> = args.iter().map(|id| vals[*id as usize].clone()).collect();
@@ -3760,6 +3788,7 @@ impl<'m> Vm<'m> {
                         },
                     ) => std::rc::Rc::ptr_eq(s1, s2) && std::rc::Rc::ptr_eq(f1, f2),
                     (Value::Arr(a), Value::Arr(b)) => std::rc::Rc::ptr_eq(a, b),
+                    (Value::Fn(a), Value::Fn(b)) => std::rc::Rc::ptr_eq(a, b),
                     (Value::Null, Value::Null) => true,
                     // Ptr sentinel equality: at() OOB is the real undefined.
                     (Value::Void, Value::Void) => true,

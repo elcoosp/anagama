@@ -960,6 +960,153 @@ fn test262_skeleton_subset() {
     );
 }
 
+const T0_CLOSURE_CASES: &[(&str, &str)] = &[
+    (
+        "t0-closure-capture",
+        "function make(n: number): any { return function(x: number): number { return x + n; }; }\nconst add = make(41);\nconsole.log(add(1));\nconsole.log(make(10)(5));\n",
+    ),
+    (
+        "t0-closure-mutable",
+        "function counter(): any {\n  let n: number = 0;\n  return function(): number { n = n + 1; return n; };\n}\nconst c = counter();\nconsole.log(c());\nconsole.log(c());\nconsole.log(c());\n",
+    ),
+    (
+        "t0-closure-param-mutate",
+        "function f(a: number): any {\n  return function(): number { a = a + 2; return a; };\n}\nconst g = f(10);\nconsole.log(g());\nconsole.log(g());\n",
+    ),
+    (
+        "t0-closure-nested",
+        "function outer(a: number): any {\n  const mid = function(b: number): any {\n    return function(c: number): number { return a + b + c; };\n  };\n  return mid;\n}\nconst h = outer(1);\nconst k = h(2);\nconsole.log(k(3));\n",
+    ),
+    (
+        "t0-closure-loop-let",
+        "function vals(): number {\n  let total: number = 0;\n  const fs: any[] = [null, null, null];\n  for (let i: number = 0; i < 3; i++) {\n    fs[i] = function(): number { return i; };\n  }\n  for (let k: number = 0; k < 3; k++) {\n    const f: any = fs[k];\n    total = total * 10 + f();\n  }\n  return total;\n}\nconsole.log(vals());\n",
+    ),
+    (
+        "t0-closure-loop-body-let",
+        "function vals(): number {\n  let total: number = 0;\n  const fs: any[] = [null, null, null];\n  for (let i: number = 0; i < 3; i++) {\n    let j: number = i * 10;\n    fs[i] = function(): number { return j; };\n  }\n  for (let k: number = 0; k < 3; k++) {\n    const f: any = fs[k];\n    total = total + f();\n  }\n  return total;\n}\nconsole.log(vals());\n",
+    ),
+    (
+        "t0-closure-arrow-iife",
+        "function outer(a: number): any { return (b: number): number => a + b; }\nconst f = outer(20);\nconsole.log(f(22));\nconst q = (function(x: number): number { return x * 3; })(14);\nconsole.log(q);\n",
+    ),
+    (
+        "t0-closure-identity-typeof",
+        "const a = function(): number { return 1; };\nconst b = function(): number { return 1; };\nconst c = a;\nconsole.log(a === b);\nconsole.log(a === c);\nconsole.log(typeof a);\nconsole.log(typeof a === \"function\");\nfunction top(): number { return 2; }\nconsole.log(top === top);\nconsole.log(typeof top);\n",
+    ),
+    (
+        "t0-closure-named-recursion",
+        "const g = function has(v: number): number { return v === 0 ? 1 : has(v - 1) + 1; };\nconsole.log(g(5));\n",
+    ),
+    (
+        "t0-closure-try-catch",
+        "function f(): number {\n  let n: number = 1;\n  const get = function(): number { return n; };\n  try { n = n + 4; } catch (e) { n = 0; }\n  return get();\n}\nconsole.log(f());\nfunction g(): number {\n  let out: number = 0;\n  try { throw 7; } catch (e) {\n    const get = function(): number { return e; };\n    out = get();\n  }\n  return out;\n}\nconsole.log(g());\n",
+    ),
+    (
+        "t0-closure-object-field",
+        "function make(n: number): any {\n  const inc = function(): number { return n + 1; };\n  return { f: inc };\n}\nconst box = { f: function(): number { return 41; } };\nconsole.log(box.f());\n",
+    ),
+    (
+        "t0-closure-array-index",
+        "const fs: any[] = [null, null];\nfs[0] = function(): number { return 11; };\nfs[1] = function(): number { return 22; };\nconst a: any = fs[0];\nconst b: any = fs[1];\nconsole.log(a() + b());\n",
+    ),
+    (
+        "t0-closure-while-shared",
+        "function countdown(): any {\n  let n: number = 3;\n  return function(): number { const v: number = n; n = n - 1; return v; };\n}\nconst d = countdown();\nconsole.log(d(), d(), d());\n",
+    ),
+    (
+        "t0-nested-fndecl",
+        "function outer(): number {\n  function inner(x: number): number { return x + 1; }\n  return inner(41);\n}\nconsole.log(outer());\nfunction cap(): any {\n  let n: number = 41;\n  function inner2(): number { return n + 1; }\n  return inner2;\n}\nconst g = cap();\nconsole.log(g());\n",
+    ),
+    (
+        "t0-nested-fn-hoist",
+        "function hoist(): number {\n  return inner() + inner2();\n  function inner(): number { return 20; }\n  function inner2(): number { return 22; }\n}\nconsole.log(hoist());\n",
+    ),
+    (
+        "t0-nested-fn-recursion",
+        "function rec(): number {\n  function fact(n: number): number { return n < 2 ? 1 : n * fact(n - 1); }\n  return fact(5);\n}\nconsole.log(rec());\n",
+    ),
+    (
+        "t0-nested-fn-mutual",
+        "function mutual(): number {\n  function isEven(n: number): number { if (n === 0) { return 1; } return isOdd(n - 1); }\n  function isOdd(n: number): number { if (n === 0) { return 0; } return isEven(n - 1); }\n  return isEven(10) * 10 + isOdd(10);\n}\nconsole.log(mutual());\n",
+    ),
+];
+
+fn erase_ts_annotations(src: &str) -> String {
+    src.lines()
+        .map(|l| {
+            l.replace(": number", "")
+                .replace(": string", "")
+                .replace(": boolean", "")
+                .replace(": any[]", "")
+                .replace(": any", "")
+                .replace(": void", "")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn t0_closures_vs_node() {
+    unsafe { std::env::set_var("ANAGAMA_NO_TSGO", "1") };
+    let node = node_bin();
+    let dir = std::env::temp_dir().join(format!("anagama-t0clos-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut failures: Vec<String> = Vec::new();
+    for (name, ts) in T0_CLOSURE_CASES {
+        // Function values are T0-only ops, so the pipeline is built through
+        // TIR (the LIR conversion deliberately rejects them).
+        let outcome =
+            anagama_syntax::parse_source_with_for_of(ts, anagama_syntax::ForOfLowering::IndexLoop);
+        let mut hard: Vec<String> = outcome.errors.to_vec();
+        let resolved = anagama_types::best_effort(ts, &outcome.module);
+        let tir = match anagama_lower::lower_module(&outcome.module, &resolved) {
+            Ok(m) => {
+                if let Err(e) = anagama_tir::validate(&m) {
+                    hard.extend(e);
+                }
+                m
+            }
+            Err(e) => {
+                failures.push(format!("{name}: lower {e:?}"));
+                continue;
+            }
+        };
+        if !hard.is_empty() {
+            failures.push(format!("{name}: syntax {hard:?}"));
+            continue;
+        }
+        let (_, lines) = match anagama_driver::run_t0_module(&tir, "main", &[], None) {
+            Ok(v) => v,
+            Err(e) => {
+                failures.push(format!("{name}: t0 {e}"));
+                continue;
+            }
+        };
+        let t0 = lines.join("\n");
+        if let Some(bin) = &node {
+            let f = dir.join(format!("{name}.mjs"));
+            std::fs::write(&f, erase_ts_annotations(ts)).unwrap();
+            let out = Command::new(bin).arg(&f).output().unwrap();
+            assert!(
+                out.status.success(),
+                "{name}: node {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let node_out = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if t0 != node_out {
+                failures.push(format!("{name}: t0={t0:?} node={node_out:?}"));
+            }
+        } else {
+            failures.push(format!("{name}: node unavailable"));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        failures.is_empty(),
+        "t0 closures must match node; failures={failures:?}"
+    );
+}
+
 const D0_CASES: &[(&str, &str)] = &[
     (
         "d0-fib",

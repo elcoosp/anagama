@@ -131,8 +131,12 @@ These are deliberate, documented gaps, not regressions:
   bound the synchronous prefix is deferred (recorded trade). `for await...of`
   is desugared on D0 (async iterables preferred, steps awaited, iterator
   closed), and async generators run as frames with a request queue.
-- **T0 oracle**: no closures, no `this` for ordinary methods, limited `Map`/`Set`
-  construction from user iterators.
+- **T0 oracle**: function expressions, arrows and nested function
+  declarations run with boxed live captures (`ClosureNew`); calls through
+  function values have no static return type (uses needing a concrete
+  result, e.g. a bool-valued closure in a ternary condition, stay Err),
+  rest/default parameters in nested functions are rejected, no `this` for
+  ordinary methods, limited `Map`/`Set` construction from user iterators.
 - **D1**: some union positions still explicit Errs (e.g. VoidNum into `Arr{Num}`);
   `.cause` is tracked for locals in straight-line code only (not globals, loops,
   mixed kinds on one payload, or caught Errors); no multi-line stack traces.
