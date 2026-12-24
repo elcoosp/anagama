@@ -101,6 +101,10 @@ pub mod op {
     /// Print a PhiBool merge result: a=flag provenance, b=elem f64.
     pub const PRINT_PHIBOOL: u8 = 86;
     pub const CALL: u8 = 80;
+    /// Indirect call through a runtime function pointer value (`a`);
+    /// `aux` names the callee whose signature/param types the backend
+    /// uses for the call ABI (callers keep the runtime target
+    /// statically tracked to that signature).
     pub const CALL_INDIRECT: u8 = 81;
     pub const CONST_FN: u8 = 82;
     pub const PRINT_NUM: u8 = 90;
@@ -2184,7 +2188,7 @@ pub fn validate(m: &LirModule) -> Result<(), Vec<String>> {
                             ));
                         }
                     }
-                    op::CALL => {
+                    op::CALL | op::CALL_INDIRECT => {
                         if inst.aux as usize >= m.functions.len() {
                             errs.push(format!(
                                 "{} bb{bi}: call target {} out of range (functions={})",

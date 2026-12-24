@@ -510,41 +510,9 @@ impl<'m> Emitter<'m> {
             self.defined_funcs
                 .push(n_imports + self.defined_funcs.len() as u32);
         }
-        // Funcref-table prescan: ALLOC_ARR sites storing CONST_FN values
-        // become regions of the wasm funcref table past the defined funcs.
-        {
-            let mut cursor = self.defined_funcs.len() as u32;
-            for (fi, f) in self.module.functions.iter().enumerate() {
-                let mut const_fn_dsts: std::collections::HashSet<u32> =
-                    std::collections::HashSet::new();
-                let mut alloc_sizes: HashMap<u32, u32> = HashMap::new();
-                for b in &f.blocks {
-                    for inst in &b.insts {
-                        if inst.op == op::CONST_FN {
-                            const_fn_dsts.insert(inst.dst);
-                        }
-                        if inst.op == op::ALLOC_ARR {
-                            alloc_sizes.insert(inst.dst, inst.aux);
-                        }
-                    }
-                }
-                let mut seen: Vec<u32> = Vec::new();
-                for b in &f.blocks {
-                    for inst in &b.insts {
-                        if inst.op == op::STORE_ARR
-                            && const_fn_dsts.contains(&inst.c)
-                            && !seen.contains(&inst.a)
-                        {
-                            seen.push(inst.a);
-                            let count = alloc_sizes.get(&inst.a).copied().unwrap_or(0);
-                            self.fn_table_bases.insert((fi, inst.a), cursor);
-                            cursor += count;
-                        }
-                    }
-                }
-            }
-            self.table_slots_total = cursor;
-        }
+        // Function values are plain i64 table slot indices; the active
+        // element segment maps every defined function to its slot.
+        self.table_slots_total = 0;
         let mut module = Module::new();
         // types
         let mut types = TypeSection::new();
@@ -704,14 +672,7 @@ impl<'m> Emitter<'m> {
         for b in &f.blocks {
             for inst in &b.insts {
                 if inst.dst != u32::MAX {
-                    // CONST_FN values are funcrefs (for table.set); witness-table
-                    // LOAD_ARR results stay i64 table indices (for call_indirect).
-                    let ty = if inst.op == op::CONST_FN {
-                        funcref()
-                    } else {
-                        vt(inst.ty())
-                    };
-                    ctx.local_for(inst.dst, ty);
+                    ctx.local_for(inst.dst, vt(inst.ty()));
                 }
             }
         }
@@ -1009,8 +970,12 @@ impl<'m> Emitter<'m> {
                 set_dst!();
             }
             op::CONST_FN => {
-                let gidx = self.defined_funcs[inst.aux as usize];
-                insts.extend([Instruction::RefFunc(gidx)]);
+                // LIR fnptr representation on wasm is the function's table
+                // slot index (the active element segment places every defined
+                // function at its position in module.functions). Storable in
+                // memory arrays/object slots and directly callable through
+                // CALL_INDIRECT.
+                insts.extend([Instruction::I64Const(inst.aux as i64)]);
                 set_dst!();
             }
             op::CALL => {
@@ -1024,15 +989,8 @@ impl<'m> Emitter<'m> {
                 }
             }
             op::CALL_INDIRECT => {
-                // LIR fnptr is an i64 table index (CONST_FN_TABLE slot or
-                // witness LOAD_ARR). wasm call_indirect wants args then an
-                // i32 index on top of the stack.
-                if ctx.local_tys.get(ctx.locals[&inst.a] as usize).copied() == Some(funcref()) {
-                    return Err(
-                        "wasm v0: direct funcref CALL_INDIRECT unsupported (use witness table index)"
-                            .into(),
-                    );
-                }
+                // LIR fnptr is an i64 table index. wasm call_indirect wants
+                // args then an i32 index on top of the stack.
                 let start = inst.imm as usize;
                 for a in &f.arg_pool[start..start + inst.c as usize] {
                     insts.extend([get!(*a)]);
