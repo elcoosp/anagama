@@ -4047,6 +4047,9 @@ struct GenState {
     running: bool,
     /// Active `yield*` delegate iterator while suspended inside one.
     delegate: Option<Value>,
+    /// An async `yield*` delegate promise is being awaited; the next
+    /// resume delivers its resolved iterator result.
+    delegate_pending: bool,
     /// Async frame: the promise settled when the frame completes.
     result_key: Option<usize>,
 }
@@ -7247,8 +7250,13 @@ fn str_method_value(
         // for ASCII and the default "sort" ordering; ICU collation for
         // non-ASCII stays a recorded subset edge.
         "localeCompare" => {
-            arity(1..=1)?;
-            let other = arg_str(0)?;
+            // Every argument is ToString-coerced (extra locale/options
+            // arguments are accepted and ignored); a Symbol throws.
+            let arg = args.first().cloned().unwrap_or(Value::Void);
+            if symbol_direct(&arg) {
+                return Err("TypeError: Cannot convert a Symbol value to a string".into());
+            }
+            let other = arg.to_display();
             Value::Num(match s.cmp(&other) {
                 std::cmp::Ordering::Less => -1.0,
                 std::cmp::Ordering::Equal => 0.0,
@@ -7258,6 +7266,9 @@ fn str_method_value(
         "concat" => {
             let mut out = s.to_string();
             for a in args {
+                if symbol_direct(a) {
+                    return Err("TypeError: Cannot convert a Symbol value to a string".into());
+                }
                 out.push_str(&match a {
                     Value::Str(x) => x.clone(),
                     other => other.to_display(),
@@ -12889,6 +12900,33 @@ impl<'m> DynVm<'m> {
             self.async_gen_advance(id, incoming)?;
             return Ok(Value::Void);
         }
+        if cl.func == 0xFFFF_FEBB {
+            // Async generator yield: the yielded value settled; resolve
+            // the current request without resuming the frame.
+            let id = cl
+                .captures
+                .borrow()
+                .first()
+                .and_then(|v| match v {
+                    Value::Num(n) => Some(*n as usize),
+                    _ => None,
+                })
+                .unwrap_or(0);
+            let value = argv.first().cloned().unwrap_or(Value::Void);
+            let cur = self
+                .async_gen_states
+                .get_mut(&id)
+                .and_then(|st| st.current.take());
+            if let Some((_, pk)) = cur {
+                let r = self.gen_result(value, false);
+                self.resolve_promise(pk, r);
+            }
+            if let Some(st) = self.async_gen_states.get_mut(&id) {
+                st.running = false;
+            }
+            self.async_gen_pump(id)?;
+            return Ok(Value::Void);
+        }
         if cl.func == 0xFFFF_FFC9 || cl.func == 0xFFFF_FFCA {
             let target = cl.captures.borrow().first().cloned().unwrap_or(Value::Void);
             if let Some(k) = self.promise_target_key(&target) {
@@ -17096,6 +17134,8 @@ impl<'m> DynVm<'m> {
                             || cl.func == 0xFFFF_FFDF || cl.func == 0xFFFF_FE0F || cl.func == 0xFFFF_FE0B || cl.func == 0xFFFF_FE0C || cl.func == 0xFFFF_FE11 || cl.func == 0xFFFF_FE13 || cl.func == 0xFFFF_FE14
                             || cl.func == 0xFFFF_FFDC
                         || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
+                        || cl.func == 0xFFFF_FE30 || cl.func == 0xFFFF_FE42
+                        || (0xFFFF_FEB8..=0xFFFF_FEBA).contains(&cl.func)
                         || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF1F | 0xFFFF_FF5F | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FF0F | 0xFFFF_FF31..=0xFFFF_FF3F | 0xFFFF_FE48..=0xFFFF_FE4B | 0xFFFF_FE4D..=0xFFFF_FE51 | 0xFFFF_FE55 | 0xFFFF_FE75 | 0xFFFF_FE37 | 0xFFFF_FF69..=0xFFFF_FF6F | 0xFFFF_FF72 | 0xFFFF_FF73..=0xFFFF_FF7B | 0xFFFF_FF7C..=0xFFFF_FF7F | 0xFFFF_FF9E | 0xFFFF_FF9F | 0xFFFF_FF8D..=0xFFFF_FF8F | 0xFFFF_FF0B | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
                         || (0xFFFF_FFE7..=0xFFFF_FFEA).contains(&cl.func)
                         || (0xFFFF_FFED..=0xFFFF_FFFC).contains(&cl.func)
@@ -17115,7 +17155,7 @@ impl<'m> DynVm<'m> {
                         Value::Fn(cl) => cl.func,
                         _ => unreachable!(),
                     };
-                    if (matches!(code, 0xFFFF_FFDF | 0xFFFF_FE0F)
+                    if (matches!(code, 0xFFFF_FFDF | 0xFFFF_FE0F | 0xFFFF_FE30 | 0xFFFF_FE42)
                         || (0xFFFF_FECD..=0xFFFF_FED0).contains(&code))
                         && let Value::Fn(fcl) = &fv
                     {
@@ -17163,6 +17203,8 @@ impl<'m> DynVm<'m> {
                             || cl.func == 0xFFFF_FFDF || cl.func == 0xFFFF_FE0F || cl.func == 0xFFFF_FE0B || cl.func == 0xFFFF_FE0C || cl.func == 0xFFFF_FE11 || cl.func == 0xFFFF_FE13 || cl.func == 0xFFFF_FE14
                             || cl.func == 0xFFFF_FFDC
                         || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
+                        || cl.func == 0xFFFF_FE30 || cl.func == 0xFFFF_FE42
+                        || (0xFFFF_FEB8..=0xFFFF_FEBA).contains(&cl.func)
                         || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF1F | 0xFFFF_FF5F | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FF0F | 0xFFFF_FF31..=0xFFFF_FF3F | 0xFFFF_FE48..=0xFFFF_FE4B | 0xFFFF_FE4D..=0xFFFF_FE51 | 0xFFFF_FE55 | 0xFFFF_FE75 | 0xFFFF_FE37 | 0xFFFF_FF69..=0xFFFF_FF6F | 0xFFFF_FF72 | 0xFFFF_FF73..=0xFFFF_FF7B | 0xFFFF_FF7C..=0xFFFF_FF7F | 0xFFFF_FF9E | 0xFFFF_FF9F | 0xFFFF_FF8D..=0xFFFF_FF8F | 0xFFFF_FF0B | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
                         || (0xFFFF_FFE7..=0xFFFF_FFEA).contains(&cl.func)
                         || (0xFFFF_FFED..=0xFFFF_FFFC).contains(&cl.func)
@@ -17182,7 +17224,7 @@ impl<'m> DynVm<'m> {
                         Value::Fn(cl) => cl.func,
                         _ => unreachable!(),
                     };
-                    if (matches!(code, 0xFFFF_FFDF | 0xFFFF_FE0F)
+                    if (matches!(code, 0xFFFF_FFDF | 0xFFFF_FE0F | 0xFFFF_FE30 | 0xFFFF_FE42)
                         || (0xFFFF_FECD..=0xFFFF_FED0).contains(&code))
                         && let Value::Fn(fcl) = &fv
                     {
@@ -25837,6 +25879,8 @@ impl<'m> DynVm<'m> {
                 || cl.func == 0xFFFF_FE14
                 || cl.func == 0xFFFF_FFDC
                 || cl.func == 0xFFFF_FE30
+                || cl.func == 0xFFFF_FE42
+                || (0xFFFF_FEB8..=0xFFFF_FEBA).contains(&cl.func)
                 || cl.func == 0xFFFF_FE21
                 || matches!(cl.func, 0xFFFF_FED7 | 0xFFFF_FED8)
                 || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
@@ -25850,8 +25894,10 @@ impl<'m> DynVm<'m> {
                 let this_v = self.this_arg_or_global(&this_v);
                 let mut a2 = vec![this_v];
                 a2.extend(args);
-                return if matches!(cl.func, 0xFFFF_FFDF | 0xFFFF_FE0F)
-                    || (0xFFFF_FECD..=0xFFFF_FED0).contains(&cl.func)
+                return if matches!(
+                    cl.func,
+                    0xFFFF_FFDF | 0xFFFF_FE0F | 0xFFFF_FE30 | 0xFFFF_FE42
+                ) || (0xFFFF_FECD..=0xFFFF_FED0).contains(&cl.func)
                 {
                     self.dispatch_sentinel(cl, &a2)
                 } else {
@@ -25919,6 +25965,33 @@ impl<'m> DynVm<'m> {
                 GenIncoming::Next(value)
             };
             self.async_gen_advance(id, incoming)?;
+            return Ok(Value::Void);
+        }
+        if cl.func == 0xFFFF_FEBB {
+            // Async generator yield: the yielded value settled; resolve
+            // the current request without resuming the frame.
+            let id = cl
+                .captures
+                .borrow()
+                .first()
+                .and_then(|v| match v {
+                    Value::Num(n) => Some(*n as usize),
+                    _ => None,
+                })
+                .unwrap_or(0);
+            let value = argv.first().cloned().unwrap_or(Value::Void);
+            let cur = self
+                .async_gen_states
+                .get_mut(&id)
+                .and_then(|st| st.current.take());
+            if let Some((_, pk)) = cur {
+                let r = self.gen_result(value, false);
+                self.resolve_promise(pk, r);
+            }
+            if let Some(st) = self.async_gen_states.get_mut(&id) {
+                st.running = false;
+            }
+            self.async_gen_pump(id)?;
             return Ok(Value::Void);
         }
         if cl.func == 0xFFFF_FFC9 || cl.func == 0xFFFF_FFCA {
@@ -26791,6 +26864,7 @@ impl<'m> DynVm<'m> {
                 done: false,
                 running: false,
                 delegate: None,
+                delegate_pending: false,
                 result_key: None,
             },
         );
@@ -26837,14 +26911,36 @@ impl<'m> DynVm<'m> {
         self.call_fn_value_this(&method, v, &[])
     }
 
-    /// One step of a `yield*` delegate: call `method` on the delegate
-    /// and report `(value, done)`.
-    fn gen_delegate_step(
+    /// True when `frame` is the suspended body of an async generator.
+    fn is_async_gen_frame(&self, frame: usize) -> bool {
+        self.async_gen_states.values().any(|st| st.frame == frame)
+    }
+
+    /// GetIterator for async delegation: prefer @@asyncIterator over the
+    /// sync protocol (`yield*` inside an async generator).
+    fn get_async_iterator(&mut self, v: &Value) -> Result<Value, DynFlow> {
+        if matches!(v, Value::Arr(_) | Value::Str(_)) {
+            return self.get_iterator(v);
+        }
+        let sc = self.symbol_ctor();
+        let sv = self.field_get_value(&sc, "asyncIterator");
+        if let Some(sk) = symbol_key(&sv) {
+            let method = self.field_get_value(v, &sk);
+            if matches!(method, Value::Fn(_)) {
+                return self.call_fn_value_this(&method, v, &[]);
+            }
+        }
+        self.get_iterator(v)
+    }
+
+    /// Call `method` on a `yield*` delegate and return the raw result
+    /// object (which may be a promise for an async delegate).
+    fn gen_delegate_call(
         &mut self,
         it: &Value,
         method: &str,
         arg: Value,
-    ) -> Result<(Value, bool), DynFlow> {
+    ) -> Result<Value, DynFlow> {
         let m = self.field_get_value(it, method);
         if !matches!(m, Value::Fn(_)) {
             if method == "next" {
@@ -26868,9 +26964,26 @@ impl<'m> DynVm<'m> {
         ) {
             return Err(self.throw_class_str("TypeError: iterator result is not an object"));
         }
-        let done = truthy(&self.field_get_value(&res, "done"));
-        let value = self.field_get_value(&res, "value");
+        Ok(res)
+    }
+
+    /// Read `(value, done)` off a delegate iterator result object.
+    fn parse_delegate_result(&mut self, res: &Value) -> Result<(Value, bool), DynFlow> {
+        let done = truthy(&self.field_get_value(res, "done"));
+        let value = self.field_get_value(res, "value");
         Ok((value, done))
+    }
+
+    /// One step of a `yield*` delegate: call `method` on the delegate
+    /// and report `(value, done)`.
+    fn gen_delegate_step(
+        &mut self,
+        it: &Value,
+        method: &str,
+        arg: Value,
+    ) -> Result<(Value, bool), DynFlow> {
+        let res = self.gen_delegate_call(it, method, arg)?;
+        self.parse_delegate_result(&res)
     }
 
     /// `next`/`return`/`throw` on a generator object (PAH57): run the
@@ -27022,6 +27135,7 @@ impl<'m> DynVm<'m> {
                 done: false,
                 running: false,
                 delegate: None,
+                delegate_pending: false,
                 result_key: Some(pk),
             },
         );
@@ -27144,6 +27258,7 @@ impl<'m> DynVm<'m> {
                 done: false,
                 running: false,
                 delegate: None,
+                delegate_pending: false,
                 result_key: None,
             },
         );
@@ -32832,6 +32947,15 @@ impl<'m> DynVm<'m> {
                         anagama_interp::utf16_index_of(s, needle, from_unit) as f64,
                     ));
                 }
+                Value::Obj { .. }
+                    if self.string_wrapper_len(&recv).is_some() && is_str_method_name(&method) =>
+                {
+                    let Some(Value::Str(s)) = self.prim_slot_default(&recv, "valueOf") else {
+                        return Err("D0 String wrapper missing valueOf".into());
+                    };
+                    let r = str_method_value(self, &s, &method, &argv);
+                    self.push_str_result(stack, handlers, pc, r)?;
+                }
                 Value::Obj { shape, fields } => {
                     invoke_obj_method!(
                         self, stack, method, argv, recv, shape, fields, handlers, pc
@@ -33022,7 +33146,15 @@ impl<'m> DynVm<'m> {
         if let Some(inc) = self.gen_resume.take()
             && inc.resume
         {
-            let (saved_locals, saved_stack, saved_handlers, saved_pc, saved_mapped, delegate) = {
+            let (
+                saved_locals,
+                saved_stack,
+                saved_handlers,
+                saved_pc,
+                saved_mapped,
+                delegate,
+                delegate_pending,
+            ) = {
                 let st = self.gen_states.get_mut(&inc.id).expect("active generator");
                 (
                     std::mem::take(&mut st.locals),
@@ -33031,6 +33163,7 @@ impl<'m> DynVm<'m> {
                     st.pc,
                     st.mapped_args.take(),
                     st.delegate.clone(),
+                    st.delegate_pending,
                 )
             };
             locals = saved_locals;
@@ -33038,9 +33171,13 @@ impl<'m> DynVm<'m> {
             handlers = saved_handlers;
             pc = saved_pc;
             mapped_args = saved_mapped;
-            if let Some(it) = delegate {
+            let async_frame = self.is_async_gen_frame(inc.id);
+            if delegate_pending {
+                if let Some(st) = self.gen_states.get_mut(&inc.id) {
+                    st.delegate_pending = false;
+                }
                 match inc.kind {
-                    GenIncoming::Next(v) => match self.gen_delegate_step(&it, "next", v) {
+                    GenIncoming::Next(res) => match self.parse_delegate_result(&res) {
                         Ok((val, done)) => {
                             if done {
                                 if let Some(st) = self.gen_states.get_mut(&inc.id) {
@@ -33056,6 +33193,71 @@ impl<'m> DynVm<'m> {
                                 st.pc = pc;
                                 st.mapped_args = mapped_args.take();
                                 return Err(DynFlow::Yield(val));
+                            }
+                        }
+                        Err(DynFlow::Throw(tv)) => unwind(&mut handlers, &mut stack, &mut pc, tv)?,
+                        Err(e) => return Err(e),
+                    },
+                    GenIncoming::Throw(v) => {
+                        if let Some(st) = self.gen_states.get_mut(&inc.id) {
+                            st.delegate = None;
+                        }
+                        unwind(&mut handlers, &mut stack, &mut pc, v)?;
+                    }
+                    GenIncoming::Return(v) => {
+                        if let Some(st) = self.gen_states.get_mut(&inc.id) {
+                            st.delegate = None;
+                        }
+                        if let Some(v) = dispatch_completion(
+                            &mut handlers,
+                            &mut stack,
+                            &mut pc,
+                            Completion::Return(v),
+                        )? {
+                            return Ok(v);
+                        }
+                    }
+                }
+            } else if let Some(it) = delegate {
+                match inc.kind {
+                    GenIncoming::Next(v) => match self.gen_delegate_call(&it, "next", v) {
+                        Ok(res) => {
+                            if async_frame && self.promise_key(&res).is_some() {
+                                let st =
+                                    self.gen_states.get_mut(&inc.id).expect("active generator");
+                                st.locals = std::mem::take(&mut locals);
+                                st.stack = std::mem::take(&mut stack);
+                                st.handlers = std::mem::take(&mut handlers);
+                                st.pc = pc;
+                                st.mapped_args = mapped_args.take();
+                                st.delegate = Some(it);
+                                st.delegate_pending = true;
+                                return Err(DynFlow::Await(res));
+                            }
+                            match self.parse_delegate_result(&res) {
+                                Ok((val, done)) => {
+                                    if done {
+                                        if let Some(st) = self.gen_states.get_mut(&inc.id) {
+                                            st.delegate = None;
+                                        }
+                                        stack.push(val);
+                                    } else {
+                                        let st = self
+                                            .gen_states
+                                            .get_mut(&inc.id)
+                                            .expect("active generator");
+                                        st.locals = std::mem::take(&mut locals);
+                                        st.stack = std::mem::take(&mut stack);
+                                        st.handlers = std::mem::take(&mut handlers);
+                                        st.pc = pc;
+                                        st.mapped_args = mapped_args.take();
+                                        return Err(DynFlow::Yield(val));
+                                    }
+                                }
+                                Err(DynFlow::Throw(tv)) => {
+                                    unwind(&mut handlers, &mut stack, &mut pc, tv)?
+                                }
+                                Err(e) => return Err(e),
                             }
                         }
                         Err(DynFlow::Throw(tv)) => unwind(&mut handlers, &mut stack, &mut pc, tv)?,
@@ -35266,8 +35468,10 @@ impl<'m> DynVm<'m> {
                         {
                             let mut a2 = vec![recv.clone()];
                             a2.extend(argv.iter().cloned());
-                            if matches!(cl.func, 0xFFFF_FFDF | 0xFFFF_FE0F)
-                                || (0xFFFF_FECD..=0xFFFF_FED0).contains(&cl.func)
+                            if matches!(
+                                cl.func,
+                                0xFFFF_FFDF | 0xFFFF_FE0F | 0xFFFF_FE30 | 0xFFFF_FE42
+                            ) || (0xFFFF_FECD..=0xFFFF_FED0).contains(&cl.func)
                             {
                                 self.dispatch_sentinel(cl, &a2)
                             } else {
@@ -35417,8 +35621,10 @@ impl<'m> DynVm<'m> {
                         {
                             let mut a2 = vec![recv.clone()];
                             a2.extend(argv.iter().cloned());
-                            if matches!(cl.func, 0xFFFF_FFDF | 0xFFFF_FE0F)
-                                || (0xFFFF_FECD..=0xFFFF_FED0).contains(&cl.func)
+                            if matches!(
+                                cl.func,
+                                0xFFFF_FFDF | 0xFFFF_FE0F | 0xFFFF_FE30 | 0xFFFF_FE42
+                            ) || (0xFFFF_FECD..=0xFFFF_FED0).contains(&cl.func)
                             {
                                 self.dispatch_sentinel(cl, &a2)
                             } else {
@@ -35688,21 +35894,13 @@ impl<'m> DynVm<'m> {
                 }
                 ByteInst::YieldDelegate => {
                     let iterable = stack.pop().ok_or("D0 stack underflow")?;
-                    if let Some(id) = self.active_gen
-                        && self
-                            .gen_states
-                            .get(&id)
-                            .map(|st| st.func.async_fn && st.func.generator)
-                            .unwrap_or(false)
-                    {
-                        return Err(DynFlow::Throw(self.make_error(
-                            0xFFFF_FF91,
-                            &[Value::Str(
-                                "yield* in async generator unsupported (D0)".to_string(),
-                            )],
-                        )));
-                    }
-                    let it = match self.get_iterator(&iterable) {
+                    let id = self.active_gen.ok_or("D0 yield* outside generator")?;
+                    let async_frame = self.is_async_gen_frame(id);
+                    let it = match if async_frame {
+                        self.get_async_iterator(&iterable)
+                    } else {
+                        self.get_iterator(&iterable)
+                    } {
                         Ok(v) => v,
                         Err(DynFlow::Throw(tv)) => {
                             unwind(&mut handlers, &mut stack, &mut pc, tv)?;
@@ -35710,12 +35908,9 @@ impl<'m> DynVm<'m> {
                         }
                         Err(e) => return Err(e),
                     };
-                    match self.gen_delegate_step(&it, "next", Value::Void) {
-                        Ok((val, done)) => {
-                            if done {
-                                stack.push(val);
-                            } else {
-                                let id = self.active_gen.ok_or("D0 yield* outside generator")?;
+                    match self.gen_delegate_call(&it, "next", Value::Void) {
+                        Ok(res) => {
+                            if async_frame && self.promise_key(&res).is_some() {
                                 if let Some(st) = self.gen_states.get_mut(&id) {
                                     st.locals = std::mem::take(&mut locals);
                                     st.stack = std::mem::take(&mut stack);
@@ -35724,8 +35919,31 @@ impl<'m> DynVm<'m> {
                                     st.mapped_args = mapped_args.take();
                                     st.started = true;
                                     st.delegate = Some(it);
+                                    st.delegate_pending = true;
                                 }
-                                return Err(DynFlow::Yield(val));
+                                return Err(DynFlow::Await(res));
+                            }
+                            match self.parse_delegate_result(&res) {
+                                Ok((val, done)) => {
+                                    if done {
+                                        stack.push(val);
+                                    } else {
+                                        if let Some(st) = self.gen_states.get_mut(&id) {
+                                            st.locals = std::mem::take(&mut locals);
+                                            st.stack = std::mem::take(&mut stack);
+                                            st.handlers = std::mem::take(&mut handlers);
+                                            st.pc = pc;
+                                            st.mapped_args = mapped_args.take();
+                                            st.started = true;
+                                            st.delegate = Some(it);
+                                        }
+                                        return Err(DynFlow::Yield(val));
+                                    }
+                                }
+                                Err(DynFlow::Throw(tv)) => {
+                                    unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                                }
+                                Err(e) => return Err(e),
                             }
                         }
                         Err(DynFlow::Throw(tv)) => {

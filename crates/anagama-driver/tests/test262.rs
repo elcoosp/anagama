@@ -1082,6 +1082,30 @@ const T0_CLOSURE_CASES: &[(&str, &str)] = &[
         "t0-default-string",
         "function greet(name: string = \"world\"): string { return \"hello \" + name; }\nconsole.log(greet(), greet(\"you\"));\nconst tag = (s: string = \"x\") => \"<\" + s + \">\";\nconsole.log(tag(), tag(\"y\"));\n",
     ),
+    (
+        "t0-default-captured-expr",
+        "function outer(n: number): any { return (a: number = n + 1, b: number = a * 2) => a + b; }\nconst h = outer(100);\nconsole.log(h(), h(0), h(undefined, 5));\n",
+    ),
+    (
+        "t0-default-captured-const",
+        "const base: number = 5;\nconst f = (a: number = base + 10, b: number = a + 1) => a * 100 + b;\nconsole.log(f(), f(2), f(2, undefined));\n",
+    ),
+    (
+        "t0-closure-missing-args-capture",
+        "function mk(n: number): any { return (a: number, b: number = n) => a * 100 + b; }\nconst f = mk(42);\nconsole.log(f(1), f(1, 2));\n",
+    ),
+    (
+        "t0-default-function-value",
+        "const defFn = (cb = () => 5) => cb();\nconsole.log(defFn(), defFn(() => 9));\nconst pick = (n: number, flag: boolean = true) => { if (flag) { return n; } return -n; };\nconsole.log(pick(7), pick(7, false));\n",
+    ),
+    (
+        "t0-fnval-return-types",
+        "const isEven = (n: number) => n % 2 === 0;\nconsole.log(isEven(2) ? \"even\" : \"odd\");\nconsole.log(isEven(3) ? \"even\" : \"odd\");\nconst box = { f: (x: number) => x + 1 };\nconsole.log(box.f(2) === 3 ? \"ok\" : \"bad\");\nconsole.log(((x: number) => x * 2)(4) === 8);\nfunction inner(n: number): string { function dbl(v: number): number { return v * 2; } return dbl(n) > 5 ? \"hi\" : \"lo\"; }\nconsole.log(inner(3), inner(2));\n",
+    ),
+    (
+        "t0-closure-array-return",
+        "function outer2(): any[] {\n  let n: number = 1;\n  const fn = (x: number = n + 1) => { n = n + 2; return x; };\n  return [fn, () => n];\n}\nconst pair: any[] = outer2();\nconst f0: any = pair[0];\nconst f1: any = pair[1];\nconsole.log(f0(), f0(), f1());\n",
+    ),
 ];
 
 fn erase_ts_annotations(src: &str) -> String {
@@ -2750,6 +2774,51 @@ const D0_CASES: &[(&str, &str)] = &[
     (
         "d0-symbol-keyed-accessors",
         "const s = Symbol(\"s\");\nconst o = { get [s]() { return 7; }, set [s](v) { this.v = v; } };\nconsole.log(o[s]);\no[s] = 9;\nconsole.log(o.v);\nconst d = Object.getOwnPropertyDescriptor(o, s);\nconsole.log(typeof d.get, typeof d.set);\nconst p = { get [s]() { return this.x; } };\nconst q = Object.create(p);\nq.x = 3;\nconsole.log(q[s]);\nconsole.log(s in o, delete o[s], s in o);\n",
+        // WeakMap/WeakSet: member ops, constructor iterables, undefined
+        // size, no iteration surface, and invalid-key TypeErrors.
+        // Node: 10 true false undefined / 30 / true false false / undefined [object WeakMap] /
+        // set:TypeError / get:TypeError / true false / true true false / undefined [object WeakSet] /
+        // add:TypeError / init:TypeError / winit:TypeError / undefined undefined
+        "d0-weakmap-weakset",
+        "const k1 = {};\nconst k2 = {a: 1};\nconst wm = new WeakMap([[k1, 10]]);\nconsole.log(wm.get(k1), wm.has(k1), wm.has(k2), wm.get(k2));\nwm.set(k2, 20);\nconsole.log(wm.get(k1) + wm.get(k2));\nconsole.log(wm.delete(k1), wm.has(k1), wm.delete(k1));\nconsole.log(wm.size, Object.prototype.toString.call(wm));\ntry { wm.set(1, 2); } catch (e) { console.log(\"set:\" + e.name); }\ntry { wm.get(\"x\"); } catch (e) { console.log(\"get:\" + e.name); }\nconst ws = new WeakSet([k1]);\nconsole.log(ws.has(k1), ws.has(k2));\nws.add(k2);\nconsole.log(ws.has(k2), ws.delete(k1), ws.has(k1));\nconsole.log(ws.size, Object.prototype.toString.call(ws));\ntry { ws.add(3); } catch (e) { console.log(\"add:\" + e.name); }\ntry { new WeakMap([[1, 2]]); } catch (e) { console.log(\"init:\" + e.name); }\ntry { new WeakSet([3]); } catch (e) { console.log(\"winit:\" + e.name); }\nconsole.log(typeof ws[Symbol.iterator], typeof wm.forEach);\n",
+    ),
+    (
+        // String.prototype.concat/localeCompare ToString-coerce their
+        // arguments (Symbols throw), accept optional locale args, and a
+        // String wrapper forwards concat.
+        "d0-string-concat-locale-coercion",
+        "console.log(\"a\".concat(1, \"b\", null, undefined, true, [2], {}));\nconsole.log(\"\".concat(), \"x\".concat());\nconsole.log(\"a\".localeCompare(1), \"a\".localeCompare(undefined), \"a\".localeCompare(\"b\", \"en\"));\ntry { \"a\".concat(Symbol(\"s\")); } catch (e) { console.log(\"sym:\" + e.name); }\ntry { \"a\".localeCompare(Symbol(\"s\")); } catch (e) { console.log(\"lsym:\" + e.name); }\nconsole.log(\"a\".localeCompare(\"a\", \"en\", { sensitivity: \"base\" }));\nconsole.log(new String(\"ab\").concat(\"cd\"), typeof \"a\".concat(\"b\"));\nconsole.log(\"a\".localeCompare(), \"b\".localeCompare(\"a\"));\n",
+    ),
+    (
+        // AsyncGeneratorYield awaits the yielded value (a promise yields
+        // its fulfilment) and keeps yield order across requests.
+        "d0-async-gen-yield-await",
+        "async function* g() { yield Promise.resolve(5); yield await Promise.resolve(6); console.log(\"after\"); }\nasync function main() {\n  const it = g();\n  const a = await it.next(); console.log(a.value, typeof a.value);\n  const b = await it.next(); console.log(b.value, b.done);\n  const c = await it.next(); console.log(c.value, c.done);\n}\nmain();\n",
+    ),
+    (
+        // Async yield* delegates to async and sync iterators, awaits
+        // each step result, and propagates the delegate's return value.
+        "d0-async-gen-yield-star",
+        "async function* inner() { yield 1; return 2; }\nfunction* sync() { yield 3; return 4; }\nasync function* outer() { const a = yield* inner(); console.log(\"a=\" + a); yield a + 10; const b = yield* sync(); console.log(\"b=\" + b); yield b + 20; }\nasync function main() { for await (const v of outer()) console.log(v); }\nmain();\n",
+    ),
+    (
+        // Async generator throw/finally, and closing an async generator
+        // after a for-await break lets a later next() report done.
+        "d0-async-gen-throw-finally-close",
+        "async function* g() { try { yield 1; yield 2; } catch (e) { console.log(\"caught \" + e); yield 3; } finally { console.log(\"fin\"); } }\nasync function main() {\n  const it = g();\n  console.log((await it.next()).value);\n  console.log((await it.throw(\"boom\")).value);\n  console.log((await it.next()).value, (await it.next()).done);\n  async function* h() { yield \"a\"; yield \"b\"; }\n  const it2 = h();\n  for await (const v of it2) { console.log(\"got \" + v); break; }\n  const r = await it2.next();\n  console.log(\"closed\", r.done);\n}\nmain();\n",
+    ),
+    (
+        // for-await over a string (the sync @@iterator protocol through
+        // Function.prototype.call), awaited values, and a rejected value
+        // unwinding through the loop's finally close.
+        "d0-for-await-string-and-close",
+        "async function main() {\n  let s = \"\";\n  for await (const ch of \"xyz\") s += ch + \"-\";\n  console.log(s);\n  for await (const n of [Promise.resolve(1), 2]) console.log(n);\n  try { for await (const v of [1, Promise.reject(new Error(\"rej\")), 3]) console.log(v); } catch (e) { console.log(\"caught:\" + e.message); }\n  const log = [];\n  const it = { i: 0, [Symbol.iterator]() { return this; }, next() { return { value: ++this.i, done: this.i > 5 }; }, return() { log.push(\"ret\"); return { done: true }; } };\n  for await (const v of it) { if (v === 2) break; log.push(v); }\n  console.log(log.join(\",\"));\n}\nmain();\n",
+    ),
+    (
+        // Closures sharing one mutable cell, per-iteration mutable cells,
+        // catch/for-of captures, and recursive nested-function capture.
+        "d0-closure-shared-cells",
+        "function make() {\n  let n = 0;\n  const inc = () => { n = n + 1; return n; };\n  const get = () => n;\n  const add = (d) => { n = n + d; return get(); };\n  return [inc, get, add];\n}\nconst fns = make();\nconsole.log(fns[0](), fns[1](), fns[2](10), fns[1]());\nfunction counters() {\n  const fs = [];\n  for (let i = 0; i < 3; i++) {\n    let c = 0;\n    fs.push(() => { c += 1; return i * 10 + c; });\n  }\n  return fs;\n}\nconst fs = counters();\nconsole.log(fs[0](), fs[0](), fs[1](), fs[2](), fs[2]());\nfunction cap() {\n  const out = [];\n  try { throw 7; } catch (e) { out.push(() => e); }\n  for (const v of [1, 2]) { out.push(() => v * 10); }\n  return out[0]() + out[1]() + out[2]();\n}\nconsole.log(cap());\nfunction rec() {\n  let calls = 0;\n  function f(n) { calls = calls + 1; return n < 2 ? 1 : n * f(n - 1); }\n  return f(5) + calls;\n}\nconsole.log(rec());\n",
     ),
 ];
 
