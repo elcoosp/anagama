@@ -1967,6 +1967,67 @@ const D0_CASES: &[(&str, &str)] = &[
         "async function main2() {\n  let s = \"\";\n  for await (const x of [1, Promise.resolve(2), 3]) s += x;\n  console.log(s);\n  const ai = { i: 0, [Symbol.asyncIterator]() { return this; }, next() { this.i++; return Promise.resolve(this.i <= 2 ? { value: this.i * 10, done: false } : { done: true }); }, return() { console.log(\"closed\"); return Promise.resolve({ done: true }); } };\n  let t = \"\";\n  for await (const v of ai) t += v + \",\";\n  console.log(t);\n  for await (const x of ai) { break; }\n  for await (const [k, v] of [[\"a\", 1], [\"b\", 2]]) console.log(k, v);\n  try { for await (const z of [1]) { throw new Error(\"boom\"); } } catch (e) { console.log(\"caught \" + e.message); }\n}\nmain2();\n",
     ),
     (
+        // Async generator return/throw before the first next() runs the
+        // body: return() awaits its argument, throw() rejects untouched.
+        // Node-compared.
+        "d0-async-gen-return-before-next",
+        "async function* g() { try { console.log(\"body\"); yield 1; } finally { console.log(\"fin\"); } }\nasync function main2() {\n  const it = g();\n  const r = await it.return(Promise.resolve(42)); console.log(JSON.stringify(r));\n  console.log(JSON.stringify(await it.next()));\n  try { await it.throw(new Error(\"t\")); } catch (e) { console.log(\"throw \" + e.message); }\n  const it2 = (async function* () { console.log(\"never\"); yield 1; })();\n  try { await it2.throw(new Error(\"pre\")); } catch (e) { console.log(\"pre \" + e.message); }\n  console.log(JSON.stringify(await it2.next()));\n}\nmain2();\n",
+    ),
+    (
+        // yield awaits its value (AsyncGeneratorYield): a rejected value
+        // throws at the yield expression and can be caught, a thenable
+        // resolves before the request settles.
+        "d0-async-gen-yield-await",
+        "async function* g() { try { yield Promise.reject(new Error(\"yv\")); } catch (e) { console.log(\"caught \" + e.message); yield Promise.resolve(7); } yield { then(r) { r(8); } }; return Promise.resolve(9); }\nasync function main2() {\n  const it = g();\n  console.log(JSON.stringify(await it.next()));\n  console.log(JSON.stringify(await it.next()));\n  console.log(JSON.stringify(await it.next()));\n}\nmain2();\n",
+    ),
+    (
+        // return values are awaited: it.return(promise), the body's
+        // return promise, a finally override and return after completion.
+        "d0-async-gen-return-thenable",
+        "async function* g1() { yield 1; }\nasync function* g2() { return Promise.resolve(5); }\nasync function* g3() { try { yield 1; } finally { return Promise.resolve(6); } }\nasync function main2() {\n  const a = g1(); console.log(JSON.stringify(await a.next()));\n  console.log(JSON.stringify(await a.return(Promise.resolve(8))));\n  console.log(JSON.stringify(await a.return(Promise.resolve(9))));\n  console.log(JSON.stringify(await g2().next()));\n  const c = g3(); await c.next(); console.log(JSON.stringify(await c.return(2)));\n}\nmain2();\n",
+    ),
+    (
+        // Queued requests settle one at a time in order: an awaited
+        // return pauses a queued throw until it resolves.
+        "d0-async-gen-queue-order",
+        "async function* g() { return 1; }\nasync function main2() {\n  const it = g();\n  const p1 = it.next(); const p2 = it.next(); const p3 = it.return(Promise.resolve(9)); const p4 = it.throw(new Error(\"E\"));\n  const out = [];\n  await Promise.all([\n    p1.then(v => out.push(\"p1:\" + JSON.stringify(v))),\n    p2.then(v => out.push(\"p2:\" + JSON.stringify(v))),\n    p3.then(v => out.push(\"p3:\" + JSON.stringify(v))),\n    p4.then(v => out.push(\"p4:\" + JSON.stringify(v)), e => out.push(\"p4e:\" + e.message)),\n  ]);\n  console.log(out.join(\" \"));\n}\nmain2();\n",
+    ),
+    (
+        // A rejection thrown at an await inside an async generator runs
+        // finally, rejects the pending request and completes the
+        // generator; the next request resolves done without extra ticks
+        // ahead of request order.
+        "d0-async-gen-await-throw-order",
+        "async function* g() { try { yield 1; await Promise.reject(new Error(\"boom\")); yield 5; } finally { console.log(\"fin\"); } }\nasync function main2() {\n  const it = g();\n  const p1 = it.next(); const p2 = it.next();\n  console.log(JSON.stringify(await p1));\n  try { await p2; } catch (e) { console.log(\"p2rej \" + e.message); }\n  console.log(JSON.stringify(await it.next()));\n}\nmain2();\n",
+    ),
+    (
+        // Reentrant next() from inside the body queues behind the
+        // current request instead of corrupting the generator.
+        "d0-async-gen-reentrancy",
+        "let it;\nasync function* g() {\n  console.log(\"start\");\n  const inner = it.next();\n  console.log(\"inner queued\");\n  yield 1;\n  console.log(\"after1\");\n  yield 2;\n  console.log(\"inner:\" + JSON.stringify(await inner));\n}\nasync function main2() {\n  it = g();\n  console.log(JSON.stringify(await it.next()));\n  console.log(JSON.stringify(await it.next()));\n  console.log(JSON.stringify(await it.next()));\n}\nmain2();\n",
+    ),
+    (
+        // for-await edge errors: a non-callable @@asyncIterator is a
+        // TypeError (no fallback), a non-object next() result is a
+        // TypeError for sync and async iterators, a non-object return()
+        // result is a TypeError, and a throwing getter propagates.
+        "d0-for-await-errors",
+        "async function main2() {\n  const bad = { [Symbol.asyncIterator]: 5, [Symbol.iterator]() { return [1, 2][Symbol.iterator](); } };\n  try { for await (const x of bad) console.log(\"x\", x); } catch (e) { console.log(\"err \" + e.name); }\n  const si = { [Symbol.iterator]() { return this; }, next() { return 5; } };\n  try { for await (const x of si) {} console.log(\"no\"); } catch (e) { console.log(\"err2 \" + e.name); }\n  const ai = { [Symbol.asyncIterator]() { return this; }, next() { return Promise.resolve(5); } };\n  try { for await (const x of ai) {} console.log(\"no2\"); } catch (e) { console.log(\"err3 \" + e.name); }\n  const rc = { [Symbol.iterator]() { return this; }, next() { return { value: 1, done: false }; }, return() { return 5; } };\n  try { for await (const x of rc) break; } catch (e) { console.log(\"err4 \" + e.name); }\n  const gt = { get [Symbol.asyncIterator]() { throw new Error(\"getter\"); }, [Symbol.iterator]() { return [1][Symbol.iterator](); } };\n  try { for await (const x of gt) console.log(x); } catch (e) { console.log(\"err5 \" + e.message); }\n  const vr = { [Symbol.iterator]() { return this; }, next() { return { value: Promise.reject(new Error(\"vr\")), done: false }; } };\n  try { for await (const x of vr) console.log(x); } catch (e) { console.log(\"err6 \" + e.message); }\n}\nmain2();\n",
+    ),
+    (
+        // for-await microtask accounting: two ticks per sync item and
+        // per async item, and the done step of a sync-from-sync
+        // iterator still awaits its value (matching AsyncFromSync).
+        "d0-for-await-ticks",
+        "async function main2() {\n  const log = [];\n  Promise.resolve().then(() => log.push(\"t1\")).then(() => log.push(\"t2\")).then(() => log.push(\"t3\")).then(() => log.push(\"t4\")).then(() => log.push(\"t5\")).then(() => log.push(\"t6\")).then(() => log.push(\"t7\")).then(() => log.push(\"t8\"));\n  log.push(\"s\");\n  for await (const x of [1, 2]) log.push(\"x\" + x);\n  log.push(\"e\");\n  console.log(log.join(\",\"));\n}\nmain2();\n",
+    ),
+    (
+        // yield* return through a delegate runs the outer finally (the
+        // delegate's done return propagates as a return completion).
+        "d0-yield-star-outer-finally",
+        "function* inner() { try { yield 1; } finally { console.log(\"inner-fin\"); } }\nfunction* outer() { try { yield* inner(); } finally { console.log(\"outer-fin\"); } }\nconst it = outer(); it.next();\nconsole.log(JSON.stringify(it.return(\"R\")));\n",
+    ),
+    (
         // A labeled awaited loop inside try/finally still segments
         // (stmt_contains_await descends through the label), and a label
         // on a desugared for-of stays on its loop so `continue outer` is
@@ -2764,4 +2825,20 @@ fn d0_async_delegation_depth_trampoline() {
     let mut vm = anagama_lower_dyn::DynVm::new(&m);
     vm.call("main", &[]).unwrap();
     assert_eq!(vm.output, vec!["sync".to_string(), "done300".to_string()]);
+}
+
+/// Recorded limit: `yield*` inside an async generator has no async
+/// delegation path yet, so it rejects with an explicit error instead of
+/// yielding wrong values. Sync generators keep full `yield*` support.
+#[test]
+fn d0_async_gen_yield_star_explicit_err() {
+    let src = "async function* inner() { yield 1; }\nasync function* outer() { yield* inner(); }\nasync function main2() { try { await outer().next(); console.log(\"no\"); } catch (e) { console.log(\"err \" + e.message); } }\nmain2();\n";
+    let outcome = anagama_syntax::parse_source_keep_await(src);
+    let m = anagama_lower_dyn::lower_dyn(&outcome.module).unwrap();
+    let mut vm = anagama_lower_dyn::DynVm::new(&m);
+    vm.call("__anagama_toplevel__", &[]).unwrap();
+    assert_eq!(
+        vm.output,
+        vec!["err yield* in async generator unsupported (D0)".to_string()]
+    );
 }
