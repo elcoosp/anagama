@@ -9461,9 +9461,11 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
             // Sealed/D1 tiers reject the FnExpr/AssignVal desugar cleanly.
             // A duplicated static data key also desugars: the plain field
             // path stores both positions and reads the first, while JS
-            // keeps the last value at the first insertion position. Keys
-            // that also appear as accessors stay on the field path (the
-            // mixed accessor/data rejection is unchanged there).
+            // keeps the last value at the first insertion position. Mixed
+            // accessor/data keys and `__proto__: value` also desugar: the
+            // steps define own properties (CreateDataProperty semantics)
+            // and set the prototype instead of assigning.
+            let mut has_proto_literal = false;
             let has_dup_data_key = {
                 let mut data: Vec<String> = Vec::new();
                 let mut accessor: Vec<String> = Vec::new();
@@ -9471,6 +9473,9 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                     match p {
                         ObjectPropertyKind::ObjectProperty(prop) => {
                             if let Some(k) = static_prop_key_name(&prop.key) {
+                                if k == "__proto__" && !prop.shorthand {
+                                    has_proto_literal = true;
+                                }
                                 data.push(k);
                             }
                         }
@@ -9490,11 +9495,11 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                         ObjectPropertyKind::SpreadProperty(_) => {}
                     }
                 }
-                data.iter()
-                    .enumerate()
-                    .any(|(i, k)| data[..i].contains(k) && !accessor.contains(k))
+                data.iter().enumerate().any(|(i, k)| data[..i].contains(k))
+                    || data.iter().any(|k| accessor.contains(k))
             };
             let needs_desugar = has_dup_data_key
+                || has_proto_literal
                 || o.properties.iter().any(|p| match p {
                     ObjectPropertyKind::SpreadProperty(_) => true,
                     ObjectPropertyKind::ObjectProperty(prop) => {
@@ -9518,9 +9523,6 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                     Box::new(Expr::Ident(tmp.clone())),
                     Box::new(Expr::ObjectLit(Vec::new())),
                 )];
-                // Static accessor steps by key, for get+set merging.
-                let mut accessor_steps: std::collections::HashMap<String, usize> =
-                    std::collections::HashMap::new();
                 for p in &o.properties {
                     match p {
                         ObjectPropertyKind::SpreadProperty(sp) => {
@@ -9536,23 +9538,25 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                         ObjectPropertyKind::ObjectProperty(prop) => {
                             let key = object_key_expr(ctx, &prop.key)?;
                             let v = convert_expr(ctx, &prop.value)?;
-                            steps.push(Expr::AssignVal(
-                                Box::new(Expr::Index(
-                                    Box::new(Expr::Ident(tmp.clone())),
-                                    Box::new(key),
-                                )),
-                                Box::new(v),
-                            ));
+                            let is_proto_literal = !prop.shorthand
+                                && matches!(
+                                    &prop.key,
+                                    PropertyKey::StaticIdentifier(id) if id.name == "__proto__"
+                                );
+                            let helper = if is_proto_literal {
+                                "__anagama_proto__"
+                            } else {
+                                "__anagama_define__"
+                            };
+                            let args = if is_proto_literal {
+                                vec![Expr::Ident(tmp.clone()), v]
+                            } else {
+                                vec![Expr::Ident(tmp.clone()), key, v]
+                            };
+                            steps.push(Expr::Call(Box::new(Expr::Ident(helper.to_string())), args));
                         }
                         ObjectPropertyKind::MethodProperty(prop) => {
                             let key = object_key_expr(ctx, &prop.key)?;
-                            let static_key = match &prop.key {
-                                PropertyKey::StaticIdentifier(id) => Some(id.name.to_string()),
-                                PropertyKey::StaticStringLiteral(s) => {
-                                    Some(s.value.as_str().unwrap_or("").to_string())
-                                }
-                                _ => None,
-                            };
                             let Some(fn_expr) = convert_method_fn(ctx, &prop.value, prop.span)
                             else {
                                 ctx.pop_scope();
@@ -9561,16 +9565,6 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                             let is_get = prop.kind == oxc_ast::ast::ObjectMethodKind::Get;
                             let is_accessor =
                                 is_get || prop.kind == oxc_ast::ast::ObjectMethodKind::Set;
-                            // Merge a get/set pair sharing a static key.
-                            if is_accessor
-                                && let Some(k) = &static_key
-                                && let Some(&i) = accessor_steps.get(k)
-                                && let Expr::AssignVal(_, val) = &mut steps[i]
-                                && let Expr::Call(_, args) = &mut **val
-                            {
-                                args[if is_get { 0 } else { 1 }] = fn_expr;
-                                continue;
-                            }
                             let val = if is_accessor {
                                 let undef = Expr::Ident("undefined".to_string());
                                 let (g, s) = if is_get {
@@ -9578,20 +9572,14 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                                 } else {
                                     (undef, fn_expr)
                                 };
-                                if let Some(k) = &static_key {
-                                    accessor_steps.insert(k.clone(), steps.len());
-                                }
                                 let tag = format!("__anagama_accessor_{}", ctx.id());
                                 Expr::Call(Box::new(Expr::Ident(tag)), vec![g, s])
                             } else {
                                 fn_expr
                             };
-                            steps.push(Expr::AssignVal(
-                                Box::new(Expr::Index(
-                                    Box::new(Expr::Ident(tmp.clone())),
-                                    Box::new(key),
-                                )),
-                                Box::new(val),
+                            steps.push(Expr::Call(
+                                Box::new(Expr::Ident("__anagama_define__".to_string())),
+                                vec![Expr::Ident(tmp.clone()), key, val],
                             ));
                         }
                     }
