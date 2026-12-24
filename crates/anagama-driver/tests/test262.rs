@@ -2774,6 +2774,8 @@ const D0_CASES: &[(&str, &str)] = &[
     (
         "d0-symbol-keyed-accessors",
         "const s = Symbol(\"s\");\nconst o = { get [s]() { return 7; }, set [s](v) { this.v = v; } };\nconsole.log(o[s]);\no[s] = 9;\nconsole.log(o.v);\nconst d = Object.getOwnPropertyDescriptor(o, s);\nconsole.log(typeof d.get, typeof d.set);\nconst p = { get [s]() { return this.x; } };\nconst q = Object.create(p);\nq.x = 3;\nconsole.log(q[s]);\nconsole.log(s in o, delete o[s], s in o);\n",
+    ),
+    (
         // WeakMap/WeakSet: member ops, constructor iterables, undefined
         // size, no iteration surface, and invalid-key TypeErrors.
         // Node: 10 true false undefined / 30 / true false false / undefined [object WeakMap] /
@@ -2819,6 +2821,8 @@ const D0_CASES: &[(&str, &str)] = &[
         // catch/for-of captures, and recursive nested-function capture.
         "d0-closure-shared-cells",
         "function make() {\n  let n = 0;\n  const inc = () => { n = n + 1; return n; };\n  const get = () => n;\n  const add = (d) => { n = n + d; return get(); };\n  return [inc, get, add];\n}\nconst fns = make();\nconsole.log(fns[0](), fns[1](), fns[2](10), fns[1]());\nfunction counters() {\n  const fs = [];\n  for (let i = 0; i < 3; i++) {\n    let c = 0;\n    fs.push(() => { c += 1; return i * 10 + c; });\n  }\n  return fs;\n}\nconst fs = counters();\nconsole.log(fs[0](), fs[0](), fs[1](), fs[2](), fs[2]());\nfunction cap() {\n  const out = [];\n  try { throw 7; } catch (e) { out.push(() => e); }\n  for (const v of [1, 2]) { out.push(() => v * 10); }\n  return out[0]() + out[1]() + out[2]();\n}\nconsole.log(cap());\nfunction rec() {\n  let calls = 0;\n  function f(n) { calls = calls + 1; return n < 2 ? 1 : n * f(n - 1); }\n  return f(5) + calls;\n}\nconsole.log(rec());\n",
+    ),
+    (
         "d0-array-es2024-copywithin-immutables",
         "function show(l, v) { console.log(l + \":\" + v); }\nshow(\"cw\", [1,2,3,4,5].copyWithin(1, 3, 4).join(\",\"));\nshow(\"cwneg\", [1,2,3,4,5].copyWithin(-2, -3, -1).join(\",\"));\nvar sp = [1,,3]; sp.copyWithin(1, 0);\nshow(\"cwhole\", sp.length + \"|\" + (1 in sp) + \"|\" + (2 in sp) + \"|\" + sp[1]);\nvar o = {0:'a',1:'b',2:'c',3:'d',length:4};\nvar r = Array.prototype.copyWithin.call(o, 1, 0);\nshow(\"cwlike\", o[0]+o[1]+o[2]+o[3] + \"|\" + (r === o));\nvar o2 = {0:'a',1:'b',2:'c',length:3};\nArray.prototype.copyWithin.call(o2, 0, 1);\nshow(\"cwlike2\", o2[0]+o2[1]+o2[2]);\ntry { Array.prototype.copyWithin.call(\"abcd\", 0, 1); } catch (e) { show(\"cwstr\", e.name); }\nshow(\"ts\", [3,1,2].toSorted(function(a,b){ return b - a; }).join(\",\"));\nvar s = [3,1,2]; var ts = s.toSorted();\nshow(\"tsimm\", s.join(\",\") + \"|\" + (ts === s));\nshow(\"tr\", [1,,3].toReversed().map(function(x){ return x === undefined ? \"u\" : x; }).join(\",\"));\nshow(\"tsp\", [1,2,3,4].toSpliced(1, 2, 9).join(\",\"));\nshow(\"w\", [1,2,3].with(-1, 9).join(\",\"));\ntry { [1,2].with(2, 0); } catch (e) { show(\"woob\", e.name); }\nshow(\"fl\", [1,2,3,2].findLast(function(x){ return x === 2; }) + \"|\" + [1,2,3,2].findLastIndex(function(x){ return x === 2; }));\n",
     ),
@@ -2934,18 +2938,14 @@ fn d0_async_delegation_depth_trampoline() {
     assert_eq!(vm.output, vec!["sync".to_string(), "done300".to_string()]);
 }
 
-/// Recorded limit: `yield*` inside an async generator has no async
-/// delegation path yet, so it rejects with an explicit error instead of
-/// yielding wrong values. Sync generators keep full `yield*` support.
+/// Async `yield*` delegates to the inner async generator and yields its
+/// values in order.
 #[test]
-fn d0_async_gen_yield_star_explicit_err() {
-    let src = "async function* inner() { yield 1; }\nasync function* outer() { yield* inner(); }\nasync function main2() { try { await outer().next(); console.log(\"no\"); } catch (e) { console.log(\"err \" + e.message); } }\nmain2();\n";
+fn d0_async_gen_yield_star_delegates() {
+    let src = "async function* inner() { yield 1; }\nasync function* outer() { yield* inner(); yield 2; }\nasync function main2() { for await (const v of outer()) console.log(v); }\nmain2();\n";
     let outcome = anagama_syntax::parse_source_keep_await(src);
     let m = anagama_lower_dyn::lower_dyn(&outcome.module).unwrap();
     let mut vm = anagama_lower_dyn::DynVm::new(&m);
     vm.call("__anagama_toplevel__", &[]).unwrap();
-    assert_eq!(
-        vm.output,
-        vec!["err yield* in async generator unsupported (D0)".to_string()]
-    );
+    assert_eq!(vm.output, vec!["1".to_string(), "2".to_string()]);
 }
