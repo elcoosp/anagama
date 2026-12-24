@@ -104,16 +104,22 @@
 //! iterator-helper results are iterator objects whose methods are
 //! reached by property call, never as first-class values.
 //!
-//! Closures Phase 1 (D1): zero-capture `MakeClosure`/`MakeClosureMemo`
-//! materialize as `Kind::Fn { func }` values (LIR CONST_FN) and
-//! indirect `CallValue` dispatches through the backend function table
-//! (LIR CALL_INDIRECT) across RefVm, Cranelift, copy-and-patch
-//! stencils, and wasm. Function values flow through locals, globals,
-//! direct-call args and unanimous returns; `typeof` is "function" and
-//! truthiness is always true. Capturing closures (`ncaptures > 0`,
-//! LoadCell, BindCapture) stay explicit Errs, as do printing or
-//! comparing function values; function identity through the
-//! func-index representation is not modeled (recorded Phase 1 gap).
+//! Closures (D1): Phase 1 zero-capture `MakeClosure`/`MakeClosureMemo`
+//! materialize as `Kind::Fn { func, ncaptures: 0 }` values (LIR
+//! CONST_FN) and indirect `CallValue` dispatches through the backend
+//! function table (LIR CALL_INDIRECT) across RefVm, Cranelift,
+//! copy-and-patch stencils, and wasm. Function values flow through
+//! locals, globals, direct-call args and unanimous returns; `typeof` is
+//! "function" and truthiness is always true. Phase 2 adds by-value
+//! immutable captures: a capturing closure's runtime payload is a heap
+//! env array `[fnptr, c0, ..]`, template capture params follow the
+//! declared params, capture kinds are inferred unanimously from
+//! creation sites, and CALL_INDIRECT appends the loaded captures after
+//! the declared call args. Mutable/live-binding captures (reassigned or
+//! late-initialized cell locals, ReboxLocal, BindCapture) stay explicit
+//! Errs, as do printing or comparing function values and mixed capture
+//! kinds; function identity through the func-index representation is
+//! not modeled (recorded gap).
 //!
 //! Non-participating captures use the undefined Ptr sentinel
 //! (UNDEF_STR = -1): a Str checked get records flag 0 for it (typeof,
@@ -250,12 +256,17 @@ pub(crate) enum Kind {
     /// variable can hold any of them; `instanceof` is answered from the
     /// class tag (see the module header).
     Error,
-    /// Zero-capture closure/arrow value (D1 closures Phase 1): the
-    /// runtime payload is the backend function pointer (LIR CONST_FN)
-    /// and `func` is the statically tracked template index. Captures
-    /// with ncaptures > 0 (and BindCapture) stay explicit Errs.
+    /// Closure/arrow value (D1 closures Phase 1/2): `func` is the
+    /// statically tracked template index and `ncaptures` the number of
+    /// by-value captures appended after the declared params. A
+    /// zero-capture value's runtime payload is the backend function
+    /// pointer (LIR CONST_FN, I64); a capturing value's payload is a
+    /// heap env array `[fnptr, c0, ..]` (Ptr). Live binding/cell
+    /// captures (LoadCell of a reassigned local, BindCapture) stay
+    /// explicit Errs.
     Fn {
         func: u32,
+        ncaptures: u32,
     },
 }
 
@@ -284,6 +295,23 @@ impl Kind {
             },
             other => other,
         }
+    }
+}
+
+/// LIR scalar type for a value tracked by `Kind`: zero-capture
+/// function values are backend function pointers (I64), while
+/// capturing functions and heap values are Ptr slots.
+fn kind_lty(k: Kind) -> LTy {
+    match k {
+        Kind::Fn { ncaptures: 0, .. } => LTy::I64,
+        Kind::Obj { .. }
+        | Kind::Str
+        | Kind::IdxStr
+        | Kind::Arr { .. }
+        | Kind::Regex(_)
+        | Kind::Error
+        | Kind::Fn { .. } => LTy::Ptr,
+        _ => LTy::F64,
     }
 }
 
@@ -329,6 +357,10 @@ type ObjKindMap = HashMap<u32, Vec<Kind>>;
 /// Named-call sites for Obj param inference (Batch EF).
 type CallSites = Vec<(u32, Vec<Kind>)>;
 
+/// Closure creation sites for capture-kind inference (callee template,
+/// capture kinds in order, caller name).
+type CaptureSites = Vec<(u32, Vec<Kind>, String)>;
+
 /// PAH61: static cause knowledge for one Error payload allocation. The
 /// payload is a mutable array shared by every alias, so knowledge is kept
 /// per allocation ("cell") rather than per SSA value.
@@ -354,6 +386,7 @@ type LowerFullOut = (
     Vec<Kind>,
     std::collections::HashMap<u32, Kind>,
     std::collections::HashSet<u32>,
+    CaptureSites,
 );
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -426,6 +459,12 @@ struct FnLower {
     /// Named-call arg kinds for two-pass Obj param inference
     /// (Batch EF): (callee fn index, arg kinds in order).
     call_sites: CallSites,
+    /// D1 closures Phase 2: capture value kinds at MakeClosure
+    /// creation sites (callee template, kinds, caller) for unanimous
+    /// per-capture inference.
+    capture_sites: CaptureSites,
+    /// Per-callee inferred capture kinds for strict creation-site checks.
+    callee_capture_kinds: std::collections::HashMap<u32, Vec<Kind>>,
     /// Pass-A probe mode (Batch EF): FieldGet/FieldSet on
     /// Num-kind params yield placeholders so callee bodies
     /// lower far enough to collect call sites; results are
@@ -558,6 +597,47 @@ impl FnLower {
         let ia = self.const_i(idx as i64);
         self.fresh(op::LOAD_ARR, ty, self.locals_arr, ia, 0, 0, 0)
     }
+    fn load_local_kind(&mut self, i: u32) -> Result<(), String> {
+        let k = self.local_kinds.get(&i).copied().unwrap_or(Kind::Num);
+        if matches!(
+            k,
+            Kind::ArrIdx | Kind::PhiBool | Kind::ObjNull { .. } | Kind::NumStr | Kind::VoidNum
+        ) {
+            // Reconstruct an ArrIdx/PhiBool/ObjNull/NumStr/VoidNum handle from the stored pair.
+            let pair = *self
+                .local_idx_pairs
+                .get(&i)
+                .ok_or("D1 internal: ArrIdx local without pair")?;
+            let dummy = self.alloc();
+            self.idx_results.insert(dummy, pair);
+            self.push_k(dummy, k);
+            return Ok(());
+        }
+        let ty = kind_lty(k);
+        let v = self.load_local_typed(i, ty);
+        if let Some(class) = self.local_err_ctor.get(&i).copied() {
+            // PAH58: the loaded SSA again denotes the ctor.
+            self.err_ctor.insert(v, class);
+        }
+        if self.local_exec.contains(&i) {
+            self.exec_sites.insert(v);
+        }
+        if k == Kind::IdxStr
+            && let Some((sslot, islot)) = self.local_charat.get(&i).copied()
+        {
+            let sv = self.load_local_typed(sslot, LTy::Ptr);
+            let iv = self.load_local_typed(islot, LTy::I64);
+            self.charat_sites.insert(v, (sv, iv));
+        }
+        // PAH61: reloading an Error local restores its cell.
+        if k == Kind::Error
+            && let Some(c) = self.local_cell.get(&i).copied()
+        {
+            self.value_cell.insert(v, c);
+        }
+        self.push_k(v, k);
+        Ok(())
+    }
     /// Dummy return value matching the function's return slot type
     /// (Batch PD: Ptr slots need a valid empty string, never null).
     fn ret_dummy(&mut self) -> u32 {
@@ -581,7 +661,26 @@ impl FnLower {
             Kind::Obj { .. } => self.const_i(0),
             // Void|Num: the undefined arm's payload is NaN.
             Kind::VoidNum => self.const_f(f64::NAN),
-            Kind::Fn { func } => self.fresh(op::CONST_FN, LTy::I64, 0, 0, 0, 0, func),
+            Kind::Fn { func, ncaptures } => {
+                if ncaptures == 0 {
+                    self.fresh(op::CONST_FN, LTy::I64, 0, 0, 0, 0, func)
+                } else {
+                    let env = self.fresh(op::ALLOC_ARR, LTy::Ptr, 0, 0, 0, 0, 1 + ncaptures);
+                    let fnptr = self.fresh(op::CONST_FN, LTy::I64, 0, 0, 0, 0, func);
+                    let zero = self.const_i(0);
+                    self.emit(LInst::new(
+                        op::STORE_ARR,
+                        LTy::Void,
+                        u32::MAX,
+                        env,
+                        zero,
+                        fnptr,
+                        0,
+                        0,
+                    ));
+                    env
+                }
+            }
             _ => self.const_f(0.0),
         }
     }
@@ -2723,6 +2822,129 @@ fn voidnum_marker_kind(a: Kind, b: Kind) -> Option<Kind> {
     Some(Kind::VoidNum)
 }
 
+/// D1 closures Phase 2: per-template capture counts, taken from the
+/// MakeClosure creation sites. A template reached with different
+/// capture counts is a malformed module (explicit Err).
+fn template_capture_counts(m: &DynModule) -> Result<Vec<u32>, String> {
+    let mut counts = vec![0u32; m.functions.len()];
+    let mut seen = vec![false; m.functions.len()];
+    for f in &m.functions {
+        for inst in &f.code {
+            if let ByteInst::MakeClosure { func, ncaptures } = inst {
+                let idx = *func as usize;
+                if idx >= m.functions.len() {
+                    return Err(format!(
+                        "D1 v0: closure function index {func} out of range in {}",
+                        f.name
+                    ));
+                }
+                if seen[idx] && counts[idx] != *ncaptures {
+                    return Err(format!(
+                        "D1 v0: closure template {func} mixed capture counts ({} vs {ncaptures}) in {}",
+                        counts[idx], f.name
+                    ));
+                }
+                counts[idx] = *ncaptures;
+                seen[idx] = true;
+            }
+        }
+    }
+    for f in &m.functions {
+        for inst in &f.code {
+            if let ByteInst::MakeClosureMemo { func } = inst
+                && counts.get(*func as usize).copied().unwrap_or(0) != 0
+            {
+                return Err(format!(
+                    "D1 v0: memoized closure template {func} has captures in {}",
+                    f.name
+                ));
+            }
+        }
+    }
+    for (i, c) in counts.iter().enumerate() {
+        let f = &m.functions[i];
+        if f.locals.len() < f.params.len() + *c as usize {
+            return Err(format!(
+                "D1 v0: closure template {} missing capture locals ({c} captures)",
+                f.name
+            ));
+        }
+    }
+    Ok(counts)
+}
+
+/// D1 closures Phase 2: unanimous capture-kind inference from every
+/// MakeClosure creation site of a template. Missing sites, mixed
+/// kinds, and unsupported pair/union kinds are explicit Errs (never a
+/// silent Num default).
+fn infer_capture_assign(
+    m: &DynModule,
+    capture_counts: &[u32],
+    capture_sites: &CaptureSites,
+) -> Result<Vec<Vec<Kind>>, String> {
+    let mut out = Vec::with_capacity(m.functions.len());
+    for (fi, ncap) in capture_counts.iter().enumerate() {
+        let ncap = *ncap as usize;
+        if ncap == 0 {
+            out.push(Vec::new());
+            continue;
+        }
+        let mut assign: Vec<Option<Kind>> = vec![None; ncap];
+        let mut seen = false;
+        for (callee, ks, caller) in capture_sites {
+            if *callee as usize != fi {
+                continue;
+            }
+            seen = true;
+            if ks.len() != ncap {
+                return Err(format!(
+                    "D1 v0: closure capture arity {} vs template {} ({ncap}) in {caller}",
+                    ks.len(),
+                    m.functions[fi].name
+                ));
+            }
+            for (pos, k) in ks.iter().enumerate() {
+                if matches!(
+                    k,
+                    Kind::ArrIdx
+                        | Kind::PhiBool
+                        | Kind::NumStr
+                        | Kind::ObjNull { .. }
+                        | Kind::VoidNum
+                ) {
+                    return Err(format!(
+                        "D1 v0: unsupported closure capture kind {k:?} (capture {pos} of {}) in {caller}",
+                        m.functions[fi].name
+                    ));
+                }
+                match assign[pos] {
+                    None => assign[pos] = Some(*k),
+                    Some(prev) if prev == *k => {}
+                    Some(prev) => {
+                        return Err(format!(
+                            "D1 v0: mixed closure capture kinds {prev:?} vs {k:?} at capture {pos} of {} in {caller}",
+                            m.functions[fi].name
+                        ));
+                    }
+                }
+            }
+        }
+        if !seen {
+            return Err(format!(
+                "D1 v0: closure template {} has {ncap} captures but no creation site",
+                m.functions[fi].name
+            ));
+        }
+        out.push(
+            assign
+                .into_iter()
+                .map(|k| k.expect("capture slot assigned"))
+                .collect(),
+        );
+    }
+    Ok(out)
+}
+
 fn infer_param_assign(
     m: &DynModule,
     all_sites: &[(u32, Vec<Kind>, String)],
@@ -3211,6 +3433,10 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
     let mut merged_global_exec: std::collections::HashSet<u32> = std::collections::HashSet::new();
     // Pass A: lower all fns with Num params, merging object
     // shape kinds and collecting named-call arg kinds.
+    let capture_counts = template_capture_counts(m)?;
+    let empty_captures: std::collections::HashMap<u32, Vec<Kind>> =
+        std::collections::HashMap::new();
+    let mut all_capture_sites: CaptureSites = Vec::new();
     let empty = ObjKindMap::new();
     let mut pass_a: Vec<LirFunction> = Vec::new();
     let mut probe_used_fns: Vec<String> = Vec::new();
@@ -3222,13 +3448,16 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
     let mut ret_assign: std::collections::HashMap<u32, Kind> = std::collections::HashMap::new();
     for (fi, f) in m.functions.iter().enumerate() {
         let params = vec![Kind::Num; f.params.len()];
-        let (func, _temps, kinds, sites, ret_kinds, probe_used, gsk, thr_kinds, ge1, gx1) =
+        let caps = vec![Kind::Num; capture_counts[fi] as usize];
+        let (func, _temps, kinds, sites, ret_kinds, probe_used, gsk, thr_kinds, ge1, gx1, csites) =
             lower_fn_full(
                 m,
                 f,
                 LowerSeeds {
                     seed_kinds: &empty,
                     param_kinds: &params,
+                    capture_kinds: &caps,
+                    callee_capture_kinds: &empty_captures,
                     probe: true,
                     call_ret_kinds: &std::collections::HashMap::new(),
                     own_ret_kind: Kind::Num,
@@ -3244,6 +3473,7 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                     exc_kind: None,
                 },
             )?;
+        all_capture_sites.extend(csites);
         for (gi, gk) in gsk {
             // Batch PM/PS: concrete kinds win over Num placeholders;
             // ArrIdx/PhiBool pair markers win over every other kind
@@ -3448,6 +3678,8 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
         // pass the same kind; missing/mixed sites block. (Batch PM:
         // extracted to infer_param_assign for probe recollection.)
         let (mut param_assign, any_obj_param) = infer_param_assign(m, &all_sites);
+        let mut capture_assign = infer_capture_assign(m, &capture_counts, &all_capture_sites)?;
+        let any_nonnum_capture = capture_assign.iter().flatten().any(|k| *k != Kind::Num);
         let mut global_seed: Vec<Kind> = (0..m.globals.len())
             .map(|i| {
                 merged_global_kinds
@@ -3479,6 +3711,7 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
             && ret_assign.is_empty()
             && merged_global_kinds.is_empty()
             && all_throw_kinds.is_empty()
+            && !any_nonnum_capture
         {
             if let Some(name) = probe_used_fns.first() {
                 return Err(format!(
@@ -3496,6 +3729,12 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
             .enumerate()
             .map(|(i, ks)| (i as u32, ks))
             .collect();
+        let mut callee_captures: std::collections::HashMap<u32, Vec<Kind>> = capture_assign
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(i, ks)| (i as u32, ks))
+            .collect();
         // Collect return kinds under the current seeds BEFORE strict
         // lowering: a caller may need a callee's inferred return in the
         // same round (probe pass fills unresolved kinds as placeholders,
@@ -3508,6 +3747,7 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
         // field kinds, and param kinds every probe round (replace,
         // never union) so call-result flows settle before strict.
         let mut cur_params = param_assign.clone();
+        let mut cur_captures = capture_assign.clone();
         let mut converged = false;
         let mut _round = 0usize;
         loop {
@@ -3524,16 +3764,30 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                     .collect();
                 changed = true;
             }
+            let new_captures = infer_capture_assign(m, &capture_counts, &all_capture_sites)?;
+            if new_captures != cur_captures {
+                cur_captures = new_captures;
+                callee_captures = cur_captures
+                    .iter()
+                    .cloned()
+                    .enumerate()
+                    .map(|(i, ks)| (i as u32, ks))
+                    .collect();
+                changed = true;
+            }
             let mut round_sites: Vec<(u32, Vec<Kind>, String)> = Vec::new();
+            let mut round_captures: Vec<(u32, Vec<Kind>, String)> = Vec::new();
             for (fi, f) in m.functions.iter().enumerate() {
                 let own_ret = ret_assign.get(&(fi as u32)).copied().unwrap_or(Kind::Num);
-                let (_func, _t, pkinds, psites, ret_kinds, _p, gsk2, _thr, ge2, gx2) =
+                let (_func, _t, pkinds, psites, ret_kinds, _p, gsk2, _thr, ge2, gx2, pcaps) =
                     lower_fn_full(
                         m,
                         f,
                         LowerSeeds {
                             seed_kinds: &merged,
                             param_kinds: &cur_params[fi],
+                            capture_kinds: &cur_captures[fi],
+                            callee_capture_kinds: &callee_captures,
                             probe: true,
                             call_ret_kinds: &ret_assign,
                             own_ret_kind: own_ret,
@@ -3552,6 +3806,7 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                 for (callee, ks) in psites {
                     round_sites.push((callee, ks, f.name.clone()));
                 }
+                round_captures.extend(pcaps);
                 for (sid, ks) in pkinds {
                     match merged.entry(sid) {
                         std::collections::hash_map::Entry::Vacant(e) => {
@@ -3690,6 +3945,10 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                 all_sites = round_sites;
                 changed = true;
             }
+            if round_captures != all_capture_sites {
+                all_capture_sites = round_captures;
+                changed = true;
+            }
             if !changed {
                 converged = true;
                 break;
@@ -3704,6 +3963,13 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
         // Refresh strict seeds from the recollected assignments.
         param_assign = cur_params.clone();
         callee_params = cur_params
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(i, ks)| (i as u32, ks))
+            .collect();
+        capture_assign = cur_captures.clone();
+        callee_captures = cur_captures
             .iter()
             .cloned()
             .enumerate()
@@ -3726,12 +3992,14 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
         let merged_before_strict = merged.len();
         for (fi, f) in m.functions.iter().enumerate() {
             let own_ret = ret_assign.get(&(fi as u32)).copied().unwrap_or(Kind::Num);
-            let (func, _t, kinds, _s, ret_kinds, _p, _g, _thr, _ge3, gx3) = lower_fn_full(
+            let (func, _t, kinds, _s, ret_kinds, _p, _g, _thr, _ge3, gx3, _cs) = lower_fn_full(
                 m,
                 f,
                 LowerSeeds {
                     seed_kinds: &merged,
                     param_kinds: &param_assign[fi],
+                    capture_kinds: &capture_assign[fi],
+                    callee_capture_kinds: &callee_captures,
                     probe: false,
                     call_ret_kinds: &ret_assign,
                     own_ret_kind: own_ret,
@@ -3799,7 +4067,9 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                         match k {
                             Kind::Void => anagama_lir::LTy::Void,
                             Kind::Bool => anagama_lir::LTy::I64,
-                            Kind::Str
+                            Kind::Fn { ncaptures: 0, .. } => anagama_lir::LTy::I64,
+                            Kind::Fn { .. }
+                            | Kind::Str
                             | Kind::IdxStr
                             | Kind::Arr { .. }
                             | Kind::Obj { .. }
@@ -3854,13 +4124,25 @@ pub fn lower_fn(_module: &DynModule, f: &DynFn) -> Result<LirFunction, String> {
 pub fn lower_fn_report(module: &DynModule, f: &DynFn) -> Result<(LirFunction, u32), String> {
     let empty = ObjKindMap::new();
     let params = vec![Kind::Num; f.params.len()];
+    let capture_counts = template_capture_counts(module)?;
+    let ncap = module
+        .functions
+        .iter()
+        .position(|g| std::ptr::eq(g, f))
+        .and_then(|i| capture_counts.get(i).copied())
+        .unwrap_or(0);
+    let caps = vec![Kind::Num; ncap as usize];
+    let empty_captures: std::collections::HashMap<u32, Vec<Kind>> =
+        std::collections::HashMap::new();
     let no_globals = std::collections::HashSet::new();
-    let (func, temps, _kinds, _sites, _rets, _probe, _g, _thr, _ge, _gx) = lower_fn_full(
+    let (func, temps, _kinds, _sites, _rets, _probe, _g, _thr, _ge, _gx, _cs) = lower_fn_full(
         module,
         f,
         LowerSeeds {
             seed_kinds: &empty,
             param_kinds: &params,
+            capture_kinds: &caps,
+            callee_capture_kinds: &empty_captures,
             probe: false,
             call_ret_kinds: &std::collections::HashMap::new(),
             own_ret_kind: Kind::Num,
@@ -3884,6 +4166,11 @@ pub fn lower_fn_report(module: &DynModule, f: &DynFn) -> Result<(LirFunction, u3
 struct LowerSeeds<'a> {
     seed_kinds: &'a ObjKindMap,
     param_kinds: &'a [Kind],
+    /// D1 closures Phase 2: inferred capture kinds for THIS
+    /// template's capture params (after the declared params).
+    capture_kinds: &'a [Kind],
+    /// Per-callee inferred capture kinds, for creation-site checks.
+    callee_capture_kinds: &'a std::collections::HashMap<u32, Vec<Kind>>,
     probe: bool,
     call_ret_kinds: &'a std::collections::HashMap<u32, Kind>,
     own_ret_kind: Kind,
@@ -3953,18 +4240,49 @@ fn lower_fn_full(
     leaders.dedup();
     let block_of: HashMap<usize, usize> =
         leaders.iter().enumerate().map(|(i, pc)| (*pc, i)).collect();
+    // D1 closures Phase 2: capture params arrive after the declared
+    // params and initialize the template's capture locals. A template
+    // that reassigns a capture is a live-binding closure (Phase 3):
+    // keep it an explicit Err rather than snapshotting the mutation.
+    let decl_params = f.params.len();
+    let ncaptures = seeds.capture_kinds.len();
+    let eff_params = decl_params + ncaptures;
+    if f.locals.len() < eff_params {
+        return Err(format!(
+            "D1 v0: closure template {} missing capture locals ({eff_params} needed, {} locals)",
+            f.name,
+            f.locals.len()
+        ));
+    }
+    for j in 0..ncaptures {
+        let idx = (decl_params + j) as u32;
+        if f.code.iter().any(|inst| {
+            matches!(
+                inst,
+                ByteInst::StoreLocal(k)
+                    | ByteInst::ReboxLocal(k)
+                    | ByteInst::ReboxLocalKeep(k)
+                    if *k == idx
+            )
+        }) {
+            return Err(format!(
+                "D1 v0: mutable closure capture unsupported in {} (capture {idx} reassigned)",
+                f.name
+            ));
+        }
+    }
     let mut lo = FnLower {
         consts: Vec::new(),
         strings: Vec::new(),
         pool: Vec::new(),
         blocks: Vec::new(),
         cur_block: 0,
-        next_id: f.params.len() as u32,
+        next_id: eff_params as u32,
         locals_arr: 0,
         stack: Vec::new(),
         kinds: Vec::new(),
         local_kinds: HashMap::new(),
-        tmp_base: f.locals.len().max(f.params.len()) as u32,
+        tmp_base: f.locals.len().max(eff_params) as u32,
         tmp_used: 0,
         resume: None,
         idx_results: HashMap::new(),
@@ -3978,6 +4296,8 @@ fn lower_fn_full(
         module_shape_kinds: module.shape_kinds.clone(),
         obj_kinds: seeds.seed_kinds.clone(),
         call_sites: Vec::new(),
+        capture_sites: Vec::new(),
+        callee_capture_kinds: seeds.callee_capture_kinds.clone(),
         probe_obj: seeds.probe,
         pass_a: seeds.pass_a,
         probe_used: false,
@@ -4025,14 +4345,19 @@ fn lower_fn_full(
         insts: Vec::new(),
         term: LTerm::Return(None),
     });
-    let nlocals = f.locals.len().max(f.params.len()) as u32;
+    let nlocals = f.locals.len().max(eff_params) as u32;
     lo.locals_arr = lo.fresh(op::ALLOC_ARR, LTy::Ptr, 0, 0, 0, 0, nlocals + TEMP_RESERVE);
-    for (i, _) in f.params.iter().enumerate() {
+    for i in 0..eff_params {
         lo.store_local(i as u32, i as u32);
     }
     for (i, k) in seeds.param_kinds.iter().enumerate() {
         if *k != Kind::Num {
             lo.local_kinds.insert(i as u32, *k);
+        }
+    }
+    for (j, k) in seeds.capture_kinds.iter().enumerate() {
+        if *k != Kind::Num {
+            lo.local_kinds.insert((decl_params + j) as u32, *k);
         }
     }
     // Void|Num params arrive as their F64 payload plus a flag word in
@@ -4163,62 +4488,46 @@ fn lower_fn_full(
                     lo.push_k(v, Kind::Str);
                 }
                 ByteInst::LoadLocal(i) => {
-                    let k = lo.local_kinds.get(i).copied().unwrap_or(Kind::Num);
-                    if matches!(
-                        k,
-                        Kind::ArrIdx
-                            | Kind::PhiBool
-                            | Kind::ObjNull { .. }
-                            | Kind::NumStr
-                            | Kind::VoidNum
-                    ) {
-                        // Reconstruct an ArrIdx/PhiBool/ObjNull/NumStr/VoidNum handle from the stored pair.
-                        let pair = *lo
-                            .local_idx_pairs
-                            .get(i)
-                            .ok_or("D1 internal: ArrIdx local without pair")?;
-                        let dummy = lo.alloc();
-                        lo.idx_results.insert(dummy, pair);
-                        lo.push_k(dummy, k);
-                        continue;
+                    lo.load_local_kind(*i)?;
+                }
+                ByteInst::LoadCell(i) => {
+                    // D1 closures Phase 2: a cell local that is never
+                    // reassigned in this frame is an immutable capture
+                    // and may be read by value at the creation site.
+                    // A reassigned local is a live binding (Phase 3).
+                    if f.code.iter().any(|inst| {
+                        matches!(
+                            inst,
+                            ByteInst::StoreLocal(k)
+                                | ByteInst::ReboxLocal(k)
+                                | ByteInst::ReboxLocalKeep(k)
+                                if k == i
+                        )
+                    }) {
+                        return Err(format!(
+                            "D1 v0: mutable closure capture unsupported in {} (local {i} reassigned)",
+                            f.name
+                        ));
                     }
-                    let ty = if matches!(
-                        k,
-                        Kind::Str
-                            | Kind::IdxStr
-                            | Kind::Arr { .. }
-                            | Kind::Obj { .. }
-                            | Kind::Regex(_)
-                            | Kind::Error
-                    ) {
-                        LTy::Ptr
-                    } else if matches!(k, Kind::Fn { .. }) {
-                        LTy::I64
-                    } else {
-                        LTy::F64
-                    };
-                    let v = lo.load_local_typed(*i, ty);
-                    if let Some(class) = lo.local_err_ctor.get(i).copied() {
-                        // PAH58: the loaded SSA again denotes the ctor.
-                        lo.err_ctor.insert(v, class);
+                    // Hoisted nested fn declarations create their closure
+                    // before the captured local's initialization runs; a
+                    // by-value snapshot would capture the pre-init slot.
+                    // That live-binding shape stays an explicit Err.
+                    let cur = pc - 1;
+                    if f.code.iter().enumerate().any(|(j, inst)| {
+                        j > cur
+                            && matches!(
+                                inst,
+                                ByteInst::StoreLocal(k) | ByteInst::StoreLocalDecl(k)
+                                if k == i
+                            )
+                    }) {
+                        return Err(format!(
+                            "D1 v0: live-binding closure capture unsupported in {} (local {i} initialized after closure creation)",
+                            f.name
+                        ));
                     }
-                    if lo.local_exec.contains(i) {
-                        lo.exec_sites.insert(v);
-                    }
-                    if k == Kind::IdxStr
-                        && let Some((sslot, islot)) = lo.local_charat.get(i).copied()
-                    {
-                        let sv = lo.load_local_typed(sslot, LTy::Ptr);
-                        let iv = lo.load_local_typed(islot, LTy::I64);
-                        lo.charat_sites.insert(v, (sv, iv));
-                    }
-                    // PAH61: reloading an Error local restores its cell.
-                    if k == Kind::Error
-                        && let Some(c) = lo.local_cell.get(i).copied()
-                    {
-                        lo.value_cell.insert(v, c);
-                    }
-                    lo.push_k(v, k);
+                    lo.load_local_kind(*i)?;
                 }
                 ByteInst::StoreLocal(i) | ByteInst::StoreLocalDecl(i) => {
                     let (v, k) = lo.pop_k()?;
@@ -6344,15 +6653,7 @@ fn lower_fn_full(
                     let start = lo.pool.len() as i64;
                     lo.pool.extend(argv.iter().copied());
                     let rk = lo.call_ret_kinds.get(func).copied().unwrap_or(Kind::Num);
-                    let rty = match rk {
-                        Kind::Obj { .. }
-                        | Kind::Str
-                        | Kind::IdxStr
-                        | Kind::Arr { .. }
-                        | Kind::Regex(_) => LTy::Ptr,
-                        Kind::Fn { .. } => LTy::I64,
-                        _ => LTy::F64,
-                    };
+                    let rty = kind_lty(rk);
                     if rk == Kind::VoidNum {
                         // Default flag for an implicit fallthrough
                         // return: the callee overwrites it on every
@@ -6430,7 +6731,7 @@ fn lower_fn_full(
                         lo.fold_error_ctor(&argvk, class)?;
                     } else if lo.regex_ctor.contains(&callee) {
                         lo.fold_regex_ctor(&argvk, &f.name)?;
-                    } else if let Kind::Fn { func } = ck {
+                    } else if let Kind::Fn { func, ncaptures } = ck {
                         let nparams = module
                             .functions
                             .get(func as usize)
@@ -6447,25 +6748,79 @@ fn lower_fn_full(
                                 f.name
                             ));
                         }
+                        // D1 closures Phase 2: indirect calls feed the
+                        // same unanimous param-kind inference as direct
+                        // calls (closure templates take Str/Arr/Obj
+                        // params from their CallValue sites).
+                        let site_kinds: Vec<Kind> = argvk
+                            .iter()
+                            .map(|(v, k)| {
+                                if *k == Kind::ArrIdx
+                                    && let Some((_, _, ek)) = lo.idx_results.get(v)
+                                {
+                                    *ek
+                                } else {
+                                    *k
+                                }
+                            })
+                            .collect();
+                        lo.call_sites.push((func, site_kinds));
                         let argv = lo.prepare_call_args(func, argvk, &f.name)?;
                         let start = lo.pool.len() as i64;
                         lo.pool.extend(argv.iter().copied());
-                        let rk = lo.call_ret_kinds.get(&func).copied().unwrap_or(Kind::Num);
-                        let rty = match rk {
-                            Kind::Obj { .. }
-                            | Kind::Str
-                            | Kind::IdxStr
-                            | Kind::Arr { .. }
-                            | Kind::Regex(_) => LTy::Ptr,
-                            Kind::Fn { .. } => LTy::I64,
-                            _ => LTy::F64,
+                        let fnptr = if ncaptures == 0 {
+                            callee
+                        } else {
+                            // Capturing closure: the callee value is its
+                            // heap env `[fnptr, c0, ..]`. Load the code
+                            // pointer and append the by-value captures
+                            // after the declared args for the template's
+                            // capture params.
+                            let caps = match lo.callee_capture_kinds.get(&func) {
+                                Some(cs) if cs.len() == ncaptures as usize => cs.clone(),
+                                Some(cs) => {
+                                    return Err(format!(
+                                        "D1 v0: closure template {func} capture arity {} vs fn kind {ncaptures} in {}",
+                                        cs.len(),
+                                        f.name
+                                    ));
+                                }
+                                None if lo.probe_obj => {
+                                    vec![Kind::Num; ncaptures as usize]
+                                }
+                                None => {
+                                    return Err(format!(
+                                        "D1 v0: unresolved closure capture kinds for function {func} in {}",
+                                        f.name
+                                    ));
+                                }
+                            };
+                            let zero = lo.const_i(0);
+                            let fp = lo.fresh(op::LOAD_ARR, LTy::I64, callee, zero, 0, 0, 0);
+                            for (k, ek) in caps.iter().enumerate() {
+                                let idx = lo.const_i((k + 1) as i64);
+                                let cv =
+                                    lo.fresh(op::LOAD_ARR, kind_lty(*ek), callee, idx, 0, 0, 0);
+                                lo.pool.push(cv);
+                            }
+                            fp
                         };
+                        let rk = lo.call_ret_kinds.get(&func).copied().unwrap_or(Kind::Num);
+                        let rty = kind_lty(rk);
                         if rk == Kind::VoidNum {
                             let z = lo.const_i(0);
                             let idx = lo.transfer_slot(0)?;
                             lo.store_transfer(idx, z);
                         }
-                        let v = lo.fresh(op::CALL_INDIRECT, rty, callee, 0, *argc, start, func);
+                        let v = lo.fresh(
+                            op::CALL_INDIRECT,
+                            rty,
+                            fnptr,
+                            0,
+                            *argc + ncaptures,
+                            start,
+                            func,
+                        );
                         if rk == Kind::VoidNum {
                             let idx = lo.transfer_slot(0)?;
                             let flag = lo.load_transfer(idx);
@@ -6510,18 +6865,93 @@ fn lower_fn_full(
                     }
                 }
                 ByteInst::MakeClosure { func, ncaptures } => {
-                    if *ncaptures != 0 {
+                    if *func as usize >= module.functions.len() {
                         return Err(format!(
-                            "D1 v0: closure captures unsupported in {}: MakeClosure func={func} ncaptures={ncaptures}",
+                            "D1 v0: closure function index {func} out of range in {}",
                             f.name
                         ));
                     }
-                    let v = lo.fresh(op::CONST_FN, LTy::I64, 0, 0, 0, 0, *func);
-                    lo.push_k(v, Kind::Fn { func: *func });
+                    if *ncaptures == 0 {
+                        let v = lo.fresh(op::CONST_FN, LTy::I64, 0, 0, 0, 0, *func);
+                        lo.push_k(
+                            v,
+                            Kind::Fn {
+                                func: *func,
+                                ncaptures: 0,
+                            },
+                        );
+                    } else {
+                        // D1 closures Phase 2: by-value captures. Pop the
+                        // capture values, record their kinds for unanimous
+                        // inference, then build the heap env `[fnptr, ..]`.
+                        let mut caps = Vec::new();
+                        for _ in 0..*ncaptures {
+                            caps.push(lo.pop_k()?);
+                        }
+                        caps.reverse();
+                        let kinds: Vec<Kind> = caps.iter().map(|(_, k)| *k).collect();
+                        lo.capture_sites
+                            .push((*func, kinds.clone(), f.name.clone()));
+                        if !lo.probe_obj {
+                            let expected = lo.callee_capture_kinds.get(func).ok_or_else(|| {
+                                format!(
+                                    "D1 v0: unresolved closure capture kinds for function {func} in {}",
+                                    f.name
+                                )
+                            })?;
+                            if expected.len() != *ncaptures as usize
+                                || expected.as_slice() != kinds.as_slice()
+                            {
+                                return Err(format!(
+                                    "D1 v0: closure capture kind mismatch in {} (func {func}: expected {expected:?}, got {kinds:?})",
+                                    f.name
+                                ));
+                            }
+                        }
+                        let env = lo.fresh(op::ALLOC_ARR, LTy::Ptr, 0, 0, 0, 0, 1 + *ncaptures);
+                        let fnptr = lo.fresh(op::CONST_FN, LTy::I64, 0, 0, 0, 0, *func);
+                        let zero = lo.const_i(0);
+                        lo.emit(LInst::new(
+                            op::STORE_ARR,
+                            LTy::Void,
+                            u32::MAX,
+                            env,
+                            zero,
+                            fnptr,
+                            0,
+                            0,
+                        ));
+                        for (i, (cv, _)) in caps.iter().enumerate() {
+                            let idx = lo.const_i((i + 1) as i64);
+                            lo.emit(LInst::new(
+                                op::STORE_ARR,
+                                LTy::Void,
+                                u32::MAX,
+                                env,
+                                idx,
+                                *cv,
+                                0,
+                                0,
+                            ));
+                        }
+                        lo.push_k(
+                            env,
+                            Kind::Fn {
+                                func: *func,
+                                ncaptures: *ncaptures,
+                            },
+                        );
+                    }
                 }
                 ByteInst::MakeClosureMemo { func } => {
                     let v = lo.fresh(op::CONST_FN, LTy::I64, 0, 0, 0, 0, *func);
-                    lo.push_k(v, Kind::Fn { func: *func });
+                    lo.push_k(
+                        v,
+                        Kind::Fn {
+                            func: *func,
+                            ncaptures: 0,
+                        },
+                    );
                 }
                 ByteInst::BindCapture { .. } => {
                     return Err(format!(
@@ -9502,7 +9932,7 @@ fn lower_fn_full(
                                         0,
                                     ));
                                 }
-                                Kind::Fn { func } => {
+                                Kind::Fn { func, .. } => {
                                     return Err(format!(
                                         "D1 v0: printing a function value unsupported in {} (func {func})",
                                         f.name
@@ -9589,7 +10019,7 @@ fn lower_fn_full(
                     let (v, k) = lo.pop_k()?;
                     lo.emit_throw(v, k, &f.name)?;
                 }
-                ByteInst::LoadGlobal(i) => {
+                ByteInst::LoadGlobal(i) | ByteInst::LoadGlobalCapture(i) => {
                     // Module globals (Batch FI): kinds inferred from
                     // unanimous store sites; probe pass pushes Num.
                     if *i > 0xFFFF {
@@ -9673,8 +10103,7 @@ fn lower_fn_full(
                     }
                     let ty = match k {
                         Kind::Num | Kind::Bool => LTy::F64,
-                        Kind::Fn { .. } => LTy::I64,
-                        _ => LTy::Ptr,
+                        _ => kind_lty(k),
                     };
                     let packed = (lo.globals_id << 16) | *i;
                     let v = lo.fresh(op::LOAD_GLOBAL, ty, 0, 0, 0, 0, packed);
@@ -9958,8 +10387,7 @@ fn lower_fn_full(
                     }
                     let ty = match k {
                         Kind::Num | Kind::Bool => LTy::F64,
-                        Kind::Fn { .. } => LTy::I64,
-                        _ => LTy::Ptr,
+                        _ => kind_lty(k),
                     };
                     let packed = (lo.globals_id << 16) | *i;
                     lo.emit(LInst::new(
@@ -10393,33 +10821,18 @@ fn lower_fn_full(
     let global_store_elem_kinds = std::mem::take(&mut lo.global_store_elem_kinds);
     let throw_kinds = std::mem::take(&mut lo.throw_kinds);
     let global_exec = std::mem::take(&mut lo.global_exec);
+    let capture_sites = std::mem::take(&mut lo.capture_sites);
     Ok((
         LirFunction {
             name: f.name.clone(),
-            params: (0..f.params.len())
-                .map(|i| match seeds.param_kinds.get(i) {
-                    Some(Kind::Fn { .. }) => LTy::I64,
-                    Some(
-                        Kind::Obj { .. }
-                        | Kind::Str
-                        | Kind::IdxStr
-                        | Kind::Arr { .. }
-                        | Kind::Regex(_)
-                        | Kind::Error,
-                    ) => LTy::Ptr,
-                    _ => LTy::F64,
-                })
+            params: seeds
+                .param_kinds
+                .iter()
+                .copied()
+                .chain(seeds.capture_kinds.iter().copied())
+                .map(kind_lty)
                 .collect(),
-            ret: if matches!(seeds.own_ret_kind, Kind::Fn { .. }) {
-                LTy::I64
-            } else if matches!(
-                seeds.own_ret_kind,
-                Kind::Obj { .. } | Kind::Str | Kind::IdxStr | Kind::Arr { .. } | Kind::Regex(_)
-            ) {
-                LTy::Ptr
-            } else {
-                LTy::F64
-            },
+            ret: kind_lty(seeds.own_ret_kind),
             blocks: lo.blocks,
             consts: lo.consts,
             strings: lo.strings,
@@ -10435,6 +10848,7 @@ fn lower_fn_full(
         throw_kinds,
         global_store_elem_kinds,
         global_exec,
+        capture_sites,
     ))
 }
 
@@ -15406,16 +15820,28 @@ console.log(s + 1);
     }
 
     #[test]
-    fn d1_closure_program_err() {
-        // D1 has no closure support (Batch BA NO-GO): programs with
-        // nested fn declarations fail lowering with an explicit Err
-        // (MakeClosure/LoadCell/BindCapture hit the unsupported arm).
-        let src = "function outer() { let n = 1; function get() { return n; } return get(); }\n";
+    fn d1_immutable_capture_matches_d0() {
+        // D1 closures Phase 2: a nested fn declaration reading an
+        // immutable local now captures it by value instead of Erring.
+        let src = "function outer() { let n = 1; const get = () => n; console.log(get()); }\n";
         let out = anagama_syntax::parse_source(src);
         let dynm = crate::lower_dyn(&out.module).unwrap();
         let mut d0 = crate::DynVm::new(&dynm);
         d0.call("outer", &[]).unwrap();
-        assert!(lower_dyn_to_lir(&dynm).is_err());
+        assert_eq!(d0.output, vec!["1"]);
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        anagama_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let mut vm = anagama_lir::RefVm::new(&lir);
+        vm.call("outer", &[]).unwrap();
+        assert_eq!(vm.output, d0.output);
+        // A hoisted nested fn declaration captures the local before its
+        // initializer runs; that live-binding shape stays an explicit Err.
+        let out = anagama_syntax::parse_source(
+            "function outer() { let n = 1; function get() { return n; } console.log(get()); }\n",
+        );
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let e = lower_dyn_to_lir(&dynm).unwrap_err();
+        assert!(e.contains("live-binding closure capture"), "got: {e}");
     }
 
     #[test]
@@ -16541,6 +16967,70 @@ console.log(s + 1);
     }
 
     #[test]
+    fn d1_mixed_capture_kinds_err() {
+        // D1 closures Phase 2: one closure template created with two
+        // different capture kinds has no unanimous capture-kind
+        // assignment and must Err explicitly (never pick one).
+        let tmpl = crate::DynFn {
+            name: "tmpl".into(),
+            params: vec![],
+            locals: vec!["x".into()],
+            cell_locals: vec![],
+            rest_index: None,
+            this_offset: 0,
+            non_constructible: true,
+            strict: true,
+            home_exports: None,
+            source: None,
+            generator: false,
+            async_fn: false,
+            code: vec![crate::ByteInst::LoadLocal(0), crate::ByteInst::Return],
+        };
+        let main = crate::DynFn {
+            name: "main".into(),
+            params: vec![],
+            locals: vec![],
+            cell_locals: vec![],
+            rest_index: None,
+            this_offset: 0,
+            non_constructible: false,
+            strict: true,
+            home_exports: None,
+            source: None,
+            generator: false,
+            async_fn: false,
+            code: vec![
+                crate::ByteInst::ConstNum(1.0),
+                crate::ByteInst::MakeClosure {
+                    func: 1,
+                    ncaptures: 1,
+                },
+                crate::ByteInst::Pop,
+                crate::ByteInst::ConstStr("s".into()),
+                crate::ByteInst::MakeClosure {
+                    func: 1,
+                    ncaptures: 1,
+                },
+                crate::ByteInst::Pop,
+                crate::ByteInst::ConstNum(0.0),
+                crate::ByteInst::Return,
+            ],
+        };
+        let m = crate::DynModule {
+            functions: vec![main, tmpl],
+            globals: vec![],
+            globals_var: vec![],
+            shapes: vec![],
+            shape_kinds: Default::default(),
+            has_default_export: false,
+            default_export_named: false,
+            is_module: false,
+        };
+        let e = lower_dyn_to_lir(&m).unwrap_err();
+        assert!(e.contains("mixed closure capture kinds"), "got: {e}");
+    }
+
+    #[test]
     fn d1_delete_err_and_shift_mask() {
         // Delete has no D1 lowering (D0-only op) — explicit Err.
         let src = "function f() { const a = [1, 2]; delete a[0]; return a[0]; }\n";
@@ -16835,6 +17325,32 @@ console.log(s + 1);
                 "function f() { const a = (x) => x + 1; if (a) { console.log(typeof a); } }\n",
                 "function\n",
             ),
+            // D1 closures Phase 2: by-value immutable captures over
+            // params, constants, strings, objects and globals.
+            (
+                "function make(n) { return () => n + 1; }\nfunction f() { const a = make(41); console.log(a()); }\n",
+                "42\n",
+            ),
+            (
+                "function make(a, b) { return (x) => a * x + b; }\nfunction f() { const g = make(2, 3); console.log(g(4)); }\n",
+                "11\n",
+            ),
+            (
+                "function make(s) { return (x) => s + x; }\nfunction f() { const g = make(\"a\"); console.log(g(\"b\")); }\n",
+                "ab\n",
+            ),
+            (
+                "function make() { const o = {v: 41}; return () => o.v + 1; }\nfunction f() { console.log(make()()); }\n",
+                "42\n",
+            ),
+            (
+                "function apply(g, x) { return g(x); }\nfunction f() { const k = 10; console.log(apply((n) => n + k, 32)); }\n",
+                "42\n",
+            ),
+            (
+                "function make(n) { return () => n * 2; }\nfunction f() { const a = make(21); const b = make(10); console.log(a()); console.log(b()); console.log(a()); }\n",
+                "42\n20\n42\n",
+            ),
         ];
         register_stencil_hosts();
         for (src, want) in cases {
@@ -16872,17 +17388,20 @@ console.log(s + 1);
                 "stencil mismatch for {src}"
             );
         }
-        // Captures stay explicit Errs (both a cell load and a direct
-        // capture value).
+        // Mutable/live-binding captures stay explicit Errs (Phase 3):
+        // reassigning the captured binding in the closure or after
+        // creation cannot be snapshotted by value.
         let err_of = |src: &str| -> String {
             let out = anagama_syntax::parse_source(src);
             let dynm = crate::lower_dyn(&out.module).unwrap();
             lower_dyn_to_lir(&dynm).unwrap_err()
         };
-        let e = err_of("function f() { let x = 1; const g = () => x; return g(); }\n");
-        assert!(e.contains("LoadCell") || e.contains("capture"), "got: {e}");
-        let e = err_of("function f() { const y = 2; const g = () => 40 + y; return g(); }\n");
-        assert!(e.contains("LoadCell") || e.contains("capture"), "got: {e}");
+        let e = err_of(
+            "function f() { let x = 1; const g = () => { x = x + 1; return x; }; return g(); }\n",
+        );
+        assert!(e.contains("mutable closure capture"), "got: {e}");
+        let e = err_of("function f() { let x = 1; const g = () => x; x = 2; return g(); }\n");
+        assert!(e.contains("mutable closure capture"), "got: {e}");
         // Function value printing/equality stay explicit Errs (the
         // func-index representation does not model fresh identity).
         let e = err_of("function f() { const a = (x) => x + 1; console.log(a); }\n");
@@ -16908,9 +17427,12 @@ console.log(s + 1);
             let dynm = crate::lower_dyn(&out.module).unwrap();
             lower_dyn_to_lir(&dynm).unwrap_err()
         };
-        // Closures (MakeClosure) — D1 closure calls are NO-GO (BA).
-        let e = err_of("function f() { let x = 1; const g = () => x; return g(); }\n");
-        assert!(!e.is_empty(), "closure program must Err in D1");
+        // Mutable/live-binding closures remain an explicit Err in
+        // D1 (Phase 3); immutable by-value captures are Phase 2.
+        let e = err_of(
+            "function f() { let x = 1; const g = () => { x = x + 1; return x; }; return g(); }\n",
+        );
+        assert!(e.contains("mutable closure capture"), "got: {e}");
         // Constructors (`new` -> NewCallValue) remain unsupported
         // in D1 (plain object literals are Batch EE; `this` flow
         // through constructor calls is not tracked).
@@ -16921,10 +17443,12 @@ console.log(s + 1);
         // arguments object.
         let e = err_of("function f() { return arguments.length; }\n");
         assert!(!e.is_empty(), "arguments must Err in D1");
-        // Captured locals in closures: cell loads are unsupported
-        // (Err names LoadCell, never later garbage).
-        let e = err_of("function f() { const o = {x: 1}; const g = () => o.x; return g(); }\n");
-        assert!(e.contains("LoadCell"), "got: {e}");
+        // Live-binding captured locals (reassignment) stay explicit
+        // Errs, naming the mutable capture rather than mis-snapshotting.
+        let e = err_of(
+            "function f() { let o = {x: 1}; const g = () => { o = {x: 2}; return o.x; }; return g(); }\n",
+        );
+        assert!(e.contains("mutable closure capture"), "got: {e}");
         // delete (also pinned by d1_delete_err_and_shift_mask).
         let e = err_of("function f() { const a = [1, 2]; delete a[0]; return a[0]; }\n");
         assert!(e.contains("Delete") || e.contains("delete"), "got: {e}");

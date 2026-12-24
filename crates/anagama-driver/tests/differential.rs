@@ -1537,6 +1537,31 @@ f(41);
     let f = instance.get_typed_func::<(), f64>(&mut store, "f").unwrap();
     f.call(&mut store, ()).unwrap();
     assert_eq!(printed.lock().unwrap().as_str(), "42\n42\n");
+
+    // By-value closure captures and indirect call dispatch on wasm.
+    let (bytes, printed) = d1_wasm(
+        "function make(n) { return () => n + 1; }\nfunction f() { const g = make(41); console.log(g()); }\n",
+    );
+    let (mut store, instance) = instantiate(&bytes, printed.clone());
+    let f = instance.get_typed_func::<(), f64>(&mut store, "f").unwrap();
+    f.call(&mut store, ()).unwrap();
+    assert_eq!(printed.lock().unwrap().as_str(), "42\n");
+
+    let (bytes, printed) = d1_wasm(
+        "function make(a, b) { return (x) => a * x + b; }\nfunction f() { const g = make(2, 3); console.log(g(4)); }\n",
+    );
+    let (mut store, instance) = instantiate(&bytes, printed.clone());
+    let f = instance.get_typed_func::<(), f64>(&mut store, "f").unwrap();
+    f.call(&mut store, ()).unwrap();
+    assert_eq!(printed.lock().unwrap().as_str(), "11\n");
+
+    let (bytes, printed) = d1_wasm(
+        "function apply(fn, x) { return fn(x); }\nfunction f() { const k = 10; console.log(apply((n) => n + k, 32)); }\n",
+    );
+    let (mut store, instance) = instantiate(&bytes, printed.clone());
+    let f = instance.get_typed_func::<(), f64>(&mut store, "f").unwrap();
+    f.call(&mut store, ()).unwrap();
+    assert_eq!(printed.lock().unwrap().as_str(), "42\n");
 }
 
 #[test]
@@ -1547,7 +1572,7 @@ fn d1_tier_matches_d0() {
     let file = dir.join("prog.js");
     std::fs::write(
         &file,
-        "function fib(n) { if (n < 2) { return n; } return fib(n - 1) + fib(n - 2); }\nconsole.log(fib(20));\nconsole.log(\"hi\");\nconsole.log(true);\nlet n = 0;\nfunction f() { n = n + 1; return 1; }\nconsole.log(f() || 2);\nconsole.log(n);\nconst add = (a, b) => a + b;\nconsole.log(add(40, 2));\nfunction apply(fn, x) { return fn(x); }\nconst inc = (x) => x + 1;\nconsole.log(apply(inc, 41));\n",
+        "function fib(n) { if (n < 2) { return n; } return fib(n - 1) + fib(n - 2); }\nconsole.log(fib(20));\nconsole.log(\"hi\");\nconsole.log(true);\nlet n = 0;\nfunction f() { n = n + 1; return 1; }\nconsole.log(f() || 2);\nconsole.log(n);\nconst add = (a, b) => a + b;\nconsole.log(add(40, 2));\nfunction apply(fn, x) { return fn(x); }\nconst inc = (x) => x + 1;\nconsole.log(apply(inc, 41));\nfunction mk(k) { return (x) => x + k; }\nconst addk = mk(8);\nconsole.log(addk(34));\n",
     )
     .unwrap();
     let run_tier = |tier: &str| {
@@ -1564,8 +1589,78 @@ fn d1_tier_matches_d0() {
     };
     let d1 = run_tier("d1");
     let d0 = run_tier("d0");
-    assert_eq!(d1, "6765\nhi\ntrue\n1\n1\n42\n42\n");
+    assert_eq!(d1, "6765\nhi\ntrue\n1\n1\n42\n42\n42\n");
     assert_eq!(d1, d0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn d1_closure_captures_tiers_match_node() {
+    // D1 closures Phase 2: by-value immutable captures (factory over
+    // params/constants, multiple captures, strings, objects, higher
+    // order) must match D0 and Node.
+    let bin = env!("CARGO_BIN_EXE_anagama");
+    let dir = std::env::temp_dir().join(format!("anagama-d1-captures-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sources = [
+        "function make(n) { return () => n + 1; }\nconsole.log(make(41)());\n",
+        "function make(a, b) { return (x) => a * x + b; }\nconst g = make(2, 3);\nconsole.log(g(4));\n",
+        "function make(s) { return (x) => s + x; }\nconst g = make(\"a\");\nconsole.log(g(\"b\"));\n",
+        "function make() { const o = {v: 41}; return () => o.v + 1; }\nconsole.log(make()());\n",
+        "function apply(g, x) { return g(x); }\nconst k = 10;\nconsole.log(apply((n) => n + k, 32));\n",
+        "const K = 40;\nfunction f() { const g = () => K + 2; console.log(g()); }\nf();\n",
+        "function make(n) { return () => n * 2; }\nconst a = make(21);\nconst b = make(10);\nconsole.log(a());\nconsole.log(b());\nconsole.log(a());\n",
+    ];
+    let run_tier = |file: &std::path::Path, tier: &str| {
+        let out = Command::new(bin)
+            .args(["run", file.to_str().unwrap(), "--tier", tier])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "--tier {tier} {}: {}",
+            file.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    for (i, src) in sources.iter().enumerate() {
+        let file = dir.join(format!("prog{i}.js"));
+        std::fs::write(&file, src).unwrap();
+        let d1 = run_tier(&file, "d1");
+        let d0 = run_tier(&file, "d0");
+        assert_eq!(d1, d0, "case {i}: d1 vs d0");
+        if let Some(node) = node_path() {
+            let out = Command::new(node).arg(&file).output().unwrap();
+            assert!(
+                out.status.success(),
+                "node case {i}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                d1,
+                String::from_utf8_lossy(&out.stdout),
+                "case {i}: d1 vs node"
+            );
+        }
+    }
+    // Mutable/live-binding captures remain an explicit D1 Err.
+    let file = dir.join("mutable.js");
+    std::fs::write(
+        &file,
+        "function make() { let n = 0; return () => { n = n + 1; return n; }; }\nconsole.log(make()());\n",
+    )
+    .unwrap();
+    let out = Command::new(bin)
+        .args(["run", file.to_str().unwrap(), "--tier", "d1"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("mutable closure capture"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
