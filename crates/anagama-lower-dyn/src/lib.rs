@@ -182,6 +182,8 @@ pub enum ByteInst {
     /// Async suspension: like Yield, but the value is awaited by the async
     /// frame driver instead of being delivered to an iterator consumer.
     Await,
+    /// Push the current frame's `new.target` (undefined for plain calls).
+    LoadNewTarget,
     /// `yield* expr`: delegate to the iterator popped from the stack.
     YieldDelegate,
     Return,
@@ -305,6 +307,8 @@ pub enum ByteInst {
     StoreExports,
     /// `import`-mode namespace load for static ESM imports.
     ImportNamespace,
+    /// Pop a module path string, push its per-module `import.meta` object.
+    ImportMeta,
     /// `export { a as b } from "spec"`: stack [spec, exported, imported].
     ExportFrom,
     /// `export * from "spec"`: stack [spec].
@@ -398,6 +402,13 @@ pub struct DynModule {
     /// The source resolved as an ESM module (not a script/CommonJS
     /// source); `import()` picks the ESM namespace shape for it.
     pub is_module: bool,
+    /// Module top-level contains `await` (ESM TLA): the synthetic
+    /// toplevel entry is an async frame whose promise must settle before
+    /// importers continue.
+    pub has_tla: bool,
+    /// Filesystem path of the entry module (import.meta.url/dirname and
+    /// import.meta.main detection).
+    pub module_path: Option<String>,
 }
 
 impl DynModule {
@@ -505,6 +516,8 @@ struct Lower {
     finally_sites: u32,
     /// Lowering an async frame body: `await` lowers to a suspension.
     in_async: bool,
+    /// Inside an arrow template: `new.target` is a lexical capture.
+    in_arrow: bool,
 }
 
 struct LoopCtx {
@@ -725,6 +738,9 @@ impl Lower {
         if has_this {
             captures.retain(|c| c != "this");
         }
+        if !arrow {
+            captures.retain(|c| c != "__anagama_new_target__");
+        }
         let this_offset = if has_this { 1 } else { 0 };
         let tmpl_params: Vec<String> = if has_this {
             let mut v = vec!["this".to_string()];
@@ -788,6 +804,7 @@ impl Lower {
             handler_depth: 0,
             finally_sites: 0,
             in_async: is_async,
+            in_arrow: arrow,
         };
         // Batch LM: var inits before defaults (hoisted reads
         // yield undefined); params/captures excluded.
@@ -837,6 +854,10 @@ impl Lower {
         };
         self.templates.borrow_mut().push((template_idx, tmpl));
         for cap in &captures {
+            if cap == "__anagama_new_target__" && !self.in_arrow {
+                self.emit(ByteInst::LoadNewTarget);
+                continue;
+            }
             if let Some(gi) = self.global_slot(cap) {
                 self.emit(ByteInst::LoadGlobalCapture(gi));
                 continue;
@@ -906,7 +927,9 @@ impl Lower {
             Expr::Ident(n) => {
                 // `null` cannot be declared in JS: never a local
                 // (Batch FT arrow-frame fix).
-                if n == "null" {
+                if n == "__anagama_new_target__" && !self.in_arrow {
+                    self.emit(ByteInst::LoadNewTarget);
+                } else if n == "null" {
                     self.emit(ByteInst::ConstNull);
                 } else if let Some(gi) = self.global_slot(n) {
                     self.emit(ByteInst::LoadGlobal(gi));
@@ -2028,6 +2051,17 @@ impl Lower {
                         }
                         self.expr(&args[0]);
                         self.emit(ByteInst::ImportNamespace);
+                        return;
+                    }
+                    if name == "__anagama_import_meta__" {
+                        if spread_counts.is_some() || args.len() != 1 {
+                            self.errors
+                                .push("D0: import.meta requires one argument".into());
+                            self.emit(ByteInst::ConstVoid);
+                            return;
+                        }
+                        self.expr(&args[0]);
+                        self.emit(ByteInst::ImportMeta);
                         return;
                     }
                     if name == "__anagama_export_from__" {
@@ -3353,6 +3387,7 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
             handler_depth: 0,
             finally_sites: 0,
             in_async: is_async,
+            in_arrow: false,
         };
         // Batch LM: var inits before defaults.
         lo.emit_var_inits(body, &tmpl_params);
@@ -3407,7 +3442,7 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
             &module.toplevel,
             module.strict,
             false,
-            false,
+            module.has_tla,
             None,
             &fn_index,
         ));
@@ -3431,6 +3466,8 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
             has_default_export: module.has_default_export,
             default_export_named: module.default_export_named,
             is_module: module.is_module,
+            has_tla: module.has_tla,
+            module_path: module.module_path.clone(),
         })
     } else {
         Err(errors)
@@ -3464,6 +3501,7 @@ fn free_vars(body: &[Stmt], params: &[String], fn_index: &HashMap<String, u32>) 
                     | "performance"
                     | "__anagama_dynamic_import__"
                     | "__anagama_import_namespace__"
+                    | "__anagama_import_meta__"
                     | "__anagama_export_from__"
                     | "__anagama_export_star__"
                     | "__anagama_export_ns__"
@@ -4254,6 +4292,41 @@ fn json_get<'a>(v: &'a anagama_interp::Json, key: &str) -> Option<&'a anagama_in
     }
 }
 
+/// Lexically normalize `.`/`..` components (no filesystem access).
+fn normalize_lexical_path(p: &std::path::Path) -> std::path::PathBuf {
+    let mut out = std::path::PathBuf::new();
+    for comp in p.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !out.pop() {
+                    out.push("..");
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// `file://` URL for an absolute filesystem path (percent-encoded).
+fn path_to_file_url(path: &str) -> String {
+    let p = path.replace('\\', "/");
+    let mut out = String::from("file://");
+    if !p.starts_with('/') {
+        out.push('/');
+    }
+    for b in p.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' | b':' => {
+                out.push(b as char);
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
 pub struct DynVm<'m> {
     pub module: &'m DynModule,
     host: Option<Box<dyn anagama_host::Host>>,
@@ -4304,6 +4377,14 @@ pub struct DynVm<'m> {
     /// Exports cell index of the currently executing template's
     /// home module (Batch GE), saved/restored per call.
     active_exports: Option<usize>,
+    /// Active frame new.target values (top = current function).
+    new_target_stack: Vec<Value>,
+    /// Constructor new.target for the next exec_prepared frame.
+    pending_new_target: Option<Value>,
+    /// Per-module-path `import.meta` objects (identity per module).
+    import_meta_cache: HashMap<String, Value>,
+    /// Entry module path for `import.meta.main`.
+    entry_module_path: Option<String>,
     /// Batch PAH48: strict-mode function code is executing. Saved and
     /// restored per call so [[Set]]/[[Delete]] failures throw a
     /// catchable TypeError only in strict code.
@@ -9164,6 +9245,10 @@ impl<'m> DynVm<'m> {
             exports_alias: Vec::new(),
             pending_modules: std::collections::HashMap::new(),
             active_exports: None,
+            new_target_stack: Vec::new(),
+            pending_new_target: None,
+            import_meta_cache: std::collections::HashMap::new(),
+            entry_module_path: module.module_path.clone(),
             strict_code: false,
             require_cache: std::collections::HashMap::new(),
             import_cache: std::collections::HashMap::new(),
@@ -12097,6 +12182,7 @@ impl<'m> DynVm<'m> {
             return Err("D0 call depth exceeded".into());
         }
         self.depth += 1;
+        self.pending_new_target = Some(new_target.clone());
         let r = self.exec_prepared(&tmpl, locals2, args, Some(Value::Fn(cl.clone())));
         self.depth -= 1;
         self.remove_construct_marker(&obj);
@@ -13007,6 +13093,17 @@ impl<'m> DynVm<'m> {
         cl: &anagama_interp::ClosureVal,
         argv: &[Value],
     ) -> Result<Value, DynFlow> {
+        if cl.func == 0xFFFF_FEDC {
+            let base = cl
+                .captures
+                .borrow()
+                .first()
+                .map(|v| v.to_display())
+                .unwrap_or_default();
+            let spec_v = argv.first().cloned().unwrap_or(Value::Void);
+            let spec = self.to_string_vm(&spec_v)?;
+            return self.import_meta_resolve(&base, &spec);
+        }
         if matches!(cl.func, 0xFFFF_FEB4 | 0xFFFF_FEB5) {
             // Async frame await callbacks: captures = [frame id].
             // Queue a resume with the settled value or reason.
@@ -32585,10 +32682,11 @@ impl<'m> DynVm<'m> {
         let package_type = self.nearest_package_type(&resolved)?;
         let kind =
             anagama_syntax::module_kind(std::path::Path::new(&resolved), package_type.as_deref());
-        let out = anagama_syntax::parse_source_with_module_kind(
+        let out = anagama_syntax::parse_source_with_module_kind_keep_await(
             &text,
             kind,
             anagama_syntax::ForOfLowering::IteratorProtocol,
+            Some(std::path::Path::new(&resolved)),
         );
         let hard: Vec<&String> = out
             .errors
@@ -32611,6 +32709,9 @@ impl<'m> DynVm<'m> {
                 e.join("; ")
             ))
         })?;
+        if loaded.has_tla && matches!(mode, SpecMode::Require) {
+            return Err(self.async_module_require_error(&resolved));
+        }
         let base_idx = (self.module.functions.len() + self.extra_fns.len()) as u32;
         // Append loaded globals after the host's (Batch FR fix):
         // remap Load/StoreGlobal indices so closures created by
@@ -32714,7 +32815,25 @@ impl<'m> DynVm<'m> {
                 .unwrap_or(Value::Void);
             main_locals[0] = ev;
         }
-        let r = self.exec_prepared(&main_tmpl, main_locals, &[], None);
+        let mut r = self.exec_prepared(&main_tmpl, main_locals, &[], None);
+        if loaded.has_tla {
+            r = match r {
+                Ok(p) => match self.promise_key(&p) {
+                    Some(pk) => match self.drain_jobs(std::slice::from_ref(&p)) {
+                        Err(e) => Err(e),
+                        Ok(()) => match self.promises.get(&pk) {
+                            Some(st) if st.status == 1 => Ok(Value::Void),
+                            Some(st) if st.status == 2 => Err(DynFlow::Throw(st.value.clone())),
+                            _ => Err(DynFlow::Error(format!(
+                                "D0: top-level await in {resolved} did not settle"
+                            ))),
+                        },
+                    },
+                    None => Ok(p),
+                },
+                other => other,
+            };
+        }
         self.depth -= 1;
         if !self.dir_stack.is_empty() {
             // Only pop if we pushed (parent existed). The push
@@ -32924,6 +33043,103 @@ impl<'m> DynVm<'m> {
             Value::Num(n) => Some(*n as usize),
             other => self.promise_key(other),
         }
+    }
+
+    /// Canonical module path used as the import.meta key.
+    fn normalize_module_path(&self, raw: &str) -> String {
+        let mut p = std::path::PathBuf::from(raw);
+        if p.is_relative() {
+            let base = self
+                .dir_stack
+                .last()
+                .cloned()
+                .unwrap_or_else(|| self.base_dir.clone());
+            p = base.join(p);
+        }
+        if let Ok(real) = std::fs::canonicalize(&p) {
+            p = real;
+        }
+        normalize_lexical_path(&p).to_string_lossy().to_string()
+    }
+
+    /// Per-module `import.meta` object (Node v26 shape: dirname,
+    /// filename, main, resolve, url; null prototype).
+    fn import_meta_for(&mut self, raw_path: &str) -> Result<Value, DynFlow> {
+        let path = self.normalize_module_path(raw_path);
+        if let Some(v) = self.import_meta_cache.get(&path) {
+            return Ok(v.clone());
+        }
+        let dirname = std::path::Path::new(&path)
+            .parent()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let is_main = self
+            .entry_module_path
+            .as_deref()
+            .map(|e| self.normalize_module_path(e) == path)
+            .unwrap_or(false);
+        let meta = self.empty_obj();
+        let marker = self.null_proto();
+        self.set_proto_link(&meta, marker);
+        let resolve = Self::fn_with_captures(0xFFFF_FEDC, vec![Value::Str(path.clone())]);
+        let _ = self.dyn_field_set(&meta, "dirname", Value::Str(dirname));
+        let _ = self.dyn_field_set(&meta, "filename", Value::Str(path.clone()));
+        let _ = self.dyn_field_set(&meta, "main", Value::Bool(is_main));
+        let _ = self.dyn_field_set(&meta, "resolve", resolve);
+        let _ = self.dyn_field_set(&meta, "url", Value::Str(path_to_file_url(&path)));
+        self.import_meta_cache.insert(path, meta.clone());
+        Ok(meta)
+    }
+
+    /// `import.meta.resolve(specifier)` subset: node:/file: URLs,
+    /// relative/absolute paths, and node_modules package directories.
+    fn import_meta_resolve(&mut self, base_path: &str, spec: &str) -> Result<Value, DynFlow> {
+        if spec.starts_with("node:") || spec.starts_with("file:") {
+            return Ok(Value::Str(spec.to_string()));
+        }
+        let base = std::path::Path::new(base_path);
+        let base_dir = base.parent().unwrap_or_else(|| std::path::Path::new("/"));
+        if spec.starts_with("./") || spec.starts_with("../") || spec.starts_with('/') {
+            let joined = if spec.starts_with('/') {
+                std::path::PathBuf::from(spec)
+            } else {
+                base_dir.join(spec)
+            };
+            let norm = normalize_lexical_path(&joined);
+            if let Ok(real) = std::fs::canonicalize(&norm) {
+                return Ok(Value::Str(path_to_file_url(&real.to_string_lossy())));
+            }
+            return Ok(Value::Str(path_to_file_url(&norm.to_string_lossy())));
+        }
+        let mut dir = Some(base_dir);
+        while let Some(d) = dir {
+            let cand = normalize_lexical_path(&d.join("node_modules").join(spec));
+            if cand.exists() {
+                if let Ok(real) = std::fs::canonicalize(&cand) {
+                    return Ok(Value::Str(path_to_file_url(&real.to_string_lossy())));
+                }
+                return Ok(Value::Str(path_to_file_url(&cand.to_string_lossy())));
+            }
+            dir = d.parent();
+        }
+        let msg = format!("Cannot find package '{spec}' imported from {base_path}");
+        let e = self.make_error(0xFFFF_FF90, &[Value::Str(msg)]);
+        let _ = self.dyn_field_set(&e, "code", Value::Str("ERR_MODULE_NOT_FOUND".to_string()));
+        Err(DynFlow::Throw(e))
+    }
+
+    /// Node's ERR_REQUIRE_ASYNC_MODULE throw for require() of a TLA graph.
+    fn async_module_require_error(&mut self, resolved: &str) -> DynFlow {
+        let msg = format!(
+            "require() cannot be used on an ESM graph with top-level await. Use import() instead. To see where the top-level await comes from, use --experimental-print-required-tla.\nRequired module: {resolved}"
+        );
+        let e = self.make_error(0xFFFF_FF90, &[Value::Str(msg)]);
+        let _ = self.dyn_field_set(
+            &e,
+            "code",
+            Value::Str("ERR_REQUIRE_ASYNC_MODULE".to_string()),
+        );
+        DynFlow::Throw(e)
     }
 
     /// Current CJS exports value (Batch PAH21): active cell, else
@@ -33710,6 +33926,40 @@ impl<'m> DynVm<'m> {
     }
 
     fn exec_prepared_inner(
+        &mut self,
+        f: &DynFn,
+        locals: Vec<Value>,
+        argv: &[Value],
+        callee: Option<Value>,
+    ) -> Result<Value, DynFlow> {
+        let nt = match self.pending_new_target.take() {
+            Some(v) => v,
+            None => {
+                // `super(...)` is desugared to `S.call(this, ...)` with a
+                // construction marker armed to S: propagate the derived
+                // constructor's new.target into the superclass frame.
+                let super_call = f.this_offset == 1
+                    && callee.as_ref().is_some_and(|c| matches!(c, Value::Fn(_)))
+                    && locals.first().is_some_and(Self::is_object_value)
+                    && {
+                        let marker = self
+                            .field_get_value(locals.first().expect("checked"), CONSTRUCT_MARKER);
+                        dyn_eq(&marker, callee.as_ref().expect("checked"))
+                    };
+                if super_call {
+                    self.new_target_stack.last().cloned().unwrap_or(Value::Void)
+                } else {
+                    Value::Void
+                }
+            }
+        };
+        self.new_target_stack.push(nt);
+        let r = self.exec_prepared_inner_body(f, locals, argv, callee);
+        self.new_target_stack.pop();
+        r
+    }
+
+    fn exec_prepared_inner_body(
         &mut self,
         f: &DynFn,
         mut locals: Vec<Value>,
@@ -35014,6 +35264,18 @@ impl<'m> DynVm<'m> {
                         Err(e) => return Err(e),
                     }
                 }
+                ByteInst::ImportMeta => {
+                    let path_v = stack.pop().ok_or("D0 stack underflow")?;
+                    let path = match &path_v {
+                        Value::Str(s) => s.clone(),
+                        other => other.to_display(),
+                    };
+                    match self.import_meta_for(&path) {
+                        Ok(v) => stack.push(v),
+                        Err(DynFlow::Throw(e)) => unwind(&mut handlers, &mut stack, &mut pc, e)?,
+                        Err(e) => return Err(e),
+                    }
+                }
                 ByteInst::ExportFrom => {
                     let imported_v = stack.pop().ok_or("D0 stack underflow")?;
                     let exported_v = stack.pop().ok_or("D0 stack underflow")?;
@@ -36139,6 +36401,7 @@ impl<'m> DynVm<'m> {
                         return Err("D0 call depth exceeded".into());
                     }
                     self.depth += 1;
+                    self.pending_new_target = Some(new_target.clone());
                     let r = self.exec_prepared(&tmpl, locals2, &argv, Some(Value::Fn(cl.clone())));
                     self.depth -= 1;
                     self.remove_construct_marker(&obj);
@@ -36725,6 +36988,9 @@ impl<'m> DynVm<'m> {
                         Err(DynFlow::Throw(v)) => unwind(&mut handlers, &mut stack, &mut pc, v)?,
                         Err(e) => return Err(e),
                     }
+                }
+                ByteInst::LoadNewTarget => {
+                    stack.push(self.new_target_stack.last().cloned().unwrap_or(Value::Void));
                 }
                 ByteInst::Yield | ByteInst::Await => {
                     let is_await = matches!(inst, ByteInst::Await);
@@ -42706,30 +42972,45 @@ console.log(r.w);
     }
 
     #[test]
-    fn d0_top_level_await_and_import_meta_are_explicit_errs() {
-        let out = anagama_syntax::parse_source("const v = await Promise.resolve(1);\n");
-        let mut err = out.errors.join("; ");
-        if err.is_empty() {
-            match lower_dyn(&out.module) {
-                Ok(m) => {
-                    let mut vm = DynVm::new(&m);
-                    if let Err(e) = vm.call("main", &[]) {
-                        err = e;
-                    }
-                }
-                Err(e) => err = e.join("; "),
-            }
-        }
-        assert!(
-            err.contains("await"),
-            "expected an explicit await Err, got {err}"
+    fn d0_top_level_await_import_meta_and_new_target() {
+        let path = std::path::Path::new("/virtual/tla.mjs");
+        let out = anagama_syntax::parse_source_with_path_keep_await(
+            "console.log('a');\nconst v = await Promise.resolve(2);\nconsole.log(v);\nconsole.log(import.meta.url, import.meta.dirname, import.meta.filename, import.meta.main, import.meta === import.meta);\nconsole.log(Object.getPrototypeOf(import.meta) === null, Object.keys(import.meta).join(','));\n",
+            path,
         );
-        let out = anagama_syntax::parse_source("console.log(import.meta.url);\n");
-        let msg = out.errors.join("; ");
-        assert!(
-            msg.contains("import.meta"),
-            "expected explicit import.meta Err, got {msg}"
+        let hard: Vec<_> = out
+            .errors
+            .iter()
+            .filter(|e| !e.contains("ADR-30"))
+            .collect();
+        assert!(hard.is_empty(), "parse: {:?}", hard);
+        let m = lower_dyn(&out.module).unwrap();
+        let mut vm = DynVm::new(&m);
+        vm.call("main", &[]).unwrap();
+        assert_eq!(
+            vm.output,
+            vec![
+                "a",
+                "2",
+                "file:///virtual/tla.mjs /virtual /virtual/tla.mjs true true",
+                "true dirname,filename,main,resolve,url"
+            ]
         );
+
+        let out = anagama_syntax::parse_source_with_path_keep_await(
+            "function F() { console.log(new.target === undefined ? 'plain' : new.target.name); }\nF();\nnew F();\nconst C = function () { const f = () => new.target; return f(); };\nconsole.log(new C() === C);\nclass A { constructor() { console.log('A', new.target.name); } }\nclass B extends A { constructor() { super(); console.log('B', new.target.name); } }\nnew B();\n",
+            path,
+        );
+        let hard: Vec<_> = out
+            .errors
+            .iter()
+            .filter(|e| !e.contains("ADR-30"))
+            .collect();
+        assert!(hard.is_empty(), "parse: {:?}", hard);
+        let m = lower_dyn(&out.module).unwrap();
+        let mut vm = DynVm::new(&m);
+        vm.call("main", &[]).unwrap();
+        assert_eq!(vm.output, vec!["plain", "F", "true", "A B", "B B"]);
     }
 
     #[test]
@@ -42789,6 +43070,8 @@ console.log(r.w);
             has_default_export: false,
             default_export_named: false,
             is_module: false,
+            has_tla: false,
+            module_path: None,
         };
         let mut vm = DynVm::new(&m);
         let err = vm.call("main", &[]).unwrap_err();
@@ -42821,6 +43104,8 @@ console.log(r.w);
             has_default_export: false,
             default_export_named: false,
             is_module: false,
+            has_tla: false,
+            module_path: None,
         };
         let mut vm = DynVm::new(&m);
         let err = vm.call("main", &[Value::Num(9.0)]).unwrap_err();
@@ -42850,6 +43135,8 @@ console.log(r.w);
             has_default_export: false,
             default_export_named: false,
             is_module: false,
+            has_tla: false,
+            module_path: None,
         };
         let mut vm = DynVm::new(&m);
         let v = vm

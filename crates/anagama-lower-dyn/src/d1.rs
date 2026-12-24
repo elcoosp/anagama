@@ -17830,6 +17830,8 @@ p1(); p2(); p3(); p4();
             has_default_export: false,
             default_export_named: false,
             is_module: false,
+            has_tla: false,
+            module_path: None,
         };
         let lir = lower_dyn_to_lir(&m).unwrap();
         let mut vm = anagama_lir::RefVm::new(&lir);
@@ -17896,6 +17898,8 @@ p1(); p2(); p3(); p4();
             has_default_export: false,
             default_export_named: false,
             is_module: false,
+            has_tla: false,
+            module_path: None,
         };
         // Phase 3: Num x Str widens to the NumStr union capture kind;
         // the resulting union return is still an explicit Err.
