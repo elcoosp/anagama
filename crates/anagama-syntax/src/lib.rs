@@ -7449,6 +7449,10 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                 let step_name = format!("__forof_step_{uid}");
                 let done_name = format!("__forof_done_{uid}");
                 let ret_name = format!("__forof_ret_{uid}");
+                let sync_name = format!("__forof_sync_{uid}");
+                let am_name = format!("__forof_am_{uid}");
+                let sm_name = format!("__forof_sm_{uid}");
+                let res_name = format!("__forof_res_{uid}");
                 let item_expr = Expr::Member(
                     Box::new(Expr::Ident(step_name.clone())),
                     "value".to_string(),
@@ -7518,6 +7522,81 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                         },
                     },
                 };
+                let step_obj_check = Stmt {
+                    id: ctx.id(),
+                    kind: StmtKind::If {
+                        cond: Expr::Logical {
+                            and: false,
+                            left: Box::new(Expr::BinOp(
+                                BinOpKind::Eq,
+                                Box::new(Expr::Ident(step_name.clone())),
+                                Box::new(Expr::Ident("null".to_string())),
+                            )),
+                            right: Box::new(Expr::Logical {
+                                and: true,
+                                left: Box::new(Expr::BinOp(
+                                    BinOpKind::Ne,
+                                    Box::new(Expr::Typeof(Box::new(Expr::Ident(
+                                        step_name.clone(),
+                                    )))),
+                                    Box::new(Expr::Str("object".to_string())),
+                                )),
+                                right: Box::new(Expr::BinOp(
+                                    BinOpKind::Ne,
+                                    Box::new(Expr::Typeof(Box::new(Expr::Ident(
+                                        step_name.clone(),
+                                    )))),
+                                    Box::new(Expr::Str("function".to_string())),
+                                )),
+                            }),
+                        },
+                        then: vec![Stmt {
+                            id: ctx.id(),
+                            kind: StmtKind::Throw(Expr::New(
+                                Box::new(Expr::Ident(ctx.resolve("TypeError"))),
+                                vec![Expr::Str("iterator result is not an object".to_string())],
+                            )),
+                        }],
+                        els: vec![],
+                    },
+                };
+                let mut done_then = vec![Stmt {
+                    id: ctx.id(),
+                    kind: StmtKind::Block(vec![
+                        Stmt {
+                            id: ctx.id(),
+                            kind: StmtKind::Assign {
+                                target: Expr::Ident(done_name.clone()),
+                                value: Expr::Bool(true),
+                            },
+                        },
+                        Stmt {
+                            id: ctx.id(),
+                            kind: StmtKind::Break,
+                        },
+                    ]),
+                }];
+                if for_await {
+                    // AsyncFromSyncIterator awaits the value even on a done
+                    // result, costing the same microtask as a yielded step.
+                    done_then.insert(
+                        0,
+                        Stmt {
+                            id: ctx.id(),
+                            kind: StmtKind::If {
+                                cond: Expr::Ident(sync_name.clone()),
+                                then: vec![Stmt {
+                                    id: ctx.id(),
+                                    kind: StmtKind::ExprStmt(Expr::Await(Box::new(Expr::Member(
+                                        Box::new(Expr::Ident(step_name.clone())),
+                                        "value".to_string(),
+                                    )))),
+                                }],
+                                els: vec![],
+                            },
+                        },
+                    );
+                }
                 let done_check = Stmt {
                     id: ctx.id(),
                     kind: StmtKind::If {
@@ -7525,26 +7604,15 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                             Box::new(Expr::Ident(step_name.clone())),
                             "done".to_string(),
                         ),
-                        then: vec![Stmt {
-                            id: ctx.id(),
-                            kind: StmtKind::Block(vec![
-                                Stmt {
-                                    id: ctx.id(),
-                                    kind: StmtKind::Assign {
-                                        target: Expr::Ident(done_name.clone()),
-                                        value: Expr::Bool(true),
-                                    },
-                                },
-                                Stmt {
-                                    id: ctx.id(),
-                                    kind: StmtKind::Break,
-                                },
-                            ]),
-                        }],
+                        then: done_then,
                         els: vec![],
                     },
                 };
-                let mut loop_body = vec![step_next, done_check];
+                let mut loop_body = if for_await {
+                    vec![step_next, step_obj_check, done_check]
+                } else {
+                    vec![step_next, done_check]
+                };
                 loop_body.extend(body);
                 let loop_stmt = Stmt {
                     id: ctx.id(),
@@ -7552,6 +7620,27 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                         cond: Expr::Bool(true),
                         body: loop_body,
                     },
+                };
+                let nonobj_check = |name: &str| Expr::Logical {
+                    and: false,
+                    left: Box::new(Expr::BinOp(
+                        BinOpKind::Eq,
+                        Box::new(Expr::Ident(name.to_string())),
+                        Box::new(Expr::Ident("null".to_string())),
+                    )),
+                    right: Box::new(Expr::Logical {
+                        and: true,
+                        left: Box::new(Expr::BinOp(
+                            BinOpKind::Ne,
+                            Box::new(Expr::Typeof(Box::new(Expr::Ident(name.to_string())))),
+                            Box::new(Expr::Str("object".to_string())),
+                        )),
+                        right: Box::new(Expr::BinOp(
+                            BinOpKind::Ne,
+                            Box::new(Expr::Typeof(Box::new(Expr::Ident(name.to_string())))),
+                            Box::new(Expr::Str("function".to_string())),
+                        )),
+                    }),
                 };
                 let close_iter = Stmt {
                     id: ctx.id(),
@@ -7580,23 +7669,56 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                                         )))),
                                         Box::new(Expr::Str("function".to_string())),
                                     ),
-                                    then: vec![Stmt {
-                                        id: ctx.id(),
-                                        kind: StmtKind::ExprStmt({
-                                            let c = Expr::Call(
+                                    then: if for_await {
+                                        vec![
+                                            Stmt {
+                                                id: ctx.id(),
+                                                kind: StmtKind::VarDecl {
+                                                    is_var: false,
+                                                    name: res_name.clone(),
+                                                    ty: None,
+                                                    init: Expr::Await(Box::new(Expr::Call(
+                                                        Box::new(Expr::Member(
+                                                            Box::new(Expr::Ident(ret_name.clone())),
+                                                            "call".to_string(),
+                                                        )),
+                                                        vec![Expr::Ident(iter_name.clone())],
+                                                    ))),
+                                                },
+                                            },
+                                            Stmt {
+                                                id: ctx.id(),
+                                                kind: StmtKind::If {
+                                                    cond: nonobj_check(&res_name),
+                                                    then: vec![Stmt {
+                                                        id: ctx.id(),
+                                                        kind: StmtKind::Throw(Expr::New(
+                                                            Box::new(Expr::Ident(
+                                                                ctx.resolve("TypeError"),
+                                                            )),
+                                                            vec![Expr::Str(
+                                                                "iterator result is not an \
+                                                                 object"
+                                                                    .to_string(),
+                                                            )],
+                                                        )),
+                                                    }],
+                                                    els: vec![],
+                                                },
+                                            },
+                                        ]
+                                    } else {
+                                        vec![Stmt {
+                                            id: ctx.id(),
+                                            kind: StmtKind::ExprStmt(Expr::Call(
                                                 Box::new(Expr::Member(
                                                     Box::new(Expr::Ident(ret_name.clone())),
                                                     "call".to_string(),
                                                 )),
                                                 vec![Expr::Ident(iter_name.clone())],
-                                            );
-                                            if for_await {
-                                                Expr::Await(Box::new(c))
-                                            } else {
-                                                c
-                                            }
-                                        }),
-                                    }],
+                                            )),
+                                        }]
+                                    },
                                     els: vec![],
                                 },
                             },
@@ -7604,30 +7726,131 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                         els: vec![],
                     },
                 };
+                let mut async_iter_stmts: Vec<Stmt> = Vec::new();
                 let iter_init = if for_await {
-                    // Prefer @@asyncIterator; fall back to @@iterator.
-                    // The collection lives in a temp, so the repeated
-                    // member reads have no side effects.
+                    // GetMethod(@@asyncIterator), then @@iterator: a missing
+                    // (null/undefined) async iterator falls back to the sync
+                    // protocol, a non-callable one is a TypeError.
                     let sym = |n: &str| {
                         Expr::Member(Box::new(Expr::Ident(ctx.resolve("Symbol"))), n.to_string())
                     };
+                    let type_err = ctx.resolve("TypeError");
                     let coll = Expr::Ident(coll_name.clone());
                     let get_async =
                         Expr::Index(Box::new(coll.clone()), Box::new(sym("asyncIterator")));
                     let get_sync = Expr::Index(Box::new(coll.clone()), Box::new(sym("iterator")));
-                    let chosen = Expr::Ternary(
-                        Box::new(Expr::BinOp(
-                            BinOpKind::Eq,
-                            Box::new(Expr::Typeof(Box::new(get_async.clone()))),
-                            Box::new(Expr::Str("function".to_string())),
+                    let throw_type = |id: u32, msg: &str| Stmt {
+                        id,
+                        kind: StmtKind::Throw(Expr::New(
+                            Box::new(Expr::Ident(type_err.clone())),
+                            vec![Expr::Str(msg.to_string())],
                         )),
-                        Box::new(get_async),
-                        Box::new(get_sync),
-                    );
-                    Expr::Call(
-                        Box::new(Expr::Member(Box::new(chosen), "call".to_string())),
-                        vec![coll],
-                    )
+                    };
+                    async_iter_stmts.push(Stmt {
+                        id: ctx.id(),
+                        kind: StmtKind::VarDecl {
+                            is_var: false,
+                            name: am_name.clone(),
+                            ty: None,
+                            init: get_async,
+                        },
+                    });
+                    async_iter_stmts.push(Stmt {
+                        id: ctx.id(),
+                        kind: StmtKind::If {
+                            cond: Expr::Logical {
+                                and: false,
+                                left: Box::new(Expr::BinOp(
+                                    BinOpKind::Eq,
+                                    Box::new(Expr::Ident(am_name.clone())),
+                                    Box::new(Expr::Ident("undefined".to_string())),
+                                )),
+                                right: Box::new(Expr::BinOp(
+                                    BinOpKind::Eq,
+                                    Box::new(Expr::Ident(am_name.clone())),
+                                    Box::new(Expr::Ident("null".to_string())),
+                                )),
+                            },
+                            then: vec![
+                                Stmt {
+                                    id: ctx.id(),
+                                    kind: StmtKind::VarDecl {
+                                        is_var: false,
+                                        name: sm_name.clone(),
+                                        ty: None,
+                                        init: get_sync,
+                                    },
+                                },
+                                Stmt {
+                                    id: ctx.id(),
+                                    kind: StmtKind::If {
+                                        cond: Expr::BinOp(
+                                            BinOpKind::Ne,
+                                            Box::new(Expr::Typeof(Box::new(Expr::Ident(
+                                                sm_name.clone(),
+                                            )))),
+                                            Box::new(Expr::Str("function".to_string())),
+                                        ),
+                                        then: vec![throw_type(ctx.id(), "value is not iterable")],
+                                        els: vec![],
+                                    },
+                                },
+                                Stmt {
+                                    id: ctx.id(),
+                                    kind: StmtKind::Assign {
+                                        target: Expr::Ident(iter_name.clone()),
+                                        value: Expr::Call(
+                                            Box::new(Expr::Member(
+                                                Box::new(Expr::Ident(sm_name.clone())),
+                                                "call".to_string(),
+                                            )),
+                                            vec![coll.clone()],
+                                        ),
+                                    },
+                                },
+                                Stmt {
+                                    id: ctx.id(),
+                                    kind: StmtKind::Assign {
+                                        target: Expr::Ident(sync_name.clone()),
+                                        value: Expr::Bool(true),
+                                    },
+                                },
+                            ],
+                            els: vec![
+                                Stmt {
+                                    id: ctx.id(),
+                                    kind: StmtKind::If {
+                                        cond: Expr::BinOp(
+                                            BinOpKind::Ne,
+                                            Box::new(Expr::Typeof(Box::new(Expr::Ident(
+                                                am_name.clone(),
+                                            )))),
+                                            Box::new(Expr::Str("function".to_string())),
+                                        ),
+                                        then: vec![throw_type(
+                                            ctx.id(),
+                                            "Symbol.asyncIterator is not a function",
+                                        )],
+                                        els: vec![],
+                                    },
+                                },
+                                Stmt {
+                                    id: ctx.id(),
+                                    kind: StmtKind::Assign {
+                                        target: Expr::Ident(iter_name.clone()),
+                                        value: Expr::Call(
+                                            Box::new(Expr::Member(
+                                                Box::new(Expr::Ident(am_name.clone())),
+                                                "call".to_string(),
+                                            )),
+                                            vec![coll.clone()],
+                                        ),
+                                    },
+                                },
+                            ],
+                        },
+                    });
+                    Expr::Ident("undefined".to_string())
                 } else {
                     Expr::Call(
                         Box::new(Expr::Index(
@@ -7664,6 +7887,18 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                         init: iter_init,
                     },
                 });
+                if for_await {
+                    block.push(Stmt {
+                        id: ctx.id(),
+                        kind: StmtKind::VarDecl {
+                            is_var: false,
+                            name: sync_name.clone(),
+                            ty: None,
+                            init: Expr::Bool(false),
+                        },
+                    });
+                    block.extend(async_iter_stmts);
+                }
                 block.push(Stmt {
                     id: ctx.id(),
                     kind: StmtKind::VarDecl {

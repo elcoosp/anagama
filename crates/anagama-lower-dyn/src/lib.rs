@@ -12856,6 +12856,20 @@ impl<'m> DynVm<'m> {
         if matches!(cl.func, 0xFFFF_FEB4 | 0xFFFF_FEB5) {
             return self.async_resume_callback(cl, argv);
         }
+        if matches!(cl.func, 0xFFFF_FEBB..=0xFFFF_FEBE) {
+            let caps = cl.captures.borrow().clone();
+            let id = caps.first().map(to_number_js).unwrap_or(0.0) as usize;
+            let pk = caps.get(1).map(to_number_js).unwrap_or(0.0) as usize;
+            let value = argv.first().cloned().unwrap_or(Value::Void);
+            let done = matches!(cl.func, 0xFFFF_FEBD | 0xFFFF_FEBE);
+            let ok = matches!(cl.func, 0xFFFF_FEBB | 0xFFFF_FEBD);
+            if ok {
+                self.async_gen_settle_ok(id, pk, value, done)?;
+            } else {
+                self.async_gen_settle_rejected(id, pk, done, value)?;
+            }
+            return Ok(Value::Void);
+        }
         if matches!(cl.func, 0xFFFF_FEB6 | 0xFFFF_FEB7) {
             let id = cl
                 .captures
@@ -25874,6 +25888,20 @@ impl<'m> DynVm<'m> {
         if matches!(cl.func, 0xFFFF_FEB4 | 0xFFFF_FEB5) {
             return self.async_resume_callback(cl, argv);
         }
+        if matches!(cl.func, 0xFFFF_FEBB..=0xFFFF_FEBE) {
+            let caps = cl.captures.borrow().clone();
+            let id = caps.first().map(to_number_js).unwrap_or(0.0) as usize;
+            let pk = caps.get(1).map(to_number_js).unwrap_or(0.0) as usize;
+            let value = argv.first().cloned().unwrap_or(Value::Void);
+            let done = matches!(cl.func, 0xFFFF_FEBD | 0xFFFF_FEBE);
+            let ok = matches!(cl.func, 0xFFFF_FEBB | 0xFFFF_FEBD);
+            if ok {
+                self.async_gen_settle_ok(id, pk, value, done)?;
+            } else {
+                self.async_gen_settle_rejected(id, pk, done, value)?;
+            }
+            return Ok(Value::Void);
+        }
         if matches!(cl.func, 0xFFFF_FEB6 | 0xFFFF_FEB7) {
             let id = cl
                 .captures
@@ -27152,15 +27180,28 @@ impl<'m> DynVm<'m> {
             .map(|st| st.done)
             .unwrap_or(true)
         {
-            match kind {
-                2 => self.reject_promise(pk, arg),
-                1 => {
-                    let r = self.gen_result(arg, true);
-                    self.resolve_promise(pk, r);
+            let busy = self
+                .async_gen_states
+                .get(&id)
+                .map(|st| st.current.is_some())
+                .unwrap_or(false);
+            if busy {
+                if let Some(st) = self.async_gen_states.get_mut(&id) {
+                    st.queue.push_back((kind, arg, pk));
                 }
-                _ => {
-                    let r = self.gen_result(Value::Void, true);
-                    self.resolve_promise(pk, r);
+            } else {
+                match kind {
+                    2 => self.reject_promise(pk, arg),
+                    1 => {
+                        if let Some(st) = self.async_gen_states.get_mut(&id) {
+                            st.current = Some((1, pk));
+                        }
+                        self.async_gen_await_return(id, pk, arg)?;
+                    }
+                    _ => {
+                        let r = self.gen_result(Value::Void, true);
+                        self.resolve_promise(pk, r);
+                    }
                 }
             }
             return Ok(p);
@@ -27215,56 +27256,11 @@ impl<'m> DynVm<'m> {
                 self.then_impl(&q, on_ok, on_err)?;
                 Ok(())
             }
-            Err(DynFlow::Yield(v)) => {
-                let cur = self
-                    .async_gen_states
-                    .get_mut(&id)
-                    .and_then(|st| st.current.take());
-                if let Some((_, pk)) = cur {
-                    let r = self.gen_result(v, false);
-                    self.resolve_promise(pk, r);
-                }
-                if let Some(st) = self.async_gen_states.get_mut(&id) {
-                    st.running = false;
-                }
-                self.async_gen_pump(id)
-            }
+            Err(DynFlow::Yield(v)) => self.async_gen_settle(id, v, false),
             Ok(res) => {
                 let done = truthy(&self.field_get_value(&res, "done"));
                 let v = self.field_get_value(&res, "value");
-                if !done {
-                    // Yielded to the consumer.
-                    let cur = self
-                        .async_gen_states
-                        .get_mut(&id)
-                        .and_then(|st| st.current.take());
-                    if let Some((_, pk)) = cur {
-                        let r = self.gen_result(v, false);
-                        self.resolve_promise(pk, r);
-                    }
-                    if let Some(st) = self.async_gen_states.get_mut(&id) {
-                        st.running = false;
-                    }
-                    return self.async_gen_pump(id);
-                }
-                if let Some(st) = self.async_gen_states.get_mut(&id) {
-                    st.done = true;
-                    st.running = false;
-                }
-                let cur = self
-                    .async_gen_states
-                    .get_mut(&id)
-                    .and_then(|st| st.current.take());
-                if let Some((kind, pk)) = cur {
-                    if kind == 2 {
-                        self.reject_promise(pk, v);
-                    } else {
-                        let r = self.gen_result(v, true);
-                        self.resolve_promise(pk, r);
-                    }
-                }
-                self.async_gen_drain(id);
-                Ok(())
+                self.async_gen_settle(id, v, done)
             }
             Err(DynFlow::Throw(v)) => {
                 if let Some(st) = self.async_gen_states.get_mut(&id) {
@@ -27278,25 +27274,135 @@ impl<'m> DynVm<'m> {
                 if let Some((_, pk)) = cur {
                     self.reject_promise(pk, v.clone());
                 }
-                self.async_gen_drain(id);
+                self.async_gen_drain(id)?;
                 Ok(())
             }
             Err(e) => Err(e),
         }
     }
 
-    /// Settle every request still queued after the generator finished.
-    fn async_gen_drain(&mut self, id: usize) {
-        let Some(st) = self.async_gen_states.get_mut(&id) else {
-            return;
+    /// Async generator completion of a yield (`done == false`) or a return
+    /// (`done == true`): the value is awaited first (AsyncGeneratorYield /
+    /// AsyncGeneratorAwaitReturn), so a thenable settles before the request
+    /// promise does and a rejection resumes the frame at the yield site.
+    fn async_gen_settle(&mut self, id: usize, value: Value, done: bool) -> Result<(), DynFlow> {
+        let pk = self
+            .async_gen_states
+            .get(&id)
+            .and_then(|st| st.current.map(|(_, pk)| pk))
+            .unwrap_or(0);
+        let q = match self.builtin_dispatch(0xFFFF_FFD5, &[value]) {
+            Ok(q) => q,
+            Err(DynFlow::Throw(tv)) => return self.async_gen_settle_rejected(id, pk, done, tv),
+            Err(e) => return Err(e),
         };
-        let queued: Vec<(u8, Value, usize)> = st.queue.drain(..).collect();
-        for (kind, arg, pk) in queued {
+        let (ok_code, err_code) = if done {
+            (0xFFFF_FEBD, 0xFFFF_FEBE)
+        } else {
+            (0xFFFF_FEBB, 0xFFFF_FEBC)
+        };
+        let on_ok =
+            Self::fn_with_captures(ok_code, vec![Value::Num(id as f64), Value::Num(pk as f64)]);
+        let on_err =
+            Self::fn_with_captures(err_code, vec![Value::Num(id as f64), Value::Num(pk as f64)]);
+        self.then_impl(&q, on_ok, on_err)?;
+        Ok(())
+    }
+
+    /// The awaited yield/return value rejected. For a yield it is thrown
+    /// at the yield expression inside the frame; for a return the request
+    /// promise rejects and the generator completes.
+    fn async_gen_settle_rejected(
+        &mut self,
+        id: usize,
+        pk: usize,
+        done: bool,
+        reason: Value,
+    ) -> Result<(), DynFlow> {
+        if !done {
+            return self.async_gen_advance(id, GenIncoming::Throw(reason));
+        }
+        if let Some(st) = self.async_gen_states.get_mut(&id) {
+            st.done = true;
+            st.running = false;
+            st.current = None;
+        }
+        self.reject_promise(pk, reason);
+        self.async_gen_drain(id)
+    }
+
+    /// Complete an already-decided request after its return value settled.
+    fn async_gen_settle_ok(
+        &mut self,
+        id: usize,
+        pk: usize,
+        value: Value,
+        done: bool,
+    ) -> Result<(), DynFlow> {
+        if !done {
+            if let Some(st) = self.async_gen_states.get_mut(&id) {
+                st.current = None;
+                st.running = false;
+            }
+            let r = self.gen_result(value, false);
+            self.resolve_promise(pk, r);
+            return self.async_gen_pump(id);
+        }
+        if let Some(st) = self.async_gen_states.get_mut(&id) {
+            st.done = true;
+            st.running = false;
+            st.current = None;
+        }
+        let r = self.gen_result(value, true);
+        self.resolve_promise(pk, r);
+        self.async_gen_drain(id)
+    }
+
+    /// Await a `return(v)` argument when the generator has already
+    /// completed (AsyncGeneratorAwaitReturn): the result promise settles
+    /// only after `v` resolves.
+    fn async_gen_await_return(
+        &mut self,
+        id: usize,
+        pk: usize,
+        value: Value,
+    ) -> Result<(), DynFlow> {
+        let q = match self.builtin_dispatch(0xFFFF_FFD5, &[value]) {
+            Ok(q) => q,
+            Err(DynFlow::Throw(tv)) => {
+                self.reject_promise(pk, tv);
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
+        let on_ok = Self::fn_with_captures(
+            0xFFFF_FEBD,
+            vec![Value::Num(id as f64), Value::Num(pk as f64)],
+        );
+        let on_err = Self::fn_with_captures(
+            0xFFFF_FEBE,
+            vec![Value::Num(id as f64), Value::Num(pk as f64)],
+        );
+        self.then_impl(&q, on_ok, on_err)?;
+        Ok(())
+    }
+
+    /// Settle queued requests after the generator finished, one at a
+    /// time: an awaited `return` value pauses the rest of the queue.
+    fn async_gen_drain(&mut self, id: usize) -> Result<(), DynFlow> {
+        loop {
+            let next = self
+                .async_gen_states
+                .get_mut(&id)
+                .and_then(|st| st.queue.pop_front());
+            let Some((kind, arg, pk)) = next else {
+                return Ok(());
+            };
             match kind {
                 2 => self.reject_promise(pk, arg),
                 1 => {
-                    let r = self.gen_result(arg, true);
-                    self.resolve_promise(pk, r);
+                    self.async_gen_await_return(id, pk, arg)?;
+                    return Ok(());
                 }
                 _ => {
                     let r = self.gen_result(Value::Void, true);
@@ -32958,34 +33064,56 @@ impl<'m> DynVm<'m> {
                     GenIncoming::Return(v) => {
                         let m = self.field_get_value(&it, "return");
                         if matches!(m, Value::Fn(_)) {
-                            let res = match self.call_fn_value_this(&m, &it, &[v]) {
-                                Ok(r) => r,
+                            match self.call_fn_value_this(&m, &it, std::slice::from_ref(&v)) {
+                                Ok(res) => {
+                                    let done = truthy(&self.field_get_value(&res, "done"));
+                                    let val = self.field_get_value(&res, "value");
+                                    if done {
+                                        if let Some(st) = self.gen_states.get_mut(&inc.id) {
+                                            st.delegate = None;
+                                        }
+                                        if let Some(v) = dispatch_completion(
+                                            &mut handlers,
+                                            &mut stack,
+                                            &mut pc,
+                                            Completion::Return(val),
+                                        )? {
+                                            return Ok(v);
+                                        }
+                                    } else {
+                                        let st = self
+                                            .gen_states
+                                            .get_mut(&inc.id)
+                                            .expect("active generator");
+                                        st.locals = std::mem::take(&mut locals);
+                                        st.stack = std::mem::take(&mut stack);
+                                        st.handlers = std::mem::take(&mut handlers);
+                                        st.pc = pc;
+                                        st.mapped_args = mapped_args.take();
+                                        return Err(DynFlow::Yield(val));
+                                    }
+                                }
                                 Err(DynFlow::Throw(tv)) => {
+                                    if let Some(st) = self.gen_states.get_mut(&inc.id) {
+                                        st.delegate = None;
+                                    }
                                     unwind(&mut handlers, &mut stack, &mut pc, tv)?;
-                                    Value::Void
                                 }
                                 Err(e) => return Err(e),
-                            };
-                            let done = truthy(&self.field_get_value(&res, "done"));
-                            let val = self.field_get_value(&res, "value");
-                            if done {
-                                if let Some(st) = self.gen_states.get_mut(&inc.id) {
-                                    st.delegate = None;
-                                }
-                                return Ok(val);
                             }
-                            let st = self.gen_states.get_mut(&inc.id).expect("active generator");
-                            st.locals = std::mem::take(&mut locals);
-                            st.stack = std::mem::take(&mut stack);
-                            st.handlers = std::mem::take(&mut handlers);
-                            st.pc = pc;
-                            st.mapped_args = mapped_args.take();
-                            return Err(DynFlow::Yield(val));
+                        } else {
+                            if let Some(st) = self.gen_states.get_mut(&inc.id) {
+                                st.delegate = None;
+                            }
+                            if let Some(v) = dispatch_completion(
+                                &mut handlers,
+                                &mut stack,
+                                &mut pc,
+                                Completion::Return(v),
+                            )? {
+                                return Ok(v);
+                            }
                         }
-                        if let Some(st) = self.gen_states.get_mut(&inc.id) {
-                            st.delegate = None;
-                        }
-                        return Ok(v);
                     }
                     GenIncoming::Throw(v) => {
                         let has_throw = matches!(self.field_get_value(&it, "throw"), Value::Fn(_));
@@ -35560,6 +35688,20 @@ impl<'m> DynVm<'m> {
                 }
                 ByteInst::YieldDelegate => {
                     let iterable = stack.pop().ok_or("D0 stack underflow")?;
+                    if let Some(id) = self.active_gen
+                        && self
+                            .gen_states
+                            .get(&id)
+                            .map(|st| st.func.async_fn && st.func.generator)
+                            .unwrap_or(false)
+                    {
+                        return Err(DynFlow::Throw(self.make_error(
+                            0xFFFF_FF91,
+                            &[Value::Str(
+                                "yield* in async generator unsupported (D0)".to_string(),
+                            )],
+                        )));
+                    }
                     let it = match self.get_iterator(&iterable) {
                         Ok(v) => v,
                         Err(DynFlow::Throw(tv)) => {
