@@ -2365,6 +2365,114 @@ fn t0_clif_code_point_at_oob_through_fields_elements() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn t0_clif_code_point_at_oob_args_any_union_slots() {
+    // PAH61: the codePointAt OOB tag crosses direct Num call arguments
+    // (with callee typeof/===/Object.is/String/truthiness/arithmetic and
+    // pass-through returns) and bare F64 Any/Union slots (locals, object
+    // fields, array elements), matching D0 and Node on every tier.
+    let bin = env!("CARGO_BIN_EXE_anagama");
+    let dir = std::env::temp_dir().join(format!("anagama-cp-args-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("prog.ts");
+    let src = r#"function show(x: number): void {
+  console.log(x);
+  console.log(typeof x);
+  console.log(x === undefined);
+  console.log(x !== undefined);
+  console.log(Object.is(x, undefined));
+  console.log(String(x));
+  console.log(`${x}`);
+  console.log(!x);
+  if (x) { console.log("t"); } else { console.log("f"); }
+  console.log(x + 1);
+}
+show("a".codePointAt(9));
+show("a".codePointAt(0));
+function echo(x: number): number { return x; }
+console.log(echo("a".codePointAt(9)));
+console.log(typeof echo("a".codePointAt(9)));
+console.log(echo("a".codePointAt(0)));
+console.log(echo("a".codePointAt(0)) === 97);
+function twice(x: number): number { return x; }
+console.log(twice(twice("a".codePointAt(9))));
+function viaLocal(): number { const v = "a".codePointAt(9); return echo(v); }
+console.log(viaLocal());
+function viaParam(x: number): number { return echo(x); }
+console.log(viaParam("a".codePointAt(9)));
+function viaField(): number { const o = { x: "a".codePointAt(9) }; return echo(o.x); }
+console.log(viaField());
+console.log(Math.max("a".codePointAt(9), 1));
+console.log(Math.max("a".codePointAt(0), 1));
+let a1: any = "a".codePointAt(9);
+console.log(a1);
+console.log(a1 === undefined);
+console.log(Object.is(a1, undefined));
+let a2: any = "a".codePointAt(0);
+console.log(a2);
+console.log(a2 === undefined);
+const oa: { x: any } = { x: "a".codePointAt(9) };
+console.log(oa.x);
+console.log(oa.x === undefined);
+console.log(oa.x !== undefined);
+console.log(Object.is(oa.x, undefined));
+const aa: any[] = ["a".codePointAt(9), "a".codePointAt(0)];
+console.log(aa[0]);
+console.log(aa[0] === undefined);
+console.log(aa[1]);
+let u1: number | undefined = "a".codePointAt(9);
+console.log(u1);
+console.log(u1 === undefined);
+console.log(typeof u1);
+console.log(String(u1));
+console.log(u1 + 1);
+console.log(!u1);
+if (u1) { console.log("t"); } else { console.log("f"); }
+let u2: number | undefined = "a".codePointAt(0);
+console.log(u2);
+console.log(u2 === undefined);
+console.log(typeof u2);
+console.log(String(u2));
+console.log(u2 + 1);
+console.log(!u2);
+if (u2) { console.log("t"); } else { console.log("f"); }
+const ua: (number | undefined)[] = ["a".codePointAt(9), "a".codePointAt(0)];
+console.log(ua[0]);
+console.log(ua[0] === undefined);
+console.log(ua[1]);
+const uo: { x: number | undefined } = { x: "a".codePointAt(9) };
+console.log(uo.x);
+console.log(uo.x === undefined);
+console.log(typeof uo.x);
+"#;
+    std::fs::write(&file, src).unwrap();
+    let run_tier = |tier: &str| {
+        let out = Command::new(bin)
+            .args(["run", file.to_str().unwrap(), "--tier", tier])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "--tier {tier}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let t0 = run_tier("t0");
+    assert_eq!(t0, run_tier("d0"));
+    assert_eq!(t0, run_tier("clif"));
+    if let Some(node) = node_path() {
+        let out = Command::new(node).arg(&file).output().unwrap();
+        assert!(
+            out.status.success(),
+            "node: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(t0, String::from_utf8_lossy(&out.stdout));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[cfg(feature = "wasm-e2e")]
 #[test]
 fn wasm_build_concat_executes_under_wasmtime() {

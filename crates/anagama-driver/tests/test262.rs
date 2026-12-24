@@ -331,6 +331,12 @@ const CASES: &[Case] = &[
         name: "string-slice-at-typed",
         ts: "export function calc(): number { const s: string = \"route\"; const a: string = s.slice(1, 3); const b: string = s.slice(-2); const c: string = s.at(0); return (a === \"ou\" ? 100 : 0) + (b === \"te\" ? 10 : 0) + (c === \"r\" ? 1 : 0); }\nconsole.log(calc());\n",
     },
+    // PAH61: the codePointAt OOB tag crosses direct Num call arguments
+    // and bare F64 Any/Union slots on the sealed tiers.
+    Case {
+        name: "codepointat-oob-args-slots-typed",
+        ts: "export function show(x: number): number { let r: number = 0; if (x === undefined) { r = r + 1; } if (Object.is(x, undefined)) { r = r + 2; } if (typeof x === \"undefined\") { r = r + 4; } if (String(x) === \"undefined\") { r = r + 8; } if (!x) { r = r + 16; } return r; }\nexport function calc(): number { const a: any = \"a\".codePointAt(9); const u: number | undefined = \"a\".codePointAt(0); const o: { x: any } = { x: \"a\".codePointAt(9) }; let r: number = show(\"a\".codePointAt(9)) * 100 + show(\"a\".codePointAt(0)); if (a === undefined) { r = r + 10000; } if (o.x === undefined) { r = r + 20000; } if (String(u) === \"97\") { r = r + 40000; } return r; }\nconsole.log(calc());\n",
+    },
 ];
 
 fn tsgo_bin() -> Option<std::path::PathBuf> {
