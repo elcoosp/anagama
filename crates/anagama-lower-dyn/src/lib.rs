@@ -296,10 +296,21 @@ pub enum ByteInst {
     /// `require` (import conditions) and pushes a promise settled
     /// with its namespace / rejected with the load error.
     DynamicImport,
-    /// Push current `module.exports` top (Batch FR).
+    /// Push the CJS `exports` alias (the initial exports object,
+    /// unchanged by a later `module.exports = ...` replacement).
     LoadExports,
+    /// Push current `module.exports` top (Batch FR).
+    LoadModuleExports,
     /// Pop value into current `module.exports` top (Batch FR).
     StoreExports,
+    /// `import`-mode namespace load for static ESM imports.
+    ImportNamespace,
+    /// `export { a as b } from "spec"`: stack [spec, exported, imported].
+    ExportFrom,
+    /// `export * from "spec"`: stack [spec].
+    ExportStar,
+    /// `export * as ns from "spec"`: stack [spec, exported].
+    ExportNs,
     /// RegExp literal (Batch FT): validated + boxed as an Arr
     /// tagged __anagama_regex with [pattern, flags] elems.
     MakeRegExp {
@@ -1053,7 +1064,7 @@ impl Lower {
                     // paths keep their special-casing. The wrapper
                     // makes `module.exports === exports` hold, as
                     // in CJS.
-                    self.emit(ByteInst::LoadExports);
+                    self.emit(ByteInst::LoadModuleExports);
                     let names = vec!["exports".to_string()];
                     let shape = match self.shapes.iter().position(|s| *s == names) {
                         Some(i) => i as u32,
@@ -2008,6 +2019,57 @@ impl Lower {
                         self.emit(ByteInst::DynamicImport);
                         return;
                     }
+                    if name == "__anagama_import_namespace__" {
+                        if spread_counts.is_some() || args.len() != 1 {
+                            self.errors
+                                .push("D0: import requires exactly one argument".into());
+                            self.emit(ByteInst::ConstVoid);
+                            return;
+                        }
+                        self.expr(&args[0]);
+                        self.emit(ByteInst::ImportNamespace);
+                        return;
+                    }
+                    if name == "__anagama_export_from__" {
+                        if spread_counts.is_some() || args.len() != 3 {
+                            self.errors
+                                .push("D0: export-from requires three arguments".into());
+                            self.emit(ByteInst::ConstVoid);
+                            return;
+                        }
+                        for a in args {
+                            self.expr(a);
+                        }
+                        self.emit(ByteInst::ExportFrom);
+                        self.emit(ByteInst::ConstVoid);
+                        return;
+                    }
+                    if name == "__anagama_export_star__" {
+                        if spread_counts.is_some() || args.len() != 1 {
+                            self.errors
+                                .push("D0: export-star requires one argument".into());
+                            self.emit(ByteInst::ConstVoid);
+                            return;
+                        }
+                        self.expr(&args[0]);
+                        self.emit(ByteInst::ExportStar);
+                        self.emit(ByteInst::ConstVoid);
+                        return;
+                    }
+                    if name == "__anagama_export_ns__" {
+                        if spread_counts.is_some() || args.len() != 2 {
+                            self.errors
+                                .push("D0: export-ns requires two arguments".into());
+                            self.emit(ByteInst::ConstVoid);
+                            return;
+                        }
+                        for a in args {
+                            self.expr(a);
+                        }
+                        self.emit(ByteInst::ExportNs);
+                        self.emit(ByteInst::ConstVoid);
+                        return;
+                    }
                     // Batch FV: builtin global calls (Number,
                     // isFinite, parseFloat, ...) and calls through
                     // global variables holding functions.
@@ -2137,7 +2199,7 @@ impl Lower {
                             self.emit(ByteInst::ConstVoid);
                             return;
                         }
-                        self.emit(ByteInst::LoadExports);
+                        self.emit(ByteInst::LoadModuleExports);
                         for a in args {
                             self.expr(a);
                         }
@@ -2272,7 +2334,7 @@ impl Lower {
                     && self.global_slot("module").is_none()
                     && !self.fn_index.contains_key("module")
                 {
-                    self.emit(ByteInst::LoadExports);
+                    self.emit(ByteInst::LoadModuleExports);
                     return;
                 }
                 self.expr(obj);
@@ -3401,6 +3463,10 @@ fn free_vars(body: &[Stmt], params: &[String], fn_index: &HashMap<String, u32>) 
                     | "Function"
                     | "performance"
                     | "__anagama_dynamic_import__"
+                    | "__anagama_import_namespace__"
+                    | "__anagama_export_from__"
+                    | "__anagama_export_star__"
+                    | "__anagama_export_ns__"
             )
         {
             return;
@@ -4131,6 +4197,30 @@ type EmitterListeners =
 
 /// Module resolution mode: selects the package.json condition set
 /// (`require` vs `import`) for `exports`/`imports`.
+/// A module whose evaluation is in progress: circular importers get
+/// its current partial exports (or ESM namespace) instead of starting
+/// a second evaluation.
+#[derive(Clone)]
+struct PendingModule {
+    exports_cell: usize,
+    is_module: bool,
+    named: Vec<(String, String)>,
+    globals: Vec<String>,
+    gbase: u32,
+    has_default: bool,
+    default_named: bool,
+    cjs_named: Vec<String>,
+    namespace: Option<Value>,
+}
+
+struct EsmNsSpec<'a> {
+    named: &'a [(String, String)],
+    globals: &'a [String],
+    gbase: u32,
+    has_default: bool,
+    default_named: bool,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SpecMode {
     Require,
@@ -4205,6 +4295,12 @@ pub struct DynVm<'m> {
     /// a frame). Indices into `exports_cells` (DynFn stays Send).
     exports_stack: Vec<usize>,
     exports_cells: Vec<Rc<RefCell<Value>>>,
+    /// CJS `exports` alias per exports cell: the object bound to the
+    /// `exports` identifier when the module started. `module.exports`
+    /// replacement moves the cell, not this alias.
+    exports_alias: Vec<Value>,
+    /// Modules that are mid-evaluation (circular require/import).
+    pending_modules: std::collections::HashMap<String, PendingModule>,
     /// Exports cell index of the currently executing template's
     /// home module (Batch GE), saved/restored per call.
     active_exports: Option<usize>,
@@ -9065,6 +9161,8 @@ impl<'m> DynVm<'m> {
             base_dir: std::path::PathBuf::from("."),
             exports_stack: Vec::new(),
             exports_cells: Vec::new(),
+            exports_alias: Vec::new(),
+            pending_modules: std::collections::HashMap::new(),
             active_exports: None,
             strict_code: false,
             require_cache: std::collections::HashMap::new(),
@@ -9112,6 +9210,7 @@ impl<'m> DynVm<'m> {
         vm.template_objects.resize(tcount as usize, None);
         // CJS default exports is an empty object (Batch FR).
         let o = vm.empty_obj();
+        vm.exports_alias.push(o.clone());
         vm.exports_cells.push(Rc::new(RefCell::new(o)));
         vm.exports_stack.push(0);
         // Bootstrap the Object prototype first: every later
@@ -21694,6 +21793,9 @@ impl<'m> DynVm<'m> {
         for c in &self.exports_cells {
             work.push(c.borrow().clone());
         }
+        for v in &self.exports_alias {
+            work.push(v.clone());
+        }
         for v in self.require_cache.values() {
             work.push(v.clone());
         }
@@ -32055,80 +32157,180 @@ impl<'m> DynVm<'m> {
         Ok(entries)
     }
 
-    /// ESM namespace shape for dynamic import, in Node's sorted key
-    /// order. A lone default export is `{ default: value }` (never the raw
-    /// value); a default beside named exports is already the `default`
-    /// property of the surface, so the whole surface is copied.
-    fn esm_namespace(
-        &mut self,
-        surface: Value,
-        has_default: bool,
-        default_is_named: bool,
-    ) -> Result<Value, DynFlow> {
-        let ns = self.empty_obj();
-        if has_default && !default_is_named {
-            let _ = self.dyn_field_set(&ns, "default", surface);
-            return Ok(ns);
-        }
-        let mut entries = self.surface_entries(&surface)?;
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
-        for (k, v) in entries {
-            let _ = self.dyn_field_set(&ns, &k, v);
-        }
-        Ok(ns)
+    /// Create a synthetic zero-argument getter closure reading
+    /// `source[field]` (a captured object, so re-exported and
+    /// function exports stay live when the exporting module mutates
+    /// its binding).
+    fn forwarding_getter(&mut self, source: Value, field: &str) -> Value {
+        let func = (self.module.functions.len() + self.extra_fns.len()) as u32;
+        self.extra_fns.push(DynFn {
+            name: format!("__export_get_{field}"),
+            params: Vec::new(),
+            locals: vec!["__esm_source".to_string()],
+            cell_locals: Vec::new(),
+            rest_index: None,
+            this_offset: 0,
+            non_constructible: true,
+            strict: true,
+            home_exports: None,
+            source: None,
+            generator: false,
+            async_fn: false,
+            code: vec![
+                ByteInst::LoadLocal(0),
+                ByteInst::FieldGet(field.to_string()),
+                ByteInst::Return,
+            ],
+        });
+        Value::Fn(Rc::new(anagama_interp::ClosureVal {
+            func,
+            proto: Rc::new(RefCell::new(None)),
+            props: Rc::new(RefCell::new(Vec::new())),
+            captures: Rc::new(RefCell::new(vec![source])),
+        }))
     }
 
-    /// PAH58: replace the ESM namespace's data properties with getters that
-    /// read the module's live global slots. Node's ESM namespace properties
-    /// are accessors over the module bindings, so a mutation after import
-    /// (`export let n = 1; n++`) is observable through `import()`. Each
-    /// getter is a tiny synthetic template `LoadGlobal(i); Return`; the
-    /// module's globals stay appended to the VM global table after its
-    /// execution, so the read stays live.
-    fn install_live_export_getters(
+    /// Synthetic getter returning the captured value itself
+    /// (`export * as ns from`).
+    fn identity_getter(&mut self, value: Value, field: &str) -> Value {
+        let func = (self.module.functions.len() + self.extra_fns.len()) as u32;
+        self.extra_fns.push(DynFn {
+            name: format!("__export_ns_{field}"),
+            params: Vec::new(),
+            locals: vec!["__esm_ns".to_string()],
+            cell_locals: Vec::new(),
+            rest_index: None,
+            this_offset: 0,
+            non_constructible: true,
+            strict: true,
+            home_exports: None,
+            source: None,
+            generator: false,
+            async_fn: false,
+            code: vec![ByteInst::LoadLocal(0), ByteInst::Return],
+        });
+        Value::Fn(Rc::new(anagama_interp::ClosureVal {
+            func,
+            proto: Rc::new(RefCell::new(None)),
+            props: Rc::new(RefCell::new(Vec::new())),
+            captures: Rc::new(RefCell::new(vec![value])),
+        }))
+    }
+
+    fn install_getter(&mut self, target: &Value, name: &str, getter: Value) {
+        let mut av = anagama_interp::ArrVal::new(vec![getter, Value::Void]);
+        av.set_prop("__anagama_accessor", Value::Bool(true));
+        let _ = self.dyn_field_set(target, name, Value::Arr(Rc::new(RefCell::new(av))));
+    }
+
+    /// Live getter over a module global slot.
+    fn global_export_getter(&mut self, gi: u32, name: &str) -> Value {
+        let func = (self.module.functions.len() + self.extra_fns.len()) as u32;
+        self.extra_fns.push(DynFn {
+            name: format!("__export_get_{name}"),
+            params: Vec::new(),
+            locals: Vec::new(),
+            cell_locals: Vec::new(),
+            rest_index: None,
+            this_offset: 0,
+            non_constructible: true,
+            strict: true,
+            home_exports: None,
+            source: None,
+            generator: false,
+            async_fn: false,
+            code: vec![ByteInst::LoadGlobal(gi), ByteInst::Return],
+        });
+        Value::Fn(Rc::new(anagama_interp::ClosureVal {
+            func,
+            proto: Rc::new(RefCell::new(None)),
+            props: Rc::new(RefCell::new(Vec::new())),
+            captures: Rc::new(RefCell::new(Vec::new())),
+        }))
+    }
+
+    /// Populate an ESM namespace object with Node's property shape and
+    /// live bindings. Global-backed exports are getters over the
+    /// module's global slot; other exports (functions, re-exports)
+    /// forward to the module exports surface, which itself carries
+    /// live getters for re-exports.
+    fn fill_esm_namespace(
         &mut self,
         ns: &Value,
-        named: &[(String, String)],
-        globals: &[String],
-        gbase: u32,
-        has_default_export: bool,
-    ) {
-        for (export_name, local) in named {
-            // `export default <expr>` is a snapshot binding, not a live
-            // alias; `export { x as default }` (has_default_export false)
-            // stays live.
-            if export_name == "default" && has_default_export {
-                continue;
-            }
-            let Some(gi) = globals.iter().position(|g| g == local) else {
-                continue;
-            };
-            let func = (self.module.functions.len() + self.extra_fns.len()) as u32;
-            self.extra_fns.push(DynFn {
-                name: format!("__export_get_{export_name}"),
-                params: Vec::new(),
-                locals: Vec::new(),
-                cell_locals: Vec::new(),
-                rest_index: None,
-                this_offset: 0,
-                non_constructible: true,
-                strict: true,
-                home_exports: None,
-                source: None,
-                generator: false,
-                async_fn: false,
-                code: vec![ByteInst::LoadGlobal(gbase + gi as u32), ByteInst::Return],
-            });
-            let getter = Value::Fn(Rc::new(anagama_interp::ClosureVal {
-                func,
-                proto: Rc::new(RefCell::new(None)),
-                props: Rc::new(RefCell::new(Vec::new())),
-                captures: Rc::new(RefCell::new(Vec::new())),
-            }));
-            let mut av = anagama_interp::ArrVal::new(vec![getter, Value::Void]);
-            av.set_prop("__anagama_accessor", Value::Bool(true));
-            let _ = self.dyn_field_set(ns, export_name, Value::Arr(Rc::new(RefCell::new(av))));
+        surface: Value,
+        spec: &EsmNsSpec<'_>,
+    ) -> Result<(), DynFlow> {
+        let has_default = spec.has_default;
+        let named = spec.named;
+        if has_default && !spec.default_named {
+            let _ = self.dyn_field_set(ns, "default", surface);
+            return Ok(());
         }
+        let mut keys: Vec<String> = named.iter().map(|(e, _)| e.clone()).collect();
+        if has_default {
+            keys.push("default".to_string());
+        }
+        if Self::is_object_value(&surface) {
+            for (k, _) in self.surface_entries(&surface)? {
+                keys.push(k);
+            }
+        }
+        keys.sort();
+        keys.dedup();
+        for k in keys {
+            let global_local = named
+                .iter()
+                .find(|(e, _)| e == &k)
+                .map(|(_, l)| l.clone())
+                .and_then(|l| {
+                    spec.globals
+                        .iter()
+                        .position(|g| g == &l)
+                        .map(|gi| spec.gbase + gi as u32)
+                });
+            let getter = if let Some(gi) = global_local {
+                self.global_export_getter(gi, &k)
+            } else {
+                self.forwarding_getter(surface.clone(), &k)
+            };
+            self.install_getter(ns, &k, getter);
+        }
+        Ok(())
+    }
+
+    /// ESM namespace view returned by `require()` of an ESM module
+    /// (Node v26): the module namespace plus an enumerable
+    /// `__esModule: true` when the module has a `default` export. The
+    /// view is a distinct object from the `import()` namespace and its
+    /// properties stay live.
+    fn require_esm_view(&mut self, ns: Value, has_default_key: bool) -> Result<Value, DynFlow> {
+        if !has_default_key {
+            return Ok(ns);
+        }
+        let view = self.empty_obj();
+        let mut keys = vec!["__esModule".to_string()];
+        for (k, _) in self.surface_entries(&ns)? {
+            if k != "__esModule" {
+                keys.push(k);
+            }
+        }
+        keys.sort();
+        for k in keys {
+            if k == "__esModule" {
+                let _ = self.dyn_field_set(&view, "__esModule", Value::Bool(true));
+            } else {
+                let getter = self.forwarding_getter(ns.clone(), &k);
+                self.install_getter(&view, &k, getter);
+            }
+        }
+        Ok(view)
+    }
+
+    fn esm_namespace_has_default(&mut self, ns: &Value) -> Result<bool, DynFlow> {
+        Ok(self
+            .surface_entries(ns)?
+            .iter()
+            .any(|(k, _)| k == "default"))
     }
 
     /// CJS namespace shape for dynamic import, matching Node: `default`
@@ -32156,6 +32358,52 @@ impl<'m> DynVm<'m> {
             let _ = self.dyn_field_set(&ns, &k, v);
         }
         Ok(ns)
+    }
+
+    /// Value seen by a circular importer while `key` is mid-evaluation.
+    fn pending_module_value(
+        &mut self,
+        key: &str,
+        pm: PendingModule,
+        mode: SpecMode,
+    ) -> Result<Value, DynFlow> {
+        let surface = self
+            .exports_cells
+            .get(pm.exports_cell)
+            .map(|c| c.borrow().clone())
+            .unwrap_or(Value::Void);
+        if pm.is_module {
+            let ns = match &pm.namespace {
+                Some(ns) => ns.clone(),
+                None => {
+                    let ns = self.empty_obj();
+                    let spec = EsmNsSpec {
+                        named: &pm.named,
+                        globals: &pm.globals,
+                        gbase: pm.gbase,
+                        has_default: pm.has_default,
+                        default_named: pm.default_named,
+                    };
+                    self.fill_esm_namespace(&ns, surface, &spec)?;
+                    if let Some(store) = self.pending_modules.get_mut(key) {
+                        store.namespace = Some(ns.clone());
+                    }
+                    ns
+                }
+            };
+            match mode {
+                SpecMode::Import => Ok(ns),
+                SpecMode::Require => {
+                    let has_default = self.esm_namespace_has_default(&ns)?;
+                    self.require_esm_view(ns, has_default)
+                }
+            }
+        } else {
+            match mode {
+                SpecMode::Require => Ok(surface),
+                SpecMode::Import => self.cjs_namespace(surface, &pm.cjs_named),
+            }
+        }
     }
 
     /// Load + execute a required module (Batch FR): resolves
@@ -32301,6 +32549,9 @@ impl<'m> DynVm<'m> {
             if let Some(v) = cached {
                 return Ok(v.clone());
             }
+            if let Some(pm) = self.pending_modules.get(&key).cloned() {
+                return self.pending_module_value(&key, pm, mode);
+            }
             let host = self
                 .host
                 .as_mut()
@@ -32380,11 +32631,28 @@ impl<'m> DynVm<'m> {
         self.shapes
             .borrow_mut()
             .extend(loaded.shapes.iter().cloned());
+        let named_exports = named_export_locals(&out.module);
+        let cjs_named = anagama_syntax::cjs_named_exports(&text);
         let exports_cell_idx = {
             let cell_obj = self.empty_obj();
+            self.exports_alias.push(cell_obj.clone());
             self.exports_cells.push(Rc::new(RefCell::new(cell_obj)));
             self.exports_cells.len() - 1
         };
+        self.pending_modules.insert(
+            resolved.clone(),
+            PendingModule {
+                exports_cell: exports_cell_idx,
+                is_module: loaded.is_module,
+                named: named_exports.clone(),
+                globals: loaded.globals.clone(),
+                gbase,
+                has_default: loaded.has_default_export,
+                default_named: loaded.default_export_named,
+                cjs_named: cjs_named.clone(),
+                namespace: None,
+            },
+        );
         // Reserve template-object cache slots for this module's sites
         // (Batch PAH48), so ids never alias between modules.
         let tbase = self.template_objects.len() as u32;
@@ -32462,35 +32730,42 @@ impl<'m> DynVm<'m> {
             .and_then(|i| self.exports_cells.get(i))
             .map(|c| c.borrow().clone())
             .unwrap_or(Value::Void);
+        let pending = self.pending_modules.remove(&resolved);
         match r {
             Ok(_) => {
-                // Build both surfaces once: require sees the raw exports,
-                // import sees Node's namespace shape (ESM: sorted exports
-                // with a lone default wrapped; CJS: `{ default, ...named }`).
-                let namespace = if loaded.is_module {
-                    let ns = self.esm_namespace(
-                        exports.clone(),
-                        loaded.has_default_export,
-                        loaded.default_export_named,
-                    )?;
-                    let named = named_export_locals(&out.module);
-                    self.install_live_export_getters(
-                        &ns,
-                        &named,
-                        &loaded.globals,
+                if loaded.is_module {
+                    // Node v26: require(esm) and import() both return
+                    // the module namespace; require() adds an
+                    // enumerable __esModule marker when a default
+                    // export is present.
+                    let ns = pending
+                        .and_then(|p| p.namespace)
+                        .unwrap_or_else(|| self.empty_obj());
+                    let spec = EsmNsSpec {
+                        named: &named_exports,
+                        globals: &loaded.globals,
                         gbase,
-                        loaded.has_default_export,
-                    );
-                    ns
+                        has_default: loaded.has_default_export,
+                        default_named: loaded.default_export_named,
+                    };
+                    self.fill_esm_namespace(&ns, exports.clone(), &spec)?;
+                    let has_default = self.esm_namespace_has_default(&ns)?;
+                    let req_view = self.require_esm_view(ns.clone(), has_default)?;
+                    self.require_cache
+                        .insert(resolved.clone(), req_view.clone());
+                    self.import_cache.insert(resolved, ns.clone());
+                    match mode {
+                        SpecMode::Import => Ok(ns),
+                        SpecMode::Require => Ok(req_view),
+                    }
                 } else {
-                    let named = anagama_syntax::cjs_named_exports(&text);
-                    self.cjs_namespace(exports.clone(), &named)?
-                };
-                self.require_cache.insert(resolved.clone(), exports.clone());
-                self.import_cache.insert(resolved, namespace.clone());
-                match mode {
-                    SpecMode::Import => Ok(namespace),
-                    SpecMode::Require => Ok(exports),
+                    let namespace = self.cjs_namespace(exports.clone(), &cjs_named)?;
+                    self.require_cache.insert(resolved.clone(), exports.clone());
+                    self.import_cache.insert(resolved, namespace.clone());
+                    match mode {
+                        SpecMode::Import => Ok(namespace),
+                        SpecMode::Require => Ok(exports),
+                    }
                 }
             }
             Err(e) => Err(e),
@@ -34712,10 +34987,106 @@ impl<'m> DynVm<'m> {
                         .active_exports
                         .or_else(|| self.exports_stack.last().copied());
                     let v = idx
+                        .and_then(|i| self.exports_alias.get(i))
+                        .cloned()
+                        .unwrap_or(Value::Void);
+                    stack.push(v);
+                }
+                ByteInst::LoadModuleExports => {
+                    let idx = self
+                        .active_exports
+                        .or_else(|| self.exports_stack.last().copied());
+                    let v = idx
                         .and_then(|i| self.exports_cells.get(i))
                         .map(|c| c.borrow().clone())
                         .unwrap_or(Value::Void);
                     stack.push(v);
+                }
+                ByteInst::ImportNamespace => {
+                    let spec_v = stack.pop().ok_or("D0 stack underflow")?;
+                    let spec = match &spec_v {
+                        Value::Str(s) => s.clone(),
+                        other => other.to_display(),
+                    };
+                    match self.require_module_mode(&spec, SpecMode::Import) {
+                        Ok(v) => stack.push(v),
+                        Err(DynFlow::Throw(e)) => unwind(&mut handlers, &mut stack, &mut pc, e)?,
+                        Err(e) => return Err(e),
+                    }
+                }
+                ByteInst::ExportFrom => {
+                    let imported_v = stack.pop().ok_or("D0 stack underflow")?;
+                    let exported_v = stack.pop().ok_or("D0 stack underflow")?;
+                    let spec_v = stack.pop().ok_or("D0 stack underflow")?;
+                    let imported = imported_v.to_display();
+                    let exported = exported_v.to_display();
+                    let spec = spec_v.to_display();
+                    match self.require_module_mode(&spec, SpecMode::Import) {
+                        Ok(ns) => {
+                            let idx = self
+                                .active_exports
+                                .or_else(|| self.exports_stack.last().copied());
+                            if let Some(target) = idx
+                                .and_then(|i| self.exports_cells.get(i))
+                                .map(|c| c.borrow().clone())
+                                && Self::is_object_value(&target)
+                            {
+                                let getter = self.forwarding_getter(ns, &imported);
+                                self.install_getter(&target, &exported, getter);
+                            }
+                        }
+                        Err(DynFlow::Throw(e)) => unwind(&mut handlers, &mut stack, &mut pc, e)?,
+                        Err(e) => return Err(e),
+                    }
+                }
+                ByteInst::ExportStar => {
+                    let spec_v = stack.pop().ok_or("D0 stack underflow")?;
+                    let spec = spec_v.to_display();
+                    match self.require_module_mode(&spec, SpecMode::Import) {
+                        Ok(ns) => {
+                            let idx = self
+                                .active_exports
+                                .or_else(|| self.exports_stack.last().copied());
+                            if let Some(target) = idx
+                                .and_then(|i| self.exports_cells.get(i))
+                                .map(|c| c.borrow().clone())
+                                && Self::is_object_value(&target)
+                            {
+                                for (k, _) in self.surface_entries(&ns)? {
+                                    if k == "default" {
+                                        continue;
+                                    }
+                                    let getter = self.forwarding_getter(ns.clone(), &k);
+                                    self.install_getter(&target, &k, getter);
+                                }
+                            }
+                        }
+                        Err(DynFlow::Throw(e)) => unwind(&mut handlers, &mut stack, &mut pc, e)?,
+                        Err(e) => return Err(e),
+                    }
+                }
+                ByteInst::ExportNs => {
+                    let exported_v = stack.pop().ok_or("D0 stack underflow")?;
+                    let spec_v = stack.pop().ok_or("D0 stack underflow")?;
+                    let exported = exported_v.to_display();
+                    let spec = spec_v.to_display();
+                    match self.require_module_mode(&spec, SpecMode::Import) {
+                        Ok(ns) => {
+                            let idx = self
+                                .active_exports
+                                .or_else(|| self.exports_stack.last().copied());
+                            if let Some(target) = idx
+                                .and_then(|i| self.exports_cells.get(i))
+                                .map(|c| c.borrow().clone())
+                                && Self::is_object_value(&target)
+                            {
+                                let getter = self.identity_getter(ns, &exported);
+                                self.install_getter(&target, &exported, getter);
+                            }
+                        }
+                        Err(DynFlow::Throw(e)) => unwind(&mut handlers, &mut stack, &mut pc, e)?,
+                        Err(e) => return Err(e),
+                    }
                 }
                 ByteInst::StoreExports => {
                     let v = stack.pop().ok_or("D0 stack underflow")?;
@@ -41213,8 +41584,11 @@ console.log(Object.prototype.toString.call(new Boolean(false)));
         // Node realpaths before scoping: a symlinked entry under
         // node_modules is governed by its real location's package.json
         // (type:module here), not by the node_modules boundary.
-        let out =
-            anagama_syntax::parse_source("const v = require(\"pkg/x.js\");\nconsole.log(v);\n");
+        // Node v26 require(esm): the module namespace is returned, so
+        // the default export lives at `.default` (with __esModule).
+        let out = anagama_syntax::parse_source(
+            "const v = require(\"pkg/x.js\");\nconsole.log(v.default);\nconsole.log(Object.keys(v).join(\",\"));\n",
+        );
         let m = lower_dyn(&out.module).unwrap();
         let host = anagama_host::SimHost::new(0)
             .with_file("/modtest/package.json", "{\"type\":\"module\"}")
@@ -41227,7 +41601,7 @@ console.log(Object.prototype.toString.call(new Boolean(false)));
             .with_host(Box::new(host))
             .with_base_dir(std::path::PathBuf::from("/modtest"));
         vm.call("main", &[]).unwrap();
-        assert_eq!(vm.output, vec!["true", "5"]);
+        assert_eq!(vm.output, vec!["true", "5", "__esModule,default"]);
     }
 
     #[test]
@@ -42209,6 +42583,153 @@ console.log(r.w);
             .with_base_dir(std::path::PathBuf::from("/modtest"));
         vm.call("main", &[]).unwrap();
         assert_eq!(vm.output, vec!["42", "42", "20"]);
+    }
+
+    #[test]
+    fn d0_reexports_and_static_import_live_bindings() {
+        // Node: re-export bindings are live; static imports read the
+        // module namespace accessors, not a snapshot; `export *`
+        // carries named bindings and `export * as ns` exposes the
+        // source namespace.
+        let out = anagama_syntax::parse_source(
+            "import { y, n, inc, ns } from \"./reexp.mjs\";\nconsole.log(Object.keys(ns).sort().join(\",\"));\nconsole.log(y, n, ns.x);\ninc();\nconsole.log(n);\n",
+        );
+        let m = lower_dyn(&out.module).unwrap();
+        let host = anagama_host::SimHost::new(0)
+            .with_file(
+                "/modtest/dep.mjs",
+                "export let n = 1;\nexport function inc() { n++; }\nexport const x = 10;\n",
+            )
+            .with_file(
+                "/modtest/reexp.mjs",
+                "export { x as y, n } from './dep.mjs';\nexport * from './dep.mjs';\nexport * as ns from './dep.mjs';\n",
+            );
+        let mut vm = DynVm::new(&m)
+            .with_host(Box::new(host))
+            .with_base_dir(std::path::PathBuf::from("/modtest"));
+        vm.call("main", &[]).unwrap();
+        assert_eq!(vm.output, vec!["inc,n,x", "10 1 10", "2"]);
+    }
+
+    #[test]
+    fn d0_cjs_exports_alias_survives_module_exports_replacement() {
+        // CJS `exports` is bound to the initial object; replacing
+        // module.exports does not re-point it (Node: final exports has
+        // only y).
+        let out = anagama_syntax::parse_source(
+            "const m = require(\"./a.cjs\");\nconsole.log(Object.keys(m).join(\",\"));\n",
+        );
+        let m = lower_dyn(&out.module).unwrap();
+        let host = anagama_host::SimHost::new(0).with_file(
+            "/modtest/a.cjs",
+            "exports.x = 1;\nmodule.exports = { y: 2 };\nexports.z = 3;\n",
+        );
+        let mut vm = DynVm::new(&m)
+            .with_host(Box::new(host))
+            .with_base_dir(std::path::PathBuf::from("/modtest"));
+        vm.call("main", &[]).unwrap();
+        assert_eq!(vm.output, vec!["y"]);
+    }
+
+    #[test]
+    fn d0_cjs_circular_require_gets_partial_exports() {
+        // Node caches a module before evaluating it; a cycle sees the
+        // partial exports object and the final mutation is visible.
+        let out = anagama_syntax::parse_source(
+            "const a = require(\"./a.cjs\");\nconsole.log(a.fromB, a.val);\n",
+        );
+        let m = lower_dyn(&out.module).unwrap();
+        let host = anagama_host::SimHost::new(0)
+            .with_file(
+                "/modtest/a.cjs",
+                "exports.val = 1;\nconst b = require(\"./b.cjs\");\nexports.fromB = b.name;\nexports.val = 2;\n",
+            )
+            .with_file(
+                "/modtest/b.cjs",
+                "const a = require(\"./a.cjs\");\nexports.name = \"b\" + a.val;\n",
+            );
+        let mut vm = DynVm::new(&m)
+            .with_host(Box::new(host))
+            .with_base_dir(std::path::PathBuf::from("/modtest"));
+        vm.call("main", &[]).unwrap();
+        assert_eq!(vm.output, vec!["b1 2"]);
+    }
+
+    #[test]
+    fn d0_esm_circular_import_hoists_functions_and_keeps_tdz() {
+        // Node: exported functions are initialized before dependency
+        // evaluation (visible through a cycle); a `const` not yet
+        // evaluated reads as ReferenceError through the namespace.
+        let out = anagama_syntax::parse_source("import \"./a.mjs\";\n");
+        let m = lower_dyn(&out.module).unwrap();
+        let host = anagama_host::SimHost::new(0)
+            .with_file(
+                "/modtest/a.mjs",
+                "import { b } from \"./b.mjs\";\nexport function fa() { return \"a\"; }\nexport const av = \"av\";\nconsole.log(\"a sees\", b);\n",
+            )
+            .with_file(
+                "/modtest/b.mjs",
+                "import { fa, av } from \"./a.mjs\";\nconsole.log(\"b sees fa\", typeof fa, \"av\", (() => { try { return av; } catch (e) { return e.name; } })());\nexport const b = \"b\";\n",
+            );
+        let mut vm = DynVm::new(&m)
+            .with_host(Box::new(host))
+            .with_base_dir(std::path::PathBuf::from("/modtest"));
+        vm.call("main", &[]).unwrap();
+        assert_eq!(
+            vm.output,
+            vec!["b sees fa function av ReferenceError", "a sees b"]
+        );
+    }
+
+    #[test]
+    fn d0_require_of_esm_returns_live_namespace_view() {
+        // Node v26: require(esm) returns the module namespace (live
+        // getters); a default export adds enumerable __esModule: true.
+        let out = anagama_syntax::parse_source(
+            "const d = require(\"./dep.mjs\");\nconsole.log(Object.keys(d).join(\",\"));\nconsole.log(d.n); d.inc(); console.log(d.n);\nconst e = require(\"./def.mjs\");\nconsole.log(Object.keys(e).join(\",\"));\nconsole.log(e.default);\n",
+        );
+        let m = lower_dyn(&out.module).unwrap();
+        let host = anagama_host::SimHost::new(0)
+            .with_file(
+                "/modtest/dep.mjs",
+                "export let n = 1;\nexport function inc() { n++; }\nexport const x = 10;\n",
+            )
+            .with_file("/modtest/def.mjs", "export default 42;\n");
+        let mut vm = DynVm::new(&m)
+            .with_host(Box::new(host))
+            .with_base_dir(std::path::PathBuf::from("/modtest"));
+        vm.call("main", &[]).unwrap();
+        assert_eq!(
+            vm.output,
+            vec!["inc,n,x", "1", "2", "__esModule,default", "42"]
+        );
+    }
+
+    #[test]
+    fn d0_top_level_await_and_import_meta_are_explicit_errs() {
+        let out = anagama_syntax::parse_source("const v = await Promise.resolve(1);\n");
+        let mut err = out.errors.join("; ");
+        if err.is_empty() {
+            match lower_dyn(&out.module) {
+                Ok(m) => {
+                    let mut vm = DynVm::new(&m);
+                    if let Err(e) = vm.call("main", &[]) {
+                        err = e;
+                    }
+                }
+                Err(e) => err = e.join("; "),
+            }
+        }
+        assert!(
+            err.contains("await"),
+            "expected an explicit await Err, got {err}"
+        );
+        let out = anagama_syntax::parse_source("console.log(import.meta.url);\n");
+        let msg = out.errors.join("; ");
+        assert!(
+            msg.contains("import.meta"),
+            "expected explicit import.meta Err, got {msg}"
+        );
     }
 
     #[test]
