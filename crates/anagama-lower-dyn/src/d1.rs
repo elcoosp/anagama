@@ -4142,7 +4142,7 @@ fn lower_fn_full(
                 // tagged Void that FieldSet no-ops, and
                 // StoreExports drops its value. Same-module reads
                 // of own exports still Err (FieldGet on Void).
-                ByteInst::LoadExports => {
+                ByteInst::LoadExports | ByteInst::LoadModuleExports => {
                     let v = lo.const_f(0.0);
                     lo.exports_void.insert(v);
                     lo.push_k(v, Kind::Void);

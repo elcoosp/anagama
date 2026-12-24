@@ -2839,6 +2839,10 @@ const D0_CASES: &[(&str, &str)] = &[
         "function show(l, v) { console.log(l + \":\" + v); }\nfunction t(l, f) { try { console.log(l + \":\" + f()); } catch (e) { console.log(l + \":\" + e.name); } }\nshow(\"r1\", String.raw`a\\nb`);\nshow(\"r2\", String.raw`x${1}y${2}z`);\nshow(\"r3\", String.raw({ raw: { length: 2, 0: \"x\", 1: \"y\" } }, \"!\"));\nshow(\"r4\", String.raw({ raw: \"ab\" }, \"-\"));\nshow(\"r5\", String.raw({ raw: 5 }));\nshow(\"r6\", String.raw({ raw: [\"a\",\"b\",\"c\",\"d\"] }, 1, undefined));\nshow(\"r7\", String.raw({ raw: [,\"b\"] }));\nt(\"rnull\", function(){ return String.raw({ raw: null }); });\nt(\"rnone\", function(){ return String.raw(); });\nt(\"iwf\", function(){ return \"ok\".isWellFormed(); });\nt(\"twf\", function(){ return \"ok\".toWellFormed(); });\nt(\"piwf\", function(){ return String.prototype.isWellFormed.call(123); });\nt(\"ptwf\", function(){ return String.prototype.toWellFormed.call(123); });\nt(\"pin\", function(){ return String.prototype.isWellFormed.call(null); });\nt(\"pis\", function(){ return String.prototype.isWellFormed.call(Symbol(\"x\")); });\nt(\"pobj\", function(){ return String.prototype.isWellFormed.call({toString: function(){ return \"hi\"; }}); });\nshow(\"read\", typeof \"\".isWellFormed + \"|\" + (String.prototype.isWellFormed === String.prototype.isWellFormed));\n",
     ),
     (
+        "d0-hoisted-fn-decl-vs-const-tdz",
+        "console.log(typeof f);\nconsole.log(f());\ntry { console.log(v); } catch (e) { console.log(e.name); }\ntry { console.log(g); } catch (e) { console.log(e.name); }\nfunction f() { return 1; }\nconst v = 2;\nlet g = 3;\n",
+    ),
+    (
         "d0-number-is-edges",
         "function show(l, v) { console.log(l + \":\" + v); }\nshow(\"nan\", Number.isNaN(NaN) + \",\" + Number.isNaN(\"NaN\") + \",\" + Number.isNaN(undefined) + \",\" + Number.isNaN(0/0));\nshow(\"fin\", Number.isFinite(1) + \",\" + Number.isFinite(\"1\") + \",\" + Number.isFinite(Infinity) + \",\" + Number.isFinite(NaN));\nshow(\"int\", Number.isInteger(1.0) + \",\" + Number.isInteger(1.5) + \",\" + Number.isInteger(-0) + \",\" + Number.isInteger(\"1\") + \",\" + Number.isInteger(Infinity));\nshow(\"safe\", Number.isSafeInteger(9007199254740991) + \",\" + Number.isSafeInteger(9007199254740992) + \",\" + Number.isSafeInteger(-9007199254740991));\nshow(\"consts\", Number.MAX_SAFE_INTEGER + \"|\" + Number.MIN_SAFE_INTEGER + \"|\" + Number.EPSILON + \"|\" + Number.MIN_VALUE);\nshow(\"parse\", Number.parseInt(\"42\") + \",\" + Number.parseFloat(\"3.5\"));\n",
     ),
@@ -2851,6 +2855,164 @@ const D0_CASES: &[(&str, &str)] = &[
         "function f(a, b) { return a + b; }\nconst arrow = (a) => a + 1;\nconst obj = { m(a) { return a; } };\nconst asyncFn = async function af(a) { return a; };\nconst bound = f.bind(null, 1);\nconsole.log(typeof arrow.prototype, \"prototype\" in arrow);\nconsole.log(typeof obj.m.prototype, \"prototype\" in obj.m);\nconsole.log(typeof asyncFn.prototype);\nconsole.log(typeof bound.prototype, \"prototype\" in bound);\nconsole.log(typeof Math.max.prototype);\nconsole.log(typeof Function.prototype.prototype);\nconsole.log(Object.getOwnPropertyNames(bound).join(\",\"));\nconsole.log(Object.getOwnPropertyNames(f).join(\",\"));\nconsole.log(Object.getOwnPropertyDescriptor(bound, \"name\").value, Object.getOwnPropertyDescriptor(bound, \"length\").value);\nconsole.log(JSON.stringify(Object.getOwnPropertyDescriptor(arrow, \"prototype\")));\nconsole.log(Function.prototype.toString.call(new Proxy(f, {})));\nconsole.log(Function.prototype.bind.call(f, null, 3)(4));\nconsole.log(f.apply(null, null));\nconsole.log(f.apply(null, { length: 2, 0: 5, 1: 6 }));\nconsole.log(new Function(\"a\", \"return a * 2\").name);\nconsole.log(new Function(\"a\", \"return a * 2\")(21));\ntry { new obj.m(); console.log(\"newm:no\"); } catch (e) { console.log(\"newm:\" + e.name); }\ntry { new asyncFn(); console.log(\"newaf:no\"); } catch (e) { console.log(\"newaf:\" + e.name); }\ntry { Proxy({}, {}); console.log(\"proxycall:no\"); } catch (e) { console.log(\"proxycall:\" + e.name); }\ntry { Function.prototype.toString.call(new Proxy({}, {})); console.log(\"ts:no\"); } catch (e) { console.log(\"ts:\" + e.name); }\n",
     ),
 ];
+
+type ModFile<'a> = (&'a str, &'a str);
+type ModCase<'a> = (&'a str, &'a str, &'a [ModFile<'a>]);
+
+#[test]
+fn d0_module_interop_vs_node() {
+    // Multi-file D0 module semantics compared line-for-line with the
+    // host Node: CJS exports alias + module.exports replacement,
+    // circular CJS, ESM re-exports and live import bindings, circular
+    // ESM (hoisted function + TDZ), require(esm) namespace view, and
+    // default/named/namespace import interop across ESM and CJS.
+    let Some(node_bin) = node_bin() else {
+        eprintln!("node unavailable: D0 module interop comparison skipped");
+        return;
+    };
+    let cases: &[ModCase<'_>] = &[
+        (
+            "exports-replacement",
+            "main.cjs",
+            &[
+                (
+                    "main.cjs",
+                    "const m = require('./a.cjs');\nconsole.log(Object.keys(m).join(','));\n",
+                ),
+                (
+                    "a.cjs",
+                    "exports.x = 1;\nmodule.exports = { y: 2 };\nexports.z = 3;\n",
+                ),
+            ],
+        ),
+        (
+            "cjs-circular",
+            "main.cjs",
+            &[
+                (
+                    "main.cjs",
+                    "const a = require('./a.cjs');\nconsole.log(a.fromB, a.val);\n",
+                ),
+                (
+                    "a.cjs",
+                    "exports.val = 1;\nconst b = require('./b.cjs');\nexports.fromB = b.name;\nexports.val = 2;\n",
+                ),
+                (
+                    "b.cjs",
+                    "const a = require('./a.cjs');\nexports.name = 'b' + a.val;\n",
+                ),
+            ],
+        ),
+        (
+            "esm-reexports-live",
+            "main.mjs",
+            &[
+                (
+                    "main.mjs",
+                    "import { y, n, inc, ns } from './reexp.mjs';\nconsole.log(Object.keys(ns).sort().join(','));\nconsole.log(y, n, ns.x);\ninc();\nconsole.log(n);\n",
+                ),
+                (
+                    "dep.mjs",
+                    "export let n = 1;\nexport function inc() { n++; }\nexport const x = 10;\n",
+                ),
+                (
+                    "reexp.mjs",
+                    "export { x as y, n } from './dep.mjs';\nexport * from './dep.mjs';\nexport * as ns from './dep.mjs';\n",
+                ),
+            ],
+        ),
+        (
+            "esm-circular",
+            "main.mjs",
+            &[
+                ("main.mjs", "import './a.mjs';\n"),
+                (
+                    "a.mjs",
+                    "import { b } from './b.mjs';\nexport function fa() { return 'a'; }\nexport const av = 'av';\nconsole.log('a sees', b);\n",
+                ),
+                (
+                    "b.mjs",
+                    "import { fa, av } from './a.mjs';\nconsole.log('b sees fa', typeof fa, 'av', (() => { try { return av; } catch (e) { return e.name; } })());\nexport const b = 'b';\n",
+                ),
+            ],
+        ),
+        (
+            "require-esm-live",
+            "main.cjs",
+            &[
+                (
+                    "main.cjs",
+                    "const d = require('./dep.mjs');\nconsole.log(Object.keys(d).join(','));\nconsole.log(d.n); d.inc(); console.log(d.n);\nconst e = require('./def.mjs');\nconsole.log(Object.keys(e).join(','));\nconsole.log(e.default);\n",
+                ),
+                (
+                    "dep.mjs",
+                    "export let n = 1;\nexport function inc() { n++; }\nexport const x = 10;\n",
+                ),
+                ("def.mjs", "export default 42;\n"),
+            ],
+        ),
+        (
+            "import-interop",
+            "main.mjs",
+            &[
+                (
+                    "main.mjs",
+                    "import triple, { a } from './cjs.cjs';\nimport def, { x } from './esm.mjs';\nimport * as ns from './esm.mjs';\nconsole.log(triple(41), a, def, x, Object.keys(ns).join(','));\n",
+                ),
+                (
+                    "cjs.cjs",
+                    "module.exports = function(x) { return x + 1; };\nmodule.exports.a = 5;\n",
+                ),
+                (
+                    "esm.mjs",
+                    "export default 7;\nexport let x = 2;\nexport function bump() { x++; }\n",
+                ),
+            ],
+        ),
+    ];
+    let dir = std::env::temp_dir().join(format!("anagama-d0-mod-{}", std::process::id()));
+    for (name, entry, files) in cases {
+        let cdir = dir.join(name);
+        std::fs::create_dir_all(&cdir).unwrap();
+        let mut host = anagama_host::SimHost::new(0);
+        for (rel, src) in files.iter() {
+            std::fs::write(cdir.join(rel), src).unwrap();
+            let vpath = format!("/modtest/{rel}");
+            host = host.with_file(&vpath, src);
+        }
+        let entry_src = files.iter().find(|(r, _)| r == entry).unwrap().1;
+        let outcome = anagama_syntax::parse_source_with_path_keep_await(
+            entry_src,
+            std::path::Path::new(entry),
+        );
+        let hard: Vec<_> = outcome
+            .errors
+            .iter()
+            .filter(|e| !e.contains("ADR-30"))
+            .collect();
+        assert!(hard.is_empty(), "{name}: parse {hard:?}");
+        let m = anagama_lower_dyn::lower_dyn(&outcome.module)
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let mut vm = anagama_lower_dyn::DynVm::new(&m)
+            .with_host(Box::new(host))
+            .with_base_dir(std::path::PathBuf::from("/modtest"));
+        vm.call("main", &[])
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let d0_out = vm.output.join("\n");
+        let run = Command::new(&node_bin)
+            .arg(cdir.join(entry))
+            .output()
+            .unwrap();
+        assert!(
+            run.status.success(),
+            "{name}: node {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let node_out = String::from_utf8_lossy(&run.stdout).trim().to_string();
+        assert_eq!(d0_out, node_out, "{name}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
 
 #[test]
 fn d0_subset_vs_node() {

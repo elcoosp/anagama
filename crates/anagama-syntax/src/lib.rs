@@ -370,6 +370,10 @@ pub struct SyntaxModule {
     /// the ESM namespace and the CJS `{ default, ...named }` synthesis.
     #[serde(default)]
     pub is_module: bool,
+    /// Live ESM import bindings for D0 (unique local -> namespace temp,
+    /// imported property; None for a namespace import).
+    #[serde(default)]
+    pub live_imports: Vec<(String, String, Option<String>)>,
 }
 
 impl SyntaxModule {
@@ -487,6 +491,16 @@ struct Ctx {
     /// expression, so object-literal methods become top-level functions plus
     /// a function reference. Drained into the module after conversion.
     hoisted: Vec<FunctionDecl>,
+    /// Live ESM import bindings for D0: unique local name ->
+    /// (namespace temp name, imported property, None for namespace).
+    /// Reads of a live binding are rewritten to member reads on the
+    /// namespace temp, so mutations in the exporting module stay live
+    /// (Node's module namespace accessors).
+    live_imports: Vec<(String, String, Option<String>)>,
+    /// Hoisted function declaration names (module + default function
+    /// declarations), so `typeof f` before the declaration does not
+    /// fold to "undefined".
+    fn_decls: Vec<String>,
 }
 
 /// Class element context for `super` desugar (Batch PAH51): the local
@@ -536,6 +550,13 @@ impl Ctx {
             }
         }
         name.to_string()
+    }
+    /// Live import binding for a resolved (unique) local name, if any.
+    fn live_import(&self, unique: &str) -> Option<(String, Option<String>)> {
+        self.live_imports
+            .iter()
+            .find(|(u, _, _)| u == unique)
+            .map(|(_, tmp, field)| (tmp.clone(), field.clone()))
     }
     /// Make `name` visible in the current scope without shadow-renaming.
     /// `var` is function-scoped: a declaration in a try body is visible to
@@ -695,6 +716,7 @@ fn has_named_value_exports(body: &[Statement<'_>]) -> bool {
                 | Declaration::ClassDeclaration(_)
         ),
         Statement::ExportNamedDeclaration(d) => !d.specifiers.is_empty(),
+        Statement::ExportFromDeclaration(d) => !d.specifiers.is_empty(),
         Statement::ExportAllDeclaration(_) => true,
         _ => false,
     })
@@ -966,6 +988,15 @@ fn cjs_object_shorthand(toks: &[CjsTok], mut j: usize, names: &mut Vec<String>) 
                 push_cjs_name(names, name);
                 return;
             }
+            Some(CjsTok::Punct(':')) => {
+                // cjs-module-lexer reports a leading `name: function`
+                // property (and stops at the first property it does
+                // not recognize as a named export).
+                if matches!(toks.get(j + 2), Some(CjsTok::Ident(f)) if f == "function") {
+                    push_cjs_name(names, name);
+                }
+                return;
+            }
             Some(CjsTok::Ident(_)) => {
                 // cjs-module-lexer quirk for method prefixes:
                 // `{ async m() {} }` reports `async` and `{ set x(v) {} }`
@@ -1203,6 +1234,8 @@ fn parse_source_with_type_opts(
         private_stack: Vec::new(),
         source: source.to_string(),
         hoisted: Vec::new(),
+        live_imports: Vec::new(),
+        fn_decls: Vec::new(),
     };
     for d in &ret.diagnostics {
         ctx.err(format!("parse: {d}"));
@@ -1220,6 +1253,31 @@ fn parse_source_with_type_opts(
     };
     let default_merged = has_named_value_exports(&program.body);
     predeclare_var_decls(&mut ctx, &program.body);
+    for stmt in &program.body {
+        let name = match stmt {
+            Statement::FunctionDeclaration(f) => f.id.as_ref().map(|i| i.name.to_string()),
+            Statement::ExportDeclaration(e) => match &e.declaration {
+                Declaration::FunctionDeclaration(f) => f.id.as_ref().map(|i| i.name.to_string()),
+                _ => None,
+            },
+            Statement::ExportDefaultDeclaration(d) => match &d.declaration {
+                ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
+                    f.id.as_ref().map(|id| id.name.to_string())
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(n) = name {
+            ctx.fn_decls.push(n);
+        }
+    }
+    // ESM function declarations are initialized during module
+    // instantiation, before any dependency is evaluated. Hoist their
+    // export assignments ahead of the body (imports included) so a
+    // circular import observes the function while its module is still
+    // evaluating (Node's module namespace binding).
+    let mut hoisted_exports: Vec<Stmt> = Vec::new();
     for stmt in &program.body {
         match stmt {
             Statement::FunctionDeclaration(f) => {
@@ -1251,9 +1309,7 @@ fn parse_source_with_type_opts(
                         let nm = fd.name.clone();
                         module.functions.push(fd);
                         let local = Expr::Ident(nm.clone());
-                        module
-                            .toplevel
-                            .push(exports_assign_stmt(&mut ctx, &nm, local));
+                        hoisted_exports.push(exports_assign_stmt(&mut ctx, &nm, local));
                     }
                 }
                 Declaration::TSInterfaceDeclaration(iface) => {
@@ -1350,13 +1406,14 @@ fn parse_source_with_type_opts(
                 _ => ctx.err("unsupported export declaration in M1 subset"),
             },
             Statement::ImportDeclaration(d) => {
-                // Batch FU: ESM import desugars onto the D0
-                // require substrate: tmp = require(src), then
-                // per-specifier bindings (default/namespace bind
-                // the whole exports value; named import reads a
-                // member). Side-effect imports keep the call.
+                // ESM imports go through the import-mode namespace
+                // helper (Node's module namespace shape for both ESM
+                // and CJS). Named/default bindings are live reads of
+                // namespace properties (module namespace accessors),
+                // not snapshots taken at the import statement.
                 let src = d.source.value.as_str().unwrap_or("").to_string();
-                let tmp = format!("__import_{}", ctx.id());
+                let tmp_raw = format!("__import_{}", ctx.id());
+                let tmp = ctx.declare(&tmp_raw);
                 module.toplevel.push(Stmt {
                     id: ctx.id(),
                     kind: StmtKind::VarDecl {
@@ -1364,14 +1421,14 @@ fn parse_source_with_type_opts(
                         name: tmp.clone(),
                         ty: None,
                         init: Expr::Call(
-                            Box::new(Expr::Ident("require".to_string())),
+                            Box::new(Expr::Ident("__anagama_import_namespace__".to_string())),
                             vec![Expr::Str(src)],
                         ),
                     },
                 });
                 if let Some(specs) = &d.specifiers {
                     for spec in specs.iter() {
-                        let (local_raw, init) = match spec {
+                        let (local_raw, field) = match spec {
                             ImportDeclarationSpecifier::ImportSpecifier(s) => {
                                 let imported = match &s.imported {
                                     ModuleExportName::IdentifierName(n) => n.name.to_string(),
@@ -1380,44 +1437,73 @@ fn parse_source_with_type_opts(
                                         l.value.as_str().unwrap_or("").to_string()
                                     }
                                 };
-                                (
-                                    s.local.name.to_string(),
-                                    Expr::Member(Box::new(Expr::Ident(tmp.clone())), imported),
-                                )
+                                (s.local.name.to_string(), Some(imported))
                             }
                             ImportDeclarationSpecifier::ImportDefaultSpecifier(s) => {
-                                (s.local.name.to_string(), Expr::Ident(tmp.clone()))
+                                (s.local.name.to_string(), Some("default".to_string()))
                             }
                             ImportDeclarationSpecifier::ImportNamespaceSpecifier(s) => {
-                                (s.local.name.to_string(), Expr::Ident(tmp.clone()))
+                                (s.local.name.to_string(), None)
                             }
                         };
                         let local = ctx.declare(&local_raw);
-                        module.toplevel.push(Stmt {
-                            id: ctx.id(),
-                            kind: StmtKind::VarDecl {
-                                is_var: false,
-                                name: local,
-                                ty: None,
-                                init,
-                            },
-                        });
+                        ctx.live_imports.push((local, tmp.clone(), field));
                     }
                 }
             }
             Statement::ExportNamedDeclaration(d) => {
-                // Batch FW: `export { local as exported }` folds
-                // into module.exports assignments.
-                {
-                    for spec in d.specifiers.iter() {
-                        let exported = module_export_name(&spec.exported);
-                        let local_name = module_export_name(&spec.local);
-                        let local = Expr::Ident(ctx.resolve(&local_name));
-                        module
-                            .toplevel
-                            .push(exports_assign_stmt(&mut ctx, &exported, local));
-                    }
+                for spec in d.specifiers.iter() {
+                    let exported = module_export_name(&spec.exported);
+                    let local_name = module_export_name(&spec.local);
+                    let local = Expr::Ident(ctx.resolve(&local_name));
+                    module
+                        .toplevel
+                        .push(exports_assign_stmt(&mut ctx, &exported, local));
                 }
+            }
+            Statement::ExportFromDeclaration(d) => {
+                let src = d.source.value.as_str().unwrap_or("").to_string();
+                if d.specifiers.is_empty() {
+                    module.toplevel.push(Stmt {
+                        id: ctx.id(),
+                        kind: StmtKind::ExprStmt(Expr::Call(
+                            Box::new(Expr::Ident("__anagama_import_namespace__".to_string())),
+                            vec![Expr::Str(src.clone())],
+                        )),
+                    });
+                }
+                for spec in d.specifiers.iter() {
+                    let exported = module_export_name(&spec.exported);
+                    let imported = module_export_name(&spec.local);
+                    module.toplevel.push(Stmt {
+                        id: ctx.id(),
+                        kind: StmtKind::ExprStmt(Expr::Call(
+                            Box::new(Expr::Ident("__anagama_export_from__".to_string())),
+                            vec![
+                                Expr::Str(src.clone()),
+                                Expr::Str(exported),
+                                Expr::Str(imported),
+                            ],
+                        )),
+                    });
+                }
+            }
+            Statement::ExportAllDeclaration(d) => {
+                let src = d.source.value.as_str().unwrap_or("").to_string();
+                let call = match &d.exported {
+                    Some(n) => Expr::Call(
+                        Box::new(Expr::Ident("__anagama_export_ns__".to_string())),
+                        vec![Expr::Str(src), Expr::Str(module_export_name(n))],
+                    ),
+                    None => Expr::Call(
+                        Box::new(Expr::Ident("__anagama_export_star__".to_string())),
+                        vec![Expr::Str(src)],
+                    ),
+                };
+                module.toplevel.push(Stmt {
+                    id: ctx.id(),
+                    kind: StmtKind::ExprStmt(call),
+                });
             }
             Statement::ExportDefaultDeclaration(d) => {
                 // Batch FT: `export default expr` desugars to a
@@ -1432,7 +1518,7 @@ fn parse_source_with_type_opts(
                             let nm = fd.name.clone();
                             module.functions.push(fd);
                             let st = default_export_stmt(&mut ctx, Expr::Ident(nm), default_merged);
-                            module.toplevel.push(st);
+                            hoisted_exports.push(st);
                         }
                     }
                     ExportDefaultDeclarationKind::ClassDeclaration(c) => {
@@ -1476,7 +1562,12 @@ fn parse_source_with_type_opts(
             }
         }
     }
+    if !hoisted_exports.is_empty() {
+        hoisted_exports.extend(std::mem::take(&mut module.toplevel));
+        module.toplevel = hoisted_exports;
+    }
     module.strict = ctx.strict;
+    module.live_imports = std::mem::take(&mut ctx.live_imports);
     module.functions.append(&mut ctx.hoisted);
     ParseOutcome {
         module,
@@ -9266,7 +9357,17 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
             Some(Expr::Call(Box::new(tag), args))
         }
         Expression::BooleanLiteral(b) => Some(Expr::Bool(b.value)),
-        Expression::Identifier(id) => Some(Expr::Ident(ctx.resolve(&id.name))),
+        Expression::Identifier(id) => {
+            let unique = ctx.resolve(&id.name);
+            if let Some((tmp, field)) = ctx.live_import(&unique) {
+                Some(match field {
+                    Some(f) => Expr::Member(Box::new(Expr::Ident(tmp)), f),
+                    None => Expr::Ident(tmp),
+                })
+            } else {
+                Some(Expr::Ident(unique))
+            }
+        }
         Expression::NullLiteral(_) => Some(Expr::Ident("null".to_string())),
         Expression::ThisExpression(_) => Some(Expr::Ident("this".to_string())),
         Expression::NewExpression(c) => {
@@ -9417,6 +9518,9 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                         "Infinity",
                     ];
                     if !ctx.is_declared(raw) {
+                        if ctx.fn_decls.iter().any(|f| f == raw) {
+                            return Some(Expr::Str("function".to_string()));
+                        }
                         // Batch PAH14: known pseudo-globals/builtins
                         // answer statically on every tier (bare
                         // JSON/console/eval have no Ident lowering;
@@ -9644,7 +9748,24 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                 }
                 _ => {}
             }
-            let callee = convert_expr(ctx, &c.callee)?;
+            // A live ESM import called as a function has an
+            // undefined `this` (module code is strict); a member read
+            // on the namespace would otherwise bind the namespace as
+            // receiver. Use a sequence expression so the call lowers
+            // as a plain value call.
+            let callee = if let Expression::Identifier(id) = &c.callee {
+                let unique = ctx.resolve(&id.name);
+                match ctx.live_import(&unique) {
+                    Some((tmp, Some(f))) => Expr::Sequence(vec![
+                        Expr::Num(0.0),
+                        Expr::Member(Box::new(Expr::Ident(tmp)), f),
+                    ]),
+                    Some((tmp, None)) => Expr::Ident(tmp),
+                    None => convert_expr(ctx, &c.callee)?,
+                }
+            } else {
+                convert_expr(ctx, &c.callee)?
+            };
             let args = convert_call_args(ctx, &c.arguments)?;
             Some(Expr::Call(Box::new(callee), args))
         }
@@ -10180,6 +10301,14 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                 Box::new(Expr::Ident("__anagama_dynamic_import__".to_string())),
                 vec![src],
             ))
+        }
+        Expression::ImportMeta(_) => {
+            ctx.err("D0: import.meta is unsupported in the subset");
+            None
+        }
+        Expression::NewTarget(_) => {
+            ctx.err("D0: new.target is unsupported in the subset");
+            None
         }
         other => {
             ctx.err(format!("unsupported expression at span {:?}", other.span()));
