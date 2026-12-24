@@ -236,11 +236,34 @@ fn is_undefined_ident(e: &Expr) -> bool {
     matches!(e, Expr::Ident(n) if n == "undefined")
 }
 
-/// PAH56: a bare F64 numeric slot that can carry the reserved undefined
-/// marker. Restricted to `Num`: `Any`/`Union` slots also hold pointers and
-/// function values, which the numeric normalization must not touch.
+/// PAH56: a bare F64 slot that can carry the reserved undefined marker.
+/// `Any` and numeric Void unions lower to F64 as well; CanonNan leaves
+/// non-F64 words (the undefined sentinel, pointers) untouched, so the same
+/// encode/decode applies to them.
 fn f64_slot(ty: &Ty) -> bool {
-    matches!(ty, Ty::Num)
+    match ty {
+        Ty::Num | Ty::Any => true,
+        Ty::Union(ms) => !ms.is_empty() && ms.iter().all(|m| matches!(m, Ty::Num | Ty::Void)),
+        _ => false,
+    }
+}
+
+/// PAH61: a numeric union that includes JS `undefined` (`number | undefined`).
+/// It is a bare F64 slot whose `undefined` arm is the marker/sentinel, so
+/// numeric consumers can treat it like a possibly-undefined number.
+fn numeric_void_union(ty: &Ty) -> bool {
+    matches!(ty, Ty::Union(ms)
+        if !ms.is_empty()
+            && ms.contains(&Ty::Void)
+            && ms.iter().all(|m| matches!(m, Ty::Num | Ty::Void)))
+}
+
+/// PAH61: a load from this slot is always numeric-or-undefined (never a
+/// pointer such as a string), so it can be tagged as maybe-marker at the
+/// load. `Any` is excluded: it may hold pointers that must not be treated
+/// as numbers; its undefined check runs dynamically at consumers instead.
+fn f64_num_load(ty: &Ty) -> bool {
+    matches!(ty, Ty::Num) || numeric_void_union(ty)
 }
 
 /// T0 Error constructors: built as a static Error shape so
@@ -1439,6 +1462,11 @@ impl<'a> FnLower<'a> {
                             None => self.emit(Op::NumToStr(v), true),
                         })
                     }
+                    t if numeric_void_union(&t) => {
+                        let v = self.lower_expr(env, inner, None)?;
+                        let flag = self.is_undef_value(v);
+                        Ok(self.undef_num_to_str(v, flag))
+                    }
                     Ty::Bool => {
                         let v = self.lower_expr(env, inner, Some(&Ty::Bool))?;
                         Ok(self.emit(Op::BoolToStr(v), true))
@@ -1446,11 +1474,16 @@ impl<'a> FnLower<'a> {
                     Ty::Str => self.lower_expr(env, inner, Some(&Ty::Str)),
                     // PAH60: Map/Set (and values that flowed through
                     // `any`) stringify through the runtime display form
-                    // (`[object Map]` / `[object Set]`).
-                    Ty::Map | Ty::Set | Ty::Any => {
+                    // (`[object Map]` / `[object Set]`). PAH61: an `any`
+                    // marker stringifies as "undefined".
+                    Ty::Map | Ty::Set => {
                         let v = self.lower_expr(env, inner, None)?;
                         let empty = self.emit(Op::ConstStr(String::new()), true);
                         Ok(self.emit(Op::StrConcat(v, empty), true))
+                    }
+                    Ty::Any => {
+                        let v = self.lower_expr(env, inner, None)?;
+                        Ok(self.str_display_any(v))
                     }
                     t => Err(format!(
                         "template substitution of {t:?} unsupported in sealed tier (D0 only)"
@@ -1508,6 +1541,7 @@ impl<'a> FnLower<'a> {
                 // ToNumber coercion is D0-only (Batch FR).
                 match self.infer(env, x) {
                     Ty::Num | Ty::Any => self.lower_expr(env, x, Some(&Ty::Num)),
+                    t if numeric_void_union(&t) => self.lower_expr(env, x, None),
                     t => Err(format!(
                         "unary plus on {t:?} unsupported in sealed tier (D0 only)"
                     )),
@@ -1546,6 +1580,10 @@ impl<'a> FnLower<'a> {
                     Ty::Null | Ty::Void => {
                         let _cv = self.lower_expr(env, x, None)?;
                         Ok(self.emit(Op::ConstBool(true), true))
+                    }
+                    t if numeric_void_union(&t) => {
+                        let v = self.lower_expr(env, x, None)?;
+                        Ok(self.emit(Op::Not(v), true))
                     }
                     t => Err(format!("! on {t:?} unsupported in sealed tier")),
                 }
@@ -1684,6 +1722,16 @@ impl<'a> FnLower<'a> {
                         return self.lower_typeof_maybe_undef_num(flag);
                     }
                     return Ok(self.emit(Op::ConstStr("number".into()), true));
+                }
+                // PAH61: a numeric Void union is a bare F64 slot carrying
+                // the marker or the Ptr sentinel; typeof branches on that.
+                if let Ty::Union(ms) = &ity
+                    && ms.contains(&Ty::Void)
+                    && ms.iter().all(|m| matches!(m, Ty::Num | Ty::Void))
+                {
+                    let v = self.lower_expr(env, inner, None)?;
+                    let flag = self.is_undef_value(v);
+                    return self.lower_typeof_maybe_undef_num(flag);
                 }
                 // Other types are folded statically; keep the operand's
                 // effects.
@@ -1853,7 +1901,7 @@ impl<'a> FnLower<'a> {
                             true,
                         );
                         // PAH56: a bare F64 slot may carry the marker.
-                        if f64_slot(&fty) {
+                        if f64_num_load(&fty) {
                             self.mark_undef(id);
                         }
                         Ok(id)
@@ -1886,7 +1934,7 @@ impl<'a> FnLower<'a> {
                     Ty::Arr(elem) => {
                         let id = self.emit(Op::ArrayGet { arr: ov, idx: iv }, true);
                         // PAH56: a bare F64 element slot may carry the marker.
-                        if f64_slot(&elem) {
+                        if f64_num_load(&elem) {
                             self.mark_undef(id);
                         }
                         Ok(id)
@@ -2179,18 +2227,28 @@ impl<'a> FnLower<'a> {
                 } else {
                     None
                 };
-                if let Some(e) = cand
-                    && self.infer(env, e) == Ty::Num
-                {
-                    let v = self.lower_expr(env, e, Some(&Ty::Num))?;
-                    if let Some(flag) = self.undef_flag(v) {
+                if let Some(e) = cand {
+                    let ty = self.infer(env, e);
+                    if ty == Ty::Num {
+                        let v = self.lower_expr(env, e, Some(&Ty::Num))?;
+                        if let Some(flag) = self.undef_flag(v) {
+                            return Ok(if op == BinOpKind::Eq {
+                                flag
+                            } else {
+                                self.emit(Op::Not(flag), true)
+                            });
+                        }
+                        return Ok(self.emit(Op::ConstBool(op == BinOpKind::Ne), true));
+                    }
+                    if matches!(ty, Ty::Any | Ty::Union(_)) {
+                        let v = self.lower_expr(env, e, None)?;
+                        let eq = self.is_undef_value(v);
                         return Ok(if op == BinOpKind::Eq {
-                            flag
+                            eq
                         } else {
-                            self.emit(Op::Not(flag), true)
+                            self.emit(Op::Not(eq), true)
                         });
                     }
-                    return Ok(self.emit(Op::ConstBool(op == BinOpKind::Ne), true));
                 }
             }
             if matches!(ta, Ty::Union(_)) || matches!(tb, Ty::Union(_)) {
@@ -2250,7 +2308,7 @@ impl<'a> FnLower<'a> {
                 "mixed-type operands ({ta:?} vs {tb:?}) unsupported in sealed tier"
             ));
         }
-        let numish = |t: &Ty| matches!(t, Ty::Num | Ty::Any);
+        let numish = |t: &Ty| matches!(t, Ty::Num | Ty::Any) || numeric_void_union(t);
         if matches!(
             op,
             BinOpKind::Add
@@ -2369,6 +2427,11 @@ impl<'a> FnLower<'a> {
                 let _cv = self.lower_expr(env, cond, None)?;
                 Ok(self.emit(Op::ConstBool(false), true))
             }
+            t if numeric_void_union(&t) => {
+                let cv = self.lower_expr(env, cond, None)?;
+                let falsy = self.emit(Op::Not(cv), true);
+                Ok(self.emit(Op::Not(falsy), true))
+            }
             t => Err(format!("condition on {t:?} unsupported in sealed tier")),
         }
     }
@@ -2407,41 +2470,6 @@ impl<'a> FnLower<'a> {
         Ok(ids[0])
     }
 
-    /// PAH53: a Num-typed expression whose runtime value may be the
-    /// undefined sentinel. Today that is codePointAt on a Str receiver
-    /// (its T0 OOB result is Void; the compiled tiers keep NaN).
-    fn maybe_undef_num(&mut self, env: &Env, e: &Expr) -> bool {
-        match e {
-            Expr::Call(callee, _) => match &**callee {
-                Expr::Member(obj, m) => m == "codePointAt" && self.infer(env, obj) == Ty::Str,
-                // PAH55: a call to a function whose Num return may be the
-                // codePointAt sentinel (syntactic call-graph summary).
-                Expr::Ident(name) => {
-                    self.undef_fns.contains(name)
-                        && self
-                            .sigs
-                            .get(name)
-                            .map(|(_, r)| *r == Ty::Num)
-                            .unwrap_or(false)
-                }
-                _ => false,
-            },
-            // PAH55: a local that may hold a tainted value.
-            Expr::Ident(n) => env_get(env, n)
-                .map(|(_, id)| self.undef_vals.contains(&id))
-                .unwrap_or(false),
-            // PAH56: a field/element read from a bare F64 slot is decoded
-            // at the load, so it may carry the marker.
-            Expr::Member(..) | Expr::Index(..) => self.infer(env, e) == Ty::Num,
-            Expr::TypeCast(inner, _) => self.maybe_undef_num(env, inner),
-            Expr::Ternary(_, a, b) => self.maybe_undef_num(env, a) || self.maybe_undef_num(env, b),
-            Expr::Logical { left, right, .. } => {
-                self.maybe_undef_num(env, left) || self.maybe_undef_num(env, right)
-            }
-            _ => false,
-        }
-    }
-
     /// PAH55: remember that `id` may be the undefined-num sentinel.
     fn mark_undef(&mut self, id: u32) {
         self.undef_vals.insert(id);
@@ -2462,6 +2490,19 @@ impl<'a> FnLower<'a> {
         let v = self.emit(Op::ConstNum(anagama_tir::undef_marker()), true);
         self.marker_id = Some(v);
         v
+    }
+
+    /// PAH61: runtime `undefined` test for a slot-typed value (`Any` or a
+    /// scalar union). Both the reserved NaN marker and the Ptr `undefined`
+    /// sentinel count; `SameBits` reinterprets either representation, so
+    /// no F64-vs-Ptr compare reaches the backend verifier.
+    fn is_undef_value(&mut self, v: u32) -> u32 {
+        let marker = self.marker_const();
+        let is_marker = self.emit(Op::SameBits(v, marker), true);
+        let undef = self.emit(Op::ConstUndef, true);
+        let is_sentinel = self.emit(Op::SameBits(v, undef), true);
+        let yes = self.emit(Op::ConstBool(true), true);
+        self.select_val(is_marker, yes, is_sentinel, Ty::Bool)
     }
 
     /// PAH56: ternary over two numeric SSA values as an explicit phi.
@@ -2567,6 +2608,67 @@ impl<'a> FnLower<'a> {
         self.branch_cur(join_b, vec![num_s]);
         self.cur = join_b;
         ids[0]
+    }
+
+    /// PAH61: print one `console.log` argument. A tainted Num uses the
+    /// marker flag; `Any`/union slots test the marker and the Ptr
+    /// sentinel at run time so non-numeric pointers stay on the dynamic
+    /// display path.
+    fn emit_print_val(&mut self, v: u32, ty: &Ty, newline: bool) -> Result<(), String> {
+        if let Some(flag) = self.undef_flag(v) {
+            let s = self.undef_num_to_str(v, flag);
+            self.emit(Op::Print { value: s, newline }, false);
+            return Ok(());
+        }
+        if matches!(ty, Ty::Any | Ty::Union(_)) {
+            let flag = self.is_undef_value(v);
+            let (then_b, _) = self.new_block(vec![]);
+            let (else_b, _) = self.new_block(vec![]);
+            let (join_b, _) = self.new_block(vec![]);
+            self.set_term(Terminator::CondBranch {
+                cond: flag,
+                then: BranchTarget {
+                    block: then_b,
+                    args: vec![],
+                },
+                els: BranchTarget {
+                    block: else_b,
+                    args: vec![],
+                },
+            });
+            self.cur = then_b;
+            let und = self.emit(Op::ConstStr("undefined".into()), true);
+            self.emit(
+                Op::Print {
+                    value: und,
+                    newline,
+                },
+                false,
+            );
+            let then_end = self.cur;
+            self.cur = else_b;
+            self.emit(Op::Print { value: v, newline }, false);
+            let else_end = self.cur;
+            self.cur = then_end;
+            self.branch_cur(join_b, vec![]);
+            self.cur = else_end;
+            self.branch_cur(join_b, vec![]);
+            self.cur = join_b;
+            return Ok(());
+        }
+        self.emit(Op::Print { value: v, newline }, false);
+        Ok(())
+    }
+
+    /// PAH61: `String(x)` display for an `any` value. The marker/sentinel
+    /// renders as "undefined"; other values keep the existing display
+    /// concat (so a runtime string still stringifies).
+    fn str_display_any(&mut self, v: u32) -> u32 {
+        let empty = self.emit(Op::ConstStr(String::new()), true);
+        let non = self.emit(Op::StrConcat(v, empty), true);
+        let flag = self.is_undef_value(v);
+        let und = self.emit(Op::ConstStr("undefined".into()), true);
+        self.select_val(flag, und, non, Ty::Str)
     }
 
     /// PAH56: runtime flag for the codePointAt undefined result. T0 keeps
@@ -2714,6 +2816,10 @@ impl<'a> FnLower<'a> {
             }
             Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_) => Ok(self.emit(Op::ConstBool(true), true)),
             Ty::Null | Ty::Void => Ok(self.emit(Op::ConstBool(false), true)),
+            t if numeric_void_union(t) => {
+                let falsy = self.emit(Op::Not(val), true);
+                Ok(self.emit(Op::Not(falsy), true))
+            }
             t => Err(format!(
                 "logical operand of {t:?} unsupported in sealed tier"
             )),
@@ -3099,18 +3205,9 @@ impl<'a> FnLower<'a> {
                     // tier; select the text before the print so in-range
                     // numbers keep PRINT_NUM's exact formatting. The tag is
                     // carried through locals/phi/returns (PAH55).
+                    let ty = self.infer(env, a);
                     let v = self.lower_expr(env, a, None)?;
-                    let v = match self.undef_flag(v) {
-                        Some(flag) => self.undef_num_to_str(v, flag),
-                        None => v,
-                    };
-                    self.emit(
-                        Op::Print {
-                            value: v,
-                            newline: i + 1 == n,
-                        },
-                        false,
-                    );
+                    self.emit_print_val(v, &ty, i + 1 == n)?;
                 }
                 return Ok(self.emit(Op::ConstNum(0.0), true));
             }
@@ -3223,16 +3320,23 @@ impl<'a> FnLower<'a> {
                     return Ok(self.emit(Op::Cmp(CmpOp::Eq, x, y), true));
                 }
                 // PAH54: Object.is(codePointAt, undefined) uses the runtime
-                // OOB tag, like === above.
-                let a_cp = self.maybe_undef_num(env, &args[0]) && is_undefined_ident(&args[1]);
-                let b_cp = self.maybe_undef_num(env, &args[1]) && is_undefined_ident(&args[0]);
+                // OOB tag, like === above. PAH61: `Any` and scalar union
+                // slots test the marker and the Ptr undefined sentinel at
+                // run time.
+                let maybe_f64 = |t: &Ty| matches!(t, Ty::Num | Ty::Any | Ty::Union(_));
+                let a_cp = maybe_f64(&ta) && is_undefined_ident(&args[1]);
+                let b_cp = maybe_f64(&tb) && is_undefined_ident(&args[0]);
                 if a_cp || b_cp {
                     let e = if a_cp { &args[0] } else { &args[1] };
-                    let v = self.lower_expr(env, e, Some(&Ty::Num))?;
-                    return Ok(match self.undef_flag(v) {
-                        Some(flag) => flag,
-                        None => self.emit(Op::ConstBool(false), true),
-                    });
+                    if self.infer(env, e) == Ty::Num {
+                        let v = self.lower_expr(env, e, Some(&Ty::Num))?;
+                        return Ok(match self.undef_flag(v) {
+                            Some(flag) => flag,
+                            None => self.emit(Op::ConstBool(false), true),
+                        });
+                    }
+                    let v = self.lower_expr(env, e, None)?;
+                    return Ok(self.is_undef_value(v));
                 }
                 if concrete(&ta) && concrete(&tb) {
                     // Distinct concrete categories (incl. Null/Void
@@ -3929,17 +4033,27 @@ impl<'a> FnLower<'a> {
                             None => self.emit(Op::NumToStr(v), true),
                         })
                     }
+                    t if numeric_void_union(&t) => {
+                        let v = self.lower_expr(env, &args[0], None)?;
+                        let flag = self.is_undef_value(v);
+                        Ok(self.undef_num_to_str(v, flag))
+                    }
                     Ty::Bool => {
                         let v = self.lower_expr(env, &args[0], Some(&Ty::Bool))?;
                         Ok(self.emit(Op::BoolToStr(v), true))
                     }
                     Ty::Str => self.lower_expr(env, &args[0], Some(&Ty::Str)),
                     // PAH60: Map/Set (and `any`) use the runtime display
-                    // form (`[object Map]` / `[object Set]`).
-                    Ty::Map | Ty::Set | Ty::Any => {
+                    // form (`[object Map]` / `[object Set]`). PAH61: an
+                    // `any` marker prints "undefined".
+                    Ty::Map | Ty::Set => {
                         let v = self.lower_expr(env, &args[0], None)?;
                         let empty = self.emit(Op::ConstStr(String::new()), true);
                         Ok(self.emit(Op::StrConcat(v, empty), true))
+                    }
+                    Ty::Any => {
+                        let v = self.lower_expr(env, &args[0], None)?;
+                        Ok(self.str_display_any(v))
                     }
                     _ => Err(format!(
                         "String({at:?}) unsupported in sealed tier (D0 only)"
@@ -4048,12 +4162,14 @@ impl<'a> FnLower<'a> {
             let mut vals = Vec::new();
             for (i, a) in args.iter().enumerate() {
                 let exp = ptys.get(i);
-                // PAH56 recorded subset: a direct Num argument carrying
-                // the marker is passed as a bare F64 and the callee's
-                // parameter is not tagged, so typeof/===/Object.is inside
-                // the callee still see a number. Object/array arguments
-                // are unaffected (their slots carry the marker).
-                vals.push(self.lower_expr(env, a, exp)?);
+                let mut v = self.lower_expr(env, a, exp)?;
+                // PAH61: a direct Num argument carrying the marker is
+                // encoded at the call boundary; the callee's marked Param
+                // (see undef_call_summary) decodes the same tag.
+                if matches!(exp, Some(Ty::Num)) && self.undef_vals.contains(&v) {
+                    v = self.encode_undef_num(v);
+                }
+                vals.push(v);
             }
             let id = self.emit(
                 Op::Call {
@@ -5302,6 +5418,307 @@ fn undef_return_fns(syntax: &SyntaxModule) -> BTreeSet<String> {
     }
 }
 
+/// PAH61: syntactic taint test for a direct call argument. Conservative:
+/// a member/index read may load the marker from a bare F64 slot.
+fn expr_maybe_undef(e: &Expr, fns: &BTreeSet<String>, names: &BTreeSet<String>) -> bool {
+    match e {
+        Expr::Call(callee, args) => {
+            if matches!(&**callee, Expr::Member(_, m) if m == "codePointAt") {
+                return true;
+            }
+            if let Expr::Ident(n) = &**callee
+                && fns.contains(n)
+            {
+                return true;
+            }
+            args.iter().any(|a| expr_maybe_undef(a, fns, names))
+        }
+        Expr::Ident(n) => names.contains(n),
+        Expr::Member(..) | Expr::Index(..) => true,
+        Expr::Ternary(_, a, b) => {
+            expr_maybe_undef(a, fns, names) || expr_maybe_undef(b, fns, names)
+        }
+        Expr::Logical { left, right, .. } => {
+            expr_maybe_undef(left, fns, names) || expr_maybe_undef(right, fns, names)
+        }
+        Expr::TypeCast(a, _) => expr_maybe_undef(a, fns, names),
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn taint_scan_expr(
+    e: &Expr,
+    sigs: &BTreeMap<String, (Vec<Ty>, Ty)>,
+    fns: &BTreeSet<String>,
+    names: &mut BTreeSet<String>,
+    param_fns: &mut BTreeSet<String>,
+    changed: &mut bool,
+) {
+    match e {
+        Expr::Call(callee, args) => {
+            if let Expr::Ident(g) = &**callee
+                && let Some((ptys, _)) = sigs.get(g)
+                && args.iter().enumerate().any(|(i, a)| {
+                    matches!(ptys.get(i), Some(Ty::Num)) && expr_maybe_undef(a, fns, names)
+                })
+                && param_fns.insert(g.clone())
+            {
+                *changed = true;
+            }
+            taint_scan_expr(callee, sigs, fns, names, param_fns, changed);
+            for a in args {
+                taint_scan_expr(a, sigs, fns, names, param_fns, changed);
+            }
+        }
+        Expr::AssignVal(t, v)
+        | Expr::LogicalAssign {
+            target: t,
+            value: v,
+            ..
+        } => {
+            if let Expr::Ident(n) = &**t
+                && expr_maybe_undef(v, fns, names)
+                && names.insert(n.clone())
+            {
+                *changed = true;
+            }
+            taint_scan_expr(t, sigs, fns, names, param_fns, changed);
+            taint_scan_expr(v, sigs, fns, names, param_fns, changed);
+        }
+        Expr::BinOp(_, a, b) => {
+            taint_scan_expr(a, sigs, fns, names, param_fns, changed);
+            taint_scan_expr(b, sigs, fns, names, param_fns, changed);
+        }
+        Expr::UnaryNeg(a)
+        | Expr::UnaryPlus(a)
+        | Expr::UnaryNot(a)
+        | Expr::UnaryBitNot(a)
+        | Expr::Spread(a)
+        | Expr::Delete(a)
+        | Expr::Await(a)
+        | Expr::TemplateString(a)
+        | Expr::Typeof(a)
+        | Expr::Member(a, _)
+        | Expr::TypeCast(a, _) => taint_scan_expr(a, sigs, fns, names, param_fns, changed),
+        Expr::IncDecMember { obj, key, .. } => {
+            taint_scan_expr(obj, sigs, fns, names, param_fns, changed);
+            if let MemberKey::Index(i) = key {
+                taint_scan_expr(i, sigs, fns, names, param_fns, changed);
+            }
+        }
+        Expr::New(callee, args) => {
+            taint_scan_expr(callee, sigs, fns, names, param_fns, changed);
+            for a in args {
+                taint_scan_expr(a, sigs, fns, names, param_fns, changed);
+            }
+        }
+        Expr::Sequence(es) | Expr::ArrayLit(es) => {
+            for x in es {
+                taint_scan_expr(x, sigs, fns, names, param_fns, changed);
+            }
+        }
+        Expr::Index(o, i) => {
+            taint_scan_expr(o, sigs, fns, names, param_fns, changed);
+            taint_scan_expr(i, sigs, fns, names, param_fns, changed);
+        }
+        Expr::ObjectLit(fs) => {
+            for (_, x) in fs {
+                taint_scan_expr(x, sigs, fns, names, param_fns, changed);
+            }
+        }
+        Expr::Ternary(c, a, b) => {
+            taint_scan_expr(c, sigs, fns, names, param_fns, changed);
+            taint_scan_expr(a, sigs, fns, names, param_fns, changed);
+            taint_scan_expr(b, sigs, fns, names, param_fns, changed);
+        }
+        Expr::Logical { left, right, .. } => {
+            taint_scan_expr(left, sigs, fns, names, param_fns, changed);
+            taint_scan_expr(right, sigs, fns, names, param_fns, changed);
+        }
+        Expr::FnExpr { body, defaults, .. } => {
+            for d in defaults.iter().flatten() {
+                taint_scan_expr(d, sigs, fns, names, param_fns, changed);
+            }
+            taint_scan_stmts(body, sigs, fns, names, param_fns, changed);
+        }
+        Expr::GeneratorFnExpr(inner) | Expr::AsyncFnExpr(inner) => {
+            taint_scan_expr(inner, sigs, fns, names, param_fns, changed)
+        }
+        Expr::Yield { argument, .. } => {
+            if let Some(a) = argument {
+                taint_scan_expr(a, sigs, fns, names, param_fns, changed);
+            }
+        }
+        Expr::Num(_)
+        | Expr::BigInt(_)
+        | Expr::Str(_)
+        | Expr::Bool(_)
+        | Expr::Ident(_)
+        | Expr::IncDec { .. }
+        | Expr::Hole
+        | Expr::RegExp { .. } => {}
+    }
+}
+
+fn taint_scan_stmts(
+    stmts: &[Stmt],
+    sigs: &BTreeMap<String, (Vec<Ty>, Ty)>,
+    fns: &BTreeSet<String>,
+    names: &mut BTreeSet<String>,
+    param_fns: &mut BTreeSet<String>,
+    changed: &mut bool,
+) {
+    for s in stmts {
+        match &s.kind {
+            StmtKind::VarDecl { name, init, .. } => {
+                if expr_maybe_undef(init, fns, names) && names.insert(name.clone()) {
+                    *changed = true;
+                }
+                taint_scan_expr(init, sigs, fns, names, param_fns, changed);
+            }
+            StmtKind::Assign { target, value } => {
+                if let Expr::Ident(n) = target
+                    && expr_maybe_undef(value, fns, names)
+                    && names.insert(n.clone())
+                {
+                    *changed = true;
+                }
+                taint_scan_expr(target, sigs, fns, names, param_fns, changed);
+                taint_scan_expr(value, sigs, fns, names, param_fns, changed);
+            }
+            StmtKind::SharedInit { name, value } => {
+                if expr_maybe_undef(value, fns, names) && names.insert(name.clone()) {
+                    *changed = true;
+                }
+                taint_scan_expr(value, sigs, fns, names, param_fns, changed);
+            }
+            StmtKind::ExprStmt(e) | StmtKind::Throw(e) => {
+                taint_scan_expr(e, sigs, fns, names, param_fns, changed)
+            }
+            StmtKind::Return(Some(e)) => taint_scan_expr(e, sigs, fns, names, param_fns, changed),
+            StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => {}
+            StmtKind::If { cond, then, els } => {
+                taint_scan_expr(cond, sigs, fns, names, param_fns, changed);
+                taint_scan_stmts(then, sigs, fns, names, param_fns, changed);
+                taint_scan_stmts(els, sigs, fns, names, param_fns, changed);
+            }
+            StmtKind::While { cond, body } => {
+                taint_scan_expr(cond, sigs, fns, names, param_fns, changed);
+                taint_scan_stmts(body, sigs, fns, names, param_fns, changed);
+            }
+            StmtKind::For {
+                init,
+                cond,
+                update,
+                body,
+            } => {
+                taint_scan_stmts(
+                    std::slice::from_ref(init.as_ref()),
+                    sigs,
+                    fns,
+                    names,
+                    param_fns,
+                    changed,
+                );
+                taint_scan_expr(cond, sigs, fns, names, param_fns, changed);
+                taint_scan_stmts(
+                    std::slice::from_ref(update.as_ref()),
+                    sigs,
+                    fns,
+                    names,
+                    param_fns,
+                    changed,
+                );
+                taint_scan_stmts(body, sigs, fns, names, param_fns, changed);
+            }
+            StmtKind::ForIn { coll, body, .. } => {
+                taint_scan_expr(coll, sigs, fns, names, param_fns, changed);
+                taint_scan_stmts(body, sigs, fns, names, param_fns, changed);
+            }
+            StmtKind::Block(ss) => taint_scan_stmts(ss, sigs, fns, names, param_fns, changed),
+            StmtKind::Labeled { body, .. } => taint_scan_stmts(
+                std::slice::from_ref(body.as_ref()),
+                sigs,
+                fns,
+                names,
+                param_fns,
+                changed,
+            ),
+            StmtKind::LabeledBreak(_) | StmtKind::LabeledContinue(_) => {}
+            StmtKind::FnDecl { body, defaults, .. } => {
+                for d in defaults.iter().flatten() {
+                    taint_scan_expr(d, sigs, fns, names, param_fns, changed);
+                }
+                taint_scan_stmts(body, sigs, fns, names, param_fns, changed);
+            }
+            StmtKind::TryCatch {
+                body, catch_body, ..
+            } => {
+                taint_scan_stmts(body, sigs, fns, names, param_fns, changed);
+                taint_scan_stmts(catch_body, sigs, fns, names, param_fns, changed);
+            }
+            StmtKind::TryFinally { body, finalizer } => {
+                taint_scan_stmts(body, sigs, fns, names, param_fns, changed);
+                taint_scan_stmts(finalizer, sigs, fns, names, param_fns, changed);
+            }
+        }
+    }
+}
+
+/// PAH61: functions whose `Num` parameters may receive the codePointAt
+/// marker from a direct call argument, plus the return-fn set widened
+/// so those functions' call results carry the tag. `names` over-
+/// approximates tainted locals/parameters across the module.
+fn undef_call_summary(
+    syntax: &SyntaxModule,
+    sigs: &BTreeMap<String, (Vec<Ty>, Ty)>,
+) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut fns = undef_return_fns(syntax);
+    let mut param_fns: BTreeSet<String> = BTreeSet::new();
+    let mut names: BTreeSet<String> = BTreeSet::new();
+    loop {
+        let mut changed = false;
+        for f in &syntax.functions {
+            taint_scan_stmts(
+                &f.body,
+                sigs,
+                &fns,
+                &mut names,
+                &mut param_fns,
+                &mut changed,
+            );
+        }
+        taint_scan_stmts(
+            &syntax.toplevel,
+            sigs,
+            &fns,
+            &mut names,
+            &mut param_fns,
+            &mut changed,
+        );
+        for f in &syntax.functions {
+            if !param_fns.contains(&f.name) {
+                continue;
+            }
+            if !fns.contains(&f.name) {
+                fns.insert(f.name.clone());
+                changed = true;
+            }
+            if let Some((ptys, _)) = sigs.get(&f.name) {
+                for (i, (n, _)) in f.params.iter().enumerate() {
+                    if matches!(ptys.get(i), Some(Ty::Num)) && names.insert(n.clone()) {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            return (fns, param_fns);
+        }
+    }
+}
+
 pub fn lower_module(
     syntax: &SyntaxModule,
     resolved: &anagama_types::ResolvedTypes,
@@ -5356,7 +5773,7 @@ pub fn lower_module(
         sigs.insert(f.name.clone(), (ptys, ret));
     }
     sigs.insert("main".into(), (vec![], Ty::Void));
-    let undef_fns = undef_return_fns(syntax);
+    let (undef_fns, undef_param_fns) = undef_call_summary(syntax, &sigs);
     // T0 oracle: refine an `any`-declared function return when the body
     // syntactically summarises to one concrete type (e.g. a factory that
     // returns an arrow), so calls through that value keep a usable type.
@@ -5405,6 +5822,7 @@ pub fn lower_module(
             &mut sb,
             &sigs,
             &undef_fns,
+            &undef_param_fns,
             &f.name,
             &f.body,
             &params,
@@ -5423,6 +5841,7 @@ pub fn lower_module(
             &mut sb,
             &sigs,
             &undef_fns,
+            &undef_param_fns,
             "main",
             &syntax.toplevel,
             &[],
@@ -6099,6 +6518,7 @@ fn lower_function(
     sb: &mut ShapeBuilder,
     sigs: &BTreeMap<String, (Vec<Ty>, Ty)>,
     undef_fns: &BTreeSet<String>,
+    undef_param_fns: &BTreeSet<String>,
     name: &str,
     body: &[Stmt],
     param_tys: &[Ty],
@@ -6170,6 +6590,15 @@ fn lower_function(
             env.push((n.clone(), (ty.clone(), box_id)));
         } else {
             env.push((n.clone(), (ty.clone(), id)));
+        }
+    }
+    // PAH61: a Num parameter that a direct call passes a marked value
+    // into carries the same undefined tag inside the callee.
+    if undef_param_fns.contains(name) {
+        for (i, ty) in ptys.iter().enumerate() {
+            if *ty == Ty::Num {
+                lower.mark_undef(i as u32);
+            }
         }
     }
     let defaults: Vec<Option<Expr>> = if name == "main" {
