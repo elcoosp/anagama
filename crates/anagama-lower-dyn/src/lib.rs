@@ -1717,6 +1717,8 @@ impl Lower {
                             | "at"
                             | "padStart"
                             | "padEnd"
+                            | "isWellFormed"
+                            | "toWellFormed"
                     ) {
                         self.expr(obj);
                         match &spread_counts {
@@ -7041,39 +7043,44 @@ fn number_pred_code(name: &str) -> Option<u8> {
 /// first-class values in D0 (mirrors the StrCall lowering list).
 /// Reads produce a FE30 sentinel carrying the name; dispatch applies
 /// it to the receiver.
+fn str_method_names() -> &'static [&'static str] {
+    &[
+        "toUpperCase",
+        "toLowerCase",
+        "toLocaleUpperCase",
+        "toLocaleLowerCase",
+        "trim",
+        "trimStart",
+        "trimEnd",
+        "includes",
+        "startsWith",
+        "endsWith",
+        "slice",
+        "charAt",
+        "substring",
+        "replace",
+        "replaceAll",
+        "localeCompare",
+        "concat",
+        "match",
+        "matchAll",
+        "search",
+        "split",
+        "charCodeAt",
+        "lastIndexOf",
+        "substr",
+        "repeat",
+        "codePointAt",
+        "at",
+        "padStart",
+        "padEnd",
+        "isWellFormed",
+        "toWellFormed",
+    ]
+}
+
 fn is_str_method_name(n: &str) -> bool {
-    matches!(
-        n,
-        "toUpperCase"
-            | "toLowerCase"
-            | "toLocaleUpperCase"
-            | "toLocaleLowerCase"
-            | "trim"
-            | "trimStart"
-            | "trimEnd"
-            | "includes"
-            | "startsWith"
-            | "endsWith"
-            | "slice"
-            | "charAt"
-            | "substring"
-            | "replace"
-            | "replaceAll"
-            | "localeCompare"
-            | "concat"
-            | "match"
-            | "matchAll"
-            | "search"
-            | "split"
-            | "charCodeAt"
-            | "lastIndexOf"
-            | "substr"
-            | "repeat"
-            | "codePointAt"
-            | "at"
-            | "padStart"
-            | "padEnd"
-    )
+    str_method_names().contains(&n)
 }
 
 /// lastIndex of a RegExp value (an Arr); 0 when absent.
@@ -7591,6 +7598,17 @@ fn str_method_value(
             let needle = arg_str(0)?;
             let repl = arg_str(1)?;
             Value::Str(anagama_interp::str_replace(s, &needle, &repl, true))
+        }
+        "isWellFormed" => {
+            // Stored strings are UTF-8 scalar values: a lone UTF-16
+            // surrogate half degrades to U+FFFD at creation (recorded),
+            // so every representable string is well-formed.
+            Value::Bool(true)
+        }
+        "toWellFormed" => {
+            // Same representation limit: no lone surrogate can exist
+            // in a stored string, so the well-formed copy is itself.
+            Value::Str(s.to_string())
         }
         other => return Err(format!("D0 unsupported string method {other}")),
     })
@@ -12885,24 +12903,21 @@ impl<'m> DynVm<'m> {
             let recv = argv.first().cloned().unwrap_or(Value::Void);
             let s = match &recv {
                 Value::Str(s) => s.clone(),
-                // A String wrapper object forwards to its primitive.
+                // String.prototype methods are generic: RequireObjectCoercible
+                // then ToString, so primitives and objects coerce like Node
+                // (null/undefined throw, Symbol throws in ToString).
+                Value::Null | Value::Void | Value::Tdz => {
+                    return Err(self.throw_class_str(&format!(
+                        "TypeError: String.prototype.{name} called on null or undefined"
+                    )));
+                }
                 _ if self.string_wrapper_len(&recv).is_some() => {
                     match self.prim_slot_default(&recv, "valueOf") {
                         Some(Value::Str(s)) => s,
-                        _ => {
-                            return Err(format!(
-                                "TypeError: String.prototype.{name} called on incompatible receiver"
-                            )
-                            .into());
-                        }
+                        _ => self.to_string_vm(&recv)?,
                     }
                 }
-                _ => {
-                    return Err(format!(
-                        "TypeError: String.prototype.{name} called on incompatible receiver"
-                    )
-                    .into());
-                }
+                _ => self.to_string_vm(&recv)?,
             };
             return Ok(str_method_value(self, &s, &name, &argv[1..])?);
         }
@@ -13321,31 +13336,61 @@ impl<'m> DynVm<'m> {
                 return arr_method_value(self, &a, method, &rest);
             }
             0xFFFF_FE36 => {
-                // String.raw(template, ...subs): join raw segments with
-                // substitutions; escapes stay unprocessed.
+                // String.raw(template, ...subs): ToObject(template).raw,
+                // LengthOfArrayLike, indexed Get; escapes stay unprocessed.
                 let template = argv.first().cloned().unwrap_or(Value::Void);
-                let raw = self.field_get_value(&template, "raw");
-                if matches!(raw, Value::Void) {
-                    return Err(
-                        self.throw_class_str("TypeError: String.raw requires a template object")
-                    );
-                }
-                let segs: Vec<Value> = match &raw {
-                    Value::Arr(a) => a.borrow().elems.clone(),
-                    Value::Str(s) => s.chars().map(|c| Value::Str(c.to_string())).collect(),
-                    _ => {
-                        return Err(
-                            self.throw_class_str("TypeError: String.raw raw is not array-like")
+                let cooked = self.object_for_array(&template)?;
+                let raw_val = match self.get_method(&cooked, "raw")? {
+                    Some(v) => v,
+                    None => Value::Void,
+                };
+                let segs: Vec<Value> = if let Value::Arr(a) = &raw_val {
+                    a.borrow()
+                        .elems
+                        .iter()
+                        .map(|v| {
+                            if matches!(v, Value::Hole) {
+                                Value::Void
+                            } else {
+                                v.clone()
+                            }
+                        })
+                        .collect()
+                } else if let Value::Str(s) = &raw_val {
+                    (0..anagama_interp::utf16_len(s))
+                        .map(|i| {
+                            Value::Str(
+                                anagama_interp::utf16_char_at(s, i)
+                                    .unwrap_or("")
+                                    .to_string(),
+                            )
+                        })
+                        .collect()
+                } else {
+                    let raw = self.object_for_array(&raw_val)?;
+                    let n = self.array_like_length(&raw)?;
+                    let mut v = Vec::with_capacity(n);
+                    for i in 0..n {
+                        v.push(
+                            self.get_method(&raw, &i.to_string())?
+                                .unwrap_or(Value::Void),
                         );
                     }
+                    v
                 };
+                let segments = segs.len();
+                if segments == 0 {
+                    return Ok(Value::Str(String::new()));
+                }
                 let mut out = String::new();
                 for (i, seg) in segs.iter().enumerate() {
                     out.push_str(&self.to_string_vm(seg)?);
-                    if i + 1 < segs.len()
-                        && let Some(sub) = argv.get(i + 1)
-                    {
-                        out.push_str(&self.to_string_vm(sub)?);
+                    if i + 1 < segments {
+                        // Missing substitutions contribute ""; an explicit
+                        // undefined argument still ToStrings to "undefined".
+                        if let Some(sub) = argv.get(i + 1) {
+                            out.push_str(&self.to_string_vm(sub)?);
+                        }
                     }
                 }
                 return Ok(Value::Str(out));
@@ -15033,6 +15078,11 @@ impl<'m> DynVm<'m> {
                         // read once into a snapshot array.
                         let elems = self.array_like_elems(&recv)?;
                         return Ok(self.new_array_iter(Self::arr_value(elems), kind));
+                    }
+                    if code == 0xFFFF_FE4E {
+                        // copyWithin is generic: ToObject + indexed
+                        // Get/[[Set]]/[[Delete]] over LengthOfArrayLike.
+                        return self.copy_within_array_like(&recv, &argv[1..]);
                     }
                     return Err(self
                         .throw_class_str("TypeError: Array method called on non-array (subset)"));
@@ -16978,7 +17028,7 @@ impl<'m> DynVm<'m> {
                         || (0xFFFF_FE60..=0xFFFF_FE6F).contains(&cl.func)
                         || (0xFFFF_FEC7..=0xFFFF_FECC).contains(&cl.func)
                         || (0xFFFF_FE91..=0xFFFF_FE97).contains(&cl.func)
-                        || cl.func == 0xFFFF_FE75 || cl.func == 0xFFFF_FE77
+                        || cl.func == 0xFFFF_FE75 || cl.func == 0xFFFF_FE77 || cl.func == 0xFFFF_FE30
                         || (0xFFFF_FE91..=0xFFFF_FE97).contains(&cl.func)
                         || cl.func == 0xFFFF_FE75 || cl.func == 0xFFFF_FE77
                         || (0xFFFF_FECD..=0xFFFF_FED0).contains(&cl.func))
@@ -16990,7 +17040,7 @@ impl<'m> DynVm<'m> {
                         Value::Fn(cl) => cl.func,
                         _ => unreachable!(),
                     };
-                    if (matches!(code, 0xFFFF_FFDF | 0xFFFF_FE0F)
+                    if (matches!(code, 0xFFFF_FFDF | 0xFFFF_FE0F | 0xFFFF_FE30)
                         || (0xFFFF_FECD..=0xFFFF_FED0).contains(&code))
                         && let Value::Fn(fcl) = &fv
                     {
@@ -17037,7 +17087,7 @@ impl<'m> DynVm<'m> {
                         || (0xFFFF_FE60..=0xFFFF_FE6F).contains(&cl.func)
                         || (0xFFFF_FEC7..=0xFFFF_FECC).contains(&cl.func)
                         || (0xFFFF_FE91..=0xFFFF_FE97).contains(&cl.func)
-                        || cl.func == 0xFFFF_FE75 || cl.func == 0xFFFF_FE77
+                        || cl.func == 0xFFFF_FE75 || cl.func == 0xFFFF_FE77 || cl.func == 0xFFFF_FE30
                         || (0xFFFF_FE91..=0xFFFF_FE97).contains(&cl.func)
                         || cl.func == 0xFFFF_FE75 || cl.func == 0xFFFF_FE77
                         || (0xFFFF_FECD..=0xFFFF_FED0).contains(&cl.func))
@@ -17049,7 +17099,7 @@ impl<'m> DynVm<'m> {
                         Value::Fn(cl) => cl.func,
                         _ => unreachable!(),
                     };
-                    if (matches!(code, 0xFFFF_FFDF | 0xFFFF_FE0F)
+                    if (matches!(code, 0xFFFF_FFDF | 0xFFFF_FE0F | 0xFFFF_FE30)
                         || (0xFFFF_FECD..=0xFFFF_FED0).contains(&code))
                         && let Value::Fn(fcl) = &fv
                     {
@@ -23800,10 +23850,31 @@ impl<'m> DynVm<'m> {
         }
     }
 
+    /// String.prototype: every D0 string method as a shared FE30
+    /// method-value sentinel (so `String.prototype.<m>` and
+    /// `"x".<m>` property reads are functions like Node).
+    fn string_proto(&mut self) -> Value {
+        let ctor = self.string_ctor();
+        let p = match &ctor {
+            Value::Fn(cl) => self.ensure_proto(cl),
+            _ => self.empty_obj(),
+        };
+        for name in str_method_names() {
+            if matches!(self.field_get_value(&p, name), Value::Void) {
+                let sv = Self::fn_with_captures(0xFFFF_FE30, vec![Value::Str((*name).to_string())]);
+                let _ = self.dyn_field_set(&p, name, sv);
+            }
+        }
+        p
+    }
+
     /// Wrapper prototype (Number/String/Boolean.prototype) for a ctor
     /// sentinel code. ensure_proto installs the wrapper methods and the
     /// Object.prototype chain link.
     fn wrapper_proto(&mut self, ctor_code: u32) -> Value {
+        if ctor_code == 0xFFFF_FF48 {
+            return self.string_proto();
+        }
         let ctor = match ctor_code {
             0xFFFF_FF00 => self.builtin_number(),
             0xFFFF_FF48 => self.string_ctor(),
@@ -28111,6 +28182,73 @@ impl<'m> DynVm<'m> {
             self.set_proto_link(&obj, proto);
         }
         obj
+    }
+
+    /// Relative index for a generic Array method argument
+    /// (ToIntegerOrInfinity, negative counts from the end, clamped).
+    fn relative_array_index(
+        &mut self,
+        v: Option<&Value>,
+        len: usize,
+        default: f64,
+    ) -> Result<usize, DynFlow> {
+        let n = match v {
+            None | Some(Value::Void) => default,
+            Some(val) => {
+                let x = self.to_number_vm(val)?;
+                if x.is_nan() {
+                    0.0
+                } else if x == f64::INFINITY {
+                    len as f64
+                } else if x == f64::NEG_INFINITY {
+                    0.0
+                } else {
+                    x.trunc()
+                }
+            }
+        };
+        let rel = if n < 0.0 {
+            (len as f64 + n).max(0.0)
+        } else {
+            n.min(len as f64)
+        };
+        Ok(rel as usize)
+    }
+
+    /// Array.prototype.copyWithin on a non-array receiver: ToObject,
+    /// LengthOfArrayLike, then HasProperty/Get + [[Set]]/[[Delete]] with
+    /// Throw=true for each moved index (holes preserved like Node).
+    fn copy_within_array_like(&mut self, recv: &Value, args: &[Value]) -> Result<Value, DynFlow> {
+        let obj = self.object_for_array(recv)?;
+        let len = self.array_like_length(&obj)?;
+        let target = self.relative_array_index(args.first(), len, 0.0)?;
+        let start = self.relative_array_index(args.get(1), len, 0.0)?;
+        let end = self.relative_array_index(args.get(2), len, len as f64)?;
+        let count = if end > start {
+            (end - start).min(len.saturating_sub(target))
+        } else {
+            0
+        };
+        // When target > start the copy must walk backwards so an
+        // overwritten source index is not read again.
+        let ks: Vec<usize> = if target > start {
+            (0..count).rev().collect()
+        } else {
+            (0..count).collect()
+        };
+        for k in ks {
+            let from = start + k;
+            let to = target + k;
+            match self.get_method(&obj, &from.to_string())? {
+                Some(v) => self.builtin_set_index(&obj, to, v)?,
+                None => {
+                    if self.get_method(&obj, &to.to_string())?.is_some() {
+                        self.builtin_delete_index(&obj, to)?;
+                    }
+                }
+            }
+        }
+        Ok(obj)
     }
 
     /// ToObject (ES2026 7.1.13) for the generic Array methods:
@@ -37175,7 +37313,12 @@ impl<'m> DynVm<'m> {
                             continue;
                         }
                         if name == "prototype" {
-                            let p = self.ensure_proto(cl);
+                            let p = match cl.func {
+                                0xFFFF_FFEB => self.map_proto(),
+                                0xFFFF_FFEC => self.set_proto(),
+                                0xFFFF_FF48 => self.string_proto(),
+                                _ => self.ensure_proto(cl),
+                            };
                             stack.push(p);
                             continue;
                         }
