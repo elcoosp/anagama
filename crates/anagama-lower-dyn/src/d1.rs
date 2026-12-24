@@ -2464,18 +2464,16 @@ fn numstr_marker_kind(a: Kind, b: Kind) -> Option<Kind> {
     }
 }
 
-/// Void|Num family marker synthesis: Void x Num x VoidNum merge into
-/// the pair-backed VoidNum marker whenever a VoidNum is present.
+/// Void|Num family marker synthesis: any mix of Void, Num and the
+/// pair-backed VoidNum marker merges into VoidNum (a global or param
+/// declared without an initializer, then assigned a number, is a
+/// Void|Num union: the pair carries the undefined arm explicitly).
 fn voidnum_marker_kind(a: Kind, b: Kind) -> Option<Kind> {
     let fam = |k: Kind| matches!(k, Kind::Void | Kind::Num | Kind::VoidNum);
-    if !fam(a) || !fam(b) {
+    if !fam(a) || !fam(b) || a == b {
         return None;
     }
-    if a == Kind::VoidNum || b == Kind::VoidNum {
-        Some(Kind::VoidNum)
-    } else {
-        None
-    }
+    Some(Kind::VoidNum)
 }
 
 fn infer_param_assign(
@@ -9598,16 +9596,18 @@ fn lower_fn_full(
                     // Batch PT2: Obj x Null within one fn synthesizes
                     // the ObjNull marker (elem kind Obj{shape}).
                     let rec = match lo.global_store_kinds.get(i) {
-                        Some(prev) if *prev != Kind::Num => {
+                        Some(prev) if *prev != k => {
                             match objnull_marker_kind(*prev, k)
                                 .or_else(|| numstr_marker_kind(*prev, k))
                                 .or_else(|| voidnum_marker_kind(*prev, k))
                             {
                                 Some(mk) => mk,
+                                None if *prev == Kind::Num => k,
                                 None => *prev,
                             }
                         }
-                        _ => k,
+                        Some(prev) => *prev,
+                        None => k,
                     };
                     lo.global_store_kinds.insert(*i, rec);
                     if let Kind::ObjNull { shape } = rec {
@@ -12625,6 +12625,57 @@ console.log(typeof g);
 "#;
         let expect = "undefined\nundefined\n97\nnumber\n5\nnumber\nundefined\nundefined\ntrue\nundefined\nundefined\n122\nnumber\n";
         d1_string_backends(src, expect);
+    }
+
+    #[test]
+    fn d1_voidnum_and_order_globals() {
+        // A global declared without an initializer (or initialised to
+        // undefined) and later assigned a number is a Void|Num union:
+        // the hidden pair carries the undefined arm. A Num|Str global
+        // may store the Str arm first or last (the probe used to keep
+        // only the last concrete store kind and reject Num -> Str).
+        let src = r#"let g;
+console.log(g);
+g = 5;
+console.log(g);
+console.log(typeof g);
+g = undefined;
+console.log(g === undefined);
+let h = undefined;
+h ??= 9;
+console.log(h);
+h = 4;
+console.log(h);
+function bump() { h = 7; }
+bump();
+console.log(h);
+let n = 1;
+n = "a";
+console.log(n);
+console.log(typeof n);
+function setStr() { n = "z"; }
+setStr();
+console.log(n);
+let s = "x";
+s = 2;
+console.log(s + 1);
+"#;
+        let expect = "undefined\n5\nnumber\ntrue\n9\n4\n7\na\nstring\nz\n3\n";
+        let out = anagama_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("main", &[]).unwrap();
+        assert_eq!(d0.output.join("\n") + "\n", expect, "D0");
+        d1_string_backends(src, expect);
+        // Null|Num globals stay an explicit Err: there is no null|num
+        // pair marker in the D1 kind set (no silent reinterpretation).
+        let err_of = |src: &str| -> String {
+            let out = anagama_syntax::parse_source(src);
+            let dynm = crate::lower_dyn(&out.module).unwrap();
+            lower_dyn_to_lir(&dynm).unwrap_err()
+        };
+        let e = err_of("let g = null;\ng = 5;\nconsole.log(g);\n");
+        assert!(e.contains("global 0 kind conflict"), "got: {e}");
     }
 
     #[test]
