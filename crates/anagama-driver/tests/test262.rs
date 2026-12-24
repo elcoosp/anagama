@@ -2842,6 +2842,145 @@ const D0_CASES: &[(&str, &str)] = &[
         "d0-number-is-edges",
         "function show(l, v) { console.log(l + \":\" + v); }\nshow(\"nan\", Number.isNaN(NaN) + \",\" + Number.isNaN(\"NaN\") + \",\" + Number.isNaN(undefined) + \",\" + Number.isNaN(0/0));\nshow(\"fin\", Number.isFinite(1) + \",\" + Number.isFinite(\"1\") + \",\" + Number.isFinite(Infinity) + \",\" + Number.isFinite(NaN));\nshow(\"int\", Number.isInteger(1.0) + \",\" + Number.isInteger(1.5) + \",\" + Number.isInteger(-0) + \",\" + Number.isInteger(\"1\") + \",\" + Number.isInteger(Infinity));\nshow(\"safe\", Number.isSafeInteger(9007199254740991) + \",\" + Number.isSafeInteger(9007199254740992) + \",\" + Number.isSafeInteger(-9007199254740991));\nshow(\"consts\", Number.MAX_SAFE_INTEGER + \"|\" + Number.MIN_SAFE_INTEGER + \"|\" + Number.EPSILON + \"|\" + Number.MIN_VALUE);\nshow(\"parse\", Number.parseInt(\"42\") + \",\" + Number.parseFloat(\"3.5\"));\n",
     ),
+    (
+        "d0-json-hooks-boxed",
+        r#"function t(l, f) { try { console.log(l + "=" + f()); } catch (e) { console.log(l + "=ERR:" + e.name); } }
+BigInt.prototype.toJSON = function (k) { return "big:" + this + ":" + k; };
+t("big-json", () => JSON.stringify(1n));
+t("big-json-obj", () => JSON.stringify(Object(1n)));
+t("big-in-obj", () => JSON.stringify({x: 1n}));
+delete BigInt.prototype.toJSON;
+t("big", () => JSON.stringify(1n));
+t("big-obj", () => JSON.stringify(Object(1n)));
+t("boxnum", () => JSON.stringify(new Number(3)));
+t("boxnum-props", () => { const n = new Number(3); n.x = 1; return JSON.stringify(n); });
+t("boxstr", () => JSON.stringify(new String("ab")));
+t("boxstr-empty", () => JSON.stringify(new String("")));
+t("boxstr-emoji", () => JSON.stringify(new String("💥")));
+t("boxstr-props", () => { const s = new String("ab"); s.x = 1; return JSON.stringify(s); });
+t("boxbool", () => JSON.stringify(new Boolean(false)));
+t("boxnan", () => JSON.stringify(new Number(NaN)));
+t("boxarr", () => JSON.stringify([new Number(1), new String("x"), new Boolean(true)]));
+t("getter-tojson", () => { const o = { get toJSON() { return function (k) { return "G:" + k; }; } }; return JSON.stringify(o); });
+t("arr-tojson-proto", () => { Array.prototype.toJSON = function (k) { return "A:" + k; }; try { return JSON.stringify([1, 2]); } finally { delete Array.prototype.toJSON; } });
+t("obj-tojson-proto", () => { Object.prototype.toJSON = function (k) { return "P:" + k; }; try { return JSON.stringify({a: 1}) + "|" + JSON.stringify([1]) + "|" + JSON.stringify(function () {}) + "|" + JSON.stringify(new Number(5)); } finally { delete Object.prototype.toJSON; } });
+"#,
+    ),
+    (
+        "d0-json-space-objects",
+        r#"const o = {a: 1};
+console.log(JSON.stringify(o, null, {0: "x", length: 1}));
+console.log(JSON.stringify(o, null, {__anagama_number: 2}));
+console.log(JSON.stringify(o, null, new Number(1.9)).split("\n").join("|"));
+const n = new Number(2); n.extra = 1;
+console.log(JSON.stringify(o, null, n).split("\n").join("|"));
+const sw = new String("ab"); sw.extra = 1;
+console.log(JSON.stringify(o, null, sw).split("\n").join("|"));
+console.log(JSON.stringify(o, null, new Boolean(true)));
+console.log(JSON.stringify(o, null, Infinity).split("\n").length);
+console.log(JSON.stringify(o, null, -3));
+console.log(JSON.stringify(o, null, "abcdefghijklmn").split("\n")[1]);
+console.log(JSON.stringify(o, null, 2.5).split("\n").join("|"));
+"#,
+    ),
+    (
+        "d0-json-parse-strict",
+        r#"function t(l, f) { try { console.log(l + "=" + f()); } catch (e) { console.log(l + "=ERR:" + e.name); } }
+t("ctrl-nl", () => JSON.parse('"a\nb"'));
+t("ctrl-tab", () => JSON.parse('"a\tb"'));
+t("ctrl-nul", () => JSON.parse('"a\u0000b"'));
+t("plus", () => JSON.parse("+1"));
+t("lead0", () => JSON.parse("01"));
+t("dot", () => JSON.parse("1."));
+t("leaddot", () => JSON.parse(".5"));
+t("exp", () => JSON.parse("1e"));
+t("expplus", () => JSON.parse("1e+"));
+t("minus", () => JSON.parse("-"));
+t("dotdot", () => JSON.parse("1.2.3"));
+t("trailarr", () => JSON.parse("[1,]"));
+t("trailobj", () => JSON.parse('{"a":1,}'));
+t("bom", () => JSON.parse("\uFEFF{}"));
+t("trail", () => JSON.parse("1 2"));
+t("badu", () => JSON.parse('"\\u12"'));
+t("badesc", () => JSON.parse('"\\x"'));
+t("ok-exp", () => JSON.parse("1e+2"));
+t("ok-neg0", () => Object.is(JSON.parse("-0"), -0));
+t("ok-inf", () => JSON.parse("1e400"));
+t("ok-esc", () => JSON.stringify(JSON.parse('"\\"\\\\\\/\\b\\f\\n\\r\\t"')));
+t("ok-surr", () => JSON.stringify(JSON.parse('"\\u0041\\u00e9\\ud83d\\udca5"')));
+t("ok-coerce", () => JSON.parse(123));
+t("ok-coerce2", () => JSON.parse({toString() { return "[1,2]"; }})[1]);
+"#,
+    ),
+    (
+        "d0-json-getters-array-replacer",
+        r#"function t(l, f) { try { console.log(l + "=" + f()); } catch (e) { console.log(l + "=ERR:" + e.name); } }
+const a = [1];
+Object.defineProperty(a, "0", { get: function () { return this.length + 41; }, enumerable: true, configurable: true });
+t("arr-getter", () => JSON.stringify(a));
+const a2 = [1, 2];
+Object.defineProperty(a2, "1", { get: function () { return 9; }, enumerable: true, configurable: true });
+t("arr-getter2", () => JSON.stringify(a2));
+const r = ["a"];
+Object.defineProperty(r, "0", { get: function () { return this.length === 1 ? "b" : "x"; }, enumerable: true, configurable: true });
+t("replacer-getter", () => JSON.stringify({a: 1, b: 2}, r));
+const o = {};
+Object.defineProperty(o, "x", { get: function () { return 7; }, enumerable: true, configurable: true });
+t("obj-getter", () => JSON.stringify(o));
+const live = { get a() { this.b = 9; return 1; }, b: 2 };
+t("getter-mutate", () => JSON.stringify(live));
+const drop = { get a() { delete this.b; return 1; }, b: 2 };
+t("getter-delete", () => JSON.stringify(drop));
+const bad = {};
+Object.defineProperty(bad, "x", { get: function () { throw new RangeError("g"); }, enumerable: true, configurable: true });
+t("getter-throws", () => JSON.stringify(bad));
+"#,
+    ),
+    (
+        "d0-json-reviver-order-delete",
+        r#"const log = [];
+const r = JSON.parse('{"10":1,"2":2,"a":{"b":3},"1":4}', function (k, v) { log.push(k + ":" + Array.isArray(this)); if (k === "b") { return undefined; } return v; });
+console.log(log.join(","));
+console.log(JSON.stringify(r));
+const arr = JSON.parse("[1,2,3]", function (k, v) { if (k === "1") { return undefined; } return v; });
+console.log(arr.length + "|" + (1 in arr) + "|" + JSON.stringify(arr));
+let rootSame = "";
+JSON.parse('{"a":1}', function (k, v) { if (k === "") { rootSame = String(this[""] === v) + ":" + (this.a === 1); } return k === "a" ? undefined : v; });
+console.log(rootSame);
+const nested = [];
+JSON.parse("[[1],{\"a\":2}]", function (k, v) { nested.push(k); return v; });
+console.log(nested.join(","));
+"#,
+    ),
+    (
+        "d0-json-cycle-errors",
+        r#"function t(l, f) { try { console.log(l + "=" + f()); } catch (e) { console.log(l + "=ERR:" + e.name + ":" + e.message.split("\n")[0]); } }
+const o = {a: 1}; o.self = o;
+t("obj", () => JSON.stringify(o));
+const a = []; a.push(a);
+t("arr", () => JSON.stringify(a));
+t("break-tojson", () => { const x = {a: 1}; x.self = x; x.toJSON = function () { return {ok: 1}; }; return JSON.stringify(x); });
+t("break-repl", () => { const x = {a: 1}; x.self = x; return JSON.stringify(x, function (k, v) { return k === "self" ? 0 : v; }); });
+t("shared", () => { const x = {a: 1}; return JSON.stringify([x, x]); });
+"#,
+    ),
+    (
+        "d0-json-omission-escapes",
+        r#"const s = Symbol("s");
+const o = {a: 1, u: undefined, f: function () {}, y: s, n: null};
+Object.defineProperty(o, "hidden", { value: 2, enumerable: false });
+o[s] = 3;
+console.log(JSON.stringify(o));
+console.log(JSON.stringify([undefined, function () {}, s, null]));
+console.log(JSON.stringify(s));
+const p = {inherited: 1};
+const child = Object.create(p);
+child.own = 2;
+console.log(JSON.stringify(child));
+console.log(JSON.stringify({a: 1}, function (k, v) { return k === "a" ? undefined : v; }));
+console.log(JSON.stringify("a\"b\\c/\b\f\n\r\t\u0000\u001f\u007f\u2028"));
+"#,
+    ),
 ];
 
 #[test]

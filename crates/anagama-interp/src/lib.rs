@@ -4227,6 +4227,53 @@ pub fn parse_json(s: &str) -> Result<Json, String> {
     Ok(v)
 }
 
+/// Strict JSON number grammar: `-? (0 | [1-9][0-9]*) (. [0-9]+)? ([eE] [+-]? [0-9]+)?`.
+fn is_json_number(s: &str) -> bool {
+    let b = s.as_bytes();
+    let mut i = 0;
+    if b.get(i) == Some(&b'-') {
+        i += 1;
+    }
+    let int_start = i;
+    if b.get(i) == Some(&b'0') {
+        i += 1;
+        if b.get(i).is_some_and(u8::is_ascii_digit) {
+            return false;
+        }
+    } else {
+        while b.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+    }
+    if i == int_start {
+        return false;
+    }
+    if b.get(i) == Some(&b'.') {
+        i += 1;
+        let frac_start = i;
+        while b.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+        if i == frac_start {
+            return false;
+        }
+    }
+    if matches!(b.get(i), Some(&b'e') | Some(&b'E')) {
+        i += 1;
+        if matches!(b.get(i), Some(&b'+') | Some(&b'-')) {
+            i += 1;
+        }
+        let exp_start = i;
+        while b.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+        if i == exp_start {
+            return false;
+        }
+    }
+    i == b.len()
+}
+
 struct JsonParser<'a> {
     b: &'a [u8],
     i: usize,
@@ -4311,6 +4358,9 @@ impl JsonParser<'_> {
                     self.i += 1;
                 }
                 let txt = std::str::from_utf8(&self.b[start..self.i]).map_err(|_| "bad utf8")?;
+                if !is_json_number(txt) {
+                    return Err(format!("invalid JSON number: {txt}"));
+                }
                 txt.parse::<f64>()
                     .map(Json::Num)
                     .map_err(|e| format!("bad JSON number: {e}"))
@@ -4334,6 +4384,9 @@ impl JsonParser<'_> {
                 .b
                 .get(self.i)
                 .ok_or_else(|| "unterminated JSON string".to_string())?;
+            if c < 0x20 {
+                return Err("control character in JSON string".into());
+            }
             self.i += 1;
             match c {
                 b'"' => break,

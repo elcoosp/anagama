@@ -9154,42 +9154,86 @@ impl<'m> DynVm<'m> {
             return None;
         };
         let names = self.shape_names(shape.get());
-        if names.len() == 1
-            && names[0] == "__anagama_number"
-            && let Some(Value::Num(n)) = fields.borrow().first()
-        {
-            return Some(*n);
+        let i = names.iter().position(|n| n == "__anagama_number")?;
+        if !self.proto_chain_has_ctor(v, 0xFFFF_FF00) {
+            return None;
         }
-        None
+        match fields.borrow().get(i) {
+            Some(Value::Num(n)) => Some(*n),
+            _ => None,
+        }
     }
-    /// String-wrapper value (`new String(s)`) stored as index fields
-    /// 0..n-1 plus `length`, else None.
-    fn json_string_wrapper(&self, v: &Value) -> Option<String> {
+    /// Boolean-wrapper value (`new Boolean(b)`).
+    fn json_bool_wrapper(&self, v: &Value) -> Option<bool> {
         let Value::Obj { shape, fields } = v else {
             return None;
         };
         let names = self.shape_names(shape.get());
-        let core: Vec<usize> = (0..names.len())
-            .filter(|&i| !names[i].starts_with("__sym_"))
-            .collect();
-        let cn = core.len();
-        let is_str_wrapper = cn >= 1
-            && names[core[cn - 1]] == "length"
-            && (0..cn - 1).all(|j| names[core[j]] == j.to_string());
-        if !is_str_wrapper {
+        let i = names.iter().position(|n| n == "__anagama_bool")?;
+        if !self.proto_chain_has_ctor(v, 0xFFFF_FFC6) {
             return None;
         }
-        Some(
-            (0..cn - 1)
-                .map(|j| {
-                    fields
-                        .borrow()
-                        .get(core[j])
-                        .map(|v| v.to_display())
-                        .unwrap_or_default()
-                })
-                .collect(),
-        )
+        match fields.borrow().get(i) {
+            Some(Value::Bool(b)) => Some(*b),
+            _ => None,
+        }
+    }
+    /// BigInt-wrapper value (`Object(1n)`): unboxed so stringify
+    /// throws the same TypeError as a primitive BigInt.
+    fn json_bigint_wrapper(&self, v: &Value) -> Option<Value> {
+        let Value::Obj { shape, fields } = v else {
+            return None;
+        };
+        let names = self.shape_names(shape.get());
+        let i = names.iter().position(|n| n == "__anagama_bigint")?;
+        if !self.proto_chain_has_ctor(v, 0xFFFF_FE70) {
+            return None;
+        }
+        match fields.borrow().get(i) {
+            Some(Value::BigInt(b)) => Some(Value::BigInt(b.clone())),
+            _ => None,
+        }
+    }
+    /// String-wrapper value (`new String(s)`) stored as index fields
+    /// 0..n-1 plus `length`, else None. Plain objects with the same
+    /// shape are rejected: the prototype chain must reach String.prototype.
+    fn json_string_wrapper(&self, v: &Value) -> Option<String> {
+        let Value::Obj { shape, fields } = v else {
+            return None;
+        };
+        if !self.proto_chain_has_ctor(v, 0xFFFF_FF48) {
+            return None;
+        }
+        let names = self.shape_names(shape.get());
+        let len_i = names.iter().position(|n| n == "length")?;
+        let f = fields.borrow();
+        let len = match f.get(len_i) {
+            Some(Value::Num(n)) if *n >= 0.0 && n.fract() == 0.0 => *n as usize,
+            _ => return None,
+        };
+        let mut s = String::new();
+        for j in 0..len {
+            let idx = names.iter().position(|n| *n == j.to_string())?;
+            match f.get(idx) {
+                Some(Value::Str(x)) => s.push_str(x),
+                _ => return None,
+            }
+        }
+        Some(s)
+    }
+    /// Primitive behind a Number/String/Boolean/BigInt wrapper
+    /// object (JSON.stringify unwraps it after toJSON/replacer).
+    fn json_boxed_primitive(&self, v: &Value) -> Option<Value> {
+        if let Some(n) = self.json_number_wrapper(v) {
+            return Some(Value::Num(n));
+        }
+        if let Some(b) = self.json_bool_wrapper(v) {
+            return Some(Value::Bool(b));
+        }
+        if let Some(s) = self.json_string_wrapper(v) {
+            return Some(Value::Str(s));
+        }
+        self.json_bigint_wrapper(v)
     }
     fn json_gap(&self, space: &Value) -> String {
         let space = match space {
@@ -9228,7 +9272,14 @@ impl<'m> DynVm<'m> {
             return Ok(None);
         };
         let mut out: Vec<String> = Vec::new();
-        for e in live_elems(replacer) {
+        for e0 in live_elems(replacer) {
+            let e = match accessor_parts(&e0) {
+                Some((getter, _)) if matches!(getter, Value::Fn(_)) => {
+                    self.call_accessor(&getter, replacer, &[])?
+                }
+                Some(_) => Value::Void,
+                None => e0,
+            };
             let item = match &e {
                 Value::Str(s) => Some(s.clone()),
                 Value::Num(n) => Some(Value::Num(*n).to_display()),
@@ -9295,6 +9346,43 @@ impl<'m> DynVm<'m> {
             )],
         ))
     }
+    /// Raw property lookup for JSON hook resolution (own + inherited).
+    /// Arrays need the implicit Array.prototype link; ordinary objects
+    /// and functions reuse field_get_value's chain walk.
+    fn json_lookup_raw(&mut self, base: &Value, name: &str) -> Value {
+        match base {
+            Value::Arr(a) => {
+                if let Some(v) = a.borrow().prop(name) {
+                    return v;
+                }
+                let proto = self
+                    .proto_link_of(base)
+                    .or_else(|| self.implicit_proto(base));
+                match proto {
+                    Some(p) => self.field_get_value(&p, name),
+                    None => Value::Void,
+                }
+            }
+            _ => self.field_get_value(base, name),
+        }
+    }
+    /// Get(base, name) for JSON hooks: resolves accessor getters with
+    /// the original receiver (toJSON getters, Array.prototype.toJSON).
+    fn json_resolve_prop(
+        &mut self,
+        base: &Value,
+        receiver: &Value,
+        name: &str,
+    ) -> Result<Value, DynFlow> {
+        let raw = self.json_lookup_raw(base, name);
+        if let Some((getter, _)) = accessor_parts(&raw) {
+            if matches!(getter, Value::Fn(_)) {
+                return self.call_accessor(&getter, receiver, &[]);
+            }
+            return Ok(Value::Void);
+        }
+        Ok(raw)
+    }
     #[allow(clippy::too_many_arguments)]
     fn json_ser_prop(
         &mut self,
@@ -9314,8 +9402,18 @@ impl<'m> DynVm<'m> {
             if matches!(tj, Value::Fn(_)) {
                 val = self.call_json_hook(&tj, &val, vec![Value::Str(key.to_string())])?;
             }
-        } else if matches!(val, Value::Obj { .. } | Value::Arr(_) | Value::Fn(_)) {
-            let tj = self.field_get_value(&val, "toJSON");
+        } else if matches!(
+            val,
+            Value::Obj { .. } | Value::Arr(_) | Value::Fn(_) | Value::BigInt(_)
+        ) {
+            // Spec: toJSON is looked up on objects and BigInt
+            // primitives (through BigInt.prototype).
+            let tj = if matches!(val, Value::BigInt(_)) {
+                let proto = self.bigint_proto_value();
+                self.json_resolve_prop(&proto, &val, "toJSON")?
+            } else {
+                self.json_resolve_prop(&val, &val, "toJSON")?
+            };
             if matches!(tj, Value::Fn(_)) {
                 val = self.call_json_hook(&tj, &val, vec![Value::Str(key.to_string())])?;
             }
@@ -9427,6 +9525,11 @@ impl<'m> DynVm<'m> {
         if self.proxy_state_of(v).is_some() {
             return self.json_ser_proxy(v, replacer, depth, indent, ancestors);
         }
+        // Number/String/Boolean/BigInt wrappers serialize as their
+        // primitive value (after toJSON and the replacer have run).
+        if let Some(prim) = self.json_boxed_primitive(v) {
+            return self.json_ser(&prim, replacer, depth, indent, ancestors);
+        }
         Ok(match v {
             Value::Null => Some("null".to_string()),
             Value::Void | Value::Tdz | Value::Fn(_) | Value::Cell(_) | Value::Hole => None,
@@ -9490,9 +9593,22 @@ impl<'m> DynVm<'m> {
                 let elems: Vec<Value> = live_elems(v);
                 let mut parts = Vec::new();
                 let mut ser_err: Option<DynFlow> = None;
-                for (i, e) in elems.iter().enumerate() {
+                for (i, e0) in elems.iter().enumerate() {
                     let key = i.to_string();
-                    match self.json_ser_prop(v, &key, e, replacer, depth + 1, indent, ancestors) {
+                    let e = match accessor_parts(e0) {
+                        Some((getter, _)) if matches!(getter, Value::Fn(_)) => {
+                            match self.call_accessor(&getter, v, &[]) {
+                                Ok(out) => out,
+                                Err(er) => {
+                                    ser_err = Some(er);
+                                    break;
+                                }
+                            }
+                        }
+                        Some(_) => Value::Void,
+                        None => e0.clone(),
+                    };
+                    match self.json_ser_prop(v, &key, &e, replacer, depth + 1, indent, ancestors) {
                         Ok(sv) => parts.push(sv.unwrap_or_else(|| "null".to_string())),
                         Err(e) => {
                             ser_err = Some(e);
@@ -9519,7 +9635,7 @@ impl<'m> DynVm<'m> {
                     ))
                 }
             }
-            Value::Obj { shape, fields } => {
+            Value::Obj { shape, fields: _ } => {
                 let id = json_value_identity(v);
                 if let Some(id) = id {
                     if ancestors.contains(&id) {
@@ -9544,31 +9660,27 @@ impl<'m> DynVm<'m> {
                     ),
                     _ => None,
                 };
-                // Batch PAD (S2): snapshot entries first (borrow
-                // ends), then invoke accessor getters (spec Get)
-                // instead of serializing the raw tagged pair. With a
+                // Batch PAD (S2): snapshot the key list only, then
+                // read each value (spec Get) as it is serialized:
+                // accessor getters run and see earlier getters' side
+                // effects instead of the raw tagged pair. With a
                 // PropertyList the list drives both membership and
                 // order (spec SerializeJSONObject).
-                let entries: Vec<(String, Value)> = match &prop_list {
-                    Some(list) => list
+                let keys: Vec<String> = match &prop_list {
+                    Some(list) => list.clone(),
+                    None => order
                         .iter()
-                        .map(|name| (name.clone(), self.field_get_value(v, name)))
+                        .filter(|&&i| !names[i].starts_with("__sym_"))
+                        .filter(|&&i| self.prop_attrs_of(v, &names[i]).enumerable)
+                        .map(|&i| names[i].clone())
                         .collect(),
-                    None => {
-                        let b = fields.borrow();
-                        order
-                            .iter()
-                            .filter(|&&i| !names[i].starts_with("__sym_"))
-                            .filter(|&&i| self.prop_attrs_of(v, &names[i]).enumerable)
-                            .map(|&i| (names[i].clone(), b.get(i).cloned().unwrap_or(Value::Void)))
-                            .collect()
-                    }
                 };
                 let mut parts = Vec::new();
                 let mut ser_err: Option<DynFlow> = None;
-                for (name_s, fv0) in &entries {
+                for name_s in &keys {
                     let name = name_s.as_str();
-                    let fv = match accessor_parts(fv0) {
+                    let fv0 = self.field_get_value(v, name);
+                    let fv = match accessor_parts(&fv0) {
                         Some((getter, _)) if matches!(getter, Value::Fn(_)) => {
                             match self.call_accessor(&getter, v, &[]) {
                                 Ok(out) => out,
@@ -9578,7 +9690,8 @@ impl<'m> DynVm<'m> {
                                 }
                             }
                         }
-                        _ => fv0.clone(),
+                        Some(_) => Value::Void,
+                        None => fv0,
                     };
                     match self.json_ser_prop(v, name, &fv, replacer, depth + 1, indent, ancestors) {
                         Ok(Some(sv)) => {
