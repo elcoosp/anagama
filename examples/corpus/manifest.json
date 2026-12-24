@@ -4758,9 +4758,9 @@
       ],
       "expected_anagama": "err",
       "expected_err_substrings": [
-        "bind sentinel called without target"
+        "TypeError: undefined is not a function"
       ],
-      "losses": "Load-time Err: bind sentinel called without target through the get-intrinsic/call-bound dep chain (scouted round 15; deps vendored). Repinned in PAH21: execution now passes the former TDZ fatal via sloppy-this seeding and reaches the bind-sentinel call."
+      "losses": "Load-time Err: get-intrinsic's %String.prototype.indexOf% lookup returns undefined and is called (call-bound chain). Repinned round 51: the hasown bind.call fix removed the earlier bind-sentinel abort and execution now reaches get-intrinsic."
     },
     {
       "name": "is-arguments",
@@ -4794,9 +4794,9 @@
       ],
       "expected_anagama": "err",
       "expected_err_substrings": [
-        "TypeError: bind sentinel called without target"
+        "TypeError: undefined is not a function"
       ],
-      "losses": "Load-time Err: TDZ ReferenceError through the dep chain (scouted round 15; deps vendored) Repinned in PAH21 (this-binding sloppy seeding changed the first fatal)."
+      "losses": "Load-time Err: get-intrinsic's %String.prototype.indexOf% lookup returns undefined and is called (call-bound chain). Repinned round 51: the bind.call fix removed the bind-sentinel abort and execution now reaches get-intrinsic."
     },
     {
       "name": "is-string",
@@ -4834,9 +4834,9 @@
       ],
       "expected_anagama": "err",
       "expected_err_substrings": [
-        "TypeError: bind sentinel called without target"
+        "TypeError: undefined is not a function"
       ],
-      "losses": "Load-time Err: TDZ ReferenceError through the get-intrinsic dep chain (scouted round 17; deps vendored) Repinned in PAH21 (this-binding sloppy seeding changed the first fatal)."
+      "losses": "Load-time Err: get-intrinsic's %String.prototype.indexOf% lookup returns undefined and is called (call-bound chain). Repinned round 51: the bind.call fix removed the bind-sentinel abort and execution now reaches get-intrinsic."
     },
     {
       "name": "is-boolean",
@@ -4909,9 +4909,9 @@
       ],
       "expected_anagama": "err",
       "expected_err_substrings": [
-        "TypeError: bind sentinel called without target"
+        "TypeError: undefined is not a function"
       ],
-      "losses": "Load-time Err: TDZ ReferenceError through the dep chain (scouted round 17; deps vendored) Repinned in PAH21 (this-binding sloppy seeding changed the first fatal)."
+      "losses": "Load-time Err: get-intrinsic's %String.prototype.indexOf% lookup returns undefined and is called (call-bound chain). Repinned round 51: the bind.call fix removed the bind-sentinel abort and execution now reaches get-intrinsic."
     },
     {
       "name": "is-function",
@@ -5066,9 +5066,9 @@
       ],
       "expected_anagama": "err",
       "expected_err_substrings": [
-        "TypeError: bind sentinel called without target"
+        "TypeError: undefined is not a function"
       ],
-      "losses": "Load-time Err: TDZ ReferenceError through the dep chain (literal holes in is-callable now parse, Batch PAF; scouted round 20, repinned round 23) Repinned in PAH21 (this-binding sloppy seeding changed the first fatal)."
+      "losses": "Load-time Err: get-intrinsic's %String.prototype.indexOf% lookup returns undefined and is called (call-bound chain). Repinned round 51: the bind.call fix removed the bind-sentinel abort and execution now reaches get-intrinsic."
     },
     {
       "name": "is-date-object",
@@ -5105,9 +5105,9 @@
       ],
       "expected_anagama": "err",
       "expected_err_substrings": [
-        "TypeError: bind sentinel called without target"
+        "TypeError: undefined is not a function"
       ],
-      "losses": "Load-time Err: TDZ ReferenceError through the dep chain (scouted round 20; deps vendored) Repinned in PAH21 (this-binding sloppy seeding changed the first fatal)."
+      "losses": "Load-time Err: get-intrinsic's %String.prototype.indexOf% lookup returns undefined and is called (call-bound chain). Repinned round 51: the bind.call fix removed the bind-sentinel abort and execution now reaches get-intrinsic."
     },
     {
       "name": "is-empty",
@@ -5506,9 +5506,9 @@
       ],
       "expected_anagama": "err",
       "expected_err_substrings": [
-        "TypeError: bind sentinel called without target"
+        "TypeError: undefined is not a function"
       ],
-      "losses": "Load-time Err: TDZ ReferenceError through the call-bound/get-intrinsic dep chain (scouted round 24; deps vendored) Repinned in PAH21 (this-binding sloppy seeding changed the first fatal)."
+      "losses": "Load-time Err: get-intrinsic's %String.prototype.indexOf% lookup returns undefined and is called (call-bound chain). Repinned round 51: the bind.call fix removed the bind-sentinel abort and execution now reaches get-intrinsic."
     },
     {
       "name": "is-absolute-url",
@@ -7866,11 +7866,9 @@
       "expected_node_output": [
         "7,1,2"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "bind sentinel called without target"
-      ],
-      "losses": "Multi-file entry (index requires ./implementation). Function.prototype.bind is a host sentinel: invoking the bound function errors without a target.",
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Flipped to run in round 51: Function.prototype.bind.call now constructs a bound function, so function-bind's bind.call(f, thisArg) works; the probe matches Node.",
       "multi_file": true
     },
     {
@@ -9136,6 +9134,119 @@
       "expected_anagama": "run",
       "expected_err_substrings": [],
       "losses": "Probe recursively freezes nested objects and arrays, then checks Object.isFrozen on the root and a child."
+    },
+    {
+      "name": "is-finite",
+      "version": "1.1.0",
+      "integrity_sha512": "sha512-cdyMtqX/BOqqNBBiKlIVkytNHm49MtMlYyn1zxzvJKWmFMlGzm+ry5BBfYyeY9YmNKbRSo/o7OX9w9ale0wg3w==",
+      "entry": "vendor/is-finite/index.js",
+      "entry_bytes": 175,
+      "entry_sha256": "2d2ea352798417aea3154205ae58e5abea8598936d898eed5bca773f2bdab7b2",
+      "node_ext": "cjs",
+      "probe_suffix": "\n;(function(){\nconsole.log(module.exports(42));\nconsole.log(module.exports(Infinity));\nconsole.log(module.exports(\"1\"));\nconsole.log(module.exports(NaN));\nconsole.log(module.exports(-Infinity), module.exports(0), module.exports(-0));\n})();\n",
+      "expected_node_output": [
+        "true",
+        "false",
+        "false",
+        "false",
+        "false true true"
+      ],
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Ponyfill for Number.isFinite; matches Node on numbers, non-numbers, infinities and NaN."
+    },
+    {
+      "name": "is-primitive",
+      "version": "3.0.1",
+      "integrity_sha512": "sha512-GljRxhWvlCNRfZyORiH77FwdFwGcMO620o37EOYC0ORWdq+WYNVqW0w2Juzew4M+L81l6/QS3t5gkkihyRqv9w==",
+      "entry": "vendor/is-primitive/index.js",
+      "entry_bytes": 319,
+      "entry_sha256": "42ec208ad01bce89d35d3445745be9f485a1fa85d199c2eb13e50ce8c40006e4",
+      "node_ext": "cjs",
+      "probe_suffix": "\n;(function(){\nconst p = module.exports;\nconsole.log(p(42), p(\"x\"), p(null), p({}), p(function(){}));\nconsole.log(p(undefined), p(true), p(Symbol(\"s\")), p(0n));\n})();\n",
+      "expected_node_output": [
+        "true true true false false",
+        "true true true true"
+      ],
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Matches Node on null, undefined, primitives, objects, functions and symbols."
+    },
+    {
+      "name": "is-url",
+      "version": "1.2.4",
+      "integrity_sha512": "sha512-ITvGim8FhRiYe4IQ5uHSkj7pVaPDrCTkNd3yq3cV7iZAcJdHTUMPMEHcqSOy9xZ9qFenQCvi+2wjH9a1nXqHww==",
+      "entry": "vendor/is-url/index.js",
+      "entry_bytes": 856,
+      "entry_sha256": "c7cb9f56300321d104c9772c054144d75e3bf280d184d547fab525f9fbf16e5c",
+      "node_ext": "cjs",
+      "probe_suffix": "\n;(function(){\nconst u = module.exports;\nconsole.log(u(\"http://example.com\"), u(\"https://localhost:3000/a\"), u(\"not a url\"), u(42));\nconsole.log(u(\"ftp://foo.bar/baz\"), u(\"http://127.0.0.1\"), u(\"//example.com\"), u(\"mailto:a@b.com\"));\n})();\n",
+      "expected_node_output": [
+        "true true false false",
+        "true true true false"
+      ],
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Two-level regex URL validator; matches Node on protocol/domain/localhost/IP cases."
+    },
+    {
+      "name": "ansi-regex",
+      "version": "4.1.1",
+      "integrity_sha512": "sha512-ILlv4k/3f6vfQ4OoP2AGvirOktlQ98ZEL1k9FaQjxa3L1abBgbuTDAdPOpvbGncC0BTVQrl+OM8xZGK6tWXt7g==",
+      "entry": "vendor/ansi-regex/index.js",
+      "entry_bytes": 400,
+      "entry_sha256": "2a230da2682a35c0c759851835ad29ce456e09929beb33bf23f97e01e517c967",
+      "node_ext": "cjs",
+      "probe_suffix": "\n;(function(){\nconst a = module.exports;\nconsole.log(a().test(\"\\u001b[31mred\\u001b[0m\"));\nconsole.log(a().test(\"plain\"));\nconsole.log(\"\\u001b[31mred\\u001b[0m\".replace(a(), \"\"));\nconsole.log(JSON.stringify(\"a\\u001b[1;32mb\\u001b[0mc\".replace(a(), \"\")));\nconsole.log(JSON.stringify(\"a\\u001b[1mb\\u001b[2mc\".replace(a({onlyFirst: true}), \"\")));\nconsole.log(a().flags);\n})();\n",
+      "expected_node_output": [
+        "true",
+        "false",
+        "red",
+        "\"abc\"",
+        "\"ab\\u001b[2mc\"",
+        "g"
+      ],
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Round 51 fixed D0 `new RegExp(pattern, undefined)` (the undefined flags argument was stringified and rejected); matches Node including onlyFirst."
+    },
+    {
+      "name": "fast-diff",
+      "version": "1.3.0",
+      "integrity_sha512": "sha512-VxPP4NqbUjj6MaAOafWeUn2cXWLcCtljklUtZf0Ind4XQ+QPtmA0b18zZy0jIQx+ExRVCR/ZQpBmik5lXshNsw==",
+      "entry": "vendor/fast-diff/diff.js",
+      "entry_bytes": 38838,
+      "entry_sha256": "d1da88e1a0e46b4e0c44d25b39c6940c8305810b92446333331b45226a0601e0",
+      "node_ext": "cjs",
+      "probe_suffix": "\n;(function(){\nconst d = module.exports;\nconsole.log(JSON.stringify(d(\"Hello World\", \"Goodbye World\")));\nconsole.log(JSON.stringify(d(\"abc\", \"abc\")));\nconsole.log(JSON.stringify(d(\"abcdef\", \"abqdef\")));\nconsole.log(JSON.stringify(d(\"line1\\nline2\", \"line1\\nlineX\")));\nconsole.log(JSON.stringify(d(\"\", \"abc\")));\n})();\n",
+      "expected_node_output": [
+        "[[-1,\"Hell\"],[1,\"G\"],[0,\"o\"],[1,\"odbye\"],[0,\" World\"]]",
+        "[[0,\"abc\"]]",
+        "[[0,\"ab\"],[-1,\"c\"],[1,\"q\"],[0,\"def\"]]",
+        "[[0,\"line1\\nline\"],[-1,\"2\"],[1,\"X\"]]",
+        "[[1,\"abc\"]]"
+      ],
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Pure diff algorithm; recursive character/line diffing matches Node on all probe inputs."
+    },
+    {
+      "name": "hasown",
+      "version": "2.0.4",
+      "integrity_sha512": "sha512-T2UbfbBEF32wiepXIsMlTW9+dDYC6wMh/t/vYA4tuOMKqWz/n3vr1NFSxQiyP+zk2mXsoMA/i/7qV6LKut1t1A==",
+      "entry": "vendor/hasown/index.js",
+      "entry_bytes": 206,
+      "entry_sha256": "8f875520f41a3d711566013882af290c840969316cc72cd6b35f7e81d7dfc6d2",
+      "node_ext": "cjs",
+      "probe_suffix": "\n;(function(){\nconst h = module.exports;\nconst o = {a: 1};\nconsole.log(h(o, \"a\"), h(o, \"b\"));\nconsole.log(h(Object.create({c: 2}), \"c\"));\nconsole.log(h([1, 2], \"length\"), h({}, \"toString\"));\n})();\n",
+      "expected_node_output": [
+        "true false",
+        "false",
+        "true false"
+      ],
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Round 51 fixed D0 bind.call(call, $hasOwn): Function.prototype.call on the bare bind method now constructs a bound function; resolves function-bind from node_modules."
     }
   ]
 }

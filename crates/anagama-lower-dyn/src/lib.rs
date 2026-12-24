@@ -12533,7 +12533,10 @@ impl<'m> DynVm<'m> {
             Some(other) => other.to_display(),
             None => String::new(),
         };
-        let flags = argv.get(1).map(|v| v.to_display()).unwrap_or_default();
+        let flags = match argv.get(1) {
+            None | Some(Value::Void) => String::new(),
+            Some(v) => v.to_display(),
+        };
         (pattern, flags)
     }
 
@@ -17046,6 +17049,15 @@ impl<'m> DynVm<'m> {
                     };
                     return self.call_fn_value(&target, &arr);
                 }
+                // Round 51: bare bind method via .apply(target, argsArray).
+                if matches!(&fv, Value::Fn(cl) if cl.func == 0xFFFF_FF4E && cl.captures.borrow().is_empty())
+                {
+                    let mut a2 = vec![argv.get(1).cloned().unwrap_or(Value::Void)];
+                    if let Some(Value::Arr(a)) = argv.get(2) {
+                        a2.extend(a.borrow().elems.iter().cloned());
+                    }
+                    return self.builtin_dispatch(0xFFFF_FF4E, &a2);
+                }
                 let arr = match argv.get(2) {
                     Some(Value::Arr(a)) => a.borrow().elems.clone(),
                     Some(Value::Void) | None => Vec::new(),
@@ -17113,6 +17125,14 @@ impl<'m> DynVm<'m> {
                     let target = argv.get(1).cloned().unwrap_or(Value::Void);
                     let rest: Vec<Value> = argv.iter().skip(2).cloned().collect();
                     return self.call_fn_value(&target, &rest);
+                }
+                // Round 51: bare bind method via .call(target, thisArg, ...preset)
+                // (e.g. hasown's bind.call(call, $hasOwn)).
+                if matches!(&fv, Value::Fn(cl) if cl.func == 0xFFFF_FF4E && cl.captures.borrow().is_empty())
+                {
+                    let mut a2 = vec![argv.get(1).cloned().unwrap_or(Value::Void)];
+                    a2.extend(argv.iter().skip(2).cloned());
+                    return self.builtin_dispatch(0xFFFF_FF4E, &a2);
                 }
                 // Recv-prefixed sentinels (hasOwnProperty,
                 // Map/Set methods, emitter/stream/Buffer methods,
@@ -45921,5 +45941,27 @@ p("arr", Array.isArray(Buffer.from("x")));
         let mut vm = DynVm::new(&m).with_host(Box::new(host));
         vm.call("main", &[]).unwrap();
         assert_eq!(vm.output, vec!["number true number", "true"]);
+    }
+
+    #[test]
+    fn d0_bind_method_call_and_apply() {
+        // Round 51 (hasown): Function.prototype.bind used as a value
+        // through .call/.apply constructs a bound function. Node-verified
+        // output: 15 / 27 / 3 1 bound f / true false.
+        let (_v, out) = run(
+            "function f(a) { return this.x + a; }\nconst b = Function.prototype.bind;\nconst g = b.call(f, {x: 10});\nconsole.log(g(5));\nconst h = Function.prototype.bind.apply(f, [{x: 20}, 7]);\nconsole.log(h());\nconst bound = f.bind({x: 1});\nconsole.log(bound(2), bound.length, bound.name);\nconst call = Function.prototype.call;\nconst hasOwn = Object.prototype.hasOwnProperty;\nconst hop = Function.prototype.bind.call(call, hasOwn);\nconsole.log(hop({a: 1}, \"a\"), hop({a: 1}, \"b\"));\n",
+        );
+        assert_eq!(out, vec!["15", "27", "3 1 bound f", "true false"]);
+    }
+
+    #[test]
+    fn d0_regexp_undefined_flags() {
+        // Round 51 (ansi-regex): an explicit undefined flags argument is
+        // absent (empty flags), not ToString'd to "undefined". Node-verified
+        // output: "" / a / true / SyntaxError / gi (fourth line via catch).
+        let (_v, out) = run(
+            "console.log(new RegExp(\"a\", undefined).flags);\nconsole.log(new RegExp(\"a\", undefined).source);\nconsole.log(new RegExp(\"a\", undefined).test(\"xa\"));\ntry { new RegExp(\"a\", null); } catch (e) { console.log(e.name); }\nconsole.log(new RegExp(/ab/gi, undefined).flags);\n",
+        );
+        assert_eq!(out, vec!["", "a", "true", "SyntaxError", "gi"]);
     }
 }
