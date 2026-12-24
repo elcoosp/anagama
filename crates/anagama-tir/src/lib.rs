@@ -25,7 +25,9 @@ pub enum Ty {
     Iter(Box<Ty>),
     /// T0-only function value (function expression or top-level function
     /// reference). Produced by `ClosureNew`/`FnRef`; never reaches LIR.
-    Fn,
+    /// The payload is the syntactically summarised return type (`Any`
+    /// when the summary is not available).
+    Fn(Box<Ty>),
 }
 
 impl Ty {

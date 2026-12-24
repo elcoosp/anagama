@@ -40,9 +40,14 @@ pub fn abi_of(ty: &Ty) -> Abi {
     match ty {
         Ty::Num => Abi::F64,
         Ty::Bool => Abi::I64,
-        Ty::Str | Ty::Obj(_) | Ty::Arr(_) | Ty::Null | Ty::Map | Ty::Set | Ty::Iter(_) | Ty::Fn => {
-            Abi::Ptr
-        }
+        Ty::Str
+        | Ty::Obj(_)
+        | Ty::Arr(_)
+        | Ty::Null
+        | Ty::Map
+        | Ty::Set
+        | Ty::Iter(_)
+        | Ty::Fn(_) => Abi::Ptr,
         Ty::Void => Abi::Void,
         // M1 limitation (documented): Any/Boxed lowers as F64 in the numeric
         // subset; true boxing lands with the unified runtime (Q5).

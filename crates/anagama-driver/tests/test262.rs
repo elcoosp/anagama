@@ -9,7 +9,7 @@
 //! the harness shape and the three-way comparison plumbing.
 
 use anagama_cg::Scalar;
-use anagama_driver::{compile_clif, compile_source};
+use anagama_driver::{compile_clif, compile_source, compile_tir_source};
 use std::process::Command;
 
 struct Case {
@@ -800,17 +800,30 @@ fn sealed_binop_and_json_errs() {
 
 #[test]
 fn sealed_param_shape_errs() {
-    // Rest and default parameters are D0-only: the sealed
-    // signature pass Errs explicitly (anagama-lower lower_module).
+    // Rest parameters stay D0-only: the sealed signature pass Errs
+    // explicitly. Default parameters are supported when the default
+    // reads only earlier parameters; a default naming its own or a
+    // later parameter is a TDZ ReferenceError in JS and is an explicit
+    // Err here (the sealed tier has no TDZ sentinel).
     unsafe { std::env::set_var("ANAGAMA_NO_TSGO", "1") };
     let r = compile_source(
         "export function f(...rest: number[]): number { return rest.length; }\nconsole.log(f(1, 2));\n",
     );
     assert!(r.is_err(), "sealed rest parameter must Err");
-    let r = compile_source(
-        "export function f(x: number = 1): number { return x; }\nconsole.log(f());\n",
+    let r = compile_tir_source(
+        "export function f(x: number = x): number { return x; }\nconsole.log(f());\n",
     );
-    assert!(r.is_err(), "sealed default parameter must Err");
+    assert!(
+        r.is_err(),
+        "sealed default parameter self-reference must Err"
+    );
+    let r = compile_tir_source(
+        "export function f(a: number = b, b: number = 1): number { return a + b; }\nconsole.log(f());\n",
+    );
+    assert!(
+        r.is_err(),
+        "sealed default parameter later-param TDZ must Err"
+    );
 }
 
 #[test]
@@ -1028,6 +1041,46 @@ const T0_CLOSURE_CASES: &[(&str, &str)] = &[
     (
         "t0-nested-fn-mutual",
         "function mutual(): number {\n  function isEven(n: number): number { if (n === 0) { return 1; } return isOdd(n - 1); }\n  function isOdd(n: number): number { if (n === 0) { return 0; } return isEven(n - 1); }\n  return isEven(10) * 10 + isOdd(10);\n}\nconsole.log(mutual());\n",
+    ),
+    (
+        "t0-fnval-arrow-cond",
+        "const isPos = (x: number) => x > 0;\nif (isPos(3)) { console.log(\"pos\"); } else { console.log(\"neg\"); }\nif (isPos(-1)) { console.log(\"pos\"); } else { console.log(\"neg\"); }\nconst n = isPos(5) ? 10 : 20;\nconsole.log(n);\nlet c = 0;\nfor (let i = 0; i < 8; i++) { if (isPos(i - 2)) { c = c + 1; } }\nconsole.log(c);\n",
+    ),
+    (
+        "t0-fnval-fnexpr-typed",
+        "const even = function(n: number): boolean { return n % 2 === 0; };\nconsole.log(even(4) ? \"yes\" : \"no\");\nconst pick = (n: number) => n > 0 ? \"pos\" : \"neg\";\nconst s: string = pick(2);\nconsole.log(s, pick(-2));\nfunction twice(v: number): number { return v * 2; }\nconst sum = (a: number, b: number) => a + b;\nconsole.log(twice(sum(1, 2)));\n",
+    ),
+    (
+        "t0-fnval-nested-decl-typed",
+        "function check(n: number): string {\n  function isBig(v: number): boolean { return v > 10; }\n  return isBig(n) ? \"big\" : \"small\";\n}\nconsole.log(check(20), check(3));\nfunction countBig(): number {\n  function isBig(v: number): boolean { return v > 10; }\n  let c = 0;\n  for (let i = 0; i < 20; i++) { if (isBig(i)) { c = c + 1; } }\n  return c;\n}\nconsole.log(countBig());\n",
+    ),
+    (
+        "t0-fnval-chain",
+        "console.log(((x: number) => x + 1)(41));\nconst mk = (n: number) => (x: number) => x + n;\nconst add5 = mk(5);\nconsole.log(add5(1));\nconsole.log(mk(10)(5));\nconsole.log(add5(2) > 3 ? \"gt\" : \"le\");\nconst box = { f: function(): number { return 41; } };\nconsole.log(box.f() > 40 ? \"y\" : \"n\");\nfunction dbl(x: number): number { return x * 2; }\nconst fn = dbl;\nconsole.log(fn(21));\nconsole.log(fn(2) > 3 ? \"y\" : \"n\");\n",
+    ),
+    (
+        "t0-default-top-level",
+        "function add(a: number, b: number = 10): number { return a + b; }\nconsole.log(add(1), add(1, 2), add(1, undefined));\nfunction pick(v: number = 9): number { return v; }\nconsole.log(pick(0), pick(undefined));\nfunction flag(b: boolean = true): boolean { return b; }\nconsole.log(flag(), flag(false));\n",
+    ),
+    (
+        "t0-default-fn-values",
+        "const f = (a: number = 3, b: number = 4) => a * b;\nconsole.log(f(), f(2), f(2, 5), f(undefined, 5), f(0, 0));\nconst g = function(x: number = 7): number { return x + 1; };\nconsole.log(g(), g(1), g(undefined));\n",
+    ),
+    (
+        "t0-default-prev-param",
+        "const g = (a: number, b: number = a + 1) => a * 10 + b;\nconsole.log(g(4), g(4, 2), g(4, undefined));\nfunction scale(base: number, by: number = base * 2): number { return base + by; }\nconsole.log(scale(3), scale(3, 1));\n",
+    ),
+    (
+        "t0-default-lazy",
+        "let calls: number = 0;\nconst bump = (): number => { calls = calls + 1; return 7; };\nconst h = (x: number = bump()) => x;\nconsole.log(h(1), h(undefined), h(2), calls);\nfunction mk(n: number): any { return (x: number = n) => x; }\nconst h2 = mk(5);\nconsole.log(h2(), h2(2));\n",
+    ),
+    (
+        "t0-default-captured-param",
+        "function counter(): any {\n  return (x: number = 0) => { x = x + 1; return x; };\n}\nconst c = counter();\nconsole.log(c(), c(), c(10), c());\nfunction outer(): number {\n  function inner(a: number, b: number = 5): number { return a * b; }\n  return inner(2) + inner(2, 3);\n}\nconsole.log(outer());\n",
+    ),
+    (
+        "t0-default-string",
+        "function greet(name: string = \"world\"): string { return \"hello \" + name; }\nconsole.log(greet(), greet(\"you\"));\nconst tag = (s: string = \"x\") => \"<\" + s + \">\";\nconsole.log(tag(), tag(\"y\"));\n",
     ),
 ];
 

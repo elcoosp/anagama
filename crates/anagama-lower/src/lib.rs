@@ -485,16 +485,18 @@ impl<'a> FnLower<'a> {
             else {
                 continue;
             };
-            if rest.is_some() || defaults.iter().any(|d| d.is_some()) {
-                return Err(
-                    "rest/default parameters unsupported in sealed nested functions".into(),
-                );
+            if rest.is_some() {
+                return Err("rest parameters unsupported in sealed nested functions".into());
             }
             if !names.iter().any(|n| n == name) {
                 continue;
             }
+            let summary = self.fn_ret_summary(env, params, defaults, body);
             let f = self.lower_nested_fn(env, params, defaults, body)?;
             let (_, box_id) = env_get(env, name).ok_or_else(|| format!("missing {name}"))?;
+            // The declared name now carries the function type with its
+            // summarised return type, so calls can infer their result.
+            env_set(env, name, Ty::Fn(Box::new(summary)), box_id);
             let zero = self.emit(Op::ConstNum(0.0), true);
             self.emit(
                 Op::ArraySet {
@@ -771,9 +773,9 @@ impl<'a> FnLower<'a> {
                     Ty::Num
                 } else if let Some((t, _)) = env_get(env, n) {
                     t
-                } else if self.sigs.contains_key(n) {
+                } else if let Some((_, r)) = self.sigs.get(n) {
                     // A top-level function used as a value.
-                    Ty::Fn
+                    Ty::Fn(Box::new(r.clone()))
                 } else {
                     Ty::Any
                 }
@@ -1012,7 +1014,12 @@ impl<'a> FnLower<'a> {
                         None => Ty::Any,
                     }
                 }
-                Expr::Ident(n) => self.sigs.get(n).map(|(_, r)| r.clone()).unwrap_or(Ty::Any),
+                // A call through a function value: the callee's type carries
+                // the syntactically summarised return type (`Fn(ret)`).
+                Expr::Ident(n) => match env_get(env, n) {
+                    Some((Ty::Fn(ret), _)) => *ret,
+                    _ => self.sigs.get(n).map(|(_, r)| r.clone()).unwrap_or(Ty::Any),
+                },
                 // Batch OT: string search methods on Str
                 // receivers -> Bool (includes family) / Num.
                 Expr::Member(obj, m)
@@ -1134,7 +1141,13 @@ impl<'a> FnLower<'a> {
                         _ => Ty::Any,
                     }
                 }
-                _ => Ty::Any,
+                // Any other callee expression (IIFE, a call result, a field
+                // holding a function): its inferred `Fn(ret)` type is the
+                // call's result type; everything else keeps the old Any.
+                other => match self.infer(env, other) {
+                    Ty::Fn(ret) => *ret,
+                    _ => Ty::Any,
+                },
             },
             Expr::TypeCast(_, t) => {
                 let t = t.clone();
@@ -1210,10 +1223,145 @@ impl<'a> FnLower<'a> {
                 }
                 _ => Ty::Any,
             },
-            Expr::FnExpr { .. } => Ty::Fn,
+            Expr::FnExpr {
+                params,
+                body,
+                defaults,
+                ..
+            } => {
+                let ret = self.fn_ret_summary(env, params, defaults, body);
+                Ty::Fn(Box::new(ret))
+            }
             Expr::GeneratorFnExpr(_) | Expr::AsyncFnExpr(_) => Ty::Any,
             // Generator suspension has no sealed representation.
             Expr::Yield { .. } => Ty::Any,
+        }
+    }
+
+    /// Syntactic return-type summary of a nested function (function
+    /// expression, arrow or nested declaration): the common type of every
+    /// value-returning `return` when it is concrete and every path returns
+    /// a value; `Void` when the body never returns a value; `Any` otherwise
+    /// (the pre-summary behavior).
+    fn fn_ret_summary(
+        &mut self,
+        outer: &Env,
+        params: &[String],
+        defaults: &[Option<Expr>],
+        body: &[Stmt],
+    ) -> Ty {
+        let mut env = outer.clone();
+        for (i, p) in params.iter().enumerate() {
+            let ty = match defaults.get(i).and_then(|d| d.as_ref()) {
+                Some(d) => self.infer(&env, d),
+                None => Ty::Any,
+            };
+            env_set(&mut env, p, ty, u32::MAX);
+        }
+        let mut rets: Vec<Ty> = Vec::new();
+        self.scan_returns(&mut env, body, &mut rets);
+        let ty = match rets.first() {
+            None => Ty::Void,
+            Some(t) if rets.iter().all(|r| r == t) => t.clone(),
+            Some(_) => return Ty::Any,
+        };
+        if ty != Ty::Void && !stmts_always_return(body) {
+            return Ty::Any;
+        }
+        ty
+    }
+
+    /// Collect the static type of every `return` in a body (nested
+    /// function bodies excluded) through a light local-type environment.
+    fn scan_returns(&mut self, env: &mut Env, stmts: &[Stmt], rets: &mut Vec<Ty>) {
+        for s in stmts {
+            match &s.kind {
+                StmtKind::VarDecl { name, ty, init, .. } => {
+                    let t = match ty {
+                        Some(t) => self.resolve(t),
+                        None => self.infer(env, init),
+                    };
+                    env_set(env, name, t, u32::MAX);
+                }
+                StmtKind::Assign {
+                    target: Expr::Ident(name),
+                    value,
+                } => {
+                    let t = self.infer(env, value);
+                    if env_get(env, name).is_some() {
+                        env_set(env, name, t, u32::MAX);
+                    }
+                }
+                StmtKind::Return(Some(e)) => {
+                    let t = self.infer(env, e);
+                    rets.push(t);
+                }
+                StmtKind::Return(None) => rets.push(Ty::Void),
+                StmtKind::If { then, els, .. } => {
+                    let mut t_env = env.clone();
+                    self.scan_returns(&mut t_env, then, rets);
+                    let mut e_env = env.clone();
+                    self.scan_returns(&mut e_env, els, rets);
+                }
+                StmtKind::While { body, .. } => {
+                    let mut b_env = env.clone();
+                    self.scan_returns(&mut b_env, body, rets);
+                }
+                StmtKind::For {
+                    init, update, body, ..
+                } => {
+                    let mut b_env = env.clone();
+                    self.scan_returns(&mut b_env, std::slice::from_ref(init.as_ref()), rets);
+                    self.scan_returns(&mut b_env, body, rets);
+                    self.scan_returns(&mut b_env, std::slice::from_ref(update.as_ref()), rets);
+                }
+                StmtKind::ForIn { name, body, .. } => {
+                    let mut b_env = env.clone();
+                    env_set(&mut b_env, name, Ty::Any, u32::MAX);
+                    self.scan_returns(&mut b_env, body, rets);
+                }
+                StmtKind::Block(ss) => {
+                    let mut b_env = env.clone();
+                    self.scan_returns(&mut b_env, ss, rets);
+                }
+                StmtKind::Labeled { body, .. } => {
+                    let mut b_env = env.clone();
+                    self.scan_returns(&mut b_env, std::slice::from_ref(body.as_ref()), rets);
+                }
+                StmtKind::TryCatch {
+                    body,
+                    param,
+                    catch_body,
+                } => {
+                    let mut b_env = env.clone();
+                    self.scan_returns(&mut b_env, body, rets);
+                    let mut c_env = env.clone();
+                    if let Some(p) = param {
+                        env_set(&mut c_env, p, Ty::Any, u32::MAX);
+                    }
+                    self.scan_returns(&mut c_env, catch_body, rets);
+                }
+                StmtKind::TryFinally { body, finalizer } => {
+                    let mut b_env = env.clone();
+                    self.scan_returns(&mut b_env, body, rets);
+                    let mut f_env = env.clone();
+                    self.scan_returns(&mut f_env, finalizer, rets);
+                }
+                StmtKind::FnDecl {
+                    name,
+                    params,
+                    defaults,
+                    body,
+                    ..
+                } => {
+                    let t = self.fn_ret_summary(env, params, defaults, body);
+                    env_set(env, name, Ty::Fn(Box::new(t)), u32::MAX);
+                }
+                StmtKind::Throw(e) | StmtKind::ExprStmt(e) => {
+                    let _ = self.infer(env, e);
+                }
+                _ => {}
+            }
         }
     }
 
@@ -1249,7 +1397,7 @@ impl<'a> FnLower<'a> {
             Ty::Bool | Ty::Obj(_) | Ty::Arr(_) | Ty::Union(_) => {
                 self.emit(Op::ConstBool(false), true)
             }
-            Ty::Fn => self.emit(Op::ConstUndef, true),
+            Ty::Fn(_) => self.emit(Op::ConstUndef, true),
             _ => self.emit(Op::ConstNum(0.0), true),
         }
     }
@@ -1390,7 +1538,7 @@ impl<'a> FnLower<'a> {
                         let zero = self.emit(Op::ConstNum(0.0), true);
                         Ok(self.emit(Op::Cmp(CmpOp::Eq, len, zero), true))
                     }
-                    Ty::Obj(_) | Ty::Arr(_) | Ty::Fn => {
+                    Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_) => {
                         let _cv = self.lower_expr(env, x, None)?;
                         Ok(self.emit(Op::ConstBool(false), true))
                     }
@@ -1543,7 +1691,7 @@ impl<'a> FnLower<'a> {
                     Ty::Str => Ok(self.emit(Op::ConstStr("string".into()), true)),
                     Ty::Bool => Ok(self.emit(Op::ConstStr("boolean".into()), true)),
                     Ty::Obj(_) | Ty::Arr(_) => Ok(self.emit(Op::ConstStr("object".into()), true)),
-                    Ty::Fn => Ok(self.emit(Op::ConstStr("function".into()), true)),
+                    Ty::Fn(_) => Ok(self.emit(Op::ConstStr("function".into()), true)),
                     Ty::Void => Ok(self.emit(Op::ConstStr("undefined".into()), true)),
                     Ty::Null => Ok(self.emit(Op::ConstStr("object".into()), true)),
                     Ty::Union(ms)
@@ -1639,11 +1787,8 @@ impl<'a> FnLower<'a> {
                 defaults,
                 ..
             } => {
-                if rest.is_some() || defaults.iter().any(|d| d.is_some()) {
-                    return Err(
-                        "rest/default parameters unsupported in sealed function expressions"
-                            .into(),
-                    );
+                if rest.is_some() {
+                    return Err("rest parameters unsupported in sealed function expressions".into());
                 }
                 self.lower_nested_fn(env, params, defaults, body)
             }
@@ -1959,8 +2104,8 @@ impl<'a> FnLower<'a> {
                 });
             }
             if op == BinOpKind::Eq || op == BinOpKind::Ne {
-                let a_obj = matches!(ta, Ty::Obj(_) | Ty::Arr(_) | Ty::Fn);
-                let b_obj = matches!(tb, Ty::Obj(_) | Ty::Arr(_) | Ty::Fn);
+                let a_obj = matches!(ta, Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_));
+                let b_obj = matches!(tb, Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_));
                 if a_obj && b_obj {
                     let x = self.lower_expr(env, a, None)?;
                     let y = self.lower_expr(env, b, None)?;
@@ -2220,7 +2365,7 @@ impl<'a> FnLower<'a> {
                 let zero = self.emit(Op::ConstNum(0.0), true);
                 Ok(self.emit(Op::Cmp(CmpOp::Ne, len, zero), true))
             }
-            Ty::Obj(_) | Ty::Arr(_) | Ty::Fn => {
+            Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_) => {
                 let _cv = self.lower_expr(env, cond, None)?;
                 Ok(self.emit(Op::ConstBool(true), true))
             }
@@ -2571,7 +2716,7 @@ impl<'a> FnLower<'a> {
                 let zero = self.emit(Op::ConstNum(0.0), true);
                 Ok(self.emit(Op::Cmp(CmpOp::Ne, len, zero), true))
             }
-            Ty::Obj(_) | Ty::Arr(_) | Ty::Fn => Ok(self.emit(Op::ConstBool(true), true)),
+            Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_) => Ok(self.emit(Op::ConstBool(true), true)),
             Ty::Null | Ty::Void => Ok(self.emit(Op::ConstBool(false), true)),
             t => Err(format!(
                 "logical operand of {t:?} unsupported in sealed tier"
@@ -3070,7 +3215,7 @@ impl<'a> FnLower<'a> {
                 }
                 if matches!(
                     (&ta, &tb),
-                    (Ty::Obj(_), Ty::Obj(_)) | (Ty::Arr(_), Ty::Arr(_)) | (Ty::Fn, Ty::Fn)
+                    (Ty::Obj(_), Ty::Obj(_)) | (Ty::Arr(_), Ty::Arr(_)) | (Ty::Fn(_), Ty::Fn(_))
                 ) {
                     let x = self.lower_expr(env, &args[0], None)?;
                     let y = self.lower_expr(env, &args[1], None)?;
@@ -3655,7 +3800,7 @@ impl<'a> FnLower<'a> {
             // treated as callable; anything else keeps the Err below.
             let oty = self.infer(env, obj);
             if let Ty::Obj(sid) = oty
-                && matches!(self.sb.shape(sid).field_ty(m), Some(Ty::Any | Ty::Fn))
+                && matches!(self.sb.shape(sid).field_ty(m), Some(Ty::Any | Ty::Fn(_)))
             {
                 let off = self.sb.shape(sid).offset(m).unwrap() as u32;
                 let ov = self.lower_expr(env, obj, None)?;
@@ -3948,6 +4093,104 @@ impl<'a> FnLower<'a> {
         Err("unsupported callee".into())
     }
 
+    /// Default-parameter prologue: for each parameter with a default, test
+    /// whether the incoming value is `undefined` (the T0 missing-argument
+    /// sentinel) and, only on that path, evaluate and bind the default.
+    /// A default that names the parameter it belongs to or a later one is
+    /// a TDZ ReferenceError in JS and is an explicit Err here.
+    fn emit_param_defaults(
+        &mut self,
+        env: &mut Env,
+        params: &[String],
+        defaults: &[Option<Expr>],
+    ) -> Result<(), String> {
+        for (i, d) in defaults.iter().enumerate() {
+            let Some(e) = d else { continue };
+            let pname = &params[i];
+            let mut referenced = Vec::new();
+            free_expr(e, &mut Vec::new(), &mut referenced);
+            if let Some(tdz) = referenced.iter().find(|r| params[i..].contains(r)) {
+                return Err(format!(
+                    "default for parameter {pname} references {tdz} before initialization (TDZ) unsupported in sealed tier"
+                ));
+            }
+            let (pty, pid) = env_get(env, pname)
+                .ok_or_else(|| format!("default for unknown parameter {pname}"))?;
+            let captured = self.cells.contains_key(pname);
+            let cur = if captured {
+                let zero = self.emit(Op::ConstNum(0.0), true);
+                self.emit(
+                    Op::ArrayGet {
+                        arr: pid,
+                        idx: zero,
+                    },
+                    true,
+                )
+            } else {
+                pid
+            };
+            let und = self.emit(Op::ConstUndef, true);
+            let cond = self.emit(Op::PtrEq(cur, und), true);
+            let pre = env.clone();
+            let (then_b, _) = self.new_block(vec![]);
+            let (else_b, _) = self.new_block(vec![]);
+            self.set_term(Terminator::CondBranch {
+                cond,
+                then: BranchTarget {
+                    block: then_b,
+                    args: vec![],
+                },
+                els: BranchTarget {
+                    block: else_b,
+                    args: vec![],
+                },
+            });
+            self.cur = then_b;
+            let mut env_d = pre.clone();
+            let dt = self.infer(&env_d, e);
+            if dt != pty && pty != Ty::Any && dt != Ty::Any {
+                return Err(format!(
+                    "default for parameter {pname} has type {dt:?}, parameter type is {pty:?}"
+                ));
+            }
+            let dval = self.lower_expr(&mut env_d, e, Some(&pty))?;
+            if env_d
+                .iter()
+                .any(|(n, v)| env_get(&pre, n).map(|(_, id)| id) != Some(v.1))
+            {
+                return Err(format!(
+                    "default expression for parameter {pname} assigns a binding unsupported in sealed tier"
+                ));
+            }
+            let then_end = self.cur;
+            self.cur = else_b;
+            let else_end = self.cur;
+            let jty = if pty == Ty::Any { Ty::Any } else { pty.clone() };
+            let (join_b, ids) = self.new_block(vec![jty.clone()]);
+            self.cur = then_end;
+            self.branch_cur(join_b, vec![dval]);
+            self.cur = else_end;
+            self.branch_cur(join_b, vec![cur]);
+            self.cur = join_b;
+            let merged = ids[0];
+            self.note_join_undef(merged, &[dval, cur]);
+            if captured {
+                let zero = self.emit(Op::ConstNum(0.0), true);
+                self.emit(
+                    Op::ArraySet {
+                        arr: pid,
+                        idx: zero,
+                        val: merged,
+                    },
+                    false,
+                );
+            } else {
+                env_set(env, pname, jty, merged);
+            }
+        }
+        Ok(())
+    }
+
     /// Lower a function expression into a nested TIR function and return
     /// its fresh function value (`ClosureNew`). Outer locals free in the
     /// body are captured by reference: the enclosing function keeps them
@@ -3957,15 +4200,28 @@ impl<'a> FnLower<'a> {
         &mut self,
         env: &mut Env,
         params: &[String],
-        _defaults: &[Option<Expr>],
+        defaults: &[Option<Expr>],
         body: &[Stmt],
     ) -> Result<u32, String> {
         let seq = self.nested_seq.get();
         self.nested_seq.set(seq + 1);
         let name = format!("__nested_{seq}");
+        let ret_summary = self.fn_ret_summary(env, params, defaults, body);
+        // A parameter with a default takes the default's type (unannotated
+        // function-value parameters stay Any otherwise).
+        let mut param_tys: Vec<Ty> = Vec::new();
+        let mut probe = env.clone();
+        for (i, n) in params.iter().enumerate() {
+            let ty = match defaults.get(i).and_then(|d| d.as_ref()) {
+                Some(d) => self.infer(&probe, d),
+                None => Ty::Any,
+            };
+            env_set(&mut probe, n, ty.clone(), u32::MAX);
+            param_tys.push(ty);
+        }
         // Free variables of the body that name enclosing locals become
         // captures; top-level functions and builtins resolve on their own.
-        let free = fn_expr_free_vars(params, _defaults, body);
+        let free = fn_expr_free_vars(params, defaults, body);
         let mut cap_names: Vec<(String, Ty)> = Vec::new();
         let mut cap_boxes: Vec<u32> = Vec::new();
         for cap in &free {
@@ -4002,7 +4258,7 @@ impl<'a> FnLower<'a> {
             }],
             cur: 0,
             next_id: sub_next_id,
-            ret_ty: Ty::Any,
+            ret_ty: ret_summary.clone(),
             loops: Vec::new(),
             undef_vals: BTreeSet::new(),
             undef_flags: BTreeMap::new(),
@@ -4023,35 +4279,42 @@ impl<'a> FnLower<'a> {
         let mut env: Env = Vec::new();
         for (i, n) in params.iter().enumerate() {
             let id = i as u32;
+            let ty = param_tys[i].clone();
             if sub.captured.contains(n) {
                 let box_id = sub.emit(Op::ArrayNew { values: vec![id] }, true);
-                sub.cells.insert(n.clone(), Ty::Any);
-                env.push((n.clone(), (Ty::Any, box_id)));
+                sub.cells.insert(n.clone(), ty.clone());
+                env.push((n.clone(), (ty, box_id)));
             } else {
-                env.push((n.clone(), (Ty::Any, id)));
+                env.push((n.clone(), (ty, id)));
             }
         }
-        let mut tir_params: Vec<(String, Ty)> =
-            params.iter().map(|n| (n.clone(), Ty::Any)).collect();
+        let mut tir_params: Vec<(String, Ty)> = params
+            .iter()
+            .zip(param_tys.iter())
+            .map(|(n, t)| (n.clone(), t.clone()))
+            .collect();
         for (ci, (cap, ty)) in cap_names.iter().enumerate() {
             let id = (params.len() + ci) as u32;
             env.push((cap.clone(), (ty.clone(), id)));
             sub.cells.insert(cap.clone(), ty.clone());
             tir_params.push((format!("__cap_{cap}"), ty.clone()));
         }
+        sub.emit_param_defaults(&mut env, params, defaults)?;
         sub.hoist_entry(&mut env, body)?;
         sub.lower_stmts(&mut env, body)?;
-        let targets: Vec<usize> = sub
-            .blocks
-            .iter()
-            .enumerate()
-            .filter(|(_, b)| matches!(b.term, Terminator::Return(None)))
-            .map(|(i, _)| i)
-            .collect();
-        for bi in targets {
-            sub.cur = bi;
-            let d = sub.default_const(&Ty::Any);
-            sub.blocks[bi].term = Terminator::Return(Some(d));
+        if ret_summary != Ty::Void {
+            let targets: Vec<usize> = sub
+                .blocks
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| matches!(b.term, Terminator::Return(None)))
+                .map(|(i, _)| i)
+                .collect();
+            for bi in targets {
+                sub.cur = bi;
+                let d = sub.default_const(&ret_summary);
+                sub.blocks[bi].term = Terminator::Return(Some(d));
+            }
         }
         let value_count = sub.next_id;
         let slots = sub.slots;
@@ -4059,7 +4322,7 @@ impl<'a> FnLower<'a> {
         let f = Function {
             name: name.clone(),
             params: tir_params,
-            ret: Ty::Any,
+            ret: ret_summary,
             blocks,
             value_count,
             slots,
@@ -5041,11 +5304,6 @@ pub fn lower_module(
                 "rest parameters unsupported in sealed tier (D0 only)".to_string(),
             ]);
         }
-        if f.defaults.iter().any(|d| d.is_some()) {
-            return Err(vec![
-                "default parameters unsupported in sealed tier (D0 only)".to_string(),
-            ]);
-        }
         let (ptys, ret) = match resolved.functions.get(&f.name) {
             Some(sig) => {
                 let ptys: Vec<Ty> = sig
@@ -5199,6 +5457,29 @@ fn collect_var_names(stmts: &[Stmt], out: &mut Vec<String>) {
             _ => {}
         }
     }
+}
+
+/// Does this statement complete by returning (or throwing) on every path?
+fn stmt_always_returns(s: &Stmt) -> bool {
+    match &s.kind {
+        StmtKind::Return(_) | StmtKind::Throw(_) => true,
+        StmtKind::Block(ss) => stmts_always_return(ss),
+        StmtKind::If { then, els, .. } => {
+            !els.is_empty() && stmts_always_return(then) && stmts_always_return(els)
+        }
+        StmtKind::Labeled { body, .. } => stmt_always_returns(body),
+        StmtKind::TryCatch {
+            body, catch_body, ..
+        } => stmts_always_return(body) && stmts_always_return(catch_body),
+        StmtKind::TryFinally { body, finalizer } => {
+            stmts_always_return(body) || stmts_always_return(finalizer)
+        }
+        _ => false,
+    }
+}
+
+fn stmts_always_return(ss: &[Stmt]) -> bool {
+    ss.iter().any(stmt_always_returns)
 }
 
 /// Every name bound in a function body (any declaration kind; nested
@@ -5765,6 +6046,15 @@ fn lower_function(
             env.push((n.clone(), (ty.clone(), id)));
         }
     }
+    let defaults: Vec<Option<Expr>> = if name == "main" {
+        Vec::new()
+    } else {
+        syntax
+            .function(name)
+            .map(|f| f.defaults.clone())
+            .unwrap_or_default()
+    };
+    lower.emit_param_defaults(&mut env, &param_names, &defaults)?;
     lower.hoist_entry(&mut env, body)?;
     lower.lower_stmts(&mut env, body)?;
     // Epilogue: every placeholder Return(None) in a non-void function (fallthrough
