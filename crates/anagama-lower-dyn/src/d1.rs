@@ -95,9 +95,7 @@
 //! Function replacements (re-investigated in round 7, with Error
 //! values and Iterator helpers present) still cannot reach the regex
 //! host. The replace host op takes a string replacement and the D1
-//! lowering requires Kind::Str|IdxStr, and no D1 kind carries call
-//! behavior into an argument: an arrow or function reference is
-//! MakeClosure/MakeClosureMemo bytecode (an explicit Err); a method
+//! lowering requires Kind::Str|IdxStr; a method
 //! value such as `it.map` or `s.replace` is a property read D1 cannot
 //! represent as a value (Err); a builtin such as String is an
 //! unsupported LoadBuiltin, and the only recognized builtins (the
@@ -105,6 +103,17 @@
 //! Error values are data payloads with no call behavior; and
 //! iterator-helper results are iterator objects whose methods are
 //! reached by property call, never as first-class values.
+//!
+//! Closures Phase 1 (D1): zero-capture `MakeClosure`/`MakeClosureMemo`
+//! materialize as `Kind::Fn { func }` values (LIR CONST_FN) and
+//! indirect `CallValue` dispatches through the backend function table
+//! (LIR CALL_INDIRECT) across RefVm, Cranelift, copy-and-patch
+//! stencils, and wasm. Function values flow through locals, globals,
+//! direct-call args and unanimous returns; `typeof` is "function" and
+//! truthiness is always true. Capturing closures (`ncaptures > 0`,
+//! LoadCell, BindCapture) stay explicit Errs, as do printing or
+//! comparing function values; function identity through the
+//! func-index representation is not modeled (recorded Phase 1 gap).
 //!
 //! Non-participating captures use the undefined Ptr sentinel
 //! (UNDEF_STR = -1): a Str checked get records flag 0 for it (typeof,
@@ -241,6 +250,13 @@ pub(crate) enum Kind {
     /// variable can hold any of them; `instanceof` is answered from the
     /// class tag (see the module header).
     Error,
+    /// Zero-capture closure/arrow value (D1 closures Phase 1): the
+    /// runtime payload is the backend function pointer (LIR CONST_FN)
+    /// and `func` is the statically tracked template index. Captures
+    /// with ncaptures > 0 (and BindCapture) stay explicit Errs.
+    Fn {
+        func: u32,
+    },
 }
 
 impl Kind {
@@ -565,6 +581,7 @@ impl FnLower {
             Kind::Obj { .. } => self.const_i(0),
             // Void|Num: the undefined arm's payload is NaN.
             Kind::VoidNum => self.const_f(f64::NAN),
+            Kind::Fn { func } => self.fresh(op::CONST_FN, LTy::I64, 0, 0, 0, 0, func),
             _ => self.const_f(0.0),
         }
     }
@@ -1427,6 +1444,11 @@ impl FnLower {
     fn emit_throw(&mut self, v: u32, k: Kind, fname: &str) -> Result<(), String> {
         if k == Kind::NumStr {
             return Err(format!("D1 v0: Num|Str union throw unsupported in {fname}"));
+        }
+        if matches!(k, Kind::Fn { .. }) {
+            return Err(format!(
+                "D1 v0: throwing a function value unsupported in {fname}"
+            ));
         }
         if matches!(k, Kind::ObjNull { .. }) {
             return Err(format!(
@@ -2392,6 +2414,230 @@ impl FnLower {
         }
         Ok(())
     }
+    fn prepare_call_args(
+        &mut self,
+        func: u32,
+        argvk: Vec<(u32, Kind)>,
+        fname: &str,
+    ) -> Result<Vec<u32>, String> {
+        let mut argv = Vec::new();
+        for (pos, (a, ka)) in argvk.into_iter().enumerate() {
+            if ka == Kind::ArrIdx {
+                let (flag_slot, elem_slot, ek) = *self
+                    .idx_results
+                    .get(&a)
+                    .ok_or("D1 internal: ArrIdx without slots")?;
+                if self
+                    .callee_param_kinds
+                    .get(&func)
+                    .and_then(|ks| ks.get(pos))
+                    == Some(&Kind::VoidNum)
+                {
+                    // PAH55: pass the checked-get flag to the
+                    // callee's VoidNum transfer slot and the
+                    // payload (NaN for undefined) in the arg
+                    // slot. materialize keeps the flag intact.
+                    let payload = self.materialize_arridx(a, fname)?;
+                    let flag = self.load_local_typed(flag_slot, LTy::I64);
+                    let idx = self.transfer_slot(1 + pos)?;
+                    self.store_transfer(idx, flag);
+                    argv.push(payload);
+                    continue;
+                }
+                if matches!(ek, Kind::Obj { .. }) {
+                    // Obj call-arg bridge: pass the elem
+                    // pointer when the callee param
+                    // inferred Obj (probe mode: pass A
+                    // only, results discarded). OOB passes
+                    // 0 bits; callee FieldGet GUARD traps.
+                    let param_obj = self
+                        .callee_param_kinds
+                        .get(&func)
+                        .and_then(|ks| ks.get(pos))
+                        .map(|k| matches!(k, Kind::Obj { .. }))
+                        .unwrap_or(false);
+                    if param_obj {
+                        argv.push(self.load_local_typed(elem_slot, LTy::Ptr));
+                    } else if self.probe_obj {
+                        self.probe_used = true;
+                        argv.push(self.load_local_typed(elem_slot, LTy::Ptr));
+                    } else {
+                        return Err(format!(
+                            "D1 v0: object checked-get as call argument unsupported in {}",
+                            fname
+                        ));
+                    }
+                } else {
+                    argv.push(self.materialize_arridx(a, fname)?);
+                }
+            } else if matches!(ka, Kind::Void | Kind::Num | Kind::VoidNum)
+                && self
+                    .callee_param_kinds
+                    .get(&func)
+                    .and_then(|ks| ks.get(pos))
+                    == Some(&Kind::VoidNum)
+            {
+                // Void|Num argument: the flag word travels in
+                // this position's transfer slot, the F64
+                // payload in the normal argument slot.
+                let (flag_v, elem_v) = match ka {
+                    Kind::VoidNum => {
+                        let (fl, e) = self.voidnum_parts(a)?;
+                        (fl, e)
+                    }
+                    Kind::Void => (self.const_i(0), self.const_f(f64::NAN)),
+                    _ => (self.const_i(1), a),
+                };
+                let idx = self.transfer_slot(1 + pos)?;
+                self.store_transfer(idx, flag_v);
+                argv.push(elem_v);
+            } else if ka == Kind::NumStr {
+                return Err(format!(
+                    "D1 v0: Num|Str union as call argument unsupported in {}",
+                    fname
+                ));
+            } else if matches!(ka, Kind::ObjNull { .. }) {
+                return Err(format!(
+                    "D1 v0: Obj|Null union as call argument unsupported in {}",
+                    fname
+                ));
+            } else if self
+                .callee_param_kinds
+                .get(&func)
+                .and_then(|ks| ks.get(pos))
+                .map(|sk| *sk == ka)
+                .unwrap_or(false)
+            {
+                argv.push(a);
+            } else if self.probe_obj && !matches!(ka, Kind::Num) {
+                // Probe pass (Batch EK): collect the site even
+                // for unseeded non-numeric args; results are
+                // discarded if inference fires.
+                self.probe_used = true;
+                argv.push(a);
+            } else if !self.probe_obj
+                && matches!(
+                    self.callee_param_kinds
+                        .get(&func)
+                        .and_then(|ks| ks.get(pos)),
+                    Some(
+                        Kind::Str
+                            | Kind::IdxStr
+                            | Kind::Arr { .. }
+                            | Kind::Obj { .. }
+                            | Kind::Fn { .. }
+                    )
+                )
+            {
+                // Batch PM: f64 bits must not flow into a
+                // Ptr param slot (convergence hole closure).
+                return Err(format!(
+                    "D1 v0: call argument kind {ka:?} vs seeded param mismatch in {}",
+                    fname
+                ));
+            } else {
+                self.no_str("call argument", ka)?;
+                argv.push(a);
+            }
+        }
+        Ok(argv)
+    }
+    fn emit_post_call_exception_check(&mut self, func: u32, fname: &str) -> Result<(), String> {
+        // Exception check (Batch FJ): if the callee threw
+        // (cell flag set), dispatch to the innermost handler
+        // or propagate (return dummy / GUARD trap in main).
+        if !self.probe_obj {
+            let packed_flag = (self.globals_id << 16) | 0xFFFF;
+            let packed_val = (self.globals_id << 16) | 0xFFFE;
+            let saved_stack = self.stack.clone();
+            let saved_kinds = self.kinds.clone();
+            let flag_v = self.fresh(op::LOAD_GLOBAL, LTy::F64, 0, 0, 0, 0, packed_flag);
+            let zero_f = self.const_f(0.0);
+            let ne = self.fresh(op::CMP_F, LTy::I64, flag_v, zero_f, 0, 0, 1);
+            let disp_b = self.blocks.len();
+            self.blocks.push(LBlock {
+                param_tys: vec![],
+                param_ids: vec![],
+                insts: Vec::new(),
+                term: LTerm::Return(None),
+            });
+            let cont_b = self.blocks.len();
+            self.blocks.push(LBlock {
+                param_tys: vec![],
+                param_ids: vec![],
+                insts: Vec::new(),
+                term: LTerm::Return(None),
+            });
+            let cur = self.cur_block;
+            self.blocks[cur].term = LTerm::CondBranch {
+                cond: ne,
+                then_block: disp_b,
+                then_args: vec![],
+                else_block: cont_b,
+                else_args: vec![],
+            };
+            self.cur_block = disp_b;
+            if let Some((catch_block, height)) = self.handlers.last().copied() {
+                // Batch OB (agent6 S1): a callee whose
+                // effective thrown set is mixed must
+                // Err loudly — loading the exception
+                // cell as Num reinterprets Str bits.
+                if let Some(set) = self.exc_sets.get(&func)
+                    && set.len() > 1
+                {
+                    return Err(format!(
+                        "D1 v0: mixed thrown kinds {set:?} from call in {} (catch var kind ambiguous)",
+                        fname
+                    ));
+                }
+                let ek = self
+                    .exc_kinds
+                    .get(&func)
+                    .copied()
+                    .flatten()
+                    .or(self.exc_kind)
+                    .unwrap_or(Kind::Num);
+                let ty = match ek {
+                    Kind::Num | Kind::Bool => LTy::F64,
+                    _ => LTy::Ptr,
+                };
+                let lv = self.fresh(op::LOAD_GLOBAL, ty, 0, 0, 0, 0, packed_val);
+                let zf = self.const_f(0.0);
+                self.emit(LInst::new(
+                    op::STORE_GLOBAL,
+                    LTy::F64,
+                    u32::MAX,
+                    zf,
+                    0,
+                    0,
+                    0,
+                    packed_flag,
+                ));
+                while self.stack.len() > height {
+                    self.stack.pop();
+                    self.kinds.pop();
+                }
+                self.push_k(lv, ek);
+                self.snapshot(catch_block)?;
+                self.blocks[disp_b].term = LTerm::Branch {
+                    block: catch_block,
+                    args: vec![],
+                };
+            } else if fname == "main" || fname == "__anagama_toplevel__" {
+                let z = self.const_i(0);
+                let _g = self.fresh(op::GUARD, LTy::Ptr, z, 0, 0, 0, 3);
+                let dummy = self.ret_dummy();
+                self.blocks[disp_b].term = LTerm::Return(Some(dummy));
+            } else {
+                let dummy = self.ret_dummy();
+                self.blocks[disp_b].term = LTerm::Return(Some(dummy));
+            }
+            self.stack = saved_stack;
+            self.kinds = saved_kinds;
+            self.cur_block = cont_b;
+        }
+        Ok(())
+    }
     fn no_str(&self, what: &str, k: Kind) -> Result<(), String> {
         if matches!(
             k,
@@ -2405,6 +2651,7 @@ impl FnLower {
                 | Kind::VoidNum
                 | Kind::Regex(_)
                 | Kind::Error
+                | Kind::Fn { .. }
         ) {
             Err(format!(
                 "D1 v0: string/array value used as {what} unsupported"
@@ -2609,6 +2856,10 @@ fn unanimous_lenient_ret(f: &DynFn, ret_kinds: &[(usize, Kind)]) -> Option<Kind>
         }
         // PAH53: exact RegExp literal index returns.
         if matches!(first, Kind::Regex(_)) && live.iter().all(|k| *k == first) {
+            return Some(first);
+        }
+        // D1 closures Phase 1: exact function value returns.
+        if matches!(first, Kind::Fn { .. }) && live.iter().all(|k| *k == first) {
             return Some(first);
         }
     }
@@ -3943,6 +4194,8 @@ fn lower_fn_full(
                             | Kind::Error
                     ) {
                         LTy::Ptr
+                    } else if matches!(k, Kind::Fn { .. }) {
+                        LTy::I64
                     } else {
                         LTy::F64
                     };
@@ -5657,6 +5910,7 @@ fn lower_fn_full(
                         Kind::Obj { .. } | Kind::ObjNull { .. } => "object",
                         Kind::Regex(_) => "object",
                         Kind::Error => "object",
+                        Kind::Fn { .. } => "function",
                         _ => {
                             return Err(format!(
                                 "D1 v0: typeof of kind {k:?} unsupported in {}",
@@ -6008,8 +6262,11 @@ fn lower_fn_full(
                         let ge = lo.fresh(op::CMP_I, LTy::I64, ival, zero_i, 0, 0, 5);
                         let lt = lo.fresh(op::CMP_I, LTy::I64, ival, len, 0, 0, 2);
                         (lo.fresh(op::AND_I, LTy::I64, ge, lt, 0, 0, 0), false)
-                    } else if matches!(kc, Kind::Obj { .. }) {
-                        // Objects are always truthy in JS.
+                    } else if matches!(
+                        kc,
+                        Kind::Obj { .. } | Kind::Regex(_) | Kind::Error | Kind::Fn { .. }
+                    ) {
+                        // Objects/functions/regex/errors are always truthy in JS.
                         let z = lo.const_i(0);
                         (lo.fresh(op::CMP_I, LTy::I64, z, z, 0, 0, 0), false)
                     } else if matches!(kc, Kind::Regex(_) | Kind::Error) {
@@ -6085,128 +6342,18 @@ fn lower_fn_full(
                         })
                         .collect();
                     lo.call_sites.push((*func, site_kinds));
-                    let mut argv = Vec::new();
-                    for (pos, (a, ka)) in argvk.into_iter().enumerate() {
-                        if ka == Kind::ArrIdx {
-                            let (flag_slot, elem_slot, ek) = *lo
-                                .idx_results
-                                .get(&a)
-                                .ok_or("D1 internal: ArrIdx without slots")?;
-                            if lo.callee_param_kinds.get(func).and_then(|ks| ks.get(pos))
-                                == Some(&Kind::VoidNum)
-                            {
-                                // PAH55: pass the checked-get flag to the
-                                // callee's VoidNum transfer slot and the
-                                // payload (NaN for undefined) in the arg
-                                // slot. materialize keeps the flag intact.
-                                let payload = lo.materialize_arridx(a, &f.name)?;
-                                let flag = lo.load_local_typed(flag_slot, LTy::I64);
-                                let idx = lo.transfer_slot(1 + pos)?;
-                                lo.store_transfer(idx, flag);
-                                argv.push(payload);
-                                continue;
-                            }
-                            if matches!(ek, Kind::Obj { .. }) {
-                                // Obj call-arg bridge: pass the elem
-                                // pointer when the callee param
-                                // inferred Obj (probe mode: pass A
-                                // only, results discarded). OOB passes
-                                // 0 bits; callee FieldGet GUARD traps.
-                                let param_obj = lo
-                                    .callee_param_kinds
-                                    .get(func)
-                                    .and_then(|ks| ks.get(pos))
-                                    .map(|k| matches!(k, Kind::Obj { .. }))
-                                    .unwrap_or(false);
-                                if param_obj {
-                                    argv.push(lo.load_local_typed(elem_slot, LTy::Ptr));
-                                } else if lo.probe_obj {
-                                    lo.probe_used = true;
-                                    argv.push(lo.load_local_typed(elem_slot, LTy::Ptr));
-                                } else {
-                                    return Err(format!(
-                                        "D1 v0: object checked-get as call argument unsupported in {}",
-                                        f.name
-                                    ));
-                                }
-                            } else {
-                                argv.push(lo.materialize_arridx(a, &f.name)?);
-                            }
-                        } else if matches!(ka, Kind::Void | Kind::Num | Kind::VoidNum)
-                            && lo.callee_param_kinds.get(func).and_then(|ks| ks.get(pos))
-                                == Some(&Kind::VoidNum)
-                        {
-                            // Void|Num argument: the flag word travels in
-                            // this position's transfer slot, the F64
-                            // payload in the normal argument slot.
-                            let (flag_v, elem_v) = match ka {
-                                Kind::VoidNum => {
-                                    let (fl, e) = lo.voidnum_parts(a)?;
-                                    (fl, e)
-                                }
-                                Kind::Void => (lo.const_i(0), lo.const_f(f64::NAN)),
-                                _ => (lo.const_i(1), a),
-                            };
-                            let idx = lo.transfer_slot(1 + pos)?;
-                            lo.store_transfer(idx, flag_v);
-                            argv.push(elem_v);
-                        } else if ka == Kind::NumStr {
-                            return Err(format!(
-                                "D1 v0: Num|Str union as call argument unsupported in {}",
-                                f.name
-                            ));
-                        } else if matches!(ka, Kind::ObjNull { .. }) {
-                            return Err(format!(
-                                "D1 v0: Obj|Null union as call argument unsupported in {}",
-                                f.name
-                            ));
-                        } else if lo
-                            .callee_param_kinds
-                            .get(func)
-                            .and_then(|ks| ks.get(pos))
-                            .map(|sk| *sk == ka)
-                            .unwrap_or(false)
-                        {
-                            argv.push(a);
-                        } else if lo.probe_obj && !matches!(ka, Kind::Num) {
-                            // Probe pass (Batch EK): collect the site even
-                            // for unseeded non-numeric args; results are
-                            // discarded if inference fires.
-                            lo.probe_used = true;
-                            argv.push(a);
-                        } else if !lo.probe_obj
-                            && matches!(
-                                lo.callee_param_kinds.get(func).and_then(|ks| ks.get(pos)),
-                                Some(
-                                    Kind::Str | Kind::IdxStr | Kind::Arr { .. } | Kind::Obj { .. }
-                                )
-                            )
-                        {
-                            // Batch PM: f64 bits must not flow into a
-                            // Ptr param slot (convergence hole closure).
-                            return Err(format!(
-                                "D1 v0: call argument kind {ka:?} vs seeded param mismatch in {}",
-                                f.name
-                            ));
-                        } else {
-                            lo.no_str("call argument", ka)?;
-                            argv.push(a);
-                        }
-                    }
+                    let argv = lo.prepare_call_args(*func, argvk, &f.name)?;
                     let start = lo.pool.len() as i64;
                     lo.pool.extend(argv.iter().copied());
                     let rk = lo.call_ret_kinds.get(func).copied().unwrap_or(Kind::Num);
-                    let rty = if matches!(
-                        rk,
+                    let rty = match rk {
                         Kind::Obj { .. }
-                            | Kind::Str
-                            | Kind::IdxStr
-                            | Kind::Arr { .. }
-                            | Kind::Regex(_)
-                    ) {
-                        LTy::Ptr
-                    } else {
-                        LTy::F64
+                        | Kind::Str
+                        | Kind::IdxStr
+                        | Kind::Arr { .. }
+                        | Kind::Regex(_) => LTy::Ptr,
+                        Kind::Fn { .. } => LTy::I64,
+                        _ => LTy::F64,
                     };
                     if rk == Kind::VoidNum {
                         // Default flag for an implicit fallthrough
@@ -6228,99 +6375,7 @@ fn lower_fn_full(
                         lo.idx_results.insert(v, (fs, es, Kind::Num));
                     }
                     lo.push_k(v, rk);
-                    // Exception check (Batch FJ): if the callee threw
-                    // (cell flag set), dispatch to the innermost handler
-                    // or propagate (return dummy / GUARD trap in main).
-                    if !lo.probe_obj {
-                        let packed_flag = (lo.globals_id << 16) | 0xFFFF;
-                        let packed_val = (lo.globals_id << 16) | 0xFFFE;
-                        let saved_stack = lo.stack.clone();
-                        let saved_kinds = lo.kinds.clone();
-                        let flag_v = lo.fresh(op::LOAD_GLOBAL, LTy::F64, 0, 0, 0, 0, packed_flag);
-                        let zero_f = lo.const_f(0.0);
-                        let ne = lo.fresh(op::CMP_F, LTy::I64, flag_v, zero_f, 0, 0, 1);
-                        let disp_b = lo.blocks.len();
-                        lo.blocks.push(LBlock {
-                            param_tys: vec![],
-                            param_ids: vec![],
-                            insts: Vec::new(),
-                            term: LTerm::Return(None),
-                        });
-                        let cont_b = lo.blocks.len();
-                        lo.blocks.push(LBlock {
-                            param_tys: vec![],
-                            param_ids: vec![],
-                            insts: Vec::new(),
-                            term: LTerm::Return(None),
-                        });
-                        let cur = lo.cur_block;
-                        lo.blocks[cur].term = LTerm::CondBranch {
-                            cond: ne,
-                            then_block: disp_b,
-                            then_args: vec![],
-                            else_block: cont_b,
-                            else_args: vec![],
-                        };
-                        lo.cur_block = disp_b;
-                        if let Some((catch_block, height)) = lo.handlers.last().copied() {
-                            // Batch OB (agent6 S1): a callee whose
-                            // effective thrown set is mixed must
-                            // Err loudly — loading the exception
-                            // cell as Num reinterprets Str bits.
-                            if let Some(set) = lo.exc_sets.get(func)
-                                && set.len() > 1
-                            {
-                                return Err(format!(
-                                    "D1 v0: mixed thrown kinds {set:?} from call in {} (catch var kind ambiguous)",
-                                    f.name
-                                ));
-                            }
-                            let ek = lo
-                                .exc_kinds
-                                .get(func)
-                                .copied()
-                                .flatten()
-                                .or(lo.exc_kind)
-                                .unwrap_or(Kind::Num);
-                            let ty = match ek {
-                                Kind::Num | Kind::Bool => LTy::F64,
-                                _ => LTy::Ptr,
-                            };
-                            let lv = lo.fresh(op::LOAD_GLOBAL, ty, 0, 0, 0, 0, packed_val);
-                            let zf = lo.const_f(0.0);
-                            lo.emit(LInst::new(
-                                op::STORE_GLOBAL,
-                                LTy::F64,
-                                u32::MAX,
-                                zf,
-                                0,
-                                0,
-                                0,
-                                packed_flag,
-                            ));
-                            while lo.stack.len() > height {
-                                lo.stack.pop();
-                                lo.kinds.pop();
-                            }
-                            lo.push_k(lv, ek);
-                            lo.snapshot(catch_block)?;
-                            lo.blocks[disp_b].term = LTerm::Branch {
-                                block: catch_block,
-                                args: vec![],
-                            };
-                        } else if f.name == "main" || f.name == "__anagama_toplevel__" {
-                            let z = lo.const_i(0);
-                            let _g = lo.fresh(op::GUARD, LTy::Ptr, z, 0, 0, 0, 3);
-                            let dummy = lo.ret_dummy();
-                            lo.blocks[disp_b].term = LTerm::Return(Some(dummy));
-                        } else {
-                            let dummy = lo.ret_dummy();
-                            lo.blocks[disp_b].term = LTerm::Return(Some(dummy));
-                        }
-                        lo.stack = saved_stack;
-                        lo.kinds = saved_kinds;
-                        lo.cur_block = cont_b;
-                    }
+                    lo.emit_post_call_exception_check(*func, &f.name)?;
                 }
                 // PAH53: the RegExp constructor is recognized as a
                 // constant-folding callee; other builtin globals stay
@@ -6372,11 +6427,63 @@ fn lower_fn_full(
                         argvk.push(lo.pop_k()?);
                     }
                     argvk.reverse();
-                    let (callee, _) = lo.pop_k()?;
+                    let (callee, ck) = lo.pop_k()?;
                     if let Some(class) = lo.err_ctor.get(&callee).copied() {
                         lo.fold_error_ctor(&argvk, class)?;
                     } else if lo.regex_ctor.contains(&callee) {
                         lo.fold_regex_ctor(&argvk, &f.name)?;
+                    } else if let Kind::Fn { func } = ck {
+                        let nparams = module
+                            .functions
+                            .get(func as usize)
+                            .map(|t| t.params.len())
+                            .ok_or_else(|| {
+                                format!(
+                                    "D1 v0: call-value function index {func} out of range in {}",
+                                    f.name
+                                )
+                            })?;
+                        if *argc as usize != nparams {
+                            return Err(format!(
+                                "D1 v0: call-value arity {argc} vs function {func} params {nparams} unsupported in {}",
+                                f.name
+                            ));
+                        }
+                        let argv = lo.prepare_call_args(func, argvk, &f.name)?;
+                        let start = lo.pool.len() as i64;
+                        lo.pool.extend(argv.iter().copied());
+                        let rk = lo.call_ret_kinds.get(&func).copied().unwrap_or(Kind::Num);
+                        let rty = match rk {
+                            Kind::Obj { .. }
+                            | Kind::Str
+                            | Kind::IdxStr
+                            | Kind::Arr { .. }
+                            | Kind::Regex(_) => LTy::Ptr,
+                            Kind::Fn { .. } => LTy::I64,
+                            _ => LTy::F64,
+                        };
+                        if rk == Kind::VoidNum {
+                            let z = lo.const_i(0);
+                            let idx = lo.transfer_slot(0)?;
+                            lo.store_transfer(idx, z);
+                        }
+                        let v = lo.fresh(op::CALL_INDIRECT, rty, callee, 0, *argc, start, func);
+                        if rk == Kind::VoidNum {
+                            let idx = lo.transfer_slot(0)?;
+                            let flag = lo.load_transfer(idx);
+                            let (fs, es) = lo.alloc_tmp_pair()?;
+                            lo.store_local(fs, flag);
+                            lo.store_local(es, v);
+                            lo.idx_results.insert(v, (fs, es, Kind::Num));
+                        }
+                        lo.push_k(v, rk);
+                        lo.emit_post_call_exception_check(func, &f.name)?;
+                    } else if lo.probe_obj {
+                        // Probe pass: callee kind comes from param inference
+                        // later; keep the simulation going.
+                        lo.probe_used = true;
+                        let v = lo.const_f(0.0);
+                        lo.push_k(v, Kind::Num);
                     } else {
                         return Err(format!(
                             "D1 v0: call of a non-function value unsupported in {}",
@@ -6403,6 +6510,26 @@ fn lower_fn_full(
                             f.name
                         ));
                     }
+                }
+                ByteInst::MakeClosure { func, ncaptures } => {
+                    if *ncaptures != 0 {
+                        return Err(format!(
+                            "D1 v0: closure captures unsupported in {}: MakeClosure func={func} ncaptures={ncaptures}",
+                            f.name
+                        ));
+                    }
+                    let v = lo.fresh(op::CONST_FN, LTy::I64, 0, 0, 0, 0, *func);
+                    lo.push_k(v, Kind::Fn { func: *func });
+                }
+                ByteInst::MakeClosureMemo { func } => {
+                    let v = lo.fresh(op::CONST_FN, LTy::I64, 0, 0, 0, 0, *func);
+                    lo.push_k(v, Kind::Fn { func: *func });
+                }
+                ByteInst::BindCapture { .. } => {
+                    return Err(format!(
+                        "D1 v0: closure captures unsupported in {}: BindCapture",
+                        f.name
+                    ));
                 }
                 ByteInst::StrCall { method, argc } => {
                     let mut argvk = Vec::new();
@@ -9377,6 +9504,12 @@ fn lower_fn_full(
                                         0,
                                     ));
                                 }
+                                Kind::Fn { func } => {
+                                    return Err(format!(
+                                        "D1 v0: printing a function value unsupported in {} (func {func})",
+                                        f.name
+                                    ));
+                                }
                             }
                         }
                         2 => {
@@ -9542,6 +9675,7 @@ fn lower_fn_full(
                     }
                     let ty = match k {
                         Kind::Num | Kind::Bool => LTy::F64,
+                        Kind::Fn { .. } => LTy::I64,
                         _ => LTy::Ptr,
                     };
                     let packed = (lo.globals_id << 16) | *i;
@@ -9824,6 +9958,7 @@ fn lower_fn_full(
                     }
                     let ty = match k {
                         Kind::Num | Kind::Bool => LTy::F64,
+                        Kind::Fn { .. } => LTy::I64,
                         _ => LTy::Ptr,
                     };
                     let packed = (lo.globals_id << 16) | *i;
@@ -9916,6 +10051,16 @@ fn lower_fn_full(
                         Ok((_v, Kind::Error)) => {
                             return Err(format!("D1 v0: Error return unsupported in {}", f.name));
                         }
+                        // D1 closures Phase 1: zero-capture function
+                        // values return through an I64 slot when the
+                        // return kind is inferred unanimous.
+                        Ok((v, k @ Kind::Fn { .. })) if lo.probe_obj || lo.own_ret_kind == k => v,
+                        Ok((_v, Kind::Fn { .. })) => {
+                            return Err(format!(
+                                "D1 v0: function value return unsupported in {}",
+                                f.name
+                            ));
+                        }
                         // Str returned from a fn whose return slot is
                         // not Str (mixed returns): keep the clean Err.
                         // (The probe pass is handled by the guarded arm.)
@@ -9938,6 +10083,7 @@ fn lower_fn_full(
                             | Kind::IdxStr
                             | Kind::Arr { .. }
                             | Kind::Regex(_)
+                            | Kind::Fn { .. }
                     ) && lo.return_kinds.last().map(|(_, k)| *k) == Some(Kind::Void)
                     {
                         lo.ret_dummy()
@@ -10252,6 +10398,7 @@ fn lower_fn_full(
             name: f.name.clone(),
             params: (0..f.params.len())
                 .map(|i| match seeds.param_kinds.get(i) {
+                    Some(Kind::Fn { .. }) => LTy::I64,
                     Some(
                         Kind::Obj { .. }
                         | Kind::Str
@@ -10263,7 +10410,9 @@ fn lower_fn_full(
                     _ => LTy::F64,
                 })
                 .collect(),
-            ret: if matches!(
+            ret: if matches!(seeds.own_ret_kind, Kind::Fn { .. }) {
+                LTy::I64
+            } else if matches!(
                 seeds.own_ret_kind,
                 Kind::Obj { .. } | Kind::Str | Kind::IdxStr | Kind::Arr { .. } | Kind::Regex(_)
             ) {
@@ -11451,8 +11600,9 @@ mod tests {
         anagama_cg_clif::host::stop_capture();
         assert_eq!(captured.lock().unwrap().as_str(), expect);
         drop(_guard);
-        // Pins: own-exports reads and require stay Errs; exported
-        // function declarations still hit closure-as-value Err.
+        // Pins: own-exports reads stay Err. Exported function
+        // declarations now lower as zero-capture function values
+        // (D1 closures Phase 1) and match the D0 oracle.
         let err_of = |src: &str| -> String {
             let out = anagama_syntax::parse_source(src);
             let dynm = crate::lower_dyn(&out.module).unwrap();
@@ -11460,8 +11610,17 @@ mod tests {
         };
         let e = err_of("export const x = 1;\nfunction f() { return exports.x; }\n");
         assert!(e.contains("field access on kind Void"), "got: {e}");
-        let e = err_of("export function f() { return 7; }\nconsole.log(f());\n");
-        assert!(e.contains("MakeClosureMemo"), "got: {e}");
+        let src = "export function f() { return 7; }\nconsole.log(f());\n";
+        let out = anagama_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("main", &[]).unwrap();
+        assert_eq!(d0.output, vec!["7"]);
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        anagama_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let mut vm2 = anagama_lir::RefVm::new(&lir);
+        vm2.call("main", &[]).unwrap();
+        assert_eq!(vm2.output, d0.output);
     }
 
     #[test]
@@ -11710,11 +11869,11 @@ console.log(/b/i);
             // recognized constructor) a Num marker - never a callable.
             (
                 "console.log(\"ab\".replace(/b/, (m) => \"x\"));\n",
-                "MakeClosure",
+                "replace replacement kind Fn",
             ),
             (
                 "function rep(m) { return \"x\"; }\nconsole.log(\"ab\".replace(/b/, rep));\n",
-                "MakeClosureMemo",
+                "replace replacement kind Fn",
             ),
             (
                 "console.log(\"ab\".replace(/b/, String));\n",
@@ -16599,6 +16758,94 @@ console.log(typeof g);
         let _ = cc.call("f", &[]);
         anagama_cg_clif::host::stop_capture();
         assert_eq!(captured.lock().unwrap().as_str(), "true\nboolean\nnumber\n");
+    }
+
+    #[test]
+    fn d1_zero_capture_closures() {
+        use anagama_cg::Backend as _;
+        let cases: &[(&str, &str)] = &[
+            (
+                "function f() { const add = (a, b) => a + b; console.log(add(40, 2)); }\n",
+                "42\n",
+            ),
+            (
+                "function apply(g, x) { return g(x); }\nfunction f() { const inc = (x) => x + 1; console.log(apply(inc, 41)); }\n",
+                "42\n",
+            ),
+            (
+                "function add(a, b) { return a + b; }\nfunction f() { const g = add; console.log(g(20, 22)); }\n",
+                "42\n",
+            ),
+            (
+                "function make() { return (x) => x * 2; }\nfunction f() { const d = make(); console.log(d(21)); }\n",
+                "42\n",
+            ),
+            (
+                "function f() { const a = (x) => x + 1; if (a) { console.log(typeof a); } }\n",
+                "function\n",
+            ),
+        ];
+        register_stencil_hosts();
+        for (src, want) in cases {
+            let out = anagama_syntax::parse_source(src);
+            let dynm = crate::lower_dyn(&out.module).unwrap();
+            let mut d0 = crate::DynVm::new(&dynm);
+            d0.call("f", &[]).unwrap();
+            let d0_out = d0.output.join("\n") + "\n";
+            assert_eq!(&d0_out, want, "D0 oracle mismatch for {src}");
+            let lir = lower_dyn_to_lir(&dynm).unwrap();
+            anagama_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+            let mut vm = anagama_lir::RefVm::new(&lir);
+            vm.call("f", &[]).unwrap();
+            let got: Vec<String> = vm.output.into_iter().filter(|l| !l.is_empty()).collect();
+            assert_eq!(got, d0.output, "RefVm mismatch for {src}");
+            let _guard = print_lock();
+            let captured = anagama_cg_clif::host::capture_prints();
+            let mut cc = anagama_cg_clif::ClifBackend.compile(&lir).unwrap();
+            let _ = cc.call("f", &[]);
+            anagama_cg_clif::host::stop_capture();
+            assert_eq!(
+                captured.lock().unwrap().as_str(),
+                *want,
+                "Clif mismatch for {src}"
+            );
+            drop(_guard);
+            let _guard = print_lock();
+            let captured = anagama_cg_clif::host::capture_prints();
+            let mut c = anagama_cg_patch::PatchBackend.compile(&lir).unwrap();
+            let _ = c.call("f", &[]);
+            anagama_cg_clif::host::stop_capture();
+            assert_eq!(
+                captured.lock().unwrap().as_str(),
+                *want,
+                "stencil mismatch for {src}"
+            );
+        }
+        // Captures stay explicit Errs (both a cell load and a direct
+        // capture value).
+        let err_of = |src: &str| -> String {
+            let out = anagama_syntax::parse_source(src);
+            let dynm = crate::lower_dyn(&out.module).unwrap();
+            lower_dyn_to_lir(&dynm).unwrap_err()
+        };
+        let e = err_of("function f() { let x = 1; const g = () => x; return g(); }\n");
+        assert!(e.contains("LoadCell") || e.contains("capture"), "got: {e}");
+        let e = err_of("function f() { const y = 2; const g = () => 40 + y; return g(); }\n");
+        assert!(e.contains("LoadCell") || e.contains("capture"), "got: {e}");
+        // Function value printing/equality stay explicit Errs (the
+        // func-index representation does not model fresh identity).
+        let e = err_of("function f() { const a = (x) => x + 1; console.log(a); }\n");
+        assert!(e.contains("printing a function"), "got: {e}");
+        let e = err_of(
+            "function f() { const a = (x) => x + 1; const b = (x) => x + 1; console.log(a === b); }\n",
+        );
+        assert!(!e.is_empty(), "function equality must Err");
+        // Mixed function values at one indirect call site have no
+        // unanimous param kind: keep an explicit Err, never a placeholder.
+        let e = err_of(
+            "function apply(f, x) { return f(x); }\nfunction g() { console.log(apply((x) => x + 1, 1)); console.log(apply((x) => x * 2, 2)); }\n",
+        );
+        assert!(!e.is_empty(), "mixed callee kinds must Err");
     }
 
     #[test]
