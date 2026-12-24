@@ -1928,6 +1928,31 @@ const D0_CASES: &[(&str, &str)] = &[
         "console.log(\"bb aa cc\".replace(/([[a-z]&&[^aeiou]])\\1/gv, \"-\"));\nconsole.log(\"a-c\".replace(/([[a-z]--[aeiou]])(?=.)/gv, \"-\"));\nconsole.log(\"abc\".replace(/[[a-c]&&b]/gv, \"-\"));\nconsole.log(\"abc\".replace(/[[ab]c]/gv, \"-\"));\nconsole.log(\"abc\".replace(/[^b]/gv, \"-\"));\n",
     ),
     (
+        // Lookbehind is matched right-to-left (greedy captures take the
+        // longest prefix, lazy the shortest), repeated capture groups
+        // clear their slots on each iteration, and a zero-width repeat
+        // does not spin. Node: 123 / 3 / aa / ab / U,b / true / true
+        "d0-regexp-lookbehind-repeat-captures",
+        "console.log(/(?<=(\\d+))$/.exec(\"123\")[1]);\nconsole.log(/(?<=(\\d+?))$/.exec(\"123\")[1]);\nconsole.log(/(?<=(a*))b/.exec(\"aab\")[1]);\nconsole.log(/(?<=(a|ab))c/.exec(\"abc\")[1]);\nconsole.log(/(?:(a)|(b))+/.exec(\"ab\").slice(1).map(x => x === undefined ? \"U\" : x).join(\",\"));\nconsole.log(/(a*)*/.exec(\"b\")[1] === undefined);\nconsole.log(/(?:a|)*/.exec(\"b\")[1] === undefined);\n",
+    ),
+    (
+        // Non-u `i` folds only within ASCII/same-script pairs, u-mode
+        // class escapes stay JS-defined (ASCII \\w/\\d, JS \\s), and a
+        // u-mode lastIndex inside a surrogate pair aligns back.
+        // Node: false true / false true / true true / false true false true / false true false true / true false / false true / 0 😀 2
+        "d0-regexp-unicode-case-sets",
+        "console.log(/k/i.test(\"\\u212A\"), /k/iu.test(\"\\u212A\"));\nconsole.log(/[a-z]/i.test(\"\\u017F\"), /[a-z]/iu.test(\"\\u017F\"));\nconsole.log(/\\u00E9/i.test(\"\\u00C9\"), /\\u00E9/iu.test(\"\\u00C9\"));\nconsole.log(/\\w/u.test(\"é\"), /\\w/iu.test(\"\\u212A\"), /[\\w]/u.test(\"é\"), /[^\\w]/u.test(\"é\"));\nconsole.log(/\\d/u.test(\"٣\"), /\\D/u.test(\"a\"), /[^\\D]/u.test(\"5\"), /[a\\D]/u.test(\"5\"));\nconsole.log(/\\s/u.test(\"\\u00A0\"), /\\s/u.test(\"\\u200B\"));\nconsole.log(/\\b/u.test(\"é\"), /\\bé/u.test(\"é\"));\nconst r = /./uy; r.lastIndex = 1; const m = r.exec(\"😀\"); console.log(m.index, m[0], r.lastIndex);\n",
+    ),
+    (
+        // Duplicate named groups in disjoint alternatives, invalid
+        // duplicates rejected, non-u \\k without named groups, sticky
+        // function replacement starting at lastIndex, and an
+        // out-of-range sticky lastIndex.
+        // Node: {"x":"b"} / true / a / true / aX 2 / false 0 / bb
+        "d0-regexp-named-duplicate-sticky",
+        "const m = /(?<x>a)|(?<x>b)/.exec(\"b\");\nconsole.log(JSON.stringify(m.groups));\nlet bad = false;\ntry { new RegExp(\"(?<x>a)(?<x>b)\"); } catch (e) { bad = e.name === \"SyntaxError\"; }\nconsole.log(bad);\nconsole.log(\"a\".replace(/(?<x>a)/, \"$<x>\"));\nconsole.log(/\\k<a>/.test(\"k<a>\"));\nconst r = /a/y; r.lastIndex = 1; console.log(\"aa\".replace(r, () => \"X\"), r.lastIndex);\nconst o = /a*/y; o.lastIndex = 5; console.log(o.test(\"ab\"), o.lastIndex);\nconsole.log(/(?<x>a)|(?<x>b)\\k<x>/.exec(\"bb\")[0]);\n",
+    ),
+    (
         "d0-weakref-fr-live",
         // Batch OS: live-entry WeakRef/FinalizationRegistry
         // surface (deterministic in both engines). Death-timing

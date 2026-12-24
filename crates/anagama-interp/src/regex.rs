@@ -61,9 +61,9 @@ pub fn utf16_len(s: &str) -> usize {
     s.encode_utf16().count()
 }
 
-/// Byte offset in `s` for a UTF-16 unit index. An index inside a
-/// surrogate pair clamps forward to the next scalar boundary (the D0
-/// behaviour for a lastIndex that cannot address a scalar).
+/// Byte offset in `s` for a UTF-16 unit index. A `u`/`v` lastIndex
+/// that points at the low half of a surrogate pair round-trips back to
+/// the pair start (RegExpBuiltinExec aligns to the pair's first unit).
 fn unit_to_byte(s: &str, unit: usize) -> usize {
     let mut u = 0usize;
     for (b, ch) in s.char_indices() {
@@ -72,7 +72,7 @@ fn unit_to_byte(s: &str, unit: usize) -> usize {
         }
         let next = u + ch.len_utf16();
         if next > unit {
-            return b + ch.len_utf8();
+            return b;
         }
         u = next;
     }
@@ -82,6 +82,23 @@ fn unit_to_byte(s: &str, unit: usize) -> usize {
 /// UTF-16 unit index of a byte offset that sits on a char boundary.
 fn byte_to_unit(s: &str, byte: usize) -> usize {
     s[..byte.min(s.len())].encode_utf16().count()
+}
+
+/// A `u`/`v` lastIndex inside the low half of a surrogate pair aligns
+/// back to the pair's first unit (RegExpBuiltinExec).
+pub fn align_start_unit(s: &str, unit: usize, unicode: bool) -> usize {
+    if !unicode {
+        return unit;
+    }
+    let mut u = 0usize;
+    for ch in s.chars() {
+        let next = u + ch.len_utf16();
+        if u < unit && unit < next {
+            return u;
+        }
+        u = next;
+    }
+    unit
 }
 
 /// Next JS index after a zero-length match: one code unit in non-`u`
@@ -194,6 +211,85 @@ fn encode_unit(u: u16) -> char {
 
 fn push_unit_escape(out: &mut String, u: u16) {
     out.push_str(&format!("\\x{{{:X}}}", encode_unit(u) as u32));
+}
+
+/// Code-unit case variants under non-`u` `i`: ASCII letters pair with
+/// their other case, non-ASCII letters pair within non-ASCII only (a
+/// non-ASCII character whose case maps into ASCII does not fold).
+fn unit_case_variants(u: u16, icase: bool) -> Vec<u16> {
+    let mut vs = vec![u];
+    if !icase {
+        return vs;
+    }
+    if u < 128 {
+        let c = u as u8 as char;
+        if c.is_ascii_alphabetic() {
+            for v in [c.to_ascii_lowercase() as u16, c.to_ascii_uppercase() as u16] {
+                if !vs.contains(&v) {
+                    vs.push(v);
+                }
+            }
+        }
+        return vs;
+    }
+    let Some(ch) = char::from_u32(u as u32) else {
+        return vs;
+    };
+    let mut push = |v: char| {
+        let vu = v as u32;
+        if vu > 0xFFFF || v.is_ascii() {
+            return;
+        }
+        let vu = vu as u16;
+        if !vs.contains(&vu) {
+            vs.push(vu);
+        }
+    };
+    let mut lo_it = ch.to_lowercase();
+    let lo = lo_it.next().unwrap_or(ch);
+    if lo_it.next().is_none() {
+        push(lo);
+    }
+    let mut up_it = ch.to_uppercase();
+    let up = up_it.next().unwrap_or(ch);
+    if up_it.next().is_none() {
+        push(up);
+    }
+    vs
+}
+
+/// Emit one code-unit atom, closing its case variants under `i`.
+fn push_unit_atom(out: &mut String, u: u16, icase: bool) {
+    let vs = unit_case_variants(u, icase);
+    if vs.len() > 1 {
+        out.push('[');
+        for v in vs {
+            push_unit_escape(out, v);
+        }
+        out.push(']');
+    } else {
+        push_unit_escape(out, u);
+    }
+}
+
+fn push_unit_range_icase(out: &mut String, a: u16, b: u16, icase: bool) {
+    push_unit_range(out, a, b);
+    if icase {
+        for u in a..=b {
+            if u < 128 && (u as u8 as char).is_ascii_alphabetic() {
+                let c = u as u8 as char;
+                push_unit_escape(out, c.to_ascii_lowercase() as u16);
+                push_unit_escape(out, c.to_ascii_uppercase() as u16);
+            }
+        }
+    }
+}
+
+fn push_unit_in_class(out: &mut String, u: u16, icase: bool) {
+    let vs = unit_case_variants(u, icase);
+    for v in vs {
+        push_unit_escape(out, v);
+    }
 }
 
 /// Emit the image of the unit range `a..=b` as one or more regex class
@@ -319,7 +415,7 @@ fn v_class_strings(chars: &[char], start: usize) -> Option<(Vec<String>, String,
 /// Translate one JS character class (starting at `chars[start] == '['`)
 /// into a regex-crate class over the code-unit view. Returns the class
 /// text and the index just past the closing `]`.
-fn translate_class(chars: &[char], start: usize) -> (String, usize) {
+fn translate_class(chars: &[char], start: usize, icase: bool) -> (String, usize) {
     let mut i = start + 1;
     let negated = i < chars.len() && chars[i] == '^';
     if negated {
@@ -449,12 +545,12 @@ fn translate_class(chars: &[char], start: usize) -> (String, usize) {
             && let (ClassTok::Unit(a), ClassTok::Dash, ClassTok::Unit(b)) =
                 (&toks[k], &toks[k + 1], &toks[k + 2])
         {
-            push_unit_range(&mut out, *a, *b);
+            push_unit_range_icase(&mut out, *a, *b, icase);
             k += 3;
             continue;
         }
         match &toks[k] {
-            ClassTok::Unit(u) => push_unit_escape(&mut out, *u),
+            ClassTok::Unit(u) => push_unit_in_class(&mut out, *u, icase),
             ClassTok::Set(s) => out.push_str(s),
             // A dash that is not between two single units is a literal
             // (JS: `[a-\w]` is `a`, `-`, `\w`), not a range.
@@ -521,6 +617,7 @@ fn translate_code_unit_pattern(
     pattern: &str,
     multiline: bool,
     dot_all: bool,
+    icase: bool,
 ) -> (String, bool, bool) {
     let chars: Vec<char> = pattern.chars().collect();
     let ncaptures = count_captures(&chars);
@@ -540,28 +637,28 @@ fn translate_code_unit_pattern(
             match e {
                 'u' => {
                     if let Some(v) = hex4(&chars, i + 1) {
-                        push_unit_escape(&mut out, v);
+                        push_unit_atom(&mut out, v, icase);
                         i += 5;
                     } else {
-                        push_unit_escape(&mut out, 'u' as u16);
+                        push_unit_atom(&mut out, 'u' as u16, icase);
                         i += 1;
                     }
                 }
                 'x' => {
                     if let Some(v) = hex2(&chars, i + 1) {
-                        push_unit_escape(&mut out, v);
+                        push_unit_atom(&mut out, v, icase);
                         i += 3;
                     } else {
-                        push_unit_escape(&mut out, 'x' as u16);
+                        push_unit_atom(&mut out, 'x' as u16, icase);
                         i += 1;
                     }
                 }
                 'c' => {
                     if i + 1 < chars.len() && chars[i + 1].is_ascii_alphabetic() {
-                        push_unit_escape(&mut out, (chars[i + 1] as u16) % 32);
+                        push_unit_atom(&mut out, (chars[i + 1] as u16) % 32, icase);
                         i += 2;
                     } else {
-                        push_unit_escape(&mut out, 'c' as u16);
+                        push_unit_atom(&mut out, 'c' as u16, icase);
                         i += 1;
                     }
                 }
@@ -583,14 +680,14 @@ fn translate_code_unit_pattern(
                 }
                 'p' | 'P' => {
                     // No `u` flag: \p is an identity escape for `p`.
-                    push_unit_escape(&mut out, e as u16);
+                    push_unit_atom(&mut out, e as u16, icase);
                     i += 1;
                 }
                 'k' => {
-                    // Backreferences are a recorded subset gap; keep the
-                    // escape so the compiler rejects it explicitly.
-                    out.push('\\');
-                    out.push(e);
+                    // Without named groups, Annex B `\k` is an identity
+                    // escape for `k` (u mode keeps the escape and the
+                    // regex crate rejects it).
+                    push_unit_atom(&mut out, 'k' as u16, icase);
                     i += 1;
                 }
                 '1'..='9' => {
@@ -619,9 +716,9 @@ fn translate_code_unit_pattern(
                             i += 1;
                             n += 1;
                         }
-                        push_unit_escape(&mut out, v & 0xFF);
+                        push_unit_atom(&mut out, v & 0xFF, icase);
                     } else {
-                        push_unit_escape(&mut out, e as u16);
+                        push_unit_atom(&mut out, e as u16, icase);
                         i += 1;
                     }
                 }
@@ -635,9 +732,9 @@ fn translate_code_unit_pattern(
                             i += 1;
                             n += 1;
                         }
-                        push_unit_escape(&mut out, v & 0xFF);
+                        push_unit_atom(&mut out, v & 0xFF, icase);
                     } else {
-                        push_unit_escape(&mut out, 0);
+                        push_unit_atom(&mut out, 0, icase);
                         i += 1;
                     }
                 }
@@ -648,7 +745,7 @@ fn translate_code_unit_pattern(
                 }
                 _ => {
                     // Identity escape (Annex B), e.g. \/ \. \- \a.
-                    push_unit_escape(&mut out, e as u16);
+                    push_unit_atom(&mut out, e as u16, icase);
                     i += 1;
                 }
             }
@@ -656,7 +753,7 @@ fn translate_code_unit_pattern(
         }
         match c {
             '[' => {
-                let (cls, next) = translate_class(&chars, i);
+                let (cls, next) = translate_class(&chars, i, icase);
                 out.push_str(&cls);
                 i = next;
             }
@@ -785,7 +882,11 @@ fn translate_code_unit_pattern(
                 i += 1;
             }
             _ => {
-                push_literal_units(&mut out, c);
+                if icase && c.len_utf16() == 1 {
+                    push_unit_atom(&mut out, c as u16, true);
+                } else {
+                    push_literal_units(&mut out, c);
+                }
                 i += 1;
             }
         }
@@ -952,8 +1053,7 @@ impl JsCaptures {
 
     /// Captures from the backtracking engine's slots (symbol positions)
     /// mapped back to UTF-16 unit spans.
-    fn from_slots(subject: &str, slots: &[Option<usize>], units: &[usize]) -> Self {
-        let ngroups = slots.len() / 2;
+    fn from_slots(subject: &str, slots: &[Option<usize>], units: &[usize], ngroups: usize) -> Self {
         let mut spans = Vec::with_capacity(ngroups);
         let mut texts = Vec::with_capacity(ngroups);
         let last = units.len().saturating_sub(1);
@@ -1002,10 +1102,6 @@ impl JsRegex {
 
     fn has_named_groups(&self) -> bool {
         self.names.iter().any(|n| n.is_some())
-    }
-
-    fn name_index(&self, name: &str) -> Option<usize> {
-        self.names.iter().position(|n| n.as_deref() == Some(name))
     }
 
     fn view(&self, subject: &str) -> SubjectView {
@@ -1104,6 +1200,110 @@ impl JsRegex {
     }
 }
 
+/// JS `\d`/`\w`/`\s` sets over Unicode scalar values. In `u`/`v`
+/// mode these stay ASCII/whitespace-defined (the regex crate's
+/// Unicode `\d`/`\w` are wider, so the fast path rewrites them).
+fn unicode_set_ranges(e: char) -> Vec<(u32, u32)> {
+    match e.to_ascii_lowercase() {
+        'd' => vec![(0x30, 0x39)],
+        'w' => vec![(0x30, 0x39), (0x41, 0x5A), (0x5F, 0x5F), (0x61, 0x7A)],
+        's' => JS_SPACE.to_vec(),
+        _ => unreachable!("not a class escape"),
+    }
+}
+
+fn push_cp_ranges(out: &mut String, ranges: &[(u32, u32)]) {
+    for &(a, b) in ranges {
+        if a == b {
+            out.push_str(&format!("\\x{{{a:X}}}"));
+        } else {
+            out.push_str(&format!("\\x{{{a:X}}}-\\x{{{b:X}}}"));
+        }
+    }
+}
+
+/// Rewrite `\d`/`\w`/`\s` (and complements) in a `u`/`v` pattern to
+/// explicit JS ranges, and ASCII word boundaries to `(?-u:\b)`.
+fn rewrite_unicode_classes(pattern: &str) -> String {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut out = String::new();
+    let mut i = 0usize;
+    let mut in_class = false;
+    let mut depth = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\\' {
+            if chars.get(i + 1) == Some(&'q') && chars.get(i + 2) == Some(&'{') {
+                out.push_str("\\q{");
+                i += 3;
+                while i < chars.len() && chars[i] != '}' {
+                    out.push(chars[i]);
+                    i += 1;
+                }
+                if i < chars.len() {
+                    out.push('}');
+                    i += 1;
+                }
+                continue;
+            }
+            if let Some(&e) = chars.get(i + 1) {
+                if matches!(e, 'd' | 'D' | 'w' | 'W' | 's' | 'S') {
+                    let ranges = unicode_set_ranges(e);
+                    if in_class {
+                        if e.is_ascii_uppercase() {
+                            push_cp_ranges(&mut out, &complement_ranges(&ranges, 0x10FFFF));
+                        } else {
+                            push_cp_ranges(&mut out, &ranges);
+                        }
+                    } else {
+                        out.push('[');
+                        if e.is_ascii_uppercase() {
+                            out.push('^');
+                        }
+                        push_cp_ranges(&mut out, &ranges);
+                        out.push(']');
+                    }
+                    i += 2;
+                    continue;
+                }
+                if !in_class && (e == 'b' || e == 'B') {
+                    out.push_str("(?-u:\\");
+                    out.push(e);
+                    out.push(')');
+                    i += 2;
+                    continue;
+                }
+                out.push(c);
+                out.push(e);
+                i += 2;
+                continue;
+            }
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if c == '[' {
+            in_class = true;
+            depth += 1;
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if c == ']' && in_class {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                in_class = false;
+            }
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
 /// Compile a JS regex (subset) via the regex crate. Non-`u`/`v`
 /// patterns are translated to run over a UTF-16 code-unit view;
 /// `u`/`v` patterns keep scalar semantics. Patterns with lookaround or
@@ -1114,7 +1314,19 @@ pub fn compile(pattern: &str, flags: &str) -> Result<JsRegex, String> {
     let chars: Vec<char> = pattern.chars().collect();
     let (ncap, names) = prescan_groups(&chars);
     let named = names.iter().any(|n| n.is_some());
-    if bt_needed(&chars, ncap, named) {
+    let dup: Vec<String> = {
+        let mut d = Vec::new();
+        for n in names.iter().flatten() {
+            if !d.contains(n) && names.iter().flatten().filter(|m| *m == n).count() > 1 {
+                d.push(n.clone());
+            }
+        }
+        d
+    };
+    if !dup.is_empty() && !duplicate_names_valid(&chars) {
+        return Err("SyntaxError: duplicate capture group name".to_string());
+    }
+    if bt_needed(&chars, ncap, named) || has_repeated_captures(&chars) {
         let mut p = BtParser {
             chars: &chars,
             i: 0,
@@ -1127,14 +1339,19 @@ pub fn compile(pattern: &str, flags: &str) -> Result<JsRegex, String> {
             next_group: 1, // group 0 is the whole match
             names,
             subs: Vec::new(),
+            next_scratch: 0,
         };
         let ast = p.parse()?;
-        let insts = bt_compile_main(&ast);
+        let base = 2 * p.names.len();
+        let mut next = p.next_scratch;
+        let insts = bt_compile_main(&ast, base, &mut next);
+        let slots = base + next;
         let names = std::mem::take(&mut p.names);
         let prog = BtProgram {
             insts,
             subs: p.subs,
             ngroups: names.len(),
+            slots,
         };
         return Ok(JsRegex {
             // Unused placeholder: every method dispatches on `bt`.
@@ -1147,7 +1364,10 @@ pub fn compile(pattern: &str, flags: &str) -> Result<JsRegex, String> {
         });
     }
     let mut pat = String::new();
-    if flags.contains('i') {
+    // Non-`u` `i` folds only within ASCII / same-script non-ASCII
+    // pairs; the code-unit translator closes ASCII case itself so the
+    // regex crate's Unicode folding (Kelvin sign, long s) cannot leak.
+    if flags.contains('i') && unicode {
         pat.push_str("(?i)");
     }
     if flags.contains('m') && unicode {
@@ -1190,6 +1410,7 @@ pub fn compile(pattern: &str, flags: &str) -> Result<JsRegex, String> {
             }
             pat = out;
         }
+        pat = rewrite_unicode_classes(&pat);
         // Batch HK: JS character classes treat `[` as a literal
         // and a leading `]` as a literal; the regex crate opens a
         // nested set on `[` and rejects the empty class. Escape
@@ -1269,17 +1490,28 @@ pub fn compile(pattern: &str, flags: &str) -> Result<JsRegex, String> {
             pat = fixed;
         }
     } else {
-        let (translated, ms, me) =
-            translate_code_unit_pattern(pattern, flags.contains('m'), flags.contains('s'));
+        let (translated, ms, me) = translate_code_unit_pattern(
+            pattern,
+            flags.contains('m'),
+            flags.contains('s'),
+            flags.contains('i'),
+        );
         pat.push_str(&translated);
         marks_start = ms;
         marks_end = me;
     }
+    if !dup.is_empty() {
+        pat = rename_duplicate_groups(&pat, &dup);
+    }
     let inner = regex::Regex::new(&pat).map_err(|e| format!("SyntaxError: invalid regex: {e}"))?;
-    let names = inner
-        .capture_names()
-        .map(|n| n.map(str::to_string))
-        .collect();
+    let names = if dup.is_empty() {
+        inner
+            .capture_names()
+            .map(|n| n.map(str::to_string))
+            .collect()
+    } else {
+        names
+    };
     Ok(JsRegex {
         inner,
         bt: None,
@@ -1356,7 +1588,13 @@ pub fn expand_replacement(
                     // participate then substitutes empty. With no named
                     // groups at all, $<name> stays literal (Node).
                     if re.has_named_groups() {
-                        out.push_str(re.name_index(&name).and_then(|i| caps.get(i)).unwrap_or(""));
+                        let hit = re
+                            .names
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, n)| n.as_deref() == Some(name.as_str()))
+                            .find_map(|(i, _)| caps.get(i));
+                        out.push_str(hit.unwrap_or(""));
                     } else {
                         out.push_str("$<");
                         out.push_str(&name);
@@ -1385,16 +1623,17 @@ pub type NamedGroups = Option<Vec<(String, Option<String>)>>;
 /// none when the pattern has no named groups (JS `groups` is then
 /// undefined).
 pub fn named_groups(re: &JsRegex, caps: &JsCaptures) -> NamedGroups {
-    let named: Vec<(String, Option<String>)> = re
-        .names
-        .iter()
-        .enumerate()
-        .skip(1)
-        .filter_map(|(i, n)| {
-            n.as_ref()
-                .map(|name| (name.clone(), caps.get(i).map(str::to_string)))
-        })
-        .collect();
+    let mut named: Vec<(String, Option<String>)> = Vec::new();
+    for (i, n) in re.names.iter().enumerate().skip(1) {
+        let Some(name) = n else { continue };
+        let Some(entry) = named.iter_mut().find(|(k, _)| k == name) else {
+            named.push((name.clone(), caps.get(i).map(str::to_string)));
+            continue;
+        };
+        if entry.1.is_none() {
+            entry.1 = caps.get(i).map(str::to_string);
+        }
+    }
     if named.is_empty() { None } else { Some(named) }
 }
 
@@ -1414,6 +1653,9 @@ pub fn collect_caps(
     let total = utf16_len(subject);
     let mut out: Vec<JsCaptures> = Vec::new();
     let mut pos = start_at.min(total);
+    if unicode {
+        pos = align_start_unit(subject, pos, true);
+    }
     loop {
         if pos > total {
             break;
@@ -1469,6 +1711,7 @@ pub fn exec_value_with_groups(
     // a plain /a/ starts at 0 no matter what lastIndex holds.
     let anchored = flags.contains('g') || flags.contains('y');
     let start_at = if anchored { start_at } else { 0 };
+    let start_at = align_start_unit(subject, start_at, re.is_unicode());
     let total = utf16_len(subject);
     if global && !exec_mode {
         let mut all: Vec<Value> = Vec::new();
@@ -1614,14 +1857,17 @@ pub struct HostMatch {
     pub end: usize,
 }
 
-fn clamp_start(subject: &str, start: i64) -> usize {
-    let total = utf16_len(subject);
-    if start <= 0 {
-        0
-    } else if start as usize >= total {
-        total
+/// RegExpBuiltinExec start: negative lastIndex clamps to 0; a lastIndex
+/// past the end is rejected by the callers (not clamped to the tail,
+/// which would let an empty match slip through).
+fn checked_start(subject: &str, start: i64) -> Option<usize> {
+    let total = utf16_len(subject) as i64;
+    if start > total {
+        None
+    } else if start <= 0 {
+        Some(0)
     } else {
-        start as usize
+        Some(start as usize)
     }
 }
 
@@ -1639,7 +1885,10 @@ pub fn test_at(
     if !anchored {
         return Ok((re.is_match(subject), start));
     }
-    let st = clamp_start(subject, start);
+    let Some(st) = checked_start(subject, start) else {
+        return Ok((false, 0));
+    };
+    let st = align_start_unit(subject, st, re.is_unicode());
     match re.captures_at(subject, st) {
         Some(c) => {
             let (s, e) = c.span(0).unwrap();
@@ -1663,7 +1912,10 @@ pub fn exec_at(
     let re = compile(pattern, flags)?;
     let anchored = flags.contains('g') || flags.contains('y');
     let st = if anchored {
-        clamp_start(subject, start)
+        match checked_start(subject, start) {
+            Some(st) => align_start_unit(subject, st, re.is_unicode()),
+            None => return Ok((None, 0)),
+        }
     } else {
         0
     };
@@ -1909,34 +2161,58 @@ impl BtClass {
     }
 
     /// Membership under `i`: JS canonicalizes the input and tests the
-    /// class, so any simple case variant that is a member counts. A
-    /// fold class wider than lower/upper (e.g. `[a-z]` vs U+017F under
-    /// `iu`) is a recorded edge.
-    fn matches(&self, c: u32, icase: bool) -> bool {
-        if !icase {
+    /// class, so any simple case variant that is a member counts.
+    fn matches(&self, c: u32, case: BtCase) -> bool {
+        if !case.icase {
             return self.contains(c);
         }
-        bt_case_variants(c).iter().any(|&v| self.contains(v))
+        bt_case_variants(c, case.unicode)
+            .iter()
+            .any(|&v| self.contains(v))
     }
+}
+
+/// Case-folding mode attached to atoms and backreferences.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct BtCase {
+    icase: bool,
+    unicode: bool,
 }
 
 #[derive(Debug, Clone)]
 enum BtAtom {
-    /// Literal symbol plus whether `i` matching applies.
-    Lit(u32, bool),
-    Class(BtClass, bool),
+    /// Literal symbol plus the case-matching mode.
+    Lit(u32, BtCase),
+    Class(BtClass, BtCase),
     Dot(bool),
 }
 
 #[derive(Debug, Clone)]
 enum BtInst {
     Char(BtAtom),
+    /// Reverse-direction atom (lookbehind sub-programs).
+    CharRev(BtAtom),
     Split(usize, usize),
     Jmp(usize),
     Save(usize),
+    /// Clear capture slots at the start of each repetition iteration.
+    Clear(Vec<usize>),
+    /// Fail when the current symbol position equals the saved one
+    /// (a repetition iteration that consumed nothing).
+    Progress(usize),
     Assert(BtAssert),
-    Look { prog: usize, kind: BtLook },
-    Backref { group: usize, icase: bool },
+    Look {
+        prog: usize,
+        kind: BtLook,
+    },
+    Backref {
+        groups: Vec<usize>,
+        case: BtCase,
+    },
+    BackrefRev {
+        groups: Vec<usize>,
+        case: BtCase,
+    },
     Match,
 }
 
@@ -1950,8 +2226,8 @@ enum BtNode {
         kind: BtLook,
     },
     Backref {
-        group: usize,
-        icase: bool,
+        groups: Vec<usize>,
+        case: BtCase,
     },
     Seq(Vec<BtNode>),
     Alt(Vec<BtNode>),
@@ -2023,14 +2299,16 @@ struct BtProgram {
     insts: Vec<BtInst>,
     subs: Vec<Vec<BtInst>>,
     ngroups: usize,
+    /// Capture slots plus progress scratch slots (used by `Progress`).
+    slots: usize,
 }
 
 // ---------- case folding and character predicates ----------
 
-/// Simple case folding, approximated: lowercase plus the few closure
+/// Unicode simple case folding, approximated: lowercase plus the few closure
 /// points Rust's per-char mapping misses (long s, Kelvin sign, final
 /// sigma).
-fn bt_fold(c: char) -> char {
+fn bt_fold_u(c: char) -> char {
     match c {
         '\u{017F}' => 's',
         '\u{212A}' => 'k',
@@ -2039,27 +2317,64 @@ fn bt_fold(c: char) -> char {
     }
 }
 
-fn bt_lit_eq(a: u32, b: u32, icase: bool) -> bool {
+/// Non-`u` JS Canonicalize: map to uppercase when that is a single
+/// character, except a non-ASCII character whose uppercase is ASCII
+/// (long s, Kelvin sign) stays itself.
+fn bt_fold_ascii(c: char) -> char {
+    let mut it = c.to_uppercase();
+    let up = it.next().unwrap_or(c);
+    if it.next().is_some() {
+        return c;
+    }
+    if !c.is_ascii() && up.is_ascii() {
+        c
+    } else {
+        up
+    }
+}
+
+fn bt_fold(c: char, unicode: bool) -> char {
+    if unicode {
+        bt_fold_u(c)
+    } else {
+        bt_fold_ascii(c)
+    }
+}
+
+fn bt_lit_eq(a: u32, b: u32, case: BtCase) -> bool {
     if a == b {
         return true;
     }
-    if !icase {
+    if !case.icase {
         return false;
     }
     match (char::from_u32(a), char::from_u32(b)) {
-        (Some(x), Some(y)) => bt_fold(x) == bt_fold(y),
+        (Some(x), Some(y)) => bt_fold(x, case.unicode) == bt_fold(y, case.unicode),
         _ => false,
     }
 }
 
-fn bt_case_variants(c: u32) -> [u32; 3] {
+fn bt_case_variants(c: u32, unicode: bool) -> [u32; 3] {
     let Some(ch) = char::from_u32(c) else {
         return [c, c, c];
     };
+    if unicode {
+        return [
+            c,
+            bt_fold_u(ch) as u32,
+            ch.to_uppercase().next().unwrap_or(ch) as u32,
+        ];
+    }
+    let mut lo_it = ch.to_lowercase();
+    let lo = lo_it.next().unwrap_or(ch);
+    let lo_ok = lo_it.next().is_none() && (ch.is_ascii() || !lo.is_ascii());
+    let mut up_it = ch.to_uppercase();
+    let up = up_it.next().unwrap_or(ch);
+    let up_ok = up_it.next().is_none() && (ch.is_ascii() || !up.is_ascii());
     [
         c,
-        bt_fold(ch) as u32,
-        ch.to_uppercase().next().unwrap_or(ch) as u32,
+        if lo_ok { lo as u32 } else { c },
+        if up_ok { up as u32 } else { c },
     ]
 }
 
@@ -2081,37 +2396,19 @@ const JS_SPACE: &[(u32, u32)] = &[
     (0xFEFF, 0xFEFF),
 ];
 
-fn word_regex() -> regex::Regex {
-    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    RE.get_or_init(|| regex::Regex::new(r"^\w$").expect("constant word regex"))
-        .clone()
-}
-
-/// `\w` membership. Under `u`/`v` JS uses the Unicode word characters;
-/// the `regex` crate's `\w` is the closest available set (recorded
-/// edge: a few marks/joiners can differ).
-fn bt_is_word(c: u32, unicode: bool) -> bool {
-    if unicode {
-        let Some(ch) = char::from_u32(c) else {
-            return false;
-        };
-        let mut buf = [0u8; 4];
-        word_regex().is_match(ch.encode_utf8(&mut buf))
-    } else {
-        c == '_' as u32 || char::from_u32(c).is_some_and(|ch| ch.is_ascii_alphanumeric())
-    }
+/// `\w` membership: JS WordCharacters is ASCII [A-Za-z0-9_] in every
+/// mode; under `i` canonicalization can widen it (Kelvin sign / long s
+/// under `iu`), which `bt_is_word_at` handles.
+fn bt_is_word(c: u32) -> bool {
+    c == '_' as u32 || char::from_u32(c).is_some_and(|ch| ch.is_ascii_alphanumeric())
 }
 
 fn bt_is_word_at(c: u32, unicode: bool, icase: bool) -> bool {
-    if bt_is_word(c, unicode) {
+    if bt_is_word(c) {
         return true;
     }
-    if unicode && icase {
-        let Some(ch) = char::from_u32(c) else {
-            return false;
-        };
-        return bt_is_word(bt_fold(ch) as u32, true)
-            || bt_is_word(ch.to_uppercase().next().unwrap_or(ch) as u32, true);
+    if icase {
+        return bt_case_variants(c, unicode).iter().any(|&v| bt_is_word(v));
     }
     false
 }
@@ -2175,6 +2472,16 @@ struct BtParser<'a> {
     next_group: usize,
     names: Vec<Option<String>>,
     subs: Vec<Vec<BtInst>>,
+    next_scratch: usize,
+}
+
+impl BtParser<'_> {
+    fn case(&self) -> BtCase {
+        BtCase {
+            icase: self.icase,
+            unicode: self.unicode,
+        }
+    }
 }
 
 impl<'a> BtParser<'a> {
@@ -2204,7 +2511,7 @@ impl<'a> BtParser<'a> {
     /// exactly as in JS).
     fn lit(&self, c: char) -> Vec<BtNode> {
         if self.unicode {
-            vec![BtNode::Atom(BtAtom::Lit(c as u32, self.icase))]
+            vec![BtNode::Atom(BtAtom::Lit(c as u32, self.case()))]
         } else {
             let mut buf = [0u16; 2];
             c.encode_utf16(&mut buf)
@@ -2215,7 +2522,7 @@ impl<'a> BtParser<'a> {
     }
 
     fn lit_unit(&self, u: u16) -> BtNode {
-        BtNode::Atom(BtAtom::Lit(u as u32, self.icase))
+        BtNode::Atom(BtAtom::Lit(u as u32, self.case()))
     }
 
     fn assert(&self, kind: BtAssertKind) -> BtAssert {
@@ -2354,7 +2661,7 @@ impl<'a> BtParser<'a> {
             '\\' => self.parse_escape(),
             '[' => {
                 let cl = self.parse_class()?;
-                Ok(vec![BtNode::Atom(BtAtom::Class(cl, self.icase))])
+                Ok(vec![BtNode::Atom(BtAtom::Class(cl, self.case()))])
             }
             '.' => {
                 self.i += 1;
@@ -2469,7 +2776,7 @@ impl<'a> BtParser<'a> {
                 if self.eat('=') {
                     let inner = self.parse_alt()?;
                     self.expect(')')?;
-                    let prog = self.compile_sub(inner);
+                    let prog = self.compile_sub_rev(inner);
                     BtNode::Look {
                         prog,
                         kind: BtLook::Behind,
@@ -2477,7 +2784,7 @@ impl<'a> BtParser<'a> {
                 } else if self.eat('!') {
                     let inner = self.parse_alt()?;
                     self.expect(')')?;
-                    let prog = self.compile_sub(inner);
+                    let prog = self.compile_sub_rev(inner);
                     BtNode::Look {
                         prog,
                         kind: BtLook::BehindNot,
@@ -2522,7 +2829,21 @@ impl<'a> BtParser<'a> {
 
     fn compile_sub(&mut self, node: BtNode) -> usize {
         let mut insts = Vec::new();
-        bt_emit(&node, &mut insts);
+        let base = 2 * self.names.len();
+        let mut next = self.next_scratch;
+        bt_emit(&node, &mut insts, base, &mut next);
+        self.next_scratch = next;
+        insts.push(BtInst::Match);
+        self.subs.push(insts);
+        self.subs.len() - 1
+    }
+
+    fn compile_sub_rev(&mut self, node: BtNode) -> usize {
+        let mut insts = Vec::new();
+        let base = 2 * self.names.len();
+        let mut next = self.next_scratch;
+        bt_emit_rev(&node, &mut insts, base, &mut next);
+        self.next_scratch = next;
         insts.push(BtInst::Match);
         self.subs.push(insts);
         self.subs.len() - 1
@@ -2537,7 +2858,7 @@ impl<'a> BtParser<'a> {
             'd' | 'D' | 'w' | 'W' | 's' | 'S' => {
                 self.i += 1;
                 let cl = self.class_escape(e)?;
-                Ok(vec![BtNode::Atom(BtAtom::Class(cl, self.icase))])
+                Ok(vec![BtNode::Atom(BtAtom::Class(cl, self.case()))])
             }
             'b' => {
                 self.i += 1;
@@ -2549,7 +2870,7 @@ impl<'a> BtParser<'a> {
             }
             'p' | 'P' if self.unicode => {
                 let cl = self.property_escape(e == 'P')?;
-                Ok(vec![BtNode::Atom(BtAtom::Class(cl, self.icase))])
+                Ok(vec![BtNode::Atom(BtAtom::Class(cl, self.case()))])
             }
             'u' | 'x' | 'c' => self.hex_escape(e),
             '0' => self.zero_escape(),
@@ -2640,7 +2961,7 @@ impl<'a> BtParser<'a> {
         } else {
             v
         };
-        vec![BtNode::Atom(BtAtom::Lit(v, self.icase))]
+        vec![BtNode::Atom(BtAtom::Lit(v, self.case()))]
     }
 
     fn zero_escape(&mut self) -> Result<Vec<BtNode>, String> {
@@ -2680,8 +3001,8 @@ impl<'a> BtParser<'a> {
         if v >= 1 && v <= self.total_groups {
             self.i = j;
             return Ok(vec![BtNode::Backref {
-                group: v,
-                icase: self.icase,
+                groups: vec![v],
+                case: self.case(),
             }]);
         }
         if self.unicode {
@@ -2720,14 +3041,21 @@ impl<'a> BtParser<'a> {
             return Err("SyntaxError: \\k must be followed by a group name".to_string());
         }
         let name = self.read_name()?;
-        let g = self
+        let groups: Vec<usize> = self
             .names
             .iter()
-            .position(|n| n.as_deref() == Some(name.as_str()))
-            .ok_or_else(|| format!("SyntaxError: invalid named capture referenced: {name}"))?;
+            .enumerate()
+            .filter(|(_, n)| n.as_deref() == Some(name.as_str()))
+            .map(|(i, _)| i)
+            .collect();
+        if groups.is_empty() {
+            return Err(format!(
+                "SyntaxError: invalid named capture referenced: {name}"
+            ));
+        }
         Ok(vec![BtNode::Backref {
-            group: g,
-            icase: self.icase,
+            groups,
+            case: self.case(),
         }])
     }
 
@@ -2765,27 +3093,17 @@ impl<'a> BtParser<'a> {
             'D' => cl.ranges = complement_ranges(&[(0x30, 0x39)], max),
             's' => cl.ranges.extend_from_slice(JS_SPACE),
             'S' => cl.ranges = complement_ranges(JS_SPACE, max),
-            'w' => {
-                if self.unicode {
-                    cl.props.push((false, word_regex()));
-                } else {
-                    cl.ranges.extend_from_slice(&[
-                        (0x30, 0x39),
-                        (0x41, 0x5A),
-                        (0x5F, 0x5F),
-                        (0x61, 0x7A),
-                    ]);
-                }
-            }
+            'w' => cl.ranges.extend_from_slice(&[
+                (0x30, 0x39),
+                (0x41, 0x5A),
+                (0x5F, 0x5F),
+                (0x61, 0x7A),
+            ]),
             'W' => {
-                if self.unicode {
-                    cl.props.push((true, word_regex()));
-                } else {
-                    cl.ranges = complement_ranges(
-                        &[(0x30, 0x39), (0x41, 0x5A), (0x5F, 0x5F), (0x61, 0x7A)],
-                        max,
-                    );
-                }
+                cl.ranges = complement_ranges(
+                    &[(0x30, 0x39), (0x41, 0x5A), (0x5F, 0x5F), (0x61, 0x7A)],
+                    max,
+                );
             }
             _ => return Err("SyntaxError: invalid class escape".to_string()),
         }
@@ -3143,7 +3461,90 @@ impl<'a> BtParser<'a> {
 
 // ---------- AST -> instructions ----------
 
-fn bt_emit(node: &BtNode, out: &mut Vec<BtInst>) {
+/// Capture start/end slots for every group inside `node` (cleared at the
+/// start of each repetition iteration, as RepeatMatcher specifies).
+fn capture_slots(node: &BtNode, out: &mut Vec<usize>) {
+    match node {
+        BtNode::Group(Some(g), inner) => {
+            out.push(2 * g);
+            out.push(2 * g + 1);
+            capture_slots(inner, out);
+        }
+        BtNode::Group(None, inner) => capture_slots(inner, out),
+        BtNode::Seq(items) | BtNode::Alt(items) => {
+            for item in items {
+                capture_slots(item, out);
+            }
+        }
+        BtNode::Repeat { node, .. } => capture_slots(node, out),
+        _ => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bt_emit_repeat(
+    node: &BtNode,
+    out: &mut Vec<BtInst>,
+    base: usize,
+    next_scratch: &mut usize,
+    min: u32,
+    max: Option<u32>,
+    greedy: bool,
+    rev: bool,
+) {
+    let mut caps = Vec::new();
+    capture_slots(node, &mut caps);
+    let scratch = base + *next_scratch;
+    *next_scratch += 1;
+    let body_emit = |out: &mut Vec<BtInst>, next: &mut usize| {
+        if rev {
+            bt_emit_rev(node, out, base, next);
+        } else {
+            bt_emit(node, out, base, next);
+        }
+    };
+    for _ in 0..min {
+        out.push(BtInst::Clear(caps.clone()));
+        body_emit(out, next_scratch);
+    }
+    match max {
+        None => {
+            let l1 = out.len();
+            out.push(BtInst::Split(0, 0));
+            let body = out.len();
+            out.push(BtInst::Clear(caps.clone()));
+            out.push(BtInst::Save(scratch));
+            body_emit(out, next_scratch);
+            out.push(BtInst::Progress(scratch));
+            out.push(BtInst::Jmp(l1));
+            let after = out.len();
+            out[l1] = if greedy {
+                BtInst::Split(body, after)
+            } else {
+                BtInst::Split(after, body)
+            };
+        }
+        Some(m) => {
+            for _ in 0..(m - min) {
+                let sp = out.len();
+                out.push(BtInst::Split(0, 0));
+                let body = out.len();
+                out.push(BtInst::Clear(caps.clone()));
+                out.push(BtInst::Save(scratch));
+                body_emit(out, next_scratch);
+                out.push(BtInst::Progress(scratch));
+                let after = out.len();
+                out[sp] = if greedy {
+                    BtInst::Split(body, after)
+                } else {
+                    BtInst::Split(after, body)
+                };
+            }
+        }
+    }
+}
+
+fn bt_emit(node: &BtNode, out: &mut Vec<BtInst>, base: usize, next_scratch: &mut usize) {
     match node {
         BtNode::Empty => {}
         BtNode::Atom(a) => out.push(BtInst::Char(a.clone())),
@@ -3152,13 +3553,13 @@ fn bt_emit(node: &BtNode, out: &mut Vec<BtInst>) {
             prog: *prog,
             kind: *kind,
         }),
-        BtNode::Backref { group, icase } => out.push(BtInst::Backref {
-            group: *group,
-            icase: *icase,
+        BtNode::Backref { groups, case } => out.push(BtInst::Backref {
+            groups: groups.clone(),
+            case: *case,
         }),
         BtNode::Seq(items) => {
             for item in items {
-                bt_emit(item, out);
+                bt_emit(item, out, base, next_scratch);
             }
         }
         BtNode::Alt(alts) => {
@@ -3168,13 +3569,13 @@ fn bt_emit(node: &BtNode, out: &mut Vec<BtInst>) {
                     let split = out.len();
                     out.push(BtInst::Split(0, 0));
                     let body = out.len();
-                    bt_emit(alt, out);
+                    bt_emit(alt, out, base, next_scratch);
                     jumps.push(out.len());
                     out.push(BtInst::Jmp(0));
                     let next = out.len();
                     out[split] = BtInst::Split(body, next);
                 } else {
-                    bt_emit(alt, out);
+                    bt_emit(alt, out, base, next_scratch);
                 }
             }
             let end = out.len();
@@ -3185,10 +3586,10 @@ fn bt_emit(node: &BtNode, out: &mut Vec<BtInst>) {
         BtNode::Group(cap, inner) => {
             if let Some(g) = cap {
                 out.push(BtInst::Save(2 * g));
-                bt_emit(inner, out);
+                bt_emit(inner, out, base, next_scratch);
                 out.push(BtInst::Save(2 * g + 1));
             } else {
-                bt_emit(inner, out);
+                bt_emit(inner, out, base, next_scratch);
             }
         }
         BtNode::Repeat {
@@ -3196,46 +3597,73 @@ fn bt_emit(node: &BtNode, out: &mut Vec<BtInst>) {
             min,
             max,
             greedy,
-        } => {
-            for _ in 0..*min {
-                bt_emit(node, out);
-            }
-            match max {
-                None => {
-                    let l1 = out.len();
-                    out.push(BtInst::Split(0, 0));
-                    let body = out.len();
-                    bt_emit(node, out);
-                    out.push(BtInst::Jmp(l1));
-                    let after = out.len();
-                    out[l1] = if *greedy {
-                        BtInst::Split(body, after)
-                    } else {
-                        BtInst::Split(after, body)
-                    };
-                }
-                Some(m) => {
-                    for _ in 0..(m - min) {
-                        let sp = out.len();
-                        out.push(BtInst::Split(0, 0));
-                        let body = out.len();
-                        bt_emit(node, out);
-                        let after = out.len();
-                        out[sp] = if *greedy {
-                            BtInst::Split(body, after)
-                        } else {
-                            BtInst::Split(after, body)
-                        };
-                    }
-                }
-            }
-        }
+        } => bt_emit_repeat(node, out, base, next_scratch, *min, *max, *greedy, false),
     }
 }
 
-fn bt_compile_main(node: &BtNode) -> Vec<BtInst> {
+/// Reverse-direction emission for a lookbehind sub-program: sequences
+/// are walked right-to-left, capture starts/ends swap saved slots, and
+/// atoms consume the symbol to the left.
+fn bt_emit_rev(node: &BtNode, out: &mut Vec<BtInst>, base: usize, next_scratch: &mut usize) {
+    match node {
+        BtNode::Empty => {}
+        BtNode::Atom(a) => out.push(BtInst::CharRev(a.clone())),
+        BtNode::Assert(a) => out.push(BtInst::Assert(*a)),
+        BtNode::Look { prog, kind } => out.push(BtInst::Look {
+            prog: *prog,
+            kind: *kind,
+        }),
+        BtNode::Backref { groups, case } => out.push(BtInst::BackrefRev {
+            groups: groups.clone(),
+            case: *case,
+        }),
+        BtNode::Seq(items) => {
+            for item in items.iter().rev() {
+                bt_emit_rev(item, out, base, next_scratch);
+            }
+        }
+        BtNode::Alt(alts) => {
+            let mut jumps = Vec::new();
+            for (k, alt) in alts.iter().enumerate() {
+                if k + 1 < alts.len() {
+                    let split = out.len();
+                    out.push(BtInst::Split(0, 0));
+                    let body = out.len();
+                    bt_emit_rev(alt, out, base, next_scratch);
+                    jumps.push(out.len());
+                    out.push(BtInst::Jmp(0));
+                    let next = out.len();
+                    out[split] = BtInst::Split(body, next);
+                } else {
+                    bt_emit_rev(alt, out, base, next_scratch);
+                }
+            }
+            let end = out.len();
+            for j in jumps {
+                out[j] = BtInst::Jmp(end);
+            }
+        }
+        BtNode::Group(cap, inner) => {
+            if let Some(g) = cap {
+                out.push(BtInst::Save(2 * g + 1));
+                bt_emit_rev(inner, out, base, next_scratch);
+                out.push(BtInst::Save(2 * g));
+            } else {
+                bt_emit_rev(inner, out, base, next_scratch);
+            }
+        }
+        BtNode::Repeat {
+            node,
+            min,
+            max,
+            greedy,
+        } => bt_emit_repeat(node, out, base, next_scratch, *min, *max, *greedy, true),
+    }
+}
+
+fn bt_compile_main(node: &BtNode, base: usize, next_scratch: &mut usize) -> Vec<BtInst> {
     let mut insts = vec![BtInst::Save(0)];
-    bt_emit(node, &mut insts);
+    bt_emit(node, &mut insts, base, next_scratch);
     insts.push(BtInst::Save(1));
     insts.push(BtInst::Match);
     insts
@@ -3246,34 +3674,64 @@ fn bt_compile_main(node: &BtNode) -> Vec<BtInst> {
 fn bt_atom_end(atom: &BtAtom, syms: &[u32], pos: usize) -> Option<usize> {
     let c = *syms.get(pos)?;
     let ok = match atom {
-        BtAtom::Lit(x, icase) => bt_lit_eq(c, *x, *icase),
-        BtAtom::Class(cl, icase) => cl.matches(c, *icase),
+        BtAtom::Lit(x, case) => bt_lit_eq(c, *x, *case),
+        BtAtom::Class(cl, case) => cl.matches(c, *case),
         BtAtom::Dot(dot_all) => *dot_all || !is_line_terminator_cp(c),
     };
     if ok { Some(pos + 1) } else { None }
+}
+
+fn bt_atom_end_rev(atom: &BtAtom, syms: &[u32], pos: usize) -> Option<usize> {
+    let prev = pos.checked_sub(1)?;
+    let c = *syms.get(prev)?;
+    let ok = match atom {
+        BtAtom::Lit(x, case) => bt_lit_eq(c, *x, *case),
+        BtAtom::Class(cl, case) => cl.matches(c, *case),
+        BtAtom::Dot(dot_all) => *dot_all || !is_line_terminator_cp(c),
+    };
+    if ok { Some(prev) } else { None }
 }
 
 fn bt_backref_end(
     syms: &[u32],
     pos: usize,
     caps: &BtCaps,
-    group: usize,
-    icase: bool,
+    groups: &[usize],
+    case: BtCase,
+    rev: bool,
 ) -> Option<usize> {
-    let (Some(s), Some(e)) = (
-        caps.slots.get(2 * group).copied().flatten(),
-        caps.slots.get(2 * group + 1).copied().flatten(),
-    ) else {
-        // A group that did not participate matches the empty string.
+    // A duplicate name matches whichever one of its groups
+    // participated; if none did, the backreference is empty.
+    let mut span = None;
+    for &group in groups {
+        if let (Some(s), Some(e)) = (
+            caps.slots.get(2 * group).copied().flatten(),
+            caps.slots.get(2 * group + 1).copied().flatten(),
+        ) {
+            span = Some((s, e));
+            break;
+        }
+    }
+    let Some((s, e)) = span else {
         return Some(pos);
     };
     let len = e - s;
-    if pos + len > syms.len() {
-        return None;
+    if rev {
+        if pos < len {
+            return None;
+        }
+        let start = pos - len;
+        (0..len)
+            .all(|k| bt_lit_eq(syms[s + k], syms[start + k], case))
+            .then_some(start)
+    } else {
+        if pos + len > syms.len() {
+            return None;
+        }
+        (0..len)
+            .all(|k| bt_lit_eq(syms[s + k], syms[pos + k], case))
+            .then_some(pos + len)
     }
-    (0..len)
-        .all(|k| bt_lit_eq(syms[s + k], syms[pos + k], icase))
-        .then_some(pos + len)
 }
 
 fn bt_backtrack(
@@ -3318,28 +3776,20 @@ fn bt_look(
             ok
         }
         BtLook::Behind | BtLook::BehindNot => {
-            // Variable-length lookbehind: try every start position, nearest
-            // first, and require the sub-match to end exactly at `pos`.
-            let mut hit: Option<BtCaps> = None;
-            for start in (0..=pos).rev() {
-                let mut sub = caps.fork();
-                if bt_exec(prog, insts, syms, start, Some(pos), &mut sub, budget) {
-                    hit = Some(sub);
-                    break;
+            // The sub-program is compiled in reverse: it starts at `pos`
+            // and consumes symbols to the left, so greedy/lazy order and
+            // alternation match JS lookbehind semantics.
+            let mut sub = caps.fork();
+            let ok = bt_exec(prog, insts, syms, pos, None, &mut sub, budget);
+            match kind {
+                BtLook::Behind => {
+                    if ok {
+                        caps.adopt(&sub);
+                    }
+                    ok
                 }
-                if *budget == 0 {
-                    break;
-                }
-            }
-            match (kind, hit) {
-                (BtLook::Behind, Some(sub)) => {
-                    caps.adopt(&sub);
-                    true
-                }
-                (BtLook::Behind, None) => false,
-                (BtLook::BehindNot, Some(_)) => false,
-                (BtLook::BehindNot, None) => true,
-                (BtLook::Ahead | BtLook::AheadNot, _) => unreachable!("ahead handled above"),
+                BtLook::BehindNot => !ok,
+                _ => unreachable!("ahead handled above"),
             }
         }
     }
@@ -3382,6 +3832,17 @@ fn bt_exec(
                     }
                 }
             },
+            BtInst::CharRev(atom) => match bt_atom_end_rev(atom, syms, pos) {
+                Some(np) => {
+                    pos = np;
+                    pc += 1;
+                }
+                None => {
+                    if !bt_backtrack(&mut stack, caps, &mut pc, &mut pos) {
+                        return false;
+                    }
+                }
+            },
             BtInst::Split(a, b) => {
                 stack.push((*b, pos, caps.mark()));
                 pc = *a;
@@ -3391,6 +3852,25 @@ fn bt_exec(
                 caps.save(*slot, Some(pos));
                 pc += 1;
             }
+            BtInst::Clear(slots) => {
+                for &slot in slots {
+                    caps.save(slot, None);
+                }
+                pc += 1;
+            }
+            BtInst::Progress(slot) => {
+                let same = caps
+                    .slots
+                    .get(*slot)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|p| p == pos);
+                if !same {
+                    pc += 1;
+                } else if !bt_backtrack(&mut stack, caps, &mut pc, &mut pos) {
+                    return false;
+                }
+            }
             BtInst::Assert(a) => {
                 if bt_assert_ok(*a, syms, pos) {
                     pc += 1;
@@ -3398,8 +3878,9 @@ fn bt_exec(
                     return false;
                 }
             }
-            BtInst::Backref { group, icase } => {
-                match bt_backref_end(syms, pos, caps, *group, *icase) {
+            BtInst::Backref { groups, case } | BtInst::BackrefRev { groups, case } => {
+                let rev = matches!(insts[pc], BtInst::BackrefRev { .. });
+                match bt_backref_end(syms, pos, caps, groups, *case, rev) {
                     Some(np) => {
                         pos = np;
                         pc += 1;
@@ -3449,16 +3930,24 @@ impl BtProgram {
     fn captures_at(&self, subject: &str, start_unit: usize, unicode: bool) -> Option<JsCaptures> {
         let (syms, units) = bt_symbols(subject, unicode);
         let start = if unicode {
-            // Clamp forward out of an astral character, like the fast path.
-            units.partition_point(|&u| u < start_unit)
+            // A lastIndex pointing at the low half of a surrogate pair
+            // aligns back to the pair start, like the fast path.
+            units
+                .partition_point(|&u| u <= start_unit)
+                .saturating_sub(1)
         } else {
             start_unit.min(syms.len())
         };
         let mut budget = BT_STEP_BUDGET;
         for pos in start..=syms.len() {
-            let mut caps = BtCaps::new(self.ngroups);
+            let mut caps = BtCaps::new(self.slots);
             if bt_exec(self, &self.insts, &syms, pos, None, &mut caps, &mut budget) {
-                return Some(JsCaptures::from_slots(subject, &caps.slots, &units));
+                return Some(JsCaptures::from_slots(
+                    subject,
+                    &caps.slots,
+                    &units,
+                    self.ngroups,
+                ));
             }
             if budget == 0 {
                 return None;
@@ -3466,6 +3955,95 @@ impl BtProgram {
         }
         None
     }
+}
+
+/// Whether any capturing group sits inside a quantified group. JS
+/// clears those captures at each iteration; the regex crate keeps a
+/// stale participating value, so such patterns run on the backtracking
+/// engine which implements the clearing.
+fn has_repeated_captures(chars: &[char]) -> bool {
+    struct Frame {
+        capture: bool,
+        inner: bool,
+    }
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => i += 2,
+            '[' => {
+                i += 1;
+                if i < chars.len() && chars[i] == '^' {
+                    i += 1;
+                }
+                if i < chars.len() && chars[i] == ']' {
+                    i += 1;
+                }
+                while i < chars.len() && chars[i] != ']' {
+                    if chars[i] == '\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+                i += 1;
+            }
+            '(' => {
+                let capture = if chars.get(i + 1) == Some(&'?') {
+                    chars.get(i + 2) == Some(&'<')
+                        && !matches!(chars.get(i + 3), Some('=') | Some('!'))
+                } else {
+                    true
+                };
+                stack.push(Frame {
+                    capture,
+                    inner: false,
+                });
+                i += 1;
+            }
+            ')' => {
+                let f = stack.pop().unwrap_or(Frame {
+                    capture: false,
+                    inner: false,
+                });
+                let repeated = match chars.get(i + 1).copied() {
+                    Some('*') | Some('+') | Some('?') => true,
+                    Some('{') => {
+                        let mut j = i + 2;
+                        let d0 = j;
+                        while j < chars.len() && chars[j].is_ascii_digit() {
+                            j += 1;
+                        }
+                        if j == d0 {
+                            false
+                        } else if chars.get(j) == Some(&'}') {
+                            true
+                        } else if chars.get(j) == Some(&',') {
+                            j += 1;
+                            while j < chars.len() && chars[j].is_ascii_digit() {
+                                j += 1;
+                            }
+                            chars.get(j) == Some(&'}')
+                        } else {
+                            false
+                        }
+                    }
+                    _ => false,
+                };
+                let holds_capture = f.capture || f.inner;
+                if repeated && holds_capture {
+                    return true;
+                }
+                if let Some(parent) = stack.last_mut()
+                    && holds_capture
+                {
+                    parent.inner = true;
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    false
 }
 
 /// Decide whether a pattern needs the backtracking engine: a
@@ -3526,6 +4104,213 @@ fn bt_needed(chars: &[char], ncaptures: usize, named: bool) -> bool {
         }
     }
     false
+}
+
+enum VItem {
+    Group(Option<String>, VAlts),
+}
+
+struct VAlts(Vec<Vec<VItem>>);
+
+fn parse_v_alts(chars: &[char], i: &mut usize) -> VAlts {
+    let mut alts: Vec<Vec<VItem>> = Vec::new();
+    let mut cur: Vec<VItem> = Vec::new();
+    while *i < chars.len() {
+        match chars[*i] {
+            '|' => {
+                alts.push(std::mem::take(&mut cur));
+                *i += 1;
+            }
+            ')' => break,
+            '\\' => *i += 2,
+            '[' => {
+                *i += 1;
+                if *i < chars.len() && chars[*i] == '^' {
+                    *i += 1;
+                }
+                if *i < chars.len() && chars[*i] == ']' {
+                    *i += 1;
+                }
+                while *i < chars.len() && chars[*i] != ']' {
+                    if chars[*i] == '\\' {
+                        *i += 1;
+                    }
+                    *i += 1;
+                }
+                *i += 1;
+            }
+            '(' => {
+                *i += 1;
+                let mut name = None;
+                if chars.get(*i) == Some(&'?') {
+                    *i += 1;
+                    if chars.get(*i) == Some(&'<')
+                        && !matches!(chars.get(*i + 1), Some('=') | Some('!'))
+                    {
+                        *i += 1;
+                        let mut n = String::new();
+                        while *i < chars.len() && chars[*i] != '>' {
+                            n.push(chars[*i]);
+                            *i += 1;
+                        }
+                        if *i < chars.len() {
+                            *i += 1;
+                        }
+                        name = Some(n);
+                    } else {
+                        while *i < chars.len() && !matches!(chars[*i], ':' | ')' | '=' | '!') {
+                            *i += 1;
+                        }
+                        if *i < chars.len() {
+                            *i += 1;
+                        }
+                    }
+                }
+                let body = parse_v_alts(chars, i);
+                if *i < chars.len() && chars[*i] == ')' {
+                    *i += 1;
+                }
+                cur.push(VItem::Group(name, body));
+            }
+            _ => *i += 1,
+        }
+    }
+    alts.push(cur);
+    VAlts(alts)
+}
+
+fn collect_v_names(
+    v: &VAlts,
+    path: &mut Vec<(usize, usize)>,
+    next_id: &mut usize,
+    out: &mut Vec<(String, Vec<(usize, usize)>)>,
+) {
+    let id = if v.0.len() > 1 {
+        let id = *next_id;
+        *next_id += 1;
+        Some(id)
+    } else {
+        None
+    };
+    for (k, alt) in v.0.iter().enumerate() {
+        if let Some(id) = id {
+            path.push((id, k));
+        }
+        for item in alt {
+            let VItem::Group(name, body) = item;
+            if let Some(n) = name {
+                out.push((n.clone(), path.clone()));
+            }
+            collect_v_names(body, path, next_id, out);
+        }
+        if id.is_some() {
+            path.pop();
+        }
+    }
+}
+
+/// Duplicate group names are valid only when the two groups sit in
+/// different branches of some disjunction (ES2025 duplicate named
+/// capturing groups).
+fn duplicate_names_valid(chars: &[char]) -> bool {
+    let mut i = 0usize;
+    let tree = parse_v_alts(chars, &mut i);
+    let mut path = Vec::new();
+    let mut next_id = 0usize;
+    let mut names = Vec::new();
+    collect_v_names(&tree, &mut path, &mut next_id, &mut names);
+    for a in 0..names.len() {
+        for b in (a + 1)..names.len() {
+            if names[a].0 != names[b].0 {
+                continue;
+            }
+            let disjoint = names[a]
+                .1
+                .iter()
+                .any(|&(id, br)| names[b].1.iter().any(|&(id2, br2)| id == id2 && br != br2));
+            if !disjoint {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Rewrite duplicate named group declarations to unique internal names
+/// in the regex-crate pattern (the JS-visible names stay in `JsRegex`).
+fn rename_duplicate_groups(pat: &str, dup: &[String]) -> String {
+    let chars: Vec<char> = pat.chars().collect();
+    let mut out = String::new();
+    let mut counts: Vec<(String, usize)> = Vec::new();
+    let mut i = 0usize;
+    let mut in_class = false;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\\' {
+            out.push(c);
+            if let Some(&e) = chars.get(i + 1) {
+                out.push(e);
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if c == '[' && !in_class {
+            in_class = true;
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if c == ']' && in_class {
+            in_class = false;
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if !in_class && c == '(' && chars.get(i + 1) == Some(&'?') {
+            let p = chars.get(i + 2).copied();
+            let (is_named, name_start) =
+                if p == Some('<') && !matches!(chars.get(i + 3), Some('=') | Some('!')) {
+                    (true, i + 3)
+                } else if p == Some('P') && chars.get(i + 3) == Some(&'<') {
+                    (true, i + 4)
+                } else {
+                    (false, 0)
+                };
+            if is_named {
+                let mut j = name_start;
+                let mut name = String::new();
+                while j < chars.len() && chars[j] != '>' {
+                    name.push(chars[j]);
+                    j += 1;
+                }
+                let prefix: String = chars[i..name_start].iter().collect();
+                out.push_str(&prefix);
+                let seen = counts.iter_mut().find(|(n, _)| *n == name);
+                let idx = if let Some((_, idx)) = seen {
+                    *idx += 1;
+                    *idx
+                } else {
+                    counts.push((name.clone(), 0));
+                    0
+                };
+                if idx > 0 && dup.contains(&name) {
+                    out.push_str(&format!("{name}__anadup{idx}"));
+                } else {
+                    out.push_str(&name);
+                }
+                if j < chars.len() {
+                    out.push('>');
+                }
+                i = j + usize::from(j < chars.len());
+                continue;
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
 }
 
 /// Count capturing groups and record their names (index 0 is the

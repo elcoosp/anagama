@@ -12583,7 +12583,12 @@ impl<'m> DynVm<'m> {
     /// Each match calls `fn(match, groups..., offset, string[, groups])`
     /// and its result is ToString'd into the output. Returns None when
     /// the call is not that shape. Throws from the callback propagate.
-    fn str_replace_regexp_fn(&mut self, s: &str, argv: &[Value]) -> Result<Option<Value>, DynFlow> {
+    fn str_replace_regexp_fn(
+        &mut self,
+        s: &str,
+        argv: &[Value],
+        start_at: usize,
+    ) -> Result<Option<Value>, DynFlow> {
         let Some((pattern, flags)) = argv.first().and_then(Self::regex_of) else {
             return Ok(None);
         };
@@ -12599,7 +12604,7 @@ impl<'m> DynVm<'m> {
         if global && !state_flags.contains('g') {
             state_flags.push('g');
         }
-        let (caps, _) = anagama_interp::regex::collect_caps(&re, s, &state_flags, 0);
+        let (caps, _) = anagama_interp::regex::collect_caps(&re, s, &state_flags, start_at);
         let mut out = String::new();
         let mut last = 0usize;
         for c in caps {
@@ -36386,7 +36391,7 @@ impl<'m> DynVm<'m> {
                         let result = if matches!(repl, Value::Fn(_)) {
                             // Shared with the other call shapes: unwinds a
                             // callback throw to the surrounding handler.
-                            match self.str_replace_regexp_fn(&s, &argv) {
+                            match self.str_replace_regexp_fn(&s, &argv, start_at) {
                                 Ok(Some(v)) => {
                                     stack.push(v);
                                     continue;
@@ -36495,7 +36500,7 @@ impl<'m> DynVm<'m> {
                     match &recv {
                         Value::Str(s) => {
                             if method == "replace" {
-                                match self.str_replace_regexp_fn(s, &argv) {
+                                match self.str_replace_regexp_fn(s, &argv, 0) {
                                     Ok(Some(v)) => {
                                         stack.push(v);
                                         continue;
@@ -36744,7 +36749,7 @@ impl<'m> DynVm<'m> {
                     match &recv {
                         Value::Str(s) => {
                             if method == "replace" {
-                                match self.str_replace_regexp_fn(s, &argv) {
+                                match self.str_replace_regexp_fn(s, &argv, 0) {
                                     Ok(Some(v)) => {
                                         stack.push(v);
                                         continue;
