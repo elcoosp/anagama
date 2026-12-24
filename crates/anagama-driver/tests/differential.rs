@@ -1143,6 +1143,18 @@ f(41);
     f.call(&mut store, ()).unwrap();
     assert_eq!(printed.lock().unwrap().as_str(), "42\n");
 
+    // Void|Num global on wasm: hidden pair slots carry the undefined
+    // arm across store/load, and Num|Str order does not matter.
+    let (bytes, printed) = d1_wasm(
+        "let g;\nconsole.log(g);\ng = 5;\nconsole.log(g);\nlet x = 1;\nx = \"a\";\nconsole.log(x);\n",
+    );
+    let (mut store, instance) = instantiate(&bytes, printed.clone());
+    let main = instance
+        .get_typed_func::<(), f64>(&mut store, "main")
+        .unwrap();
+    main.call(&mut store, ()).unwrap();
+    assert_eq!(printed.lock().unwrap().as_str(), "undefined\n5\na\n");
+
     // Nested JSON.stringify composition on wasm (escape + concat).
     let (bytes, printed) = d1_wasm(
         "function f() { const o = {i: {v: 1}, x: 2}; console.log(JSON.stringify(o)); }
@@ -1530,6 +1542,69 @@ fn d1_tier_matches_d0() {
     let d0 = run_tier("d0");
     assert_eq!(d1, "6765\nhi\ntrue\n1\n1\n");
     assert_eq!(d1, d0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn d1_globals_tiers_match_node() {
+    // D1 module globals: uninitialized/undefined globals that later hold
+    // numbers (Void|Num), Num<->Str stores in either order, and cross-fn
+    // updates must match D0 and Node.
+    let bin = env!("CARGO_BIN_EXE_anagama");
+    let dir = std::env::temp_dir().join(format!("anagama-d1-globals-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sources = [
+        "let g;\nconsole.log(g);\ng = 5;\nconsole.log(g);\nconsole.log(typeof g);\ng = undefined;\nconsole.log(g === undefined);\n",
+        "let h = undefined;\nh ??= 9;\nconsole.log(h);\nfunction bump() { h = 7; }\nbump();\nconsole.log(h);\n",
+        "let n = 1;\nconsole.log(n);\nn = \"a\";\nconsole.log(n);\nconsole.log(typeof n);\nfunction setStr() { n = \"z\"; }\nsetStr();\nconsole.log(n);\n",
+        "let s = \"x\";\ns = 2;\nconsole.log(s + 1);\nlet b = true;\nfunction flip() { b = false; }\nflip();\nconsole.log(b);\nlet acc = 0;\nfunction add(v) { acc = acc + v; }\nadd(2);\nadd(3);\nconsole.log(acc);\n",
+    ];
+    let run_tier = |file: &std::path::Path, tier: &str| {
+        let out = Command::new(bin)
+            .args(["run", file.to_str().unwrap(), "--tier", tier])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "--tier {tier} {}: {}",
+            file.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    for (i, src) in sources.iter().enumerate() {
+        let file = dir.join(format!("prog{i}.js"));
+        std::fs::write(&file, src).unwrap();
+        let d1 = run_tier(&file, "d1");
+        let d0 = run_tier(&file, "d0");
+        assert_eq!(d1, d0, "case {i}: d1 vs d0");
+        if let Some(node) = node_path() {
+            let out = Command::new(node).arg(&file).output().unwrap();
+            assert!(
+                out.status.success(),
+                "node case {i}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                d1,
+                String::from_utf8_lossy(&out.stdout),
+                "case {i}: d1 vs node"
+            );
+        }
+    }
+    // Null|Num globals remain an explicit Err on D1, never a wrong value.
+    let file = dir.join("nullnum.js");
+    std::fs::write(&file, "let g = null;\ng = 5;\nconsole.log(g);\n").unwrap();
+    let out = Command::new(bin)
+        .args(["run", file.to_str().unwrap(), "--tier", "d1"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("global 0 kind conflict"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
