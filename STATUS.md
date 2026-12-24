@@ -6496,6 +6496,80 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     The sealed LIR tier keeps rejecting function values as T0-only. Test
     `t0_closures_vs_node` covers 17 cases vs Node.
 
+1080. **T0 sealed return-type summaries and default parameters**: arrow and
+    function-expression return summaries plus sealed default parameters
+    extend the boxed T0 closure slice; covered by the T0-vs-Node suite.
+
+1081. **D1 closure captures Phase 1 + Phase 2**: zero-capture function values
+    use LIR `CONST_FN`; capturing values use heap env arrays `[fnptr, c0, ..]`
+    through `MakeClosure`/`MakeClosureMemo`, inferred capture kinds, and
+    `CALL_INDIRECT` dispatch across RefVm/Cranelift/stencils/wasm. Immutable
+    `LoadCell` and snapshot `LoadGlobalCapture` are supported; mutable/live
+    captures, mixed capture kinds and pair/union capture kinds remain explicit
+    Errs (Phase 3). Driver test `d1_closure_captures_tiers_match_node` and the
+    D1 lib suite cover the slice.
+
+1082. **D1 globals across tiers**: VoidNum/ordering fixes make the D1 global
+    surface agree with D0/Node in the differential suite.
+
+1083. **D0 RegExp gaps**: lookbehind, quantified captures, Unicode sets (`v`),
+    sticky matches, and duplicate named groups are handled by the bounded
+    backtracking/`regex` paths; regression cases added to the Node-compared
+    D0 suite.
+
+1084. **Node builtin fidelity (Buffer/crypto/process)**: Buffer statics and
+    accessors, process data props and crypto hash vectors pinned against
+    Node; corpus entries remain pinned with recorded losses.
+
+1085. **Corpus round 51**: 496 npm libs (441 run / 55 Err). This round fixed
+    `Function.prototype.bind.call` dispatch and RegExp undefined flags and
+    flipped/inspected the new entries (manifest updated).
+
+1086. **D0 object model gaps**: mixed accessor/data literals, prototype
+    literals, bound/instanceof prototype chains, symbol-keyed accessors,
+    getter/setter edges and `__proto__` semantics match Node in the D0 suite.
+
+1087. **D0 async generator hardening**: async `yield` awaits the yielded
+    promise, async `yield*` delegates (sync and async delegates), `throw`/
+    `return`/`finally` and queue draining/close behaviour match Node; tested
+    by `d0-async-gen-*` and for-await cases.
+
+1088. **Test262 skeleton expansion**: additional D0 cases for async
+    generators/WeakMap/String/ES2024 builtins and typed-function pins; the
+    merged suite runs 32 driver test262 tests vs Node.
+
+1089. **D0 ES2024 builtin sweep**: `String.prototype.isWellFormed`/
+    `toWellFormed`, spec `String.raw`, `copyWithin` array-like conversion and
+    prototype method exposure fixed; Node-compared cases added.
+
+1090. **Proxy exotic corners and Function object surface**: proxy trap
+    non-callable errors, `ownKeys`/descriptor/defineProperty invariants,
+    revoked-proxy ordering/coercion/spread/for-of/`Array.from`, function
+    `.prototype` exposure (arrows/methods/async/bound vs constructors),
+    `File`/`Function` surface (`toString` on proxies, `bind.call`, `apply`
+    null/array-like, bound `length`/`name`, anonymous Function-constructor
+    names, `Array.prototype[@@iterator]`); added `d0-proxy-*` and
+    `d0-function-object-surface` Node-compared cases.
+
+1091. **D0 JSON edge parity**: `toJSON` getter/prototype-chain resolution and
+    BigInt primitive hook, boxed Number/String/Boolean/BigInt handling, live
+    getter/replacer reads, strict JSON number/control-character parse errors,
+    reviver order/deletion and omission/escape rules; added
+    `d0-json-*` Node-compared cases.
+
+1092. **D0 ESM/CJS module interop**: CJS `exports` is a separate alias from
+    `module.exports`, circular require/import with partial namespaces and TDZ
+    errors, hoisted function exports, Node v26 `require(esm)` live namespace
+    view with `__esModule`, import-mode static bindings, re-exports
+    (`export {..} from`, `export *`, `export * as ns`), and CJS named-export
+    scanning. Top-level await, `import.meta` and `new.target` remain explicit
+    Errs. Multi-file Node comparison test `d0_module_interop_vs_node`.
+
+1093. **Whizzler build caching in CI**: `.github/workflows/ci.yml` installs
+    whizzler and uses its cached `clippy`/`check`/`test` in the gate (with
+    cargo-local fallback semantics; locally whizzler touch-rebuild of the
+    driver measured ~7.5x faster than plain cargo).
+
 1014. **Class source in toString** (swarm fntostring2): the class
     constructor keeps the whole class source slice; FE0C prefers a stored
     source over the `class Name {}` brand (brand still drives the guard

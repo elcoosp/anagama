@@ -1,13 +1,14 @@
 # HANDOFF - Anagama
 
-_Last updated 2026-12-22: PAH61 batch (parallel wave) plus the async
-labeled-jump completion on `pah61-async-complete`._
+_Last updated 2026-12-24: PAH61 batch (parallel wave), the async
+labeled-jump completion, and the follow-up defect-fix swarm on
+`pah61-async-complete`._
 
 ## 1. Where the project stands
 
 The tree is green. The blocking gate (fmt, clippy `-D warnings`, `cargo check`,
-workspace lib tests 580, docs zero-width check) passes, and the driver
-integration suites pass (test262 29, differential 24, corpus 490).
+workspace lib tests 594, docs zero-width check) passes, and the driver
+integration suites pass (test262 32, differential 26, corpus 496).
 
 PAH61 ran a parallel wave: RegExp look-around/backreferences, D1 Error
 `.cause`, a closure-capture shadowing fix, corpus round 50, test262
@@ -15,6 +16,24 @@ expansion, and T0-oracle groundwork. The async rewrite the wave left parked
 is now completed and superseded: D0 runs async functions as native
 resumable frames (STATUS row 1073, docs/async-frames.md), with `await`
 suspending the frame and `try/finally`/labels/breaks as ordinary bytecode.
+
+## 1b. Follow-up defect-fix swarm (2026-12-24)
+
+See STATUS.md rows 1080-1093. The roster:
+
+- T0 sealed function values (return summaries, default params) and boxed
+  closures; D1 closure captures Phase 1/2 across RefVm/Cranelift/stencils/wasm
+  (mutable/live captures and mixed capture kinds remain explicit Errs).
+- D0 RegExp gaps (lookbehind, quantified captures, `v` sets, sticky,
+  duplicate named groups); D1 globals parity; Node builtins Buffer/crypto/
+  process fidelity.
+- D0 object-model gaps, Proxy invariants/revoked corners and Function object
+  surface, JSON edge parity, ES2024 builtin sweep, async generator hardening,
+  and ESM/CJS module interop (circular modules, re-exports, require(esm)).
+- Corpus round 51: 496 libs (441 run / 55 Err). Test262 driver suite: 32
+  tests. `d0_module_interop_vs_node` is a multi-file Node comparison.
+- Whizzler is installed in `.github/workflows/ci.yml` for cached clippy/
+  check/test; local touch-rebuild of the driver measured ~7.5x faster.
 
 ## 2. What landed in PAH61
 
@@ -157,6 +176,8 @@ These are deliberate, documented gaps, not regressions:
 
 - Claims: 883 (`LEDGER.json`, 0 dupes, PAH61 closeout + async frames)
 - Crates: 25 in the 27 envelope
-- Corpus: 490 libs (434 run, 56 pinned Err, 0 recorded divergent runs)
-- test262: 286 D0 cases + 70 typed cases
-- lower-dyn lib tests: 378; workspace lib tests: 580 (PAH61 + async labeled-jump test)
+- Corpus: 496 libs (441 run, 55 pinned Err, 0 recorded divergent runs)
+- test262: 32 driver tests (D0 Node-compared cases + typed skeleton + module interop)
+- workspace lib tests: 594 (follow-up swarm included)
+- Gate: fmt, clippy `-D warnings`, `whizzler check --workspace`, workspace lib
+  tests, test262 32, differential 26, corpus 1 all pass on this tree.
