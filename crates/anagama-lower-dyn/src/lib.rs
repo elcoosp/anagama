@@ -10013,6 +10013,24 @@ impl<'m> DynVm<'m> {
     /// Iterable elements for spread (Batch NK): arrays,
     /// strings (chars), Map entries, Set values.
     fn iterable_elems(&mut self, v: &Value) -> Result<Vec<Value>, DynFlow> {
+        if self.proxy_state_of(v).is_some() {
+            let it = self.get_iterator(v)?;
+            let mut out = Vec::new();
+            loop {
+                let next = self.field_get_value(&it, "next");
+                if !matches!(next, Value::Fn(_)) {
+                    return Err(self.throw_class_str("TypeError: iterator next is not a function"));
+                }
+                let res = self.call_fn_value_this(&next, &it, &[])?;
+                if !Self::is_object_value(&res) {
+                    return Err(self.throw_class_str("TypeError: iterator result is not an object"));
+                }
+                if truthy(&self.field_get_value(&res, "done")) {
+                    return Ok(out);
+                }
+                out.push(self.field_get_value(&res, "value"));
+            }
+        }
         match v {
             // Batch PAF: iteration materializes holes to undefined.
             Value::Arr(a) => Ok(a
@@ -10441,8 +10459,8 @@ impl<'m> DynVm<'m> {
         // Batch GL: string-index assignment on functions sets
         // props (copyProps idiom in safe-buffer).
         if let Value::Fn(cl) = arr {
-            if let Value::Str(name) = idx {
-                let name = name.clone();
+            let name = self.property_key_name(idx)?;
+            {
                 if name == "prototype" {
                     *cl.proto.borrow_mut() = Some(val);
                 } else {
@@ -10491,16 +10509,11 @@ impl<'m> DynVm<'m> {
                 }
                 return Ok(());
             }
-            return Err("D0 index-set on function with non-string key".into());
         }
         // Batch GB: string-index assignment on objects is a
         // field set (mime-types map building).
         if let Value::Obj { .. } = arr {
-            let name = match idx {
-                Value::Str(name) => name.clone(),
-                Value::Num(n) => num_to_string_radix(*n, 10),
-                _ => return Err("D0 index-set on object with non-string key".into()),
-            };
+            let name = self.property_key_name(idx)?;
             return self.dyn_field_set(arr, &name, val);
         }
         let Value::Arr(a) = arr else {
@@ -11191,15 +11204,13 @@ impl<'m> DynVm<'m> {
                 // OrdinaryOwnPropertyKeys: length/name first, then the
                 // constructible `.prototype`, then own slots in creation
                 // order (Function.prototype itself is not constructible).
-                if !matches!(self.tmpl_by_idx(cl.func), Some(t) if t.non_constructible)
-                    && !(cl.func == 0xFFFF_FEB1)
-                {
-                    names.push("prototype".to_string());
-                }
                 for n in ["length", "name"] {
                     if !names.iter().any(|m| m == n) {
                         names.push(n.to_string());
                     }
+                }
+                if self.fn_has_prototype(target) && !names.iter().any(|m| m == "prototype") {
+                    names.push("prototype".to_string());
                 }
                 for (n, _) in cl.props.borrow().iter() {
                     if n.starts_with("__sym_") || n.starts_with("__anagama_") {
@@ -11345,25 +11356,23 @@ impl<'m> DynVm<'m> {
         match target {
             Value::Fn(cl) => {
                 if k == "prototype" {
+                    if !self.fn_has_prototype(target) {
+                        return None;
+                    }
                     let clc = cl.clone();
                     Some(self.ensure_proto(&clc))
                 } else if k == "length" {
-                    let n = self
-                        .tmpl_by_idx(cl.func)
-                        .map(|t| t.params.len().saturating_sub(t.this_offset))
-                        .unwrap_or(0);
-                    Some(Value::Num(n as f64))
+                    if let Some((_, v)) = cl.props.borrow().iter().rev().find(|(n, _)| n == k) {
+                        return Some(v.clone());
+                    }
+                    Some(Value::Num(self.fn_arity(target).unwrap_or(0) as f64))
                 } else if k == "name" {
                     // A runtime rename (computed-key class elements)
                     // is an own slot and wins over the template name.
                     if let Some((_, v)) = cl.props.borrow().iter().rev().find(|(n, _)| n == k) {
                         return Some(v.clone());
                     }
-                    let n = self
-                        .tmpl_by_idx(cl.func)
-                        .map(|t| t.name.clone())
-                        .unwrap_or_default();
-                    Some(Value::Str(n))
+                    Some(Value::Str(self.fn_display_name(target).unwrap_or_default()))
                 } else {
                     cl.props
                         .borrow()
@@ -11548,9 +11557,11 @@ impl<'m> DynVm<'m> {
         }
         let name = self.property_key_name(key)?;
         let recv = receiver.unwrap_or_else(|| target.clone());
-        // Functions inherit from Function.prototype through an implicit
-        // link; materialize it so the ordinary lookup below sees it.
-        if matches!(target, Value::Fn(_))
+        // Functions and arrays inherit from Function.prototype /
+        // Array.prototype through an implicit link; materialize it so
+        // the ordinary lookup below sees it (proxies over arrays need
+        // this for `Array.prototype[@@iterator]`).
+        if matches!(target, Value::Fn(_) | Value::Arr(_))
             && self.proto_link_of(target).is_none()
             && let Some(fp) = self.implicit_proto(target)
         {
@@ -11668,7 +11679,7 @@ impl<'m> DynVm<'m> {
             return false;
         };
         if let Some(t) = self.tmpl_by_idx(cl.func) {
-            return !t.non_constructible;
+            return Self::template_constructible(&t);
         }
         matches!(
             cl.func,
@@ -11793,8 +11804,8 @@ impl<'m> DynVm<'m> {
                 target.to_display()
             )));
         };
-        if tmpl.non_constructible {
-            return Err(self.throw_class_str("TypeError: arrow function is not a constructor"));
+        if !Self::template_constructible(&tmpl) {
+            return Err(self.throw_class_str("TypeError: function is not a constructor"));
         }
         let proto = match nt_proto {
             Some(pv) => pv,
@@ -13575,6 +13586,14 @@ impl<'m> DynVm<'m> {
                     Value::Cell(c) => c.borrow().clone(),
                     other => other.clone(),
                 };
+                if self.proxy_state_of(&recv).is_some() {
+                    if self.is_callable_value(&recv) {
+                        return Ok(Value::Str("function () { [native code] }".to_string()));
+                    }
+                    return Err(self.throw_class_str(
+                        "TypeError: Function.prototype.toString requires that 'this' be a Function",
+                    ));
+                }
                 let Value::Fn(cl) = &recv else {
                     return Err(self.throw_class_str(
                         "TypeError: Function.prototype.toString requires that 'this' be a Function",
@@ -16943,13 +16962,8 @@ impl<'m> DynVm<'m> {
                     return self.call_fn_value(&target, &arr);
                 }
                 let arr = match argv.get(2) {
-                    Some(Value::Arr(a)) => a.borrow().elems.clone(),
-                    Some(Value::Void) | None => Vec::new(),
-                    _ => {
-                        return Err(
-                            self.throw_class_str("TypeError: apply args must be array-like")
-                        );
-                    }
+                    Some(Value::Null) | Some(Value::Void) | None => Vec::new(),
+                    Some(v) => self.reflect_args_list(v)?,
                 };
                 // Recv-prefixed sentinels (hasOwnProperty,
                 // Map/Set methods, emitter/stream/Buffer methods,
@@ -17744,13 +17758,9 @@ impl<'m> DynVm<'m> {
                 if body.trim() == "return this" {
                     return Ok(Self::fn_with_captures(0xFFFF_FF08, vec![]));
                 }
-                let src = format!(
-                    "function __anagama_anon({}) {{ {} }}",
-                    params.join(","),
-                    body
-                );
+                let src = format!("function anonymous({}) {{ {} }}", params.join(","), body);
                 let before = self.extra_fns.len();
-                self.compile_runtime_fn(&src, "__anagama_anon")?;
+                self.compile_runtime_fn(&src, "anonymous")?;
                 let func = (self.module.functions.len() + before) as u32;
                 return Ok(Value::Fn(Rc::new(anagama_interp::ClosureVal {
                     func,
@@ -19949,7 +19959,11 @@ impl<'m> DynVm<'m> {
             }
             Value::Fn(cl) => {
                 if name == "prototype" {
-                    cl.proto.borrow().clone().unwrap_or(Value::Void)
+                    if self.fn_has_prototype(obj) {
+                        cl.proto.borrow().clone().unwrap_or(Value::Void)
+                    } else {
+                        Value::Void
+                    }
                 } else if name == "length" {
                     // Virtual: never inherit Function.prototype.length.
                     cl.props
@@ -22395,6 +22409,105 @@ impl<'m> DynVm<'m> {
         })
     }
 
+    /// A user function template is method-like when its source text
+    /// starts with a method head (not `function`/`async function`/
+    /// `class`); methods never have an own `prototype`.
+    fn template_is_method(t: &DynFn) -> bool {
+        match &t.source {
+            Some(src) => {
+                let s = src.trim_start();
+                !(s.starts_with("function")
+                    || s.starts_with("async function")
+                    || s.starts_with("class"))
+            }
+            None => false,
+        }
+    }
+
+    /// Whether a template-compiled function has an own `prototype`
+    /// property (normal and generator functions do; arrows, async
+    /// functions, and methods do not).
+    fn template_has_prototype(t: &DynFn) -> bool {
+        if t.non_constructible || Self::template_is_method(t) {
+            return false;
+        }
+        !(t.async_fn && !t.generator)
+    }
+
+    /// Whether a template-compiled function is constructible.
+    fn template_constructible(t: &DynFn) -> bool {
+        !t.non_constructible && !t.generator && !t.async_fn && !Self::template_is_method(t)
+    }
+
+    /// Whether a builtin sentinel is a constructor (or otherwise owns
+    /// a prototype object, e.g. Symbol/BigInt). Builtin methods have
+    /// no `prototype` in Node.
+    fn sentinel_has_prototype(code: u32) -> bool {
+        if code == 0xFFFF_FE70 {
+            return true; // BigInt
+        }
+        let name = Self::sentinel_fn_name(code).or_else(|| Self::sentinel_source_name(code));
+        matches!(
+            name,
+            Some(
+                "Object"
+                    | "Function"
+                    | "Array"
+                    | "Number"
+                    | "String"
+                    | "Boolean"
+                    | "Symbol"
+                    | "RegExp"
+                    | "Date"
+                    | "Error"
+                    | "TypeError"
+                    | "RangeError"
+                    | "SyntaxError"
+                    | "ReferenceError"
+                    | "URIError"
+                    | "AggregateError"
+                    | "Map"
+                    | "Set"
+                    | "WeakMap"
+                    | "WeakSet"
+                    | "Promise"
+                    | "ArrayBuffer"
+                    | "Uint8Array"
+                    | "Buffer"
+                    | "Iterator"
+                    | "WeakRef"
+                    | "FinalizationRegistry"
+                    | "AbortController"
+                    | "AbortSignal"
+                    | "EventTarget"
+                    | "Event"
+                    | "TextEncoder"
+                    | "TextDecoder"
+                    | "URL"
+                    | "URLSearchParams"
+            )
+        ) || matches!(
+            code,
+            0xFFFF_FF0A | 0xFFFF_FEC0 | 0xFFFF_FEC3 | 0xFFFF_FED1 | 0xFFFF_FED2
+        )
+    }
+
+    /// Whether `v` (a function object) has an own `prototype`.
+    fn fn_has_prototype(&self, v: &Value) -> bool {
+        match v {
+            Value::Fn(cl) => {
+                if let Some(t) = self.tmpl_by_idx(cl.func) {
+                    Self::template_has_prototype(&t)
+                } else if cl.func == 0xFFFF_FF4E {
+                    false
+                } else {
+                    Self::sentinel_has_prototype(cl.func)
+                }
+            }
+            _ => false,
+        }
+    }
+
     /// Function arity (Batch PAH22): template params minus `this`;
     /// bound functions subtract preset count recursively (the bare
     /// bind sentinel has length 1).
@@ -22491,6 +22604,10 @@ impl<'m> DynVm<'m> {
         });
         let a = Value::Fn(cl.clone());
         let proto = self.ensure_proto(&cl);
+        if let Some(sk) = symbol_key(&self.iterator_symbol()) {
+            // Array.prototype[@@iterator] === Array.prototype.values.
+            let _ = self.dyn_field_set(&proto, &sk, Self::sentinel_fn(0xFFFF_FE50));
+        }
         let _ = self.dyn_field_set(&proto, "slice", Self::sentinel_fn(0xFFFF_FF49));
         let _ = self.dyn_field_set(&proto, "splice", Self::sentinel_fn(0xFFFF_FF86));
         // Batch D0-missing: mutators and iterator-valued methods on
@@ -24482,9 +24599,18 @@ impl<'m> DynVm<'m> {
         Ok(pair)
     }
 
-    /// Trap lookup: Get(handler, name). Returns undefined when absent.
-    fn proxy_trap(&mut self, handler: &Value, name: &str) -> Result<Value, DynFlow> {
-        self.reflect_get_value(handler, &Value::Str(name.to_string()), None)
+    /// Trap lookup: Get(handler, name). `undefined`/`null` mean the
+    /// trap is absent; any other non-callable value is the spec's
+    /// TypeError ("trap is not a function").
+    fn proxy_trap(&mut self, handler: &Value, name: &str) -> Result<Option<Value>, DynFlow> {
+        let v = self.reflect_get_value(handler, &Value::Str(name.to_string()), None)?;
+        if matches!(v, Value::Void | Value::Tdz | Value::Null) {
+            return Ok(None);
+        }
+        if matches!(v, Value::Fn(_)) {
+            return Ok(Some(v));
+        }
+        Err(self.proxy_type_error(&format!("'{name}' on proxy: trap is not a function")))
     }
 
     fn call_trap(
@@ -24607,10 +24733,9 @@ impl<'m> DynVm<'m> {
         if st.revoked {
             return Err(self.proxy_revoked("ownKeys"));
         }
-        let trap = self.proxy_trap(&st.handler, "ownKeys")?;
-        if !matches!(trap, Value::Fn(_)) {
+        let Some(trap) = self.proxy_trap(&st.handler, "ownKeys")? else {
             return self.proxy_target_own_keys_values(&st.target);
-        }
+        };
         let res = self.call_trap(&trap, &st.handler, vec![st.target.clone()])?;
         let Value::Arr(a) = &res else {
             return Err(self.proxy_type_error("ownKeys trap result must be an array"));
@@ -24625,6 +24750,13 @@ impl<'m> DynVm<'m> {
             out.push(e);
         }
         let trap_names: Vec<String> = out.iter().map(|k| self.proxy_key_name(k)).collect();
+        for i in 0..trap_names.len() {
+            if trap_names[..i].contains(&trap_names[i]) {
+                return Err(
+                    self.proxy_type_error("ownKeys trap result must not contain duplicate entries")
+                );
+            }
+        }
         let target_names = self.proxy_target_own_keys(&st.target)?;
         for n in &target_names {
             if let Some(d) = self.proxy_target_desc(&st.target, n)?
@@ -24655,12 +24787,11 @@ impl<'m> DynVm<'m> {
         let Some(st) = self.proxy_state_live(p, "getOwnPropertyDescriptor")? else {
             return Ok(None);
         };
-        let trap = self.proxy_trap(&st.handler, "getOwnPropertyDescriptor")?;
-        if !matches!(trap, Value::Fn(_)) {
+        let Some(trap) = self.proxy_trap(&st.handler, "getOwnPropertyDescriptor")? else {
             // No trap: the target's own [[GetOwnProperty]] (a nested
             // proxy runs its own trap and invariants).
             return self.proxy_target_desc(&st.target, name);
-        }
+        };
         let res = self.call_trap(
             &trap,
             &st.handler,
@@ -24691,7 +24822,8 @@ impl<'m> DynVm<'m> {
             getter: self.field_get_value(&res, "get"),
             setter: self.field_get_value(&res, "set"),
         };
-        if let Some(td) = self.proxy_target_desc(&st.target, name)? {
+        let target_desc = self.proxy_target_desc(&st.target, name)?;
+        if let Some(td) = &target_desc {
             if !td.configurable {
                 if d.configurable {
                     return Err(self.proxy_type_error(
@@ -24703,11 +24835,18 @@ impl<'m> DynVm<'m> {
                         "getOwnPropertyDescriptor trap changed the enumerability of a non-configurable target property",
                     ));
                 }
-                if !td.is_accessor
-                    && !td.writable
-                    && !d.is_accessor
-                    && !same_value(&d.value, &td.value)
-                {
+                if td.is_accessor != d.is_accessor {
+                    return Err(self.proxy_type_error(
+                        "getOwnPropertyDescriptor trap changed the kind of a non-configurable target property",
+                    ));
+                }
+                if td.is_accessor {
+                    if !same_value(&d.getter, &td.getter) || !same_value(&d.setter, &td.setter) {
+                        return Err(self.proxy_type_error(
+                            "getOwnPropertyDescriptor trap changed an accessor of a non-configurable target property",
+                        ));
+                    }
+                } else if !td.writable && (d.writable || !same_value(&d.value, &td.value)) {
                     return Err(self.proxy_type_error(
                         "getOwnPropertyDescriptor trap changed the value of a non-configurable non-writable target property",
                     ));
@@ -24717,6 +24856,23 @@ impl<'m> DynVm<'m> {
             return Err(self.proxy_type_error(
                 "getOwnPropertyDescriptor trap reported a new property on a non-extensible target",
             ));
+        }
+        if !d.configurable {
+            match &target_desc {
+                None => {
+                    if !self.proxy_is_extensible(&st.target)? {
+                        return Err(self.proxy_type_error(
+                            "getOwnPropertyDescriptor trap reported a new property on a non-extensible target",
+                        ));
+                    }
+                }
+                Some(td) if td.configurable => {
+                    return Err(self.proxy_type_error(
+                        "getOwnPropertyDescriptor trap reported a configurable target property as non-configurable",
+                    ));
+                }
+                Some(_) => {}
+            }
         }
         Ok(Some(d))
     }
@@ -24762,12 +24918,11 @@ impl<'m> DynVm<'m> {
         let Some(st) = self.proxy_state_live(p, "get")? else {
             return self.reflect_get_value(p, key, Some(recv));
         };
-        let trap = self.proxy_trap(&st.handler, "get")?;
-        if !matches!(trap, Value::Fn(_)) {
+        let Some(trap) = self.proxy_trap(&st.handler, "get")? else {
             // OrdinaryGet(target, key, receiver): a proxy target runs
             // its own [[Get]] with the same receiver.
             return self.reflect_get_value(&st.target, key, Some(recv));
-        }
+        };
         let res = self.call_trap(
             &trap,
             &st.handler,
@@ -24812,13 +24967,12 @@ impl<'m> DynVm<'m> {
         let Some(st) = self.proxy_state_live(p, "set")? else {
             return self.reflect_set_value(p, key, &val, Some(recv));
         };
-        let trap = self.proxy_trap(&st.handler, "set")?;
-        if !matches!(trap, Value::Fn(_)) {
+        let Some(trap) = self.proxy_trap(&st.handler, "set")? else {
             // Ordinary [[Set]] on the target with the given receiver:
             // data writes land through the receiver's
             // [[DefineOwnProperty]] and accessor `this` is the receiver.
             return self.reflect_set_value(&st.target, key, &val, Some(recv));
-        }
+        };
         let res = self.call_trap(
             &trap,
             &st.handler,
@@ -24851,10 +25005,9 @@ impl<'m> DynVm<'m> {
         let Some(st) = self.proxy_state_live(p, "has")? else {
             return self.in_op(key, p);
         };
-        let trap = self.proxy_trap(&st.handler, "has")?;
-        if !matches!(trap, Value::Fn(_)) {
+        let Some(trap) = self.proxy_trap(&st.handler, "has")? else {
             return self.in_op(key, &st.target);
-        }
+        };
         let res =
             truthy(&self.call_trap(&trap, &st.handler, vec![st.target.clone(), key.clone()])?);
         if !res {
@@ -24885,8 +25038,7 @@ impl<'m> DynVm<'m> {
                 self.dyn_delete_field(p, &name)
             };
         };
-        let trap = self.proxy_trap(&st.handler, "deleteProperty")?;
-        if !matches!(trap, Value::Fn(_)) {
+        let Some(trap) = self.proxy_trap(&st.handler, "deleteProperty")? else {
             if self.proxy_state_of(&st.target).is_some() {
                 return self.proxy_delete(&st.target, key);
             }
@@ -24896,7 +25048,7 @@ impl<'m> DynVm<'m> {
             } else {
                 self.dyn_delete_field(&st.target, &name)
             };
-        }
+        };
         let res =
             truthy(&self.call_trap(&trap, &st.handler, vec![st.target.clone(), key.clone()])?);
         if res {
@@ -24918,11 +25070,9 @@ impl<'m> DynVm<'m> {
         let Some(st) = self.proxy_state_live(p, "getPrototypeOf")? else {
             return self.builtin_dispatch(0xFFFF_FF89, std::slice::from_ref(p));
         };
-        let trap = self.proxy_trap(&st.handler, "getPrototypeOf")?;
-        let res = if matches!(trap, Value::Fn(_)) {
-            self.call_trap(&trap, &st.handler, vec![st.target.clone()])?
-        } else {
-            self.builtin_dispatch(0xFFFF_FF89, std::slice::from_ref(&st.target))?
+        let res = match self.proxy_trap(&st.handler, "getPrototypeOf")? {
+            Some(trap) => self.call_trap(&trap, &st.handler, vec![st.target.clone()])?,
+            None => self.builtin_dispatch(0xFFFF_FF89, std::slice::from_ref(&st.target))?,
         };
         if !Self::is_object_value(&res) && !matches!(res, Value::Null) {
             return Err(
@@ -24946,10 +25096,9 @@ impl<'m> DynVm<'m> {
         let Some(st) = self.proxy_state_live(p, "isExtensible")? else {
             return Ok(self.is_extensible(p));
         };
-        let trap = self.proxy_trap(&st.handler, "isExtensible")?;
-        if !matches!(trap, Value::Fn(_)) {
+        let Some(trap) = self.proxy_trap(&st.handler, "isExtensible")? else {
             return self.proxy_is_extensible(&st.target);
-        }
+        };
         let res = truthy(&self.call_trap(&trap, &st.handler, vec![st.target.clone()])?);
         let actual = self.proxy_is_extensible(&st.target)?;
         if res != actual {
@@ -24968,10 +25117,9 @@ impl<'m> DynVm<'m> {
             self.prevent_extensions(p);
             return Ok(true);
         };
-        let trap = self.proxy_trap(&st.handler, "preventExtensions")?;
-        if !matches!(trap, Value::Fn(_)) {
+        let Some(trap) = self.proxy_trap(&st.handler, "preventExtensions")? else {
             return self.proxy_prevent_extensions(&st.target);
-        }
+        };
         let res = truthy(&self.call_trap(&trap, &st.handler, vec![st.target.clone()])?);
         if res && self.proxy_is_extensible(&st.target)? {
             return Err(self.proxy_type_error(
@@ -24987,10 +25135,9 @@ impl<'m> DynVm<'m> {
         let Some(st) = self.proxy_state_live(p, "setPrototypeOf")? else {
             return self.ordinary_set_prototype_of(p, proto);
         };
-        let trap = self.proxy_trap(&st.handler, "setPrototypeOf")?;
-        if !matches!(trap, Value::Fn(_)) {
+        let Some(trap) = self.proxy_trap(&st.handler, "setPrototypeOf")? else {
             return self.proxy_set_prototype_of(&st.target, proto);
-        }
+        };
         let res =
             truthy(&self.call_trap(&trap, &st.handler, vec![st.target.clone(), proto.clone()])?);
         if res && !self.proxy_is_extensible(&st.target)? {
@@ -25098,10 +25245,9 @@ impl<'m> DynVm<'m> {
         if !matches!(desc, Value::Obj { .. }) {
             return Err(self.proxy_type_error("Property description must be an object"));
         }
-        let trap = self.proxy_trap(&st.handler, "defineProperty")?;
-        if !matches!(trap, Value::Fn(_)) {
+        let Some(trap) = self.proxy_trap(&st.handler, "defineProperty")? else {
             return self.proxy_define_property(&st.target, name, desc);
-        }
+        };
         let res = truthy(&self.call_trap(
             &trap,
             &st.handler,
@@ -25113,50 +25259,61 @@ impl<'m> DynVm<'m> {
         let has = |vm: &Self, n: &str| vm.own_prop_exists(desc, n);
         let flag = |vm: &mut Self, n: &str| truthy(&vm.field_get_value(desc, n));
         let target_desc = self.proxy_target_desc(&st.target, name)?;
-        match target_desc {
-            None => {
-                if !self.proxy_is_extensible(&st.target)? {
-                    return Err(self.proxy_type_error(
-                        "'defineProperty' on proxy: trap returned truish for adding property to a non-extensible proxy target",
-                    ));
+        if has(self, "configurable") && !flag(self, "configurable") {
+            match &target_desc {
+                None => {
+                    if !self.proxy_is_extensible(&st.target)? {
+                        return Err(self.proxy_type_error(
+                            "'defineProperty' on proxy: trap returned truish for adding property to a non-extensible proxy target",
+                        ));
+                    }
+                }
+                Some(td) => {
+                    if td.configurable {
+                        return Err(self.proxy_type_error(
+                            "'defineProperty' on proxy: trap returned truish for defining a configurable target property as non-configurable",
+                        ));
+                    }
                 }
             }
-            Some(td) => {
-                if !td.configurable && has(self, "configurable") && flag(self, "configurable") {
-                    return Err(self.proxy_type_error(
+        }
+        if let Some(td) = &target_desc
+            && !td.configurable
+        {
+            if has(self, "configurable") && flag(self, "configurable") {
+                return Err(self.proxy_type_error(
                         "'defineProperty' on proxy: trap returned truish for defining non-configurable property as configurable",
                     ));
-                }
-                if has(self, "enumerable") && flag(self, "enumerable") != td.enumerable {
-                    return Err(self.proxy_type_error(
+            }
+            if has(self, "enumerable") && flag(self, "enumerable") != td.enumerable {
+                return Err(self.proxy_type_error(
                         "'defineProperty' on proxy: trap returned truish for changing the enumerability of a non-configurable property",
                     ));
-                }
-                if !td.is_accessor && !td.writable {
-                    if has(self, "writable") && flag(self, "writable") {
-                        return Err(self.proxy_type_error(
+            }
+            if !td.is_accessor && !td.writable {
+                if has(self, "writable") && flag(self, "writable") {
+                    return Err(self.proxy_type_error(
                             "'defineProperty' on proxy: trap returned truish for changing a non-configurable non-writable property to writable",
                         ));
-                    }
-                    if has(self, "value")
-                        && !same_value(&self.field_get_value(desc, "value"), &td.value)
-                    {
-                        return Err(self.proxy_type_error(
+                }
+                if has(self, "value")
+                    && !same_value(&self.field_get_value(desc, "value"), &td.value)
+                {
+                    return Err(self.proxy_type_error(
                             "'defineProperty' on proxy: trap returned truish for changing the value of a non-configurable non-writable property",
                         ));
-                    }
                 }
-                if td.is_accessor {
-                    if matches!(td.getter, Value::Void) && has(self, "get") {
-                        return Err(self.proxy_type_error(
-                            "'defineProperty' on proxy: trap returned truish for adding a getter to a non-configurable accessor without one",
+            }
+            if td.is_accessor {
+                if has(self, "get") && !same_value(&self.field_get_value(desc, "get"), &td.getter) {
+                    return Err(self.proxy_type_error(
+                            "'defineProperty' on proxy: trap returned truish for changing a getter of a non-configurable accessor",
                         ));
-                    }
-                    if matches!(td.setter, Value::Void) && has(self, "set") {
-                        return Err(self.proxy_type_error(
-                            "'defineProperty' on proxy: trap returned truish for adding a setter to a non-configurable accessor without one",
+                }
+                if has(self, "set") && !same_value(&self.field_get_value(desc, "set"), &td.setter) {
+                    return Err(self.proxy_type_error(
+                            "'defineProperty' on proxy: trap returned truish for changing a setter of a non-configurable accessor",
                         ));
-                    }
                 }
             }
         }
@@ -25236,10 +25393,9 @@ impl<'m> DynVm<'m> {
         let Some(st) = self.proxy_state_live(p, "construct")? else {
             return Ok(None);
         };
-        let trap = self.proxy_trap(&st.handler, "construct")?;
-        if !matches!(trap, Value::Fn(_)) {
+        let Some(trap) = self.proxy_trap(&st.handler, "construct")? else {
             return Ok(None);
-        }
+        };
         let arg_array = Self::arr_value(argv.to_vec());
         let res = self.call_trap(
             &trap,
@@ -25348,10 +25504,9 @@ impl<'m> DynVm<'m> {
         if !self.is_callable_value(&st.target) {
             return Err(self.proxy_type_error("proxy target is not a function"));
         }
-        let trap = self.proxy_trap(&st.handler, "apply")?;
-        if !matches!(trap, Value::Fn(_)) {
+        let Some(trap) = self.proxy_trap(&st.handler, "apply")? else {
             return self.call_fn_value_this(&st.target, &this_arg, args);
-        }
+        };
         let arg_array = Self::arr_value(args.to_vec());
         self.call_trap(
             &trap,
@@ -25441,7 +25596,7 @@ impl<'m> DynVm<'m> {
             }
             Value::Fn(cl) => {
                 cl.props.borrow().iter().any(|(n, _)| n == name)
-                    || name == "prototype"
+                    || (name == "prototype" && self.fn_has_prototype(obj))
                     || !matches!(self.field_get_value(obj, name), Value::Void)
             }
             _ => {
@@ -25497,9 +25652,13 @@ impl<'m> DynVm<'m> {
             }
             let proto = self.proxy_get(rhs, &Value::Str("prototype".to_string()))?;
             let unwrapped = self.proxy_unwrap_target(rhs);
-            if matches!(&unwrapped, Value::Fn(cl) if cl.func == u32::MAX) {
+            if self.proxy_state_of(lhs).is_none()
+                && matches!(&unwrapped, Value::Fn(cl) if cl.func == u32::MAX)
+            {
                 // Builtin Object: any object is an instance, but the
-                // prototype read above still happened.
+                // prototype read above still happened. A proxy LHS
+                // still needs its [[GetPrototypeOf]] walk (revoked
+                // proxies throw there).
                 return Ok(matches!(
                     lhs,
                     Value::Obj { .. } | Value::ObjRt { .. } | Value::Arr(_) | Value::Fn(_)
@@ -25510,8 +25669,9 @@ impl<'m> DynVm<'m> {
             let Value::Fn(cl) = rhs else {
                 return Err(self.throw_class_str("TypeError: RHS of instanceof is not callable"));
             };
-            if cl.func == u32::MAX {
-                // Builtin Object: any object is an instance.
+            if cl.func == u32::MAX && self.proxy_state_of(lhs).is_none() {
+                // Builtin Object: any object is an instance. A proxy
+                // LHS still walks [[GetPrototypeOf]] (revoked throws).
                 return Ok(matches!(
                     lhs,
                     Value::Obj { .. } | Value::ObjRt { .. } | Value::Arr(_) | Value::Fn(_)
@@ -25635,6 +25795,9 @@ impl<'m> DynVm<'m> {
         if self.proxy_state_of(fv).is_some() {
             return self.proxy_apply(fv, this_arg.clone(), argv);
         }
+        if matches!(fv, Value::Fn(cl) if cl.func == 0xFFFF_FD01) {
+            return Err(self.throw_class_str("TypeError: Constructor Proxy requires 'new'"));
+        }
         let (target, this_v, args) =
             Self::unwrap_bound(fv.clone(), this_arg.clone(), argv.to_vec());
         let Value::Fn(cl) = &target else {
@@ -25644,8 +25807,14 @@ impl<'m> DynVm<'m> {
             )));
         };
         if cl.func == 0xFFFF_FF4E {
-            // `bind` itself (no captures): existing error path.
-            return self.call_fn_value(&target, &args);
+            // Bare `bind` sentinel reached through call/apply: its
+            // `this` is the binding target (argv[0] here).
+            if !self.is_callable_value(&this_v) {
+                return Err(self.throw_class_str("TypeError: Bind must be called on a function"));
+            }
+            let mut a2 = vec![this_v];
+            a2.extend(args);
+            return self.builtin_dispatch(0xFFFF_FF4E, &a2);
         }
         if cl.func >= 0xFFFF_FE00 {
             if matches!(cl.func, 0xFFFF_FFC9 | 0xFFFF_FFCA | 0xFFFF_FF08) {
@@ -25710,6 +25879,9 @@ impl<'m> DynVm<'m> {
     fn call_fn_value(&mut self, fv: &Value, argv: &[Value]) -> Result<Value, DynFlow> {
         if self.proxy_state_of(fv).is_some() {
             return self.proxy_apply(fv, Value::Void, argv);
+        }
+        if matches!(fv, Value::Fn(cl) if cl.func == 0xFFFF_FD01) {
+            return Err(self.throw_class_str("TypeError: Constructor Proxy requires 'new'"));
         }
         let Value::Fn(cl) = fv else {
             return Err(DynFlow::Throw(self.make_error(
@@ -25999,10 +26171,15 @@ impl<'m> DynVm<'m> {
         map_fn: Option<&Value>,
         this_arg: &Value,
     ) -> Result<Option<Vec<Value>>, DynFlow> {
-        let Some(sym_key) = symbol_key(&self.iterator_symbol()) else {
+        let sym = self.iterator_symbol();
+        let Some(sym_key) = symbol_key(&sym) else {
             return Ok(None);
         };
-        let method = self.field_get_value(src, &sym_key);
+        let method = if self.proxy_state_of(src).is_some() {
+            self.proxy_get(src, &sym)?
+        } else {
+            self.field_get_value(src, &sym_key)
+        };
         match &method {
             Value::Void => return Ok(None),
             Value::Fn(_) => {}
@@ -26631,6 +26808,16 @@ impl<'m> DynVm<'m> {
     /// (mirroring the `ArrayGet` special case), everything else reads
     /// @@iterator and calls it.
     fn get_iterator(&mut self, v: &Value) -> Result<Value, DynFlow> {
+        if self.proxy_state_of(v).is_some() {
+            let sym = self.iterator_symbol();
+            let method = self.proxy_get(v, &sym)?;
+            if !matches!(method, Value::Fn(_)) {
+                return Err(
+                    self.throw_class_str(&format!("TypeError: {} is not iterable", v.to_display()))
+                );
+            }
+            return self.call_fn_value_this(&method, v, &[]);
+        }
         match v {
             Value::Arr(_) => return Ok(self.new_array_iter(v.clone(), ArrayIterKind::Values)),
             Value::Str(s) => {
@@ -27207,6 +27394,19 @@ impl<'m> DynVm<'m> {
                     )
                 })
                 .collect());
+        }
+        if self.proxy_state_of(recv).is_some() {
+            let len_f = to_number_js(&self.proxy_get(recv, &Value::Str("length".to_string()))?);
+            let len = if len_f.is_nan() || len_f <= 0.0 {
+                0
+            } else {
+                (len_f.min(9_007_199_254_740_991.0) as usize).min(1_000_000)
+            };
+            let mut out = Vec::with_capacity(len);
+            for i in 0..len {
+                out.push(self.proxy_get(recv, &Value::Str(i.to_string()))?);
+            }
+            return Ok(out);
         }
         let len_f = to_number_js(&self.field_get_value(recv, "length"));
         let len = if len_f.is_nan() || len_f <= 0.0 {
@@ -34103,14 +34303,10 @@ impl<'m> DynVm<'m> {
                         stack.push(Self::fn_with_captures(0xFFFF_FF08, vec![]));
                         continue;
                     }
-                    let src = format!(
-                        "function __anagama_anon({}) {{ {} }}",
-                        params.join(","),
-                        body
-                    );
+                    let src = format!("function anonymous({}) {{ {} }}", params.join(","), body);
                     let before = self.extra_fns.len();
                     // Batch PAH3: catchable SyntaxErrors unwind locally.
-                    match self.compile_runtime_fn(&src, "__anagama_anon") {
+                    match self.compile_runtime_fn(&src, "anonymous") {
                         Ok(_) => {}
                         Err(DynFlow::Throw(tv)) => {
                             unwind(&mut handlers, &mut stack, &mut pc, tv)?;
@@ -34795,7 +34991,7 @@ impl<'m> DynVm<'m> {
                         )?;
                         continue;
                     }
-                    if tmpl.non_constructible {
+                    if !Self::template_constructible(&tmpl) {
                         // Batch PAH3: catchable TypeError.
                         unwind(
                             &mut handlers,
@@ -34803,9 +34999,7 @@ impl<'m> DynVm<'m> {
                             &mut pc,
                             self.make_error(
                                 0xFFFF_FF91,
-                                &[Value::Str(
-                                    "arrow function is not a constructor".to_string(),
-                                )],
+                                &[Value::Str("function is not a constructor".to_string())],
                             ),
                         )?;
                         continue;
@@ -34998,6 +35192,18 @@ impl<'m> DynVm<'m> {
                         }
                         continue;
                     }
+                    if cl.func == 0xFFFF_FD01 {
+                        unwind(
+                            &mut handlers,
+                            &mut stack,
+                            &mut pc,
+                            self.make_error(
+                                0xFFFF_FF91,
+                                &[Value::Str("Constructor Proxy requires 'new'".to_string())],
+                            ),
+                        )?;
+                        continue;
+                    }
                     let tmpl = self
                         .tmpl_by_idx(cl.func)
                         .ok_or_else(|| format!("D0 closure func index {} out of range", cl.func))?
@@ -35149,6 +35355,18 @@ impl<'m> DynVm<'m> {
                         }
                         continue;
                     }
+                    if cl.func == 0xFFFF_FD01 {
+                        unwind(
+                            &mut handlers,
+                            &mut stack,
+                            &mut pc,
+                            self.make_error(
+                                0xFFFF_FF91,
+                                &[Value::Str("Constructor Proxy requires 'new'".to_string())],
+                            ),
+                        )?;
+                        continue;
+                    }
                     let tmpl = self
                         .tmpl_by_idx(cl.func)
                         .ok_or_else(|| format!("D0 closure func index {} out of range", cl.func))?
@@ -35213,6 +35431,18 @@ impl<'m> DynVm<'m> {
                             }
                             Err(e) => return Err(e),
                         }
+                        continue;
+                    }
+                    if cl.func == 0xFFFF_FD01 {
+                        unwind(
+                            &mut handlers,
+                            &mut stack,
+                            &mut pc,
+                            self.make_error(
+                                0xFFFF_FF91,
+                                &[Value::Str("Constructor Proxy requires 'new'".to_string())],
+                            ),
+                        )?;
                         continue;
                     }
                     let tmpl = self
@@ -35302,6 +35532,18 @@ impl<'m> DynVm<'m> {
                             }
                             Err(e) => return Err(e),
                         }
+                        continue;
+                    }
+                    if cl.func == 0xFFFF_FD01 {
+                        unwind(
+                            &mut handlers,
+                            &mut stack,
+                            &mut pc,
+                            self.make_error(
+                                0xFFFF_FF91,
+                                &[Value::Str("Constructor Proxy requires 'new'".to_string())],
+                            ),
+                        )?;
                         continue;
                     }
                     let tmpl = self
@@ -35576,23 +35818,8 @@ impl<'m> DynVm<'m> {
                         // with a string key reads the named field
                         // (missing reads undefined, as FieldGet).
                         // Batch LB: symbol keys synthesize __sym_N.
-                        let name_owned: String;
-                        let name: &str = match &idx {
-                            Value::Str(s) => s.as_str(),
-                            // Batch NJ: numeric keys coerce via
-                            // JS number-to-string (o[1] reads "1").
-                            Value::Num(n) => {
-                                name_owned = anagama_interp::js_num_to_string(*n);
-                                &name_owned
-                            }
-                            other => match symbol_key(other) {
-                                Some(k) => {
-                                    name_owned = k;
-                                    &name_owned
-                                }
-                                None => return Err("D0 object index with non-string key".into()),
-                            },
-                        };
+                        let name_owned = self.property_key_name(&idx)?;
+                        let name: &str = name_owned.as_str();
                         // Batch PAB3: size intercept BEFORE own
                         // lookup (Map/Set proto accessor semantics,
                         // mirrors FieldGet).
@@ -35642,25 +35869,14 @@ impl<'m> DynVm<'m> {
                     // `__sym_N` name, like objects (static
                     // [Symbol.toStringTag] and friends).
                     if let Value::Fn(cl) = &arr {
-                        let name_owned: String;
-                        let name: &str = match &idx {
-                            Value::Str(name) => name.as_str(),
-                            Value::Num(n) => {
-                                name_owned = anagama_interp::js_num_to_string(*n);
-                                &name_owned
-                            }
-                            other => match symbol_key(other) {
-                                Some(k) => {
-                                    name_owned = k;
-                                    &name_owned
-                                }
-                                None => {
-                                    return Err("D0 function index with non-string key".into());
-                                }
-                            },
-                        };
+                        let name_owned = self.property_key_name(&idx)?;
+                        let name: &str = name_owned.as_str();
                         let v = if name == "prototype" {
-                            self.ensure_proto(cl)
+                            if self.fn_has_prototype(&arr) {
+                                self.ensure_proto(cl)
+                            } else {
+                                Value::Void
+                            }
                         } else if name == "length" {
                             // Mirror own_prop_value: parameter count.
                             Value::Num(
@@ -37170,8 +37386,12 @@ impl<'m> DynVm<'m> {
                             continue;
                         }
                         if name == "prototype" {
-                            let p = self.ensure_proto(cl);
-                            stack.push(p);
+                            if self.fn_has_prototype(&obj) {
+                                let p = self.ensure_proto(cl);
+                                stack.push(p);
+                            } else {
+                                stack.push(Value::Void);
+                            }
                             continue;
                         }
                         if name == "length" {
@@ -37464,7 +37684,35 @@ impl<'m> DynVm<'m> {
                             // link (Batch HF): the anchor's
                             // hasOwnProperty/toString still read
                             // through (`{}.hasOwnProperty` idiom).
-                            let mut v = self.proto_lookup(&obj, &name, 0);
+                            // A proxy in the prototype chain answers
+                            // through its [[Get]] with this receiver
+                            // (revoked proxies throw).
+                            let mut proxy_proto = None;
+                            let mut cur = self.proto_link_of(&obj);
+                            for _ in 0..16 {
+                                let Some(p) = cur else { break };
+                                if self.proxy_state_of(&p).is_some() {
+                                    proxy_proto = Some(p);
+                                    break;
+                                }
+                                cur = self.proto_link_of(&p);
+                            }
+                            let mut v = if let Some(p) = proxy_proto {
+                                match self.proxy_get_with_receiver(
+                                    &p,
+                                    &Value::Str(name.clone()),
+                                    Some(obj.clone()),
+                                ) {
+                                    Ok(v) => v,
+                                    Err(DynFlow::Throw(tv)) => {
+                                        unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                                        continue;
+                                    }
+                                    Err(e) => return Err(e),
+                                }
+                            } else {
+                                self.proto_lookup(&obj, &name, 0)
+                            };
                             // Batch PAB3: shared anchor fallback
                             // (PAB2 canonical singletons).
                             if matches!(v, Value::Void) {

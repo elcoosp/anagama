@@ -4758,9 +4758,9 @@
       ],
       "expected_anagama": "err",
       "expected_err_substrings": [
-        "bind sentinel called without target"
+        "undefined is not a function"
       ],
-      "losses": "Load-time Err: bind sentinel called without target through the get-intrinsic/call-bound dep chain (scouted round 15; deps vendored). Repinned in PAH21: execution now passes the former TDZ fatal via sloppy-this seeding and reaches the bind-sentinel call."
+      "losses": "Load-time Err: undefined is not a function through the get-intrinsic/call-bound dep chain (scouted round 15; deps vendored). Repinned when bind-sentinel call/apply dispatch changed the former bind-sentinel error."
     },
     {
       "name": "is-arguments",
@@ -4794,7 +4794,7 @@
       ],
       "expected_anagama": "err",
       "expected_err_substrings": [
-        "TypeError: bind sentinel called without target"
+        "TypeError: undefined is not a function"
       ],
       "losses": "Load-time Err: TDZ ReferenceError through the dep chain (scouted round 15; deps vendored) Repinned in PAH21 (this-binding sloppy seeding changed the first fatal)."
     },
@@ -4834,7 +4834,7 @@
       ],
       "expected_anagama": "err",
       "expected_err_substrings": [
-        "TypeError: bind sentinel called without target"
+        "TypeError: undefined is not a function"
       ],
       "losses": "Load-time Err: TDZ ReferenceError through the get-intrinsic dep chain (scouted round 17; deps vendored) Repinned in PAH21 (this-binding sloppy seeding changed the first fatal)."
     },
@@ -4909,7 +4909,7 @@
       ],
       "expected_anagama": "err",
       "expected_err_substrings": [
-        "TypeError: bind sentinel called without target"
+        "TypeError: undefined is not a function"
       ],
       "losses": "Load-time Err: TDZ ReferenceError through the dep chain (scouted round 17; deps vendored) Repinned in PAH21 (this-binding sloppy seeding changed the first fatal)."
     },
@@ -5066,7 +5066,7 @@
       ],
       "expected_anagama": "err",
       "expected_err_substrings": [
-        "TypeError: bind sentinel called without target"
+        "TypeError: undefined is not a function"
       ],
       "losses": "Load-time Err: TDZ ReferenceError through the dep chain (literal holes in is-callable now parse, Batch PAF; scouted round 20, repinned round 23) Repinned in PAH21 (this-binding sloppy seeding changed the first fatal)."
     },
@@ -5105,7 +5105,7 @@
       ],
       "expected_anagama": "err",
       "expected_err_substrings": [
-        "TypeError: bind sentinel called without target"
+        "TypeError: undefined is not a function"
       ],
       "losses": "Load-time Err: TDZ ReferenceError through the dep chain (scouted round 20; deps vendored) Repinned in PAH21 (this-binding sloppy seeding changed the first fatal)."
     },
@@ -5506,7 +5506,7 @@
       ],
       "expected_anagama": "err",
       "expected_err_substrings": [
-        "TypeError: bind sentinel called without target"
+        "TypeError: undefined is not a function"
       ],
       "losses": "Load-time Err: TDZ ReferenceError through the call-bound/get-intrinsic dep chain (scouted round 24; deps vendored) Repinned in PAH21 (this-binding sloppy seeding changed the first fatal)."
     },
@@ -7866,11 +7866,9 @@
       "expected_node_output": [
         "7,1,2"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "bind sentinel called without target"
-      ],
-      "losses": "Multi-file entry (index requires ./implementation). Function.prototype.bind is a host sentinel: invoking the bound function errors without a target.",
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Flipped to run when Function.prototype.bind call/apply dispatch was implemented: probe output matches Node exactly.",
       "multi_file": true
     },
     {
