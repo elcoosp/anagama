@@ -2437,6 +2437,26 @@ const D0_CASES: &[(&str, &str)] = &[
         "d0-array-constructor-forms",
         "console.log(new Array(3).length);\nconsole.log(new Array(3)[0]);\nconsole.log(Array(1, 2, 3).join(\"-\"));\nconsole.log(Array.of(3).length, Array.of(3)[0]);\nconsole.log(Array(3).fill(0).join(\",\"));\nconsole.log(new Array(\"3\").length, new Array(\"3\")[0]);\n",
     ),
+    (
+        "d0-mixed-accessor-data-literals",
+        "const o = { get x() { return 1; }, x: 2 };\nconsole.log(o.x);\nconst p = { x: 2, get x() { return 1; } };\nconsole.log(p.x);\nconst q = { set x(v) { this._x = v; }, x: 5 };\nconsole.log(q.x);\nconst s = Symbol(\"s\");\nconst r = { get [s]() { return 1; }, [s]: 2 };\nconsole.log(r[s]);\nlet k = \"y\";\nconst t = { [k]: 3, get [k]() { return 4; } };\nconsole.log(t.y);\nconst u = { get [k]() { return 4; }, set [k](v) { this._k = v; }, [k]: 6 };\nconsole.log(u.y);\nconst g = { get a() { return 1; }, a: 7, get a() { return 8; } };\nconsole.log(g.a);\n",
+    ),
+    (
+        "d0-proto-literal-and-object-prototype-proto",
+        "const p = { a: 1 };\nconst o = { __proto__: p, b: 2 };\nconsole.log(o.a, o.b, Object.getPrototypeOf(o) === p, Object.keys(o).join(\",\"));\nconst n = { __proto__: null };\nconsole.log(Object.getPrototypeOf(n) === null, \"toString\" in n, n.toString === undefined, n.__proto__);\nconst pr = { __proto__: 5 };\nconsole.log(Object.getPrototypeOf(pr) === Object.prototype, pr.__proto__ === Object.prototype);\nconst d = Object.getOwnPropertyDescriptor(Object.prototype, \"__proto__\");\nconsole.log(typeof d.get, typeof d.set, d.enumerable, d.configurable);\nconst t = {};\nt.__proto__ = p;\nconsole.log(t.a, Object.getPrototypeOf(t) === p);\nt.__proto__ = null;\nconsole.log(Object.getPrototypeOf(t) === null, t.a);\ntry { const c = {}; c.__proto__ = c; } catch (e) { console.log(e.name); }\nconsole.log((5).__proto__ === Number.prototype, \"ab\".__proto__ === String.prototype);\nconst cp = { [\"__proto__\"]: p };\nconsole.log(Object.getPrototypeOf(cp) === p, Object.prototype.hasOwnProperty.call(cp, \"__proto__\"));\n",
+    ),
+    (
+        "d0-instanceof-bound-and-prototype-chain",
+        "function A() {}\nconst B = A.bind(null);\nconst a = new A();\nconsole.log(a instanceof A, a instanceof B, B.prototype);\nconsole.log(\"prototype\" in B, B.hasOwnProperty(\"prototype\"), Object.getOwnPropertyDescriptor(B, \"prototype\"));\nconsole.log(Object.getOwnPropertyNames(B).join(\",\"), B.name, B.length);\nconst b = new B();\nconsole.log(b instanceof A, b instanceof B);\nfunction C() {}\nObject.defineProperty(C, Symbol.hasInstance, { value: function(x) { return x === 42; } });\nconsole.log(42 instanceof C, 7 instanceof C);\nfunction D() {}\nfunction E() {}\nE.prototype = Object.create(D.prototype);\nconst e = new E();\nconsole.log(e instanceof D, e instanceof E);\nconsole.log([] instanceof Object, \"x\" instanceof Object, (() => {}) instanceof Function);\n",
+    ),
+    (
+        "d0-accessor-get-set-edges",
+        "const o = { x: 5, get y() { return this.x * 2; }, set y(v) { this.x = v; } };\nconsole.log(o.y);\no.y = 9;\nconsole.log(o.x);\nconst d = Object.getOwnPropertyDescriptor(o, \"y\");\nconsole.log(typeof d.get, typeof d.set, d.enumerable, d.configurable);\nconst p = { get x() { return this.v + 1; }, set x(v) { this.v = v * 2; } };\nconst c = Object.create(p);\nc.v = 10;\nconsole.log(c.x);\nc.x = 4;\nconsole.log(c.v);\nconst def = {};\nObject.defineProperty(def, \"a\", { get() { return 5; }, configurable: true });\nObject.defineProperty(def, \"a\", { set(v) { this.w = v; } });\nconsole.log(def.a);\ndef.a = 3;\nconsole.log(def.w);\nObject.defineProperty(def, \"a\", { value: 7, writable: true, configurable: true });\nconsole.log(def.a);\nconsole.log(delete def.a, def.a);\nlet log = [];\nObject.defineProperty(Object.prototype, \"zz\", { set(v) { log.push(v); }, configurable: true });\nconst lit = { zz: 2 };\nconsole.log(log.length, lit.zz);\ndelete Object.prototype.zz;\nconst src = { get g() { return 4; } };\nconsole.log(JSON.stringify(src));\nconst tgt = { set s(v) { this.got = v * 2; } };\nObject.assign(tgt, { s: 4 });\nconsole.log(tgt.got);\n",
+    ),
+    (
+        "d0-symbol-keyed-accessors",
+        "const s = Symbol(\"s\");\nconst o = { get [s]() { return 7; }, set [s](v) { this.v = v; } };\nconsole.log(o[s]);\no[s] = 9;\nconsole.log(o.v);\nconst d = Object.getOwnPropertyDescriptor(o, s);\nconsole.log(typeof d.get, typeof d.set);\nconst p = { get [s]() { return this.x; } };\nconst q = Object.create(p);\nq.x = 3;\nconsole.log(q[s]);\nconsole.log(s in o, delete o[s], s in o);\n",
+    ),
 ];
 
 #[test]

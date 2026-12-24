@@ -908,6 +908,10 @@ impl Lower {
                 } else if n.starts_with("__anagama_accessor") {
                     // Batch HY: generated accessor-field tagger.
                     self.emit(ByteInst::LoadBuiltin { kind: 33 });
+                } else if n == "__anagama_define__" {
+                    self.emit(ByteInst::LoadBuiltin { kind: 62 });
+                } else if n == "__anagama_proto__" {
+                    self.emit(ByteInst::LoadBuiltin { kind: 63 });
                 } else if n == "Number"
                     || n == "Math"
                     || n == "Array"
@@ -2063,6 +2067,7 @@ impl Lower {
                             | "URL"
                             | "URLSearchParams"
                     ) || name.starts_with("__anagama_accessor")
+                        || matches!(name.as_str(), "__anagama_define__" | "__anagama_proto__")
                         || self.global_slot(name).is_some()
                     {
                         self.expr(callee);
@@ -10006,6 +10011,20 @@ impl<'m> DynVm<'m> {
                 self.dyn_delete_field(obj, &name)
             }
             (Value::Obj { .. }, Value::Str(name)) => self.dyn_delete_field(obj, name),
+            (Value::Obj { .. }, other) if symbol_key(other).is_some() => {
+                let name = symbol_key(other).unwrap();
+                self.dyn_delete_field(obj, &name)
+            }
+            (Value::Arr(a), other) if symbol_key(other).is_some() => {
+                let name = symbol_key(other).unwrap();
+                if !self.prop_attrs_of(obj, &name).configurable {
+                    self.reject_mutation(format!("Cannot delete property '{name}'"))?;
+                    return Ok(false);
+                }
+                a.borrow_mut().props.retain(|(n, _)| n != &name);
+                self.remove_prop_attrs(obj, &name);
+                Ok(true)
+            }
             (Value::Str(_), _) => Ok(true),
             _ => Err("D0 delete index on unsupported value".into()),
         }
@@ -11128,7 +11147,7 @@ impl<'m> DynVm<'m> {
                 }
             }
             Value::Fn(cl) => {
-                matches!(name, "prototype" | "length" | "name")
+                (matches!(name, "prototype" | "length" | "name") && cl.func != 0xFFFF_FF4E)
                     || cl.props.borrow().iter().any(|(n, _)| n == name)
             }
             Value::Str(s) => {
@@ -11192,7 +11211,7 @@ impl<'m> DynVm<'m> {
                 // constructible `.prototype`, then own slots in creation
                 // order (Function.prototype itself is not constructible).
                 if !matches!(self.tmpl_by_idx(cl.func), Some(t) if t.non_constructible)
-                    && !(cl.func == 0xFFFF_FEB1)
+                    && !matches!(cl.func, 0xFFFF_FEB1 | 0xFFFF_FF4E)
                 {
                     names.push("prototype".to_string());
                 }
@@ -11345,8 +11364,12 @@ impl<'m> DynVm<'m> {
         match target {
             Value::Fn(cl) => {
                 if k == "prototype" {
-                    let clc = cl.clone();
-                    Some(self.ensure_proto(&clc))
+                    if cl.func == 0xFFFF_FF4E {
+                        None
+                    } else {
+                        let clc = cl.clone();
+                        Some(self.ensure_proto(&clc))
+                    }
                 } else if k == "length" {
                     let n = self
                         .tmpl_by_idx(cl.func)
@@ -12401,18 +12424,19 @@ impl<'m> DynVm<'m> {
 
     /// True when obj's proto chain reaches the null marker.
     fn chain_reaches_null_proto(&self, obj: &Value) -> bool {
-        let Some(marker) = self.null_proto.as_ref() else {
-            return false;
-        };
-        let Some(mk) = Self::obj_key(marker) else {
-            return false;
-        };
+        let mk = self.null_proto.as_ref().and_then(Self::obj_key);
+        let op = self.object_proto.as_ref().and_then(Self::obj_key);
         let mut cur = obj.clone();
         for _ in 0..16 {
             let Some(p) = self.proto_link_of(&cur) else {
                 return false;
             };
-            if Self::obj_key(&p) == Some(mk) {
+            if matches!(p, Value::Null) {
+                // A link to null from Object.prototype is the ordinary
+                // root; from any other object it is a null prototype.
+                return Self::obj_key(&cur) != op;
+            }
+            if mk.is_some() && Self::obj_key(&p) == mk {
                 return true;
             }
             cur = p;
@@ -13092,6 +13116,81 @@ impl<'m> DynVm<'m> {
         match code {
             // Web base64 globals: atob/btoa.
             0xFFFF_FED5 | 0xFFFF_FED6 => return self.web_base64(code, argv),
+            0xFFFF_FED7 => {
+                // Object.prototype.__proto__ getter.
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                if matches!(recv, Value::Null | Value::Void | Value::Tdz) {
+                    return Err(self
+                        .throw_class_str("TypeError: Cannot convert undefined or null to object"));
+                }
+                return self.builtin_dispatch(0xFFFF_FF89, std::slice::from_ref(&recv));
+            }
+            0xFFFF_FED8 => {
+                // Object.prototype.__proto__ setter: ignores primitives,
+                // same prototype and non-extensible receivers; rejects
+                // cycles with a TypeError.
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let proto = argv.get(1).cloned().unwrap_or(Value::Void);
+                if !Self::is_object_value(&recv)
+                    || !(Self::is_object_value(&proto) || matches!(proto, Value::Null))
+                {
+                    return Ok(Value::Void);
+                }
+                let cur = self.proxy_get_prototype_of(&recv)?;
+                if dyn_eq(&cur, &proto) {
+                    return Ok(Value::Void);
+                }
+                if !self.proxy_is_extensible(&recv)? {
+                    return Ok(Value::Void);
+                }
+                let mut p = proto.clone();
+                for _ in 0..256 {
+                    if matches!(p, Value::Null) {
+                        break;
+                    }
+                    if dyn_eq(&p, &recv) {
+                        return Err(self.throw_class_str("TypeError: Cyclic __proto__ value"));
+                    }
+                    p = self.proxy_get_prototype_of(&p)?;
+                }
+                let _ = self.proxy_set_prototype_of(&recv, proto)?;
+                return Ok(Value::Void);
+            }
+            0xFFFF_FEDA => {
+                // Object-literal property definition: CreateDataProperty
+                // semantics for data values and DefineOwnProperty for
+                // accessor pairs, bypassing inherited setters.
+                let target = argv.first().cloned().unwrap_or(Value::Void);
+                let key = argv.get(1).cloned().unwrap_or(Value::Void);
+                let val = argv.get(2).cloned().unwrap_or(Value::Void);
+                let k = self.property_key_name(&key)?;
+                let desc = self.empty_obj();
+                if let Some((g, set)) = accessor_parts(&val) {
+                    if !matches!(g, Value::Void) {
+                        let _ = self.dyn_field_set(&desc, "get", g);
+                    }
+                    if !matches!(set, Value::Void) {
+                        let _ = self.dyn_field_set(&desc, "set", set);
+                    }
+                } else {
+                    let _ = self.dyn_field_set(&desc, "value", val);
+                    let _ = self.dyn_field_set(&desc, "writable", Value::Bool(true));
+                }
+                let _ = self.dyn_field_set(&desc, "enumerable", Value::Bool(true));
+                let _ = self.dyn_field_set(&desc, "configurable", Value::Bool(true));
+                let _ = self.define_own_property(&target, &k, &desc, true)?;
+                return Ok(Value::Void);
+            }
+            0xFFFF_FEDB => {
+                // Object literal `__proto__: value` (SetPrototypeOf,
+                // ignoring primitive values).
+                let target = argv.first().cloned().unwrap_or(Value::Void);
+                let proto = argv.get(1).cloned().unwrap_or(Value::Void);
+                if Self::is_object_value(&proto) || matches!(proto, Value::Null) {
+                    let _ = self.ordinary_set_prototype_of(&target, proto)?;
+                }
+                return Ok(Value::Void);
+            }
             0xFFFF_FEA4..=0xFFFF_FEAD => return self.abort_dispatch(code, argv),
             // EventTarget/Event constructors called without `new`, and
             // their prototype methods (receiver-prefixed argv).
@@ -19949,7 +20048,11 @@ impl<'m> DynVm<'m> {
             }
             Value::Fn(cl) => {
                 if name == "prototype" {
-                    cl.proto.borrow().clone().unwrap_or(Value::Void)
+                    if cl.func == 0xFFFF_FF4E {
+                        Value::Void
+                    } else {
+                        cl.proto.borrow().clone().unwrap_or(Value::Void)
+                    }
                 } else if name == "length" {
                     // Virtual: never inherit Function.prototype.length.
                     cl.props
@@ -23845,6 +23948,22 @@ impl<'m> DynVm<'m> {
         let _ = self.dyn_field_set(&anchor, "isPrototypeOf", sv);
         let sv = self.sentinel_cached(0xFFFF_FF0F);
         let _ = self.dyn_field_set(&anchor, "propertyIsEnumerable", sv);
+        // Object.prototype.__proto__ accessor (get/set prototype link).
+        let mut av = anagama_interp::ArrVal::new(vec![
+            self.sentinel_cached(0xFFFF_FED7),
+            self.sentinel_cached(0xFFFF_FED8),
+        ]);
+        av.set_prop("__anagama_accessor", Value::Bool(true));
+        let _ = self.dyn_field_set(&anchor, "__proto__", Value::Arr(Rc::new(RefCell::new(av))));
+        self.set_prop_attrs(
+            &anchor,
+            "__proto__",
+            PropAttrs {
+                writable: true,
+                enumerable: false,
+                configurable: true,
+            },
+        );
         self.closure_cache0.insert(u32::MAX, v.clone());
         v
     }
@@ -25441,7 +25560,7 @@ impl<'m> DynVm<'m> {
             }
             Value::Fn(cl) => {
                 cl.props.borrow().iter().any(|(n, _)| n == name)
-                    || name == "prototype"
+                    || (name == "prototype" && cl.func != 0xFFFF_FF4E)
                     || !matches!(self.field_get_value(obj, name), Value::Void)
             }
             _ => {
@@ -25487,6 +25606,15 @@ impl<'m> DynVm<'m> {
     /// OrdinaryHasInstance(O, C): the algorithm behind
     /// Function.prototype[@@hasInstance] and the `instanceof` fallback.
     fn ordinary_has_instance(&mut self, lhs: &Value, rhs: &Value) -> Result<bool, DynFlow> {
+        // OrdinaryHasInstance: a bound function tests its target.
+        if let Value::Fn(cl) = rhs
+            && cl.func == 0xFFFF_FF4E
+        {
+            let target = cl.captures.borrow().first().cloned();
+            if let Some(t) = target {
+                return self.instance_of(lhs, &t);
+            }
+        }
         // Batch PAH55: a proxy RHS reads `prototype` through [[Get]].
         // A proxy LHS goes through [[GetPrototypeOf]] in the loop below.
         let target = if self.proxy_state_of(rhs).is_some() {
@@ -25671,6 +25799,7 @@ impl<'m> DynVm<'m> {
                 || cl.func == 0xFFFF_FFDC
                 || cl.func == 0xFFFF_FE30
                 || cl.func == 0xFFFF_FE21
+                || matches!(cl.func, 0xFFFF_FED7 | 0xFFFF_FED8)
                 || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
                 || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF1F | 0xFFFF_FF5F | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FFE7..=0xFFFF_FFEA | 0xFFFF_FFED..=0xFFFF_FFFC | 0xFFFF_FFCB..=0xFFFF_FFCD | 0xFFFF_FE43..=0xFFFF_FE44 | 0xFFFF_FE48..=0xFFFF_FE4B | 0xFFFF_FE4D..=0xFFFF_FE51 | 0xFFFF_FE55 | 0xFFFF_FE75 | 0xFFFF_FE77 | 0xFFFF_FE37 | 0xFFFF_FE79..=0xFFFF_FE7B)
                 || (0xFFFF_FE60..=0xFFFF_FE6F).contains(&cl.func)
@@ -30065,8 +30194,12 @@ impl<'m> DynVm<'m> {
             return Err("D0 accessor is not a function".into());
         };
         if cl.func >= 0xFFFF_FE00 {
-            // URL accessors need the receiver prefix and their captures.
-            if matches!(cl.func, URL_GET_CODE | URL_SET_CODE) {
+            // URL and Object.prototype.__proto__ accessors need the
+            // receiver prefix and their captures.
+            if matches!(
+                cl.func,
+                URL_GET_CODE | URL_SET_CODE | 0xFFFF_FED7 | 0xFFFF_FED8
+            ) {
                 return self.call_fn_value_this(f, recv, args);
             }
             return self.call_fn_value(f, args);
@@ -33999,6 +34132,8 @@ impl<'m> DynVm<'m> {
                         59 => self.event_ctor(),
                         60 => self.url_ctor(),
                         61 => self.urlsp_ctor(),
+                        62 => self.sentinel_cached(0xFFFF_FEDA),
+                        63 => self.sentinel_cached(0xFFFF_FEDB),
                         _ => self.builtin_math(),
                     };
                     stack.push(v);
@@ -37170,8 +37305,12 @@ impl<'m> DynVm<'m> {
                             continue;
                         }
                         if name == "prototype" {
-                            let p = self.ensure_proto(cl);
-                            stack.push(p);
+                            if cl.func == 0xFFFF_FF4E {
+                                stack.push(Value::Void);
+                            } else {
+                                let p = self.ensure_proto(cl);
+                                stack.push(p);
+                            }
                             continue;
                         }
                         if name == "length" {
