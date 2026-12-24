@@ -12824,13 +12824,9 @@ mod tests {
     fn d1_string_utf16_units() {
         use anagama_cg::Backend as _;
         // D9: length, index read, charAt/at, slice and indexOf are
-        // UTF-16 code-unit based, matching D0/Node where a half
-        // surrogate is representable. A trailing surrogate half is
-        // unrepresentable in the UTF-8-backed value type, so it reads
-        // "" (Node yields a lone surrogate): `s[1] === ""` is true here
-        // (Node false) and `s.slice(1).length` is 1 (Node 2), documented.
-        let src = "function f() { const s = \"\\u{1F600}a\"; console.log(s.length); console.log(s[0]); console.log(s[1] === \"\"); console.log(s[2]); console.log(s.indexOf(\"a\")); console.log(s.indexOf(\"a\", 2)); console.log(s.slice(1).length); console.log(s.slice(2)); console.log(s.slice(0, 2)); console.log(s.charAt(2)); console.log(s.at(2)); console.log(s.at(-1)); console.log(s.at(9)); }\nf();\n";
-        let expect = "3\n😀\ntrue\na\n2\n2\n1\na\n😀\na\na\na\nundefined\n";
+        // UTF-16 code-unit based, including lone surrogate halves.
+        let src = "function f() { const s = \"\\u{1F600}a\"; console.log(s.length); console.log(s[0] === \"\\ud83d\"); console.log(s[1] === \"\\ude00\"); console.log(s[0].charCodeAt(0) + \" \" + s[1].charCodeAt(0)); console.log(s[2]); console.log(s.indexOf(\"a\")); console.log(s.indexOf(\"a\", 2)); console.log(s.slice(1).length); console.log(s.slice(2)); console.log(s.slice(0, 2)); console.log(s.charAt(2)); console.log(s.at(2)); console.log(s.at(-1)); console.log(s.at(9)); }\nf();\n";
+        let expect = "3\ntrue\ntrue\n55357 56832\na\n2\n2\n2\na\n😀\na\na\na\nundefined\n";
         let out = anagama_syntax::parse_source(src);
         let dynm = crate::lower_dyn(&out.module).unwrap();
         let lir = lower_dyn_to_lir(&dynm).unwrap();
@@ -12919,9 +12915,7 @@ console.log(s.includes(\"a\", -5));
 
     #[test]
     fn d1_utf16_substring_substr() {
-        // D9 remainder in D1: substring/substr index UTF-16 code units;
-        // a boundary that cuts a surrogate pair rounds up (the lone half
-        // is unrepresentable, recorded).
+        // D9 remainder in D1: substring/substr index UTF-16 code units.
         let src = "const s = \"\\u{1F600}a\";
 console.log(s.substring(2));
 console.log(s.substring(0, 2) === \"\\u{1F600}\");
@@ -12972,14 +12966,9 @@ console.log(\"x\" ? \"t\" : \"f\");
     #[test]
     fn d1_utf16_pad_and_split() {
         // D9 remainder in D1: padStart/padEnd target length is UTF-16
-        // code units (fill stops at the last whole scalar); split on the
-        // empty separator yields one element per code unit, with the
-        // lone-half contents unrepresentable (recorded).
-        //
-        // Recorded pad subset: "x".padStart(4, "\u{1F600}") needs 3 fill
-        // units; the pad's only whole scalar is 2 units, so we stop at
-        // "😀x" (length 3). Node reaches length 4 by appending a lone
-        // high surrogate, which a UTF-8-backed string value cannot hold.
+        // code units (the fill truncates to exact remaining units,
+        // including a lone half); split on the empty separator yields
+        // one element per code unit.
         let src = "console.log(\"a\".padStart(3, \"\\u{1F600}\") === \"\\u{1F600}a\");
 console.log(\"a\".padEnd(3, \"\\u{1F600}\") === \"a\\u{1F600}\");
 console.log(\"\\u{1F600}\".padStart(4, \"ab\"));
@@ -12994,7 +12983,7 @@ console.log(\"a\\u{1F600}b\".split(\"\").join(\"\") === \"a\\u{1F600}b\");
 ";
         d1_string_backends(
             src,
-            "true\ntrue\nab\u{1F600}\nx\u{1F600}\n3\ntrue\n2\nb\n4\n3\ntrue\n",
+            "true\ntrue\nab\u{1F600}\nx\u{1F600}\n4\nfalse\n2\nb\n4\n3\ntrue\n",
         );
     }
 

@@ -299,6 +299,12 @@ const CASES: &[Case] = &[
     // scalars only, so a lone half is never materialized; T0/Clif/D0
     // must agree on the numeric reads (string-returning reads inside a
     // pair are pinned by the per-tier unit tests instead).
+    // Lone halves survive literal decoding, indexing, slicing and
+    // fromCharCode across the sealed tiers (Node-verified).
+    Case {
+        name: "utf16-lone-surrogate-preserve-typed",
+        ts: "export function calc(): number { const s = \"\\ud83d\\ude00x\\ud800\"; const a = s.length === 4 ? 1 : 0; const b = s.charCodeAt(3) === 55296 ? 1 : 0; const c = s.at(3) === \"\\ud800\" ? 1 : 0; const d = s.charCodeAt(0) === 55357 ? 1 : 0; return a * 1000 + b * 100 + c * 10 + d; }\nconsole.log(calc());\n",
+    },
     Case {
         name: "utf16-lone-surrogate-numeric-typed",
         ts: "export function calc(): number { const s: string = \"\\u{1F600}\"; const a = s.charCodeAt(0) === 55357 ? 1 : 0; const b = s.charCodeAt(1) === 56832 ? 1 : 0; const c = s.codePointAt(0) === 128512 ? 1 : 0; const d = s.codePointAt(1) === 56832 ? 1 : 0; return a * 1000 + b * 100 + c * 10 + d; }\nconsole.log(calc());\n",
@@ -3023,6 +3029,36 @@ console.log(JSON.stringify("a\"b\\c/\b\f\n\r\t\u0000\u001f\u007f\u2028"));
     (
         "d0-hoisted-fn-decl-vs-const-tdz",
         "console.log(typeof f);\nconsole.log(f());\ntry { console.log(v); } catch (e) { console.log(e.name); }\ntry { console.log(g); } catch (e) { console.log(e.name); }\nfunction f() { return 1; }\nconst v = 2;\nlet g = 3;\n",
+    ),
+    (
+        // Lone surrogate halves survive literals, JSON parse/stringify,
+        // and the core string methods (Node-verified line-for-line).
+        "d0-lone-surrogate-string-surface",
+        r#"const s = "\ud83d\ude00x\ud800";
+console.log(s.length);
+console.log(s.charCodeAt(0), s.charCodeAt(1), s.charCodeAt(3));
+console.log(s.codePointAt(0), s.codePointAt(3));
+console.log(s.slice(0, 1).charCodeAt(0), s.slice(1).charCodeAt(0));
+console.log(s.at(3).charCodeAt(0), s.at(-1).charCodeAt(0));
+console.log(s[3] === "\ud800", s.includes("\ud800"), s.indexOf("\ud800"));
+console.log(s.concat("\ude00").length, s.concat("\ude00").charCodeAt(3), s.concat("\ude00").charCodeAt(4));
+console.log(String.fromCharCode(0xD83D, 0xDE00).length);
+console.log(String.fromCharCode(0xD800).charCodeAt(0));
+console.log(String.fromCodePoint(0xD800).length, String.fromCodePoint(0xD800).charCodeAt(0));
+console.log(String.fromCodePoint(0x1F600).length);
+console.log("a\ud800b".split("\ud800").length);
+console.log(JSON.stringify("a\ud800b".replace("\ud800", "-")));
+const p = JSON.parse('"\\ud83d\\ude00\\ud800"');
+console.log(p.length, p.charCodeAt(0), p.charCodeAt(2), p.charCodeAt(3));
+console.log(JSON.stringify(p));
+console.log(JSON.stringify("a\ud800b"));
+console.log(JSON.stringify("\ud83d\ude00"));
+console.log(JSON.parse('"\\ud800"').charCodeAt(0));
+console.log(JSON.stringify("\ud83d") + JSON.stringify("\ude00"));
+console.log("x".padStart(4, "\ud83d").length);
+console.log("\ud800".isWellFormed(), "ab".isWellFormed());
+console.log(JSON.stringify("\ud800".toWellFormed()));
+"#,
     ),
 ];
 

@@ -86,9 +86,9 @@ pub extern "C" fn anagama_alloc_arr(n: i64) -> i64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn anagama_str_concat(a: i64, b: i64) -> i64 {
-    let (mut x, y) = unsafe { (str_bytes(a), str_bytes(b)) };
-    x.extend_from_slice(&y);
-    alloc_str_bytes(&x)
+    let x = String::from_utf8_lossy(&unsafe { str_bytes(a) }).into_owned();
+    let y = String::from_utf8_lossy(&unsafe { str_bytes(b) }).into_owned();
+    alloc_str_bytes(anagama_lir::js_concat(&x, &y).as_bytes())
 }
 
 /// D9: JavaScript string length in UTF-16 code units. The representation
@@ -278,9 +278,9 @@ pub extern "C" fn anagama_str_char(ptr: i64, idx: i64) -> i64 {
     let bytes = unsafe { str_bytes(ptr) };
     let s = String::from_utf8_lossy(&bytes);
     let out = if idx < 0 {
-        ""
+        String::new()
     } else {
-        anagama_lir::utf16_char_at(&s, idx as usize).unwrap_or("")
+        anagama_lir::utf16_char_at(&s, idx as usize).unwrap_or_default()
     };
     alloc_str_bytes(out.as_bytes())
 }
@@ -524,7 +524,11 @@ pub extern "C" fn anagama_str_eq(a: i64, b: i64) -> i64 {
     let eq = if a == anagama_lir::UNDEF_STR || b == anagama_lir::UNDEF_STR {
         a == b
     } else {
-        unsafe { str_bytes(a) == str_bytes(b) }
+        let ba = unsafe { str_bytes(a) };
+        let bb = unsafe { str_bytes(b) };
+        let sa = String::from_utf8_lossy(&ba);
+        let sb = String::from_utf8_lossy(&bb);
+        anagama_lir::str_eq_units(&sa, &sb)
     };
     if eq { 1 } else { 0 }
 }

@@ -402,18 +402,104 @@ pub fn js_num_to_string(n: f64) -> String {
     }
 }
 
+/// Lone UTF-16 surrogate halves are stored as private-use BMP scalars
+/// (`0xE000..=0xE7FF`, mapping `0xD800..=0xDFFF`) because Rust's
+/// `String` is valid UTF-8. Every JS string helper below decodes this
+/// range back to the exact UTF-16 code units, so lone halves survive
+/// literals, JSON, indexing and slicing like Node.
+pub const JS_LONE_SURROGATE_BASE: u32 = 0xE000;
+
+/// Map a UTF-16 surrogate code unit to its internal marker scalar.
+pub fn js_lone_surrogate_char(unit: u32) -> char {
+    char::from_u32(JS_LONE_SURROGATE_BASE + (unit - 0xD800)).unwrap_or('\u{FFFD}')
+}
+
+/// Decode one WebIDL-style JS code point (including a lone surrogate)
+/// into the internal string representation.
+pub fn js_char_from_code_point(cp: u32) -> Option<char> {
+    if (0xD800..=0xDFFF).contains(&cp) {
+        Some(js_lone_surrogate_char(cp))
+    } else {
+        char::from_u32(cp)
+    }
+}
+
+fn js_is_lone_marker(c: char) -> bool {
+    (JS_LONE_SURROGATE_BASE..=JS_LONE_SURROGATE_BASE + 0x7FF).contains(&(c as u32))
+}
+
+/// UTF-16 code units of an internal JS string (lone markers decode to
+/// their surrogate units, scalars keep their pair).
+pub fn js_units(s: &str) -> Vec<u16> {
+    let mut out = Vec::with_capacity(s.len());
+    for c in s.chars() {
+        let cp = c as u32;
+        if js_is_lone_marker(c) {
+            out.push(0xD800 + (cp - JS_LONE_SURROGATE_BASE) as u16);
+        } else if cp <= 0xFFFF {
+            out.push(cp as u16);
+        } else {
+            let mut buf = [0u16; 2];
+            out.extend_from_slice(c.encode_utf16(&mut buf));
+        }
+    }
+    out
+}
+
+/// Build the internal JS string from UTF-16 code units: a valid
+/// high/low pair is one scalar, lone halves become markers.
+pub fn js_from_units(units: &[u16]) -> String {
+    let mut out = String::with_capacity(units.len());
+    let mut i = 0;
+    while i < units.len() {
+        let u = units[i];
+        if (0xD800..=0xDBFF).contains(&u)
+            && i + 1 < units.len()
+            && (0xDC00..=0xDFFF).contains(&units[i + 1])
+        {
+            let cp = 0x10000 + (((u as u32) - 0xD800) << 10) + ((units[i + 1] as u32) - 0xDC00);
+            out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+            i += 2;
+            continue;
+        }
+        if (0xD800..=0xDFFF).contains(&u) {
+            out.push(js_lone_surrogate_char(u as u32));
+        } else {
+            out.push(char::from_u32(u as u32).unwrap_or('\u{FFFD}'));
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Concatenate two internal JS strings, recombining a high/low
+/// surrogate pair split across the boundary.
+pub fn js_concat(a: &str, b: &str) -> String {
+    if a.is_empty() {
+        return b.to_string();
+    }
+    if b.is_empty() {
+        return a.to_string();
+    }
+    let mut units = js_units(a);
+    units.extend(js_units(b));
+    js_from_units(&units)
+}
+
+/// JS string relational order: UTF-16 code-unit order.
+pub fn js_string_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    js_units(a).cmp(&js_units(b))
+}
+
 /// Canonical JavaScript string length in UTF-16 code units (D9):
-/// `"é"` is 1, `"🙂"` is 2, `"a🙂b"` is 4. Every tier that reports
-/// `.length` for a string must agree on this count (the byte-backed
-/// representation makes the naive count either scalars or UTF-8 bytes).
+/// `"é"` is 1, `"🙂"` is 2, `"a🙂b"` is 4. Lone markers are one
+/// code unit, matching a lone surrogate half.
 pub fn utf16_len(s: &str) -> usize {
     s.chars().map(char::len_utf16).sum()
 }
 
 /// D9: byte offset of the next scalar boundary at or after UTF-16
-/// code-unit offset `unit`. A unit that addresses the trailing half
-/// of a surrogate pair rounds up to the following scalar (lone
-/// surrogates are unrepresentable in the UTF-8-backed value type).
+/// code-unit offset `unit`.
 pub fn utf16_boundary(s: &str, unit: usize) -> usize {
     let mut u = 0;
     for (b, c) in s.char_indices() {
@@ -425,145 +511,111 @@ pub fn utf16_boundary(s: &str, unit: usize) -> usize {
     s.len()
 }
 
-/// D9: JavaScript `s[unit]` in UTF-16 code-unit space. The leading
-/// unit of a scalar yields the whole scalar; the trailing unit of a
-/// surrogate pair yields `""` (a lone surrogate cannot be stored, and
-/// the empty string keeps the for-of desugar's existing empty-item
-/// skip so code-point iteration still visits each scalar once).
-/// `None` is out of range (undefined).
-pub fn utf16_char_at(s: &str, unit: usize) -> Option<&str> {
-    let mut u = 0;
-    for (b, c) in s.char_indices() {
-        let n = c.len_utf16();
-        if unit == u {
-            return Some(&s[b..b + c.len_utf8()]);
-        }
-        if n == 2 && unit == u + 1 {
-            return Some("");
-        }
-        u += n;
-    }
-    None
+/// D9: JavaScript `s[unit]` in UTF-16 code-unit space. A unit inside
+/// a surrogate pair yields the lone half (as a marker string).
+pub fn utf16_char_at(s: &str, unit: usize) -> Option<String> {
+    js_units(s).get(unit).map(|&u| js_from_units(&[u]))
 }
 
-/// D9: UTF-16 code-unit slice. Both boundaries round up to the next
-/// scalar start, so a scalar is included iff its leading unit is in
-/// `[start, end)` and a slice never splits a scalar (a partial
-/// surrogate pair is unrepresentable). Consecutive slices therefore
-/// neither drop nor duplicate a scalar.
-pub fn utf16_slice(s: &str, start: usize, end: usize) -> &str {
-    let len = utf16_len(s);
+/// D9: UTF-16 code-unit slice; a slice that cuts a surrogate pair
+/// yields the lone half, matching Node.
+pub fn utf16_slice(s: &str, start: usize, end: usize) -> String {
+    let units = js_units(s);
+    let len = units.len();
     let start = start.min(len);
     let end = end.min(len);
     if start >= end {
-        return "";
+        return String::new();
     }
-    let bs = utf16_boundary(s, start);
-    let be = utf16_boundary(s, end);
-    if bs >= be { "" } else { &s[bs..be] }
+    js_from_units(&units[start..end])
 }
 
-/// D9: JavaScript `String.prototype.indexOf` in UTF-16 code-unit
-/// space. `from` is clamped like the spec (negative handled by the
-/// caller); a `from` inside a surrogate pair rounds up, which cannot
-/// hide a match because a representable needle never starts with a
-/// lone surrogate.
+/// D9: JavaScript `String.prototype.indexOf` in UTF-16 code-unit space.
 pub fn utf16_index_of(s: &str, needle: &str, from: usize) -> i64 {
-    let len = utf16_len(s);
-    if needle.is_empty() {
+    let hay = js_units(s);
+    let ndl = js_units(needle);
+    let len = hay.len();
+    if ndl.is_empty() {
         return from.min(len) as i64;
     }
-    if from >= len {
+    if from >= len || ndl.len() > len {
         return -1;
     }
-    let byte_from = utf16_boundary(s, from);
-    match s[byte_from..].find(needle) {
-        Some(rel) => {
-            let before = utf16_len(&s[..byte_from]);
-            let matched = utf16_len(&s[byte_from..byte_from + rel]);
-            (before + matched) as i64
+    for i in from..=len - ndl.len() {
+        if hay[i..i + ndl.len()] == ndl[..] {
+            return i as i64;
         }
-        None => -1,
     }
+    -1
 }
 
 /// D9: JavaScript `String.prototype.lastIndexOf` in UTF-16 code-unit
-/// space. `pos` is already clamped to `0..=len` by the caller; only a
-/// match whose start unit is `<= pos` counts. A representable needle
-/// never begins with a lone surrogate, so matches only start on scalar
-/// boundaries and scanning those boundaries is exact.
+/// space. `pos` is already clamped to `0..=len`.
 pub fn utf16_last_index_of(s: &str, needle: &str, pos: usize) -> i64 {
-    let len = utf16_len(s);
+    let hay = js_units(s);
+    let ndl = js_units(needle);
+    let len = hay.len();
     let pos = pos.min(len);
-    if needle.is_empty() {
+    if ndl.is_empty() {
         return pos as i64;
     }
+    if ndl.len() > len {
+        return -1;
+    }
     let mut best = -1i64;
-    let mut unit = 0usize;
-    for (b, c) in s.char_indices() {
-        if unit > pos {
+    for i in 0..=len - ndl.len() {
+        if i > pos {
             break;
         }
-        if s[b..].starts_with(needle) {
-            best = unit as i64;
+        if hay[i..i + ndl.len()] == ndl[..] {
+            best = i as i64;
         }
-        unit += c.len_utf16();
     }
     best
 }
 
 /// D9: JavaScript `String.prototype.startsWith` in UTF-16 code-unit
-/// space (`pos` already clamped to `0..=len`). Comparing raw code
-/// units is exact: `pos` may address a trailing surrogate, and a
-/// representable needle never begins with a lone surrogate, so only
-/// the empty needle matches there.
+/// space (`pos` already clamped to `0..=len`).
 pub fn utf16_starts_with(s: &str, needle: &str, pos: usize) -> bool {
-    let hay: Vec<u16> = s.encode_utf16().skip(pos).collect();
-    let ndl: Vec<u16> = needle.encode_utf16().collect();
-    hay.starts_with(&ndl)
+    let hay = js_units(s);
+    let ndl = js_units(needle);
+    hay.get(pos..).is_some_and(|h| h.starts_with(&ndl))
 }
 
 /// D9: JavaScript `String.prototype.endsWith` in UTF-16 code-unit
-/// space (`end` already clamped). `end` may cut a surrogate pair; a
-/// representable needle never ends with a high surrogate, so only the
-/// empty needle can match a cut pair.
+/// space (`end` already clamped).
 pub fn utf16_ends_with(s: &str, needle: &str, end: usize) -> bool {
-    let hay: Vec<u16> = s.encode_utf16().take(end).collect();
-    let ndl: Vec<u16> = needle.encode_utf16().collect();
-    hay.ends_with(&ndl)
+    let hay = js_units(s);
+    let ndl = js_units(needle);
+    let end = end.min(hay.len());
+    hay[..end].ends_with(&ndl)
 }
 
 /// D9: JavaScript `String.prototype.includes` in UTF-16 code-unit
-/// space (`from` already clamped to `0..=len`). Raw code-unit search
-/// is exact for representable needles (see `utf16_starts_with`).
+/// space (`from` already clamped to `0..=len`).
 pub fn utf16_includes(s: &str, needle: &str, from: usize) -> bool {
-    let hay: Vec<u16> = s.encode_utf16().skip(from).collect();
-    let ndl: Vec<u16> = needle.encode_utf16().collect();
+    let hay = js_units(s);
+    let ndl = js_units(needle);
     if ndl.is_empty() {
         return true;
     }
-    hay.windows(ndl.len()).any(|w| w == ndl.as_slice())
+    if from >= hay.len() || ndl.len() > hay.len() {
+        return false;
+    }
+    hay[from..].windows(ndl.len()).any(|w| w == ndl.as_slice())
 }
 
-/// D9: `split("")` in UTF-16 code-unit space. A surrogate pair yields
-/// its scalar for the leading unit and `""` for the trailing unit
-/// (consistent with `utf16_char_at`; joining the parts rebuilds the
-/// original string).
+/// D9: `split("")` in UTF-16 code-unit space (lone halves included).
 pub fn utf16_split_units(s: &str) -> Vec<String> {
-    let mut out = Vec::with_capacity(utf16_len(s));
-    for c in s.chars() {
-        out.push(c.to_string());
-        if c.len_utf16() == 2 {
-            out.push(String::new());
-        }
-    }
-    out
+    js_units(s)
+        .into_iter()
+        .map(|u| js_from_units(&[u]))
+        .collect()
 }
 
 /// D9: JavaScript `String.prototype.substring` in UTF-16 code-unit
 /// space (negative/NaN clamp to 0, beyond-end to len, start > end
-/// swaps). A boundary inside a surrogate pair rounds up to the next
-/// scalar start (see `utf16_slice`).
+/// swaps).
 pub fn utf16_substring(s: &str, a: i64, b: i64) -> String {
     let len = utf16_len(s) as i64;
     let norm = |v: i64| v.clamp(0, len) as usize;
@@ -571,7 +623,7 @@ pub fn utf16_substring(s: &str, a: i64, b: i64) -> String {
     if lo > hi {
         std::mem::swap(&mut lo, &mut hi);
     }
-    utf16_slice(s, lo, hi).to_string()
+    utf16_slice(s, lo, hi)
 }
 
 /// D9: legacy `String.prototype.substr` in UTF-16 code-unit space
@@ -590,35 +642,31 @@ pub fn utf16_substr(s: &str, start: i64, len: i64) -> String {
     if st >= end {
         String::new()
     } else {
-        utf16_slice(s, st as usize, end as usize).to_string()
+        utf16_slice(s, st as usize, end as usize)
     }
 }
 
 /// D9: JavaScript `padStart`/`padEnd` in UTF-16 code-unit space. The
-/// fill stops at the last whole scalar that fits: a lone surrogate
-/// half is unrepresentable, so an odd remaining unit is left unfilled
-/// (Node would emit the half).
+/// fill repeats the pad's code units and truncates to the exact
+/// remaining units (a cut pair yields a lone half, as in Node).
 pub fn utf16_pad(s: &str, target: i64, pad: &str, start: bool) -> String {
-    let cur = utf16_len(s) as i64;
+    let units = js_units(s);
+    let cur = units.len() as i64;
     if target <= cur || pad.is_empty() {
         return s.to_string();
     }
     let need = (target - cur) as usize;
-    let mut fill = String::new();
-    let mut units = 0usize;
-    'fill: loop {
-        for c in pad.chars() {
-            let n = c.len_utf16();
-            if units + n > need {
-                break 'fill;
+    let pad_units = js_units(pad);
+    let mut fill = Vec::with_capacity(need);
+    while fill.len() < need {
+        for &u in &pad_units {
+            if fill.len() == need {
+                break;
             }
-            fill.push(c);
-            units += n;
-            if units == need {
-                break 'fill;
-            }
+            fill.push(u);
         }
     }
+    let fill = js_from_units(&fill);
     if start {
         format!("{fill}{s}")
     } else {
@@ -655,9 +703,9 @@ pub fn utf16_char_code_at(s: &str, idx: i64) -> f64 {
     if idx < 0 {
         return f64::NAN;
     }
-    s.encode_utf16()
-        .nth(idx as usize)
-        .map(|u| u as f64)
+    js_units(s)
+        .get(idx as usize)
+        .map(|u| *u as f64)
         .unwrap_or(f64::NAN)
 }
 
@@ -670,12 +718,15 @@ pub fn utf16_code_point_at(s: &str, idx: i64) -> f64 {
     if idx < 0 {
         return f64::NAN;
     }
-    let mut units = s.encode_utf16();
-    let Some(u) = units.nth(idx as usize) else {
+    let units = js_units(s);
+    let Ok(i) = usize::try_from(idx) else {
+        return f64::NAN;
+    };
+    let Some(&u) = units.get(i) else {
         return f64::NAN;
     };
     if (0xD800..=0xDBFF).contains(&u)
-        && let Some(lo) = units.next()
+        && let Some(&lo) = units.get(i + 1)
         && (0xDC00..=0xDFFF).contains(&lo)
     {
         return (0x10000 + (((u as u32) - 0xD800) << 10) + ((lo as u32) - 0xDC00)) as f64;
@@ -780,7 +831,7 @@ fn arr_search_hit(e: &Value, needle: &Value, svz: bool) -> bool {
     match (e, needle) {
         (Value::Num(x), Value::Num(y)) => x == y || (svz && x.is_nan() && y.is_nan()),
         (Value::Bool(x), Value::Bool(y)) => x == y,
-        (Value::Str(x), Value::Str(y)) => x == y,
+        (Value::Str(x), Value::Str(y)) => js_units(x) == js_units(y),
         (Value::Arr(x), Value::Arr(y)) => Rc::ptr_eq(x, y),
         (Value::Obj { fields: f1, .. }, Value::Obj { fields: f2, .. }) => Rc::ptr_eq(f1, f2),
         (Value::ObjRt { rref: r1, .. }, Value::ObjRt { rref: r2, .. }) => r1 == r2,
@@ -2251,7 +2302,7 @@ impl<'m> Vm<'m> {
                 (x.is_nan() && y.is_nan()) || x.to_bits() == y.to_bits()
             }
             (Value::Bool(x), Value::Bool(y)) => x == y,
-            (Value::Str(x), Value::Str(y)) => x == y,
+            (Value::Str(x), Value::Str(y)) => js_units(x) == js_units(y),
             (Value::Null, Value::Null) => true,
             (Value::Void | Value::Hole, Value::Void | Value::Hole) => true,
             (Value::Obj { fields: x, .. }, Value::Obj { fields: y, .. }) => Rc::ptr_eq(x, y),
@@ -2686,9 +2737,9 @@ impl<'m> Vm<'m> {
                 let r = match op {
                     BinOp::Add => {
                         if let (Value::Str(s), t) = (&x, &y) {
-                            Value::Str(format!("{s}{}", t.to_display()))
+                            Value::Str(js_concat(s, &t.to_display()))
                         } else if let (s, Value::Str(t)) = (&x, &y) {
-                            Value::Str(format!("{}{}", s.to_display(), t))
+                            Value::Str(js_concat(&s.to_display(), t))
                         } else {
                             Value::Num(x.as_num()? + y.as_num()?)
                         }
@@ -2717,14 +2768,17 @@ impl<'m> Vm<'m> {
             Op::Cmp(op, a, b) => {
                 let (x, y) = (vals[*a as usize].clone(), vals[*b as usize].clone());
                 let r = match (&x, &y) {
-                    (Value::Str(s), Value::Str(t)) => match op {
-                        CmpOp::Eq => s == t,
-                        CmpOp::Ne => s != t,
-                        CmpOp::Lt => s < t,
-                        CmpOp::Le => s <= t,
-                        CmpOp::Gt => s > t,
-                        CmpOp::Ge => s >= t,
-                    },
+                    (Value::Str(s), Value::Str(t)) => {
+                        let ord = js_string_cmp(s, t);
+                        match op {
+                            CmpOp::Eq => ord.is_eq(),
+                            CmpOp::Ne => !ord.is_eq(),
+                            CmpOp::Lt => ord.is_lt(),
+                            CmpOp::Le => ord.is_le(),
+                            CmpOp::Gt => ord.is_gt(),
+                            CmpOp::Ge => ord.is_ge(),
+                        }
+                    }
                     // PAH53: the undefined sentinel (codePointAt OOB)
                     // compares by identity for ===/!== and is false in
                     // relational position, as in JS. Without this it
@@ -3556,7 +3610,7 @@ impl<'m> Vm<'m> {
                 let out = if i < 0 || i >= len {
                     Value::Void
                 } else {
-                    Value::Str(utf16_char_at(&s, i as usize).unwrap_or("").to_string())
+                    Value::Str(utf16_char_at(&s, i as usize).unwrap_or_default())
                 };
                 set(out, vals);
             }
@@ -3616,11 +3670,11 @@ impl<'m> Vm<'m> {
                 // reads the whole scalar and its trailing unit reads ""
                 // (a lone surrogate is unrepresentable).
                 let out = if i < 0 {
-                    ""
+                    String::new()
                 } else {
-                    utf16_char_at(&s, i as usize).unwrap_or("")
+                    utf16_char_at(&s, i as usize).unwrap_or_default()
                 };
-                set(Value::Str(out.to_string()), vals);
+                set(Value::Str(out), vals);
             }
             Op::StrPad {
                 src,
@@ -4392,7 +4446,7 @@ impl JsonParser<'_> {
     fn string(&mut self) -> Result<String, String> {
         // assumes peek == '"'
         self.i += 1;
-        let mut out = String::new();
+        let mut units: Vec<u16> = Vec::new();
         loop {
             let c = *self
                 .b
@@ -4411,14 +4465,14 @@ impl JsonParser<'_> {
                         .ok_or_else(|| "unterminated escape".to_string())?;
                     self.i += 1;
                     match e {
-                        b'n' => out.push('\n'),
-                        b't' => out.push('\t'),
-                        b'r' => out.push('\r'),
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'b' => out.push('\u{8}'),
-                        b'f' => out.push('\u{c}'),
+                        b'n' => units.push('\n' as u16),
+                        b't' => units.push('\t' as u16),
+                        b'r' => units.push('\r' as u16),
+                        b'"' => units.push('"' as u16),
+                        b'\\' => units.push('\\' as u16),
+                        b'/' => units.push('/' as u16),
+                        b'b' => units.push(0x08),
+                        b'f' => units.push(0x0C),
                         b'u' => {
                             let hex = self
                                 .b
@@ -4430,28 +4484,9 @@ impl JsonParser<'_> {
                             )
                             .map_err(|_| "bad \\u")?;
                             self.i += 4;
-                            // A high surrogate followed by an escaped low
-                            // surrogate is one supplementary code point.
-                            if (0xD800..=0xDBFF).contains(&cp)
-                                && self.b.get(self.i) == Some(&b'\\')
-                                && self.b.get(self.i + 1) == Some(&b'u')
-                                && let Some(hex2) = self.b.get(self.i + 2..self.i + 6)
-                            {
-                                let cp2 = u32::from_str_radix(
-                                    std::str::from_utf8(hex2).map_err(|_| "bad utf8")?,
-                                    16,
-                                )
-                                .map_err(|_| "bad \\u")?;
-                                if (0xDC00..=0xDFFF).contains(&cp2) {
-                                    self.i += 6;
-                                    let c = 0x10000 + ((cp - 0xD800) << 10) + (cp2 - 0xDC00);
-                                    out.push(char::from_u32(c).unwrap_or('\u{fffd}'));
-                                    continue;
-                                }
-                            }
-                            // Lone surrogates are unrepresentable in the
-                            // UTF-8-backed value type (recorded).
-                            out.push(char::from_u32(cp).unwrap_or('\u{fffd}'));
+                            // Surrogate escapes stay code units; a valid
+                            // pair combines, a lone half is preserved.
+                            units.push(cp as u16);
                         }
                         _ => return Err("bad JSON escape".into()),
                     }
@@ -4469,15 +4504,17 @@ impl JsonParser<'_> {
                         2
                     };
                     let end = (start + len).min(self.b.len());
-                    out.push_str(
-                        std::str::from_utf8(&self.b[start..end])
-                            .map_err(|_| "bad utf8 in JSON string")?,
-                    );
+                    let txt = std::str::from_utf8(&self.b[start..end])
+                        .map_err(|_| "bad utf8 in JSON string")?;
+                    let mut buf = [0u16; 2];
+                    for ch in txt.chars() {
+                        units.extend_from_slice(ch.encode_utf16(&mut buf));
+                    }
                     self.i = end;
                 }
             }
         }
-        Ok(out)
+        Ok(js_from_units(&units))
     }
 }
 
@@ -4515,8 +4552,7 @@ mod tests {
     #[test]
     fn parse_json_surrogate_escapes() {
         // A high/low surrogate escape pair is one supplementary scalar;
-        // a lone surrogate is unrepresentable in the UTF-8-backed value
-        // type and degrades to U+FFFD (recorded).
+        // a lone surrogate survives as an exact UTF-16 code unit.
         let Json::Str(s) = parse_json("\"\\ud83d\\udca5\"").unwrap() else {
             panic!("expected string");
         };
@@ -4529,7 +4565,7 @@ mod tests {
         let Json::Str(s) = parse_json("\"\\ud800\"").unwrap() else {
             panic!("expected string");
         };
-        assert_eq!(s, "\u{FFFD}");
+        assert_eq!(js_units(&s), vec![0xD800]);
     }
     #[test]
     fn decode_null_vs_missing() {
@@ -4604,13 +4640,8 @@ mod tests {
         // Astral scalars occupy two UTF-16 code units. indexOf,
         // charCodeAt, codePointAt, indexing, charAt, slice/substring/
         // substr and pad must address code units, agreeing with D0 and
-        // Node. Recorded subsets: a lone surrogate half is
-        // unrepresentable in the UTF-8-backed value, so a trailing-half
-        // read yields "" (Node yields a one-unit lone surrogate) and a
-        // leading-half read yields the whole scalar (length 2, Node 1).
-        // Padding stops at the last whole scalar, so an odd remaining
-        // unit is left unfilled ("x".padStart(4, "😀") is length 3;
-        // Node emits a lone half for length 4).
+        // Node. A lone surrogate half is one code unit, and padding
+        // truncates the fill to the exact remaining units.
         let (_, lines) = run_src(
             "const s = \"a\\u{1F600}b\";\n\
              console.log(s.length);\n\
@@ -4642,7 +4673,7 @@ mod tests {
             lines,
             vec![
                 "4", "3", "1", "0", "true", "true", "true", "97", "55357", "56832", "98", "97",
-                "128512", "56832", "98", "😀", "a😀", "😀", "b", "2", "0", "b", "6", "3",
+                "128512", "56832", "98", "😀", "a😀", "😀", "b", "1", "1", "b", "6", "4",
             ]
         );
     }
@@ -4922,26 +4953,25 @@ mod tests {
     }
     #[test]
     fn lone_surrogate_unit_reads() {
-        // Representation limit: a string value is a UTF-8-backed
-        // scalar sequence, so a lone surrogate half cannot be stored.
-        // Indexing/slicing the trailing unit of a pair therefore reads
-        // "" while its leading unit reads the whole scalar;
-        // charCodeAt/codePointAt still return both exact UTF-16 units
-        // because the whole scalar is present to derive them from.
+        // Lone surrogate halves are preserved: indexing/slicing a pair
+        // yields the exact half, matching Node.
         let (_, lines) = run_src(
             r#"const s: string = "\u{1F600}";
-console.log(s[0]);
-console.log(s[1] === "");
+console.log(s[0] === "\ud83d");
+console.log(s[1] === "\ude00");
+console.log(s[0].length, s[1].length);
 console.log(s.charCodeAt(0));
 console.log(s.charCodeAt(1));
 console.log(s.charCodeAt(2));
 console.log(s.codePointAt(0));
 console.log(s.codePointAt(1));
-console.log(s.slice(0, 1));
-console.log(s.substring(1) === "");
+console.log(s.slice(0, 1).charCodeAt(0));
+console.log(s.slice(1).charCodeAt(0));
+console.log(s.substring(1).charCodeAt(0));
+console.log(s[0].charCodeAt(0), s[1].charCodeAt(0));
 const t: string = "a\u{1F600}b";
-console.log(t[1]);
-console.log(t[2] === "");
+console.log(t[1] === "\ud83d");
+console.log(t[2] === "\ude00");
 console.log(t.charCodeAt(2));
 console.log(t.codePointAt(1));
 "#,
@@ -4949,8 +4979,22 @@ console.log(t.codePointAt(1));
         assert_eq!(
             lines,
             vec![
-                "😀", "true", "55357", "56832", "NaN", "128512", "56832", "😀", "true", "😀",
-                "true", "56832", "128512",
+                "true",
+                "true",
+                "1 1",
+                "55357",
+                "56832",
+                "NaN",
+                "128512",
+                "56832",
+                "55357",
+                "56832",
+                "56832",
+                "55357 56832",
+                "true",
+                "true",
+                "56832",
+                "128512",
             ]
         );
     }

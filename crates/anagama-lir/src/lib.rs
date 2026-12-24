@@ -2654,7 +2654,7 @@ impl<'m> RefVm<'m> {
             op::STR_CONCAT => {
                 let sa = self.str_of(get(vals, inst.a));
                 let sb = self.str_of(get(vals, inst.b));
-                let id = self.alloc(HeapObj::Str(format!("{sa}{sb}")));
+                let id = self.alloc(HeapObj::Str(anagama_interp::js_concat(&sa, &sb)));
                 set(vals, inst, id);
             }
             op::STR_EQ => {
@@ -2664,7 +2664,9 @@ impl<'m> RefVm<'m> {
                 let r = if a == UNDEF_STR || b == UNDEF_STR {
                     a == b
                 } else {
-                    self.str_of(a) == self.str_of(b)
+                    let sa = self.str_of(a);
+                    let sb = self.str_of(b);
+                    anagama_interp::js_units(&sa) == anagama_interp::js_units(&sb)
                 };
                 set(vals, inst, if r { 1 } else { 0 });
             }
@@ -2677,8 +2679,7 @@ impl<'m> RefVm<'m> {
                     "undefined".to_string()
                 } else {
                     anagama_interp::utf16_char_at(&s, idx as usize)
-                        .unwrap_or("undefined")
-                        .to_string()
+                        .unwrap_or_else(|| "undefined".to_string())
                 };
                 let id = self.alloc(HeapObj::Str(ch));
                 set(vals, inst, id);
@@ -2810,9 +2811,7 @@ impl<'m> RefVm<'m> {
                 let out = if i < 0 {
                     String::new()
                 } else {
-                    anagama_interp::utf16_char_at(&s, i as usize)
-                        .unwrap_or("")
-                        .to_string()
+                    anagama_interp::utf16_char_at(&s, i as usize).unwrap_or_default()
                 };
                 let id = self.alloc(HeapObj::Str(out));
                 set(vals, inst, id);
@@ -3033,7 +3032,7 @@ impl<'m> RefVm<'m> {
                 };
                 // Out of range is the real undefined sentinel, not text.
                 let id = match out {
-                    Some(c) => self.alloc(HeapObj::Str(c.to_string())),
+                    Some(c) => self.alloc(HeapObj::Str(c)),
                     None => UNDEF_STR,
                 };
                 set(vals, inst, id);
@@ -3350,6 +3349,14 @@ pub fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for ch in s.chars() {
+        let cp = ch as u32;
+        if (anagama_interp::JS_LONE_SURROGATE_BASE..=anagama_interp::JS_LONE_SURROGATE_BASE + 0x7FF)
+            .contains(&cp)
+        {
+            let unit = 0xD800 + (cp - anagama_interp::JS_LONE_SURROGATE_BASE);
+            out.push_str(&format!("\\u{unit:04x}"));
+            continue;
+        }
         match ch {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
@@ -3464,11 +3471,11 @@ pub fn utf16_len(s: &str) -> usize {
     anagama_interp::utf16_len(s)
 }
 
-pub fn utf16_char_at(s: &str, unit: usize) -> Option<&str> {
+pub fn utf16_char_at(s: &str, unit: usize) -> Option<String> {
     anagama_interp::utf16_char_at(s, unit)
 }
 
-pub fn utf16_slice(s: &str, start: usize, end: usize) -> &str {
+pub fn utf16_slice(s: &str, start: usize, end: usize) -> String {
     anagama_interp::utf16_slice(s, start, end)
 }
 
@@ -3502,6 +3509,16 @@ pub fn utf16_substr(s: &str, start: i64, len: i64) -> String {
 
 pub fn utf16_pad(s: &str, target: i64, pad: &str, start: bool) -> String {
     anagama_interp::utf16_pad(s, target, pad, start)
+}
+
+/// Canonical JS string concatenation (recombines split surrogate pairs).
+pub fn js_concat(a: &str, b: &str) -> String {
+    anagama_interp::js_concat(a, b)
+}
+
+/// Canonical JS string equality (UTF-16 code-unit equality).
+pub fn str_eq_units(a: &str, b: &str) -> bool {
+    anagama_interp::js_units(a) == anagama_interp::js_units(b)
 }
 
 /// Batch PI: str_replace delegation (canonical in interp).
