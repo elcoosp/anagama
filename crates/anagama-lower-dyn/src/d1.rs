@@ -16959,6 +16959,8 @@ console.log(s + 1);
             has_default_export: false,
             default_export_named: false,
             is_module: false,
+            has_tla: false,
+            module_path: None,
         };
         let lir = lower_dyn_to_lir(&m).unwrap();
         let mut vm = anagama_lir::RefVm::new(&lir);
@@ -17025,6 +17027,8 @@ console.log(s + 1);
             has_default_export: false,
             default_export_named: false,
             is_module: false,
+            has_tla: false,
+            module_path: None,
         };
         let e = lower_dyn_to_lir(&m).unwrap_err();
         assert!(e.contains("mixed closure capture kinds"), "got: {e}");

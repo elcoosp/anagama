@@ -370,6 +370,13 @@ pub struct SyntaxModule {
     /// the ESM namespace and the CJS `{ default, ...named }` synthesis.
     #[serde(default)]
     pub is_module: bool,
+    /// Module top-level contains `await` outside any function (ESM TLA);
+    /// the synthetic toplevel entry runs as an async frame.
+    #[serde(default)]
+    pub has_tla: bool,
+    /// Filesystem path of the module when parsed from a file (import.meta).
+    #[serde(default)]
+    pub module_path: Option<String>,
     /// Live ESM import bindings for D0 (unique local -> namespace temp,
     /// imported property; None for a namespace import).
     #[serde(default)]
@@ -501,6 +508,8 @@ struct Ctx {
     /// declarations), so `typeof f` before the declaration does not
     /// fold to "undefined".
     fn_decls: Vec<String>,
+    /// Path of the module being converted (import.meta.url/dirname).
+    module_path: Option<String>,
 }
 
 /// Class element context for `super` desugar (Batch PAH51): the local
@@ -1089,6 +1098,7 @@ pub fn parse_source_keep_await(source: &str) -> ParseOutcome {
         SourceType::ts(),
         ForOfLowering::IteratorProtocol,
         AsyncLowering::KeepAwait,
+        None,
     )
 }
 
@@ -1164,7 +1174,13 @@ pub fn parse_source_with_path_for_of(
     path: &std::path::Path,
     for_of: ForOfLowering,
 ) -> ParseOutcome {
-    parse_source_with_module_kind(source, module_kind_for_path(path), for_of)
+    parse_source_with_module_kind_opts(
+        source,
+        module_kind_for_path(path),
+        for_of,
+        AsyncLowering::Desugar,
+        Some(path.to_string_lossy().to_string()),
+    )
 }
 
 /// Parse with an explicit module kind (used by callers whose filesystem is
@@ -1174,7 +1190,24 @@ pub fn parse_source_with_module_kind(
     kind: PathModuleKind,
     for_of: ForOfLowering,
 ) -> ParseOutcome {
-    parse_source_with_module_kind_opts(source, kind, for_of, AsyncLowering::Desugar)
+    parse_source_with_module_kind_opts(source, kind, for_of, AsyncLowering::Desugar, None)
+}
+
+/// Module-kind parse keeping `async` functions as frames (D0 loaders),
+/// carrying the module's path for `import.meta`.
+pub fn parse_source_with_module_kind_keep_await(
+    source: &str,
+    kind: PathModuleKind,
+    for_of: ForOfLowering,
+    path: Option<&std::path::Path>,
+) -> ParseOutcome {
+    parse_source_with_module_kind_opts(
+        source,
+        kind,
+        for_of,
+        AsyncLowering::KeepAwait,
+        path.map(|p| p.to_string_lossy().to_string()),
+    )
 }
 
 fn parse_source_with_module_kind_opts(
@@ -1182,13 +1215,14 @@ fn parse_source_with_module_kind_opts(
     kind: PathModuleKind,
     for_of: ForOfLowering,
     async_lowering: AsyncLowering,
+    module_path: Option<String>,
 ) -> ParseOutcome {
     let source_type = match kind {
         PathModuleKind::Unambiguous => SourceType::ts(),
         PathModuleKind::Module => SourceType::ts().with_module(true),
         PathModuleKind::CommonJs => SourceType::ts().with_commonjs(true),
     };
-    parse_source_with_type_opts(source, source_type, for_of, async_lowering)
+    parse_source_with_type_opts(source, source_type, for_of, async_lowering, module_path)
 }
 
 /// Path-implied source type keeping `async` functions as frames (D0).
@@ -1198,6 +1232,7 @@ pub fn parse_source_with_path_keep_await(source: &str, path: &std::path::Path) -
         module_kind_for_path(path),
         ForOfLowering::IteratorProtocol,
         AsyncLowering::KeepAwait,
+        Some(path.to_string_lossy().to_string()),
     )
 }
 
@@ -1206,7 +1241,7 @@ fn parse_source_with_type(
     source_type: SourceType,
     for_of: ForOfLowering,
 ) -> ParseOutcome {
-    parse_source_with_type_opts(source, source_type, for_of, AsyncLowering::Desugar)
+    parse_source_with_type_opts(source, source_type, for_of, AsyncLowering::Desugar, None)
 }
 
 fn parse_source_with_type_opts(
@@ -1214,6 +1249,7 @@ fn parse_source_with_type_opts(
     source_type: SourceType,
     for_of: ForOfLowering,
     async_lowering: AsyncLowering,
+    module_path: Option<String>,
 ) -> ParseOutcome {
     let allocator = Allocator::default();
     let ret = Parser::new(&allocator, source, source_type).parse();
@@ -1236,6 +1272,7 @@ fn parse_source_with_type_opts(
         hoisted: Vec::new(),
         live_imports: Vec::new(),
         fn_decls: Vec::new(),
+        module_path: module_path.clone(),
     };
     for d in &ret.diagnostics {
         ctx.err(format!("parse: {d}"));
@@ -1249,6 +1286,7 @@ fn parse_source_with_type_opts(
         .collect();
     let mut module = SyntaxModule {
         is_module: program.source_type.is_module(),
+        module_path,
         ..SyntaxModule::default()
     };
     let default_merged = has_named_value_exports(&program.body);
@@ -1567,12 +1605,101 @@ fn parse_source_with_type_opts(
         module.toplevel = hoisted_exports;
     }
     module.strict = ctx.strict;
+    module.has_tla = module.is_module && stmts_have_tla(&module.toplevel);
     module.live_imports = std::mem::take(&mut ctx.live_imports);
     module.functions.append(&mut ctx.hoisted);
     ParseOutcome {
         module,
         semantic_diagnostics,
         errors: ctx.errors,
+    }
+}
+
+/// True when a top-level statement list contains `await` outside any
+/// nested function (ESM top-level await).
+fn stmts_have_tla(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|s| match &s.kind {
+        StmtKind::VarDecl { init, .. } | StmtKind::SharedInit { value: init, .. } => {
+            expr_has_tla(init)
+        }
+        StmtKind::Assign { target, value } => expr_has_tla(target) || expr_has_tla(value),
+        StmtKind::ExprStmt(e) | StmtKind::Throw(e) => expr_has_tla(e),
+        StmtKind::Return(e) => e.as_ref().is_some_and(expr_has_tla),
+        StmtKind::If { cond, then, els } => {
+            expr_has_tla(cond) || stmts_have_tla(then) || stmts_have_tla(els)
+        }
+        StmtKind::While { cond, body } => expr_has_tla(cond) || stmts_have_tla(body),
+        StmtKind::For {
+            init,
+            cond,
+            update,
+            body,
+        } => {
+            stmts_have_tla(std::slice::from_ref(init.as_ref()))
+                || expr_has_tla(cond)
+                || stmts_have_tla(std::slice::from_ref(update.as_ref()))
+                || stmts_have_tla(body)
+        }
+        StmtKind::ForIn { coll, body, .. } => expr_has_tla(coll) || stmts_have_tla(body),
+        StmtKind::Block(inner) => stmts_have_tla(inner),
+        StmtKind::Labeled { body, .. } => stmts_have_tla(std::slice::from_ref(body.as_ref())),
+        StmtKind::TryCatch {
+            body, catch_body, ..
+        } => stmts_have_tla(body) || stmts_have_tla(catch_body),
+        StmtKind::TryFinally { body, finalizer } => {
+            stmts_have_tla(body) || stmts_have_tla(finalizer)
+        }
+        StmtKind::FnDecl { .. }
+        | StmtKind::Break
+        | StmtKind::Continue
+        | StmtKind::LabeledBreak(_)
+        | StmtKind::LabeledContinue(_) => false,
+    })
+}
+
+fn expr_has_tla(e: &Expr) -> bool {
+    match e {
+        Expr::Await(_) => true,
+        Expr::FnExpr { .. }
+        | Expr::GeneratorFnExpr(_)
+        | Expr::AsyncFnExpr(_)
+        | Expr::Num(_)
+        | Expr::BigInt(_)
+        | Expr::Str(_)
+        | Expr::Bool(_)
+        | Expr::Ident(_)
+        | Expr::Hole
+        | Expr::RegExp { .. } => false,
+        Expr::BinOp(_, a, b) | Expr::AssignVal(a, b) | Expr::Index(a, b) => {
+            expr_has_tla(a) || expr_has_tla(b)
+        }
+        Expr::Logical { left, right, .. } => expr_has_tla(left) || expr_has_tla(right),
+        Expr::LogicalAssign { target, value, .. } => expr_has_tla(target) || expr_has_tla(value),
+        Expr::Ternary(a, b, c) => expr_has_tla(a) || expr_has_tla(b) || expr_has_tla(c),
+        Expr::UnaryNeg(x)
+        | Expr::UnaryPlus(x)
+        | Expr::UnaryNot(x)
+        | Expr::UnaryBitNot(x)
+        | Expr::Spread(x)
+        | Expr::Delete(x)
+        | Expr::Typeof(x)
+        | Expr::TemplateString(x)
+        | Expr::Member(x, _)
+        | Expr::TypeCast(x, _) => expr_has_tla(x),
+        Expr::IncDecMember { obj, key, .. } => {
+            expr_has_tla(obj)
+                || match key {
+                    MemberKey::Field(_) => false,
+                    MemberKey::Index(i) => expr_has_tla(i),
+                }
+        }
+        Expr::Call(callee, args) | Expr::New(callee, args) => {
+            expr_has_tla(callee) || args.iter().any(expr_has_tla)
+        }
+        Expr::Sequence(es) | Expr::ArrayLit(es) => es.iter().any(expr_has_tla),
+        Expr::ObjectLit(fields) => fields.iter().any(|(_, v)| expr_has_tla(v)),
+        Expr::Yield { argument, .. } => argument.as_ref().is_some_and(|a| expr_has_tla(a)),
+        Expr::IncDec { .. } => false,
     }
 }
 
@@ -10286,14 +10413,17 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                 vec![src],
             ))
         }
-        Expression::ImportMeta(_) => {
-            ctx.err("D0: import.meta is unsupported in the subset");
-            None
-        }
-        Expression::NewTarget(_) => {
-            ctx.err("D0: new.target is unsupported in the subset");
-            None
-        }
+        Expression::ImportMeta(_) => match ctx.module_path.clone() {
+            Some(path) => Some(Expr::Call(
+                Box::new(Expr::Ident("__anagama_import_meta__".to_string())),
+                vec![Expr::Str(path)],
+            )),
+            None => {
+                ctx.err("D0: import.meta requires a module path");
+                None
+            }
+        },
+        Expression::NewTarget(_) => Some(Expr::Ident("__anagama_new_target__".to_string())),
         other => {
             ctx.err(format!("unsupported expression at span {:?}", other.span()));
             None

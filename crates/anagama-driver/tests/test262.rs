@@ -3133,6 +3133,61 @@ fn d0_module_interop_vs_node() {
                 ),
             ],
         ),
+        (
+            "tla-entry",
+            "main.mjs",
+            &[(
+                "main.mjs",
+                "console.log('start');\nconst v = await Promise.resolve(41);\nconsole.log('await', v + 1);\n",
+            )],
+        ),
+        (
+            "tla-import",
+            "main.mjs",
+            &[
+                (
+                    "main.mjs",
+                    "import { x } from './dep.mjs';\nconsole.log('main', x);\n",
+                ),
+                (
+                    "dep.mjs",
+                    "console.log('dep-start');\nexport const x = await Promise.resolve(5);\nconsole.log('dep-end');\n",
+                ),
+            ],
+        ),
+        (
+            "tla-require-error",
+            "main.cjs",
+            &[
+                (
+                    "main.cjs",
+                    "try { require('./tla.mjs'); } catch (e) { console.log(e.name, e.code); }\n",
+                ),
+                ("tla.mjs", "export const x = await Promise.resolve(1);\n"),
+            ],
+        ),
+        (
+            "import-meta",
+            "main.mjs",
+            &[
+                (
+                    "main.mjs",
+                    "const m = import.meta;\nconsole.log(Object.keys(m).join(','));\nconsole.log(Object.getPrototypeOf(m) === null, m === import.meta);\nconsole.log(typeof m.url, m.url.startsWith('file://'), m.url === 'file://' + m.filename);\nconsole.log(m.filename.endsWith('/main.mjs'), m.dirname === m.filename.slice(0, -9));\nconsole.log(m.main, m.resolve('./dep.mjs').endsWith('/dep.mjs'));\nimport { depMain, depUrl } from './dep.mjs';\nconsole.log(depMain, depUrl.endsWith('/dep.mjs'));\n",
+                ),
+                (
+                    "dep.mjs",
+                    "export const depMain = import.meta.main;\nexport const depUrl = import.meta.url;\n",
+                ),
+            ],
+        ),
+        (
+            "new-target",
+            "main.mjs",
+            &[(
+                "main.mjs",
+                "function F() { console.log('F', new.target === undefined ? 'undefined' : new.target.name); }\nF();\nnew F();\nconst C = function () { const f = () => new.target; return f(); };\nconsole.log('arrow', new C() === C);\nclass A { constructor() { console.log('A', new.target.name); } }\nclass B extends A { constructor() { super(); console.log('B', new.target.name); } }\nnew B();\nclass G {}\nReflect.construct(A, [], G);\nconst Bound = F.bind(null);\nnew Bound();\n",
+            )],
+        ),
     ];
     let dir = std::env::temp_dir().join(format!("anagama-d0-mod-{}", std::process::id()));
     for (name, entry, files) in cases {
