@@ -1870,6 +1870,7 @@ impl<'m> Vm<'m> {
         let declared = func.params.len().saturating_sub(caps.len());
         let n = args.len().min(declared);
         let mut argv: Vec<Value> = args[..n].to_vec();
+        argv.resize(declared, Value::Void);
         argv.extend(caps);
         self.depth += 1;
         let r = self.exec_function(&func, &argv);
