@@ -375,6 +375,9 @@ pub struct DynFn {
     /// Async frame template: the frame is driven by a promise instead of
     /// being handed to JS as a generator object (async-frames design).
     pub async_fn: bool,
+    /// Runtime `new Function(...)` body: unresolved free identifiers
+    /// start TDZ (ReferenceError) instead of undefined.
+    pub runtime_global: bool,
     pub code: Vec<ByteInst>,
 }
 
@@ -850,6 +853,7 @@ impl Lower {
             source,
             generator,
             async_fn: is_async,
+            runtime_global: false,
             code: sub.code,
         };
         self.templates.borrow_mut().push((template_idx, tmpl));
@@ -1007,6 +1011,8 @@ impl Lower {
                     || n == "Event"
                     || n == "URL"
                     || n == "URLSearchParams"
+                    || n == "JSON"
+                    || n == "console"
                 {
                     // Batch FR/FT builtin globals (user
                     // declarations were renamed away in the
@@ -1072,6 +1078,8 @@ impl Lower {
                             "Event" => 59,
                             "URL" => 60,
                             "URLSearchParams" => 61,
+                            "JSON" => 64,
+                            "console" => 65,
                             _ => 4,
                         },
                     });
@@ -3409,6 +3417,7 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
             source,
             generator,
             async_fn: is_async,
+            runtime_global: false,
             locals: lo.locals.clone(),
             cell_locals: lo
                 .locals
@@ -4048,9 +4057,14 @@ struct RegExpStringIterSource {
 /// `IterState::items` is empty and every step re-reads the array's
 /// current length, so pushes/truncations between `next()` calls are
 /// observed (holes read as undefined).
+#[derive(Clone)]
 struct ArrayIterSource {
     target: Value,
     kind: ArrayIterKind,
+    /// True when target is a generic array-like/proxy: length and
+    /// each element are read through Get on every step (Node's lazy
+    /// Array iterator). False for direct Arr targets.
+    lazy: bool,
 }
 
 /// Map/Set/Array iterator-object state (A3/PAH48). The iterator
@@ -7269,6 +7283,17 @@ fn is_str_method_name(n: &str) -> bool {
     str_method_names().contains(&n)
 }
 
+/// Declared `.length` of a String.prototype method sentinel.
+fn str_method_arity(name: &str) -> usize {
+    match name {
+        "includes" | "startsWith" | "endsWith" | "charAt" | "localeCompare" | "concat"
+        | "match" | "matchAll" | "search" | "charCodeAt" | "lastIndexOf" | "repeat"
+        | "codePointAt" | "at" | "padStart" | "padEnd" => 1,
+        "slice" | "substring" | "replace" | "replaceAll" | "split" | "substr" => 2,
+        _ => 0,
+    }
+}
+
 /// lastIndex of a RegExp value (an Arr); 0 when absent.
 fn regex_last_index(v: Option<&Value>) -> usize {
     match v {
@@ -8797,7 +8822,7 @@ macro_rules! invoke_obj_method {
             .tmpl_by_idx(cl.func)
             .ok_or_else(|| format!("D0 closure func index {} out of range", cl.func))?
             .clone();
-        let mut locals2: Vec<Value> = vec![Value::Void; tmpl.locals.len()];
+        let mut locals2: Vec<Value> = $slf.initial_locals(&tmpl);
         if tmpl.this_offset == 1 && !locals2.is_empty() {
             locals2[0] = $recv.clone();
         }
@@ -9678,7 +9703,7 @@ impl<'m> DynVm<'m> {
             return self.call_fn_value(f, &a2);
         };
         let tmpl = tmpl.clone();
-        let mut locals2: Vec<Value> = vec![Value::Void; tmpl.locals.len()];
+        let mut locals2: Vec<Value> = self.initial_locals(&tmpl);
         if tmpl.this_offset == 1 && !locals2.is_empty() {
             // Strict callees keep the passed this (undefined/null
             // included); sloppy callees coerce it (Batch PAH21).
@@ -12192,7 +12217,7 @@ impl<'m> DynVm<'m> {
         self.set_proto_link(&obj, proto);
         // Batch PAH53: Reflect.construct is a [[Construct]] too.
         self.mark_constructing(&obj, Value::Fn(cl.clone()));
-        let mut locals2: Vec<Value> = vec![Value::Void; tmpl.locals.len()];
+        let mut locals2: Vec<Value> = self.initial_locals(&tmpl);
         if tmpl.this_offset == 1 && !locals2.is_empty() {
             locals2[0] = obj.clone();
         }
@@ -12732,6 +12757,27 @@ impl<'m> DynVm<'m> {
             let ts = self.sentinel_cached(0xFFFF_FE55);
             let _ = self.dyn_field_set(&v, "toString", ts);
         }
+        // Symbol.prototype: boxed Symbol wrappers inherit toString/
+        // valueOf and the description getter (Node).
+        if cl.func == 0xFFFF_FF10 {
+            let vo = self.sentinel_cached(0xFFFF_FF1E);
+            let _ = self.dyn_field_set(&v, "valueOf", vo);
+            let ts = self.sentinel_cached(0xFFFF_FF1D);
+            let _ = self.dyn_field_set(&v, "toString", ts);
+            let mut av =
+                anagama_interp::ArrVal::new(vec![Self::sentinel_fn(0xFFFF_FEDE), Value::Void]);
+            av.set_prop("__anagama_accessor", Value::Bool(true));
+            let _ = self.dyn_field_set(&v, "description", Value::Arr(Rc::new(RefCell::new(av))));
+            self.set_prop_attrs(
+                &v,
+                "description",
+                PropAttrs {
+                    writable: false,
+                    enumerable: false,
+                    configurable: true,
+                },
+            );
+        }
         // Wrapper prototypes (Number/String/Boolean): the boxed
         // primitive's methods. valueOf unboxes the hidden slot; toString
         // shares the FFC5 primitive formatter. Accessors users install
@@ -13122,7 +13168,7 @@ impl<'m> DynVm<'m> {
         cl: &anagama_interp::ClosureVal,
         argv: &[Value],
     ) -> Result<Value, DynFlow> {
-        if cl.func == 0xFFFF_FEDC {
+        if cl.func == 0xFFFF_FED9 {
             let base = cl
                 .captures
                 .borrow()
@@ -13532,6 +13578,53 @@ impl<'m> DynVm<'m> {
 
     fn builtin_dispatch(&mut self, code: u32, argv: &[Value]) -> Result<Value, DynFlow> {
         match code {
+            // JSON.stringify / JSON.parse as first-class values
+            // (direct calls lower to dedicated bytecode).
+            0xFFFF_FEDC => {
+                let v = argv.first().cloned().unwrap_or(Value::Void);
+                let replacer = argv.get(1).cloned().unwrap_or(Value::Void);
+                let indent = match argv.get(2) {
+                    Some(sv) => self.json_gap(sv),
+                    None => String::new(),
+                };
+                return self.json_stringify_top(&v, &indent, &replacer);
+            }
+            0xFFFF_FEDD => {
+                let text = argv.first().cloned().unwrap_or(Value::Void);
+                let mut result = self.json_parse_runtime(&text)?;
+                if let Some(rv) = argv.get(1)
+                    && matches!(rv, Value::Fn(_))
+                {
+                    result = self.json_revive_top(&result, rv)?;
+                }
+                return Ok(result);
+            }
+            0xFFFF_FEDE => {
+                // Symbol.prototype.description getter.
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let Some(sym) = self.symbol_this(&recv) else {
+                    return Err(self.throw_class_str(
+                        "TypeError: Symbol.prototype.description requires that 'this' be a Symbol",
+                    ));
+                };
+                return Ok(match &sym {
+                    Value::Arr(a) => match a.borrow().elems.first() {
+                        Some(Value::Str(s)) => Value::Str(s.clone()),
+                        _ => Value::Void,
+                    },
+                    _ => Value::Void,
+                });
+            }
+            0xFFFF_FEDF => {
+                // console.log as a first-class value.
+                let line = argv
+                    .iter()
+                    .map(|v| self.print_display(v))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                self.output.push(line);
+                return Ok(Value::Void);
+            }
             // Web base64 globals: atob/btoa.
             0xFFFF_FED5 | 0xFFFF_FED6 => return self.web_base64(code, argv),
             0xFFFF_FED7 => {
@@ -13689,6 +13782,7 @@ impl<'m> DynVm<'m> {
                         let is_set_wrapper = cn == 1 && core_is(0, "__anagama_set_id");
                         let is_date_wrapper = cn == 1 && core_is(0, "__anagama_time");
                         let is_num_wrapper = cn == 1 && core_is(0, "__anagama_number");
+                        let is_sym_wrapper = names.iter().any(|n| n == "__anagama_symbol_box");
                         let is_promise_wrapper = names.iter().any(|n| n == "__promise_id");
                         let is_text_encoder = names.iter().any(|n| n == "__anagama_textencoder");
                         let is_text_decoder = names.iter().any(|n| n == "__anagama_textdecoder");
@@ -13737,6 +13831,8 @@ impl<'m> DynVm<'m> {
                             "[object Boolean]"
                         } else if is_num_wrapper {
                             "[object Number]"
+                        } else if is_sym_wrapper {
+                            "[object Symbol]"
                         } else if is_str_wrapper {
                             "[object String]"
                         } else if is_text_encoder {
@@ -14168,9 +14264,15 @@ impl<'m> DynVm<'m> {
                 ));
             }
             0xFFFF_FF1D => {
-                // Symbol.prototype.toString (Batch LE).
+                // Symbol.prototype.toString (Batch LE); unbox
+                // Object(Symbol()) wrappers too.
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
-                return Ok(match symbol_desc(&recv) {
+                let Some(sym) = self.symbol_this(&recv) else {
+                    return Err(self.throw_class_str(
+                        "TypeError: Symbol.prototype.toString called on non-Symbol",
+                    ));
+                };
+                return Ok(match symbol_desc(&sym) {
                     Some(desc) => Value::Str(format!("Symbol({desc})")),
                     None => {
                         return Err(self.throw_class_str(
@@ -14181,10 +14283,10 @@ impl<'m> DynVm<'m> {
             }
             0xFFFF_FF1E => {
                 // Symbol.prototype.valueOf (Batch LE), shared with
-                // BigInt.prototype.valueOf: unbox Object(1n) too.
+                // BigInt.prototype.valueOf: unbox Object(sym)/Object(1n).
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
-                if symbol_desc(&recv).is_some() {
-                    return Ok(recv);
+                if let Some(sym) = self.symbol_this(&recv) {
+                    return Ok(sym);
                 }
                 if let Some(b) = self.bigint_this(&recv) {
                     return Ok(Value::BigInt(Rc::new(b)));
@@ -15575,10 +15677,14 @@ impl<'m> DynVm<'m> {
                 };
                 let Value::Arr(a) = &recv else {
                     if let Some(kind) = iter_kind {
-                        // Array-likes (and strings) are ToObject'd,
-                        // read once into a snapshot array.
-                        let elems = self.array_like_elems(&recv)?;
-                        return Ok(self.new_array_iter(Self::arr_value(elems), kind));
+                        // Strings snapshot UTF-16 units; objects and
+                        // proxies get a live, lazy iterator (length and
+                        // indices are read through Get per next()).
+                        if matches!(recv, Value::Str(_)) {
+                            let elems = self.array_like_elems(&recv)?;
+                            return Ok(self.new_array_iter(Self::arr_value(elems), kind));
+                        }
+                        return Ok(self.new_array_iter(recv, kind));
                     }
                     if code == 0xFFFF_FE4E {
                         // copyWithin is generic: ToObject + indexed
@@ -22541,6 +22647,32 @@ impl<'m> DynVm<'m> {
         proto
     }
 
+    /// The Symbol primitive behind a Symbol wrapper object
+    /// (`Object(Symbol())`) hidden slot.
+    fn symbol_box_inner(&self, v: &Value) -> Option<Value> {
+        match v {
+            Value::Cell(c) => self.symbol_box_inner(&c.borrow()),
+            Value::Obj { shape, fields } => {
+                let names = self.shape_names(shape.get());
+                let idx = names.iter().position(|n| n == "__anagama_symbol_box")?;
+                match fields.borrow().get(idx).cloned() {
+                    Some(inner) if symbol_desc(&inner).is_some() => Some(inner),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Symbol primitive behind a primitive or boxed Symbol receiver.
+    fn symbol_this(&self, recv: &Value) -> Option<Value> {
+        if symbol_desc(recv).is_some() {
+            Some(recv.clone())
+        } else {
+            self.symbol_box_inner(recv)
+        }
+    }
+
     /// The BigInt primitive behind a BigInt receiver: the primitive
     /// itself, or an Object(1n) wrapper's hidden slot.
     fn bigint_this(&self, recv: &Value) -> Option<anagama_interp::BigIntVal> {
@@ -22655,6 +22787,10 @@ impl<'m> DynVm<'m> {
             0xFFFF_FE9E => "isError",
             0xFFFF_FED5 => "atob",
             0xFFFF_FED6 => "btoa",
+            0xFFFF_FEDC => "stringify",
+            0xFFFF_FEDD => "parse",
+            0xFFFF_FEDE => "description",
+            0xFFFF_FEDF => "log",
             0xFFFF_FFAF => "Buffer",
             0xFFFF_FFC8 => "Promise",
             0xFFFF_FFEB => "Map",
@@ -23087,6 +23223,20 @@ impl<'m> DynVm<'m> {
         }
     }
 
+    /// Initial local slots for a template call. Runtime Function-
+    /// constructor bodies (`new Function("return y")`) resolve free
+    /// names in the real global scope, so an unresolved slot starts
+    /// TDZ and reads as a ReferenceError; ordinary templates keep
+    /// the historical undefined-initialized slots.
+    fn initial_locals(&self, f: &DynFn) -> Vec<Value> {
+        let fill = if f.runtime_global {
+            Value::Tdz
+        } else {
+            Value::Void
+        };
+        vec![fill; f.locals.len()]
+    }
+
     /// Function arity (Batch PAH22): template params minus `this`;
     /// bound functions subtract preset count recursively (the bare
     /// bind sentinel has length 1).
@@ -23100,8 +23250,116 @@ impl<'m> DynVm<'m> {
             let Some(target) = target else { return Some(1) };
             return Some(self.fn_arity(&target).unwrap_or(0).saturating_sub(preset));
         }
-        self.tmpl_by_idx(cl.func)
-            .map(|t| t.params.len().saturating_sub(t.this_offset))
+        if cl.func == 0xFFFF_FE30 {
+            let name = cl
+                .captures
+                .borrow()
+                .first()
+                .map(|v| v.to_display())
+                .unwrap_or_default();
+            return Some(str_method_arity(&name));
+        }
+        if let Some(t) = self.tmpl_by_idx(cl.func) {
+            return Some(t.params.len().saturating_sub(t.this_offset));
+        }
+        Some(Self::sentinel_arity(cl.func))
+    }
+
+    /// Declared `.length` of builtin sentinels (Node arities; 0 is
+    /// the default for natives that expose no parameters).
+    fn sentinel_arity(code: u32) -> usize {
+        match code {
+            // Constructors / namespace functions.
+            0xFFFF_FF4D
+            | 0xFFFF_FFFF
+            | 0xFFFF_FF11
+            | 0xFFFF_FF48
+            | 0xFFFF_FF00
+            | 0xFFFF_FFC6
+            | 0xFFFF_FF90..=0xFFFF_FF95
+            | 0xFFFF_FFC8
+            | 0xFFFF_FE70
+            | 0xFFFF_FF0A
+            | 0xFFFF_FF30
+            | 0xFFFF_FF8C
+            | 0xFFFF_FF0D
+            | 0xFFFF_FF0F => 1,
+            0xFFFF_FF4F => 7,
+            0xFFFF_FF87 | 0xFFFF_FD01 | 0xFFFF_FE54 => 2,
+            0xFFFF_FFA9 | 0xFFFF_FFAF => 3,
+            // Function.prototype methods.
+            0xFFFF_FF70 => 2,
+            0xFFFF_FF71 => 1,
+            // Object / Reflect statics.
+            0xFFFF_FF80..=0xFFFF_FF82 => 1,
+            0xFFFF_FF83 => 2,
+            0xFFFF_FF85 => 3,
+            0xFFFF_FF86 => 2,
+            0xFFFF_FF88 | 0xFFFF_FF89 => 1,
+            0xFFFF_FF8A => 2,
+            0xFFFF_FE05..=0xFFFF_FE0B => 1,
+            0xFFFF_FF04 => 1,
+            0xFFFF_FF05 | 0xFFFF_FF06 => {
+                if code == 0xFFFF_FF06 {
+                    3
+                } else {
+                    2
+                }
+            }
+            0xFFFF_FFBA => 2,
+            0xFFFF_FFC4 => 1,
+            0xFFFF_FFA5 => 2,
+            0xFFFF_FE57..=0xFFFF_FE5F => match code {
+                0xFFFF_FE57 | 0xFFFF_FE59 | 0xFFFF_FE5A | 0xFFFF_FE5B | 0xFFFF_FE5D
+                | 0xFFFF_FE5F => 2,
+                0xFFFF_FE58 | 0xFFFF_FE5E => 3,
+                _ => 1,
+            },
+            // Array prototype.
+            0xFFFF_FF49 => 2,
+            0xFFFF_FF4B => 1,
+            0xFFFF_FF52 => 1,
+            0xFFFF_FE4D => 1,
+            0xFFFF_FE4E => 2,
+            0xFFFF_FE60 | 0xFFFF_FE61 | 0xFFFF_FE64..=0xFFFF_FE6F | 0xFFFF_FE75 => 1,
+            0xFFFF_FE63 => 2,
+            // String.prototype methods are FE30 captures (see fn_arity).
+            // JSON / console.
+            0xFFFF_FEDC => 3,
+            0xFFFF_FEDD => 2,
+            // Math.
+            0xFFFF_FF24 | 0xFFFF_FF25 | 0xFFFF_FF26 | 0xFFFF_FFBC | 0xFFFF_FE24 | 0xFFFF_FE35 => 2,
+            0xFFFF_FF20..=0xFFFF_FF23
+            | 0xFFFF_FF27..=0xFFFF_FF29
+            | 0xFFFF_FF09
+            | 0xFFFF_FFAE
+            | 0xFFFF_FFB3
+            | 0xFFFF_FFDE
+            | 0xFFFF_FFE4
+            | 0xFFFF_FE22
+            | 0xFFFF_FE23
+            | 0xFFFF_FE25..=0xFFFF_FE2F
+            | 0xFFFF_FE32..=0xFFFF_FE34
+            | 0xFFFF_FEA1
+            | 0xFFFF_FEA2 => 1,
+            // Global functions.
+            0xFFFF_FF40..=0xFFFF_FF42 | 0xFFFF_FF44..=0xFFFF_FF47 => 1,
+            0xFFFF_FF43 => 2,
+            // Promise statics / prototype.
+            0xFFFF_FFCB => 2,
+            0xFFFF_FFCC | 0xFFFF_FFCD | 0xFFFF_FFD5..=0xFFFF_FFD8 | 0xFFFF_FE52 | 0xFFFF_FE53 => 1,
+            0xFFFF_FFCF => 1,
+            // Map / Set prototype.
+            0xFFFF_FFED => 1,
+            0xFFFF_FFEE => 2,
+            0xFFFF_FFEF | 0xFFFF_FFF0 | 0xFFFF_FFF5 => 1,
+            0xFFFF_FFF6..=0xFFFF_FFFC => match code {
+                0xFFFF_FFF6 | 0xFFFF_FFF7 | 0xFFFF_FFF8 | 0xFFFF_FFFC => 1,
+                _ => 0,
+            },
+            0xFFFF_FE91..=0xFFFF_FE97 => 1,
+            _ => 0,
+        }
     }
 
     /// Function .name (Batch PAH22), composing "bound " recursively.
@@ -23116,6 +23374,19 @@ impl<'m> DynVm<'m> {
             return Some(format!("bound {base}"));
         }
         if let Some(t) = self.tmpl_by_idx(cl.func) {
+            // Function expressions/arrows carry a synthetic template
+            // name; recover a declared name from the source slice.
+            // Anonymous expressions have no own name (never leak
+            // `__closure_N`); Node's inferred names are a separate
+            // NamedEvaluation surface.
+            if t.name.starts_with("__closure_") {
+                return Some(
+                    t.source
+                        .as_deref()
+                        .and_then(inspect_source_fn_name)
+                        .unwrap_or_default(),
+                );
+            }
             return Some(t.name.clone());
         }
         // The source-name table already names every installed sentinel;
@@ -23253,6 +23524,31 @@ impl<'m> DynVm<'m> {
         }
         self.closure_cache0.insert(0xFFFF_FF00, v.clone());
         v
+    }
+
+    /// JSON namespace object: stringify/parse sentinels (callable
+    /// as values; direct calls keep the bytecode fast path).
+    fn builtin_json(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FEE0) {
+            return v.clone();
+        }
+        let j = self.empty_obj();
+        let _ = self.dyn_field_set(&j, "stringify", Self::sentinel_fn(0xFFFF_FEDC));
+        let _ = self.dyn_field_set(&j, "parse", Self::sentinel_fn(0xFFFF_FEDD));
+        self.closure_cache0.insert(0xFFFF_FEE0, j.clone());
+        j
+    }
+
+    /// console namespace object: log sentinel (callable as a value;
+    /// direct console.log calls keep the bytecode fast path).
+    fn builtin_console(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FEE1) {
+            return v.clone();
+        }
+        let c = self.empty_obj();
+        let _ = self.dyn_field_set(&c, "log", Self::sentinel_fn(0xFFFF_FEDF));
+        self.closure_cache0.insert(0xFFFF_FEE1, c.clone());
+        c
     }
 
     /// Math builtin object (Batch FR): sentinel-fn fields.
@@ -24431,6 +24727,22 @@ impl<'m> DynVm<'m> {
             None | Some(Value::Void) | Some(Value::Null) | Some(Value::Tdz) | Some(Value::Hole) => {
                 self.empty_obj()
             }
+            // Symbol primitives are tagged Arr values; Object(sym)
+            // must box them into a Symbol wrapper object (typeof
+            // "object", instanceof Symbol, JSON "{}").
+            Some(v @ Value::Arr(_)) if symbol_desc(v).is_some() => {
+                let obj = self.empty_obj();
+                self.set_hidden_field(&obj, "__anagama_symbol_box", v.clone());
+                let ctor = self.symbol_ctor();
+                let proto = match &ctor {
+                    Value::Fn(cl) => self.ensure_proto(cl),
+                    _ => Value::Void,
+                };
+                if !matches!(proto, Value::Void) {
+                    self.set_proto_link(&obj, proto);
+                }
+                obj
+            }
             Some(
                 v @ (Value::Obj { .. }
                 | Value::Arr(_)
@@ -24902,6 +25214,12 @@ impl<'m> DynVm<'m> {
             Value::Hole => return Ok(Value::Void),
             other => other,
         };
+        // Boxed Symbol wrapper: Symbol.prototype[@@toPrimitive]
+        // yields the primitive symbol (String(Object(Symbol())) then
+        // throws TypeError, as in Node).
+        if let Some(inner) = self.symbol_box_inner(v) {
+            return Ok(inner);
+        }
         // Batch PAG: symbol-tagged Arrs are already primitives
         // (pass through — loose-eq/strict compare them directly).
         if symbol_desc(v).is_some() {
@@ -26467,7 +26785,7 @@ impl<'m> DynVm<'m> {
                 || cl.func == 0xFFFF_FE42
                 || (0xFFFF_FEB8..=0xFFFF_FEBA).contains(&cl.func)
                 || cl.func == 0xFFFF_FE21
-                || matches!(cl.func, 0xFFFF_FED7 | 0xFFFF_FED8)
+                || matches!(cl.func, 0xFFFF_FED7 | 0xFFFF_FED8 | 0xFFFF_FEDE)
                 || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
                 || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF1F | 0xFFFF_FF5F | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FFE7..=0xFFFF_FFEA | 0xFFFF_FFED..=0xFFFF_FFFC | 0xFFFF_FFCB..=0xFFFF_FFCD | 0xFFFF_FE43..=0xFFFF_FE44 | 0xFFFF_FE48..=0xFFFF_FE4B | 0xFFFF_FE4D..=0xFFFF_FE51 | 0xFFFF_FE55 | 0xFFFF_FE75 | 0xFFFF_FE77 | 0xFFFF_FE37 | 0xFFFF_FE79..=0xFFFF_FE7B)
                 || (0xFFFF_FE60..=0xFFFF_FE6F).contains(&cl.func)
@@ -26627,7 +26945,7 @@ impl<'m> DynVm<'m> {
         let tmpl = self
             .tmpl_by_idx(cl.func)
             .ok_or_else(|| format!("D0 closure func index {} out of range", cl.func))?;
-        let mut locals2: Vec<Value> = vec![Value::Void; tmpl.locals.len()];
+        let mut locals2: Vec<Value> = self.initial_locals(&tmpl);
         for (i, a) in argv
             .iter()
             .take(tmpl.params.len().saturating_sub(tmpl.this_offset))
@@ -26733,22 +27051,26 @@ impl<'m> DynVm<'m> {
             };
             return Ok((m, false));
         }
-        let st = self.iter_states.get_mut(&key).expect("identity checked");
-        let array_src = st.array.as_ref().map(|s| (s.target.clone(), s.kind));
-        let step = if let Some((target, kind)) = array_src {
-            let len = Self::array_iter_len(&target);
-            if st.index < len {
-                let src = ArrayIterSource { target, kind };
-                let v = Self::array_iter_step(&src, st.index);
-                st.index += 1;
-                (v, false)
-            } else {
+        let array_src = self.iter_states.get(&key).and_then(|st| st.array.clone());
+        if let Some(src) = array_src {
+            let idx = self.iter_states.get(&key).map(|st| st.index).unwrap_or(0);
+            let len = self.array_iter_len(&src)?;
+            if idx < len {
+                let v = self.array_iter_step(&src, idx)?;
+                if let Some(st) = self.iter_states.get_mut(&key) {
+                    st.index = idx + 1;
+                }
+                return Ok((v, false));
+            }
+            if let Some(st) = self.iter_states.get_mut(&key) {
                 // Spec: an exhausted array iterator drops its target
                 // and stays done even if the array grows later.
                 st.array = None;
-                (Value::Void, true)
             }
-        } else if st.index < st.items.len() {
+            return Ok((Value::Void, true));
+        }
+        let st = self.iter_states.get_mut(&key).expect("identity checked");
+        let step = if st.index < st.items.len() {
             let v = st.items[st.index].clone();
             st.index += 1;
             (v, false)
@@ -26804,24 +27126,28 @@ impl<'m> DynVm<'m> {
             }
             return Ok(Some(out));
         }
+        let has_array = self
+            .iter_states
+            .get(&key)
+            .map(|st| dyn_eq(&st.owner, v) && st.array.is_some())
+            .unwrap_or(false);
+        if has_array {
+            let mut out = Vec::new();
+            loop {
+                let (val, done) = self.iter_next_step(v)?;
+                if done {
+                    break;
+                }
+                out.push(val);
+            }
+            return Ok(Some(out));
+        }
         let st = match self.iter_states.get_mut(&key) {
             Some(st) => st,
             None => return Ok(None),
         };
         if !dyn_eq(&st.owner, v) {
             return Ok(None);
-        }
-        if let Some(src) = st.array.take() {
-            let len = Self::array_iter_len(&src.target);
-            let items: Vec<Value> = (st.index..len)
-                .map(|i| Self::array_iter_step(&src, i))
-                .collect();
-            // A drained array iterator becomes an empty, done snapshot:
-            // it cannot be revived by later array growth, and repeated
-            // drains see no items.
-            st.index = 0;
-            st.items = Vec::new();
-            return Ok(Some(items));
         }
         let start = st.index.min(st.items.len());
         let items = st.items[start..].to_vec();
@@ -27189,34 +27515,57 @@ impl<'m> DynVm<'m> {
         self.reject_promise(key, error);
     }
 
-    /// Current length of a live array-iterator target (holes count).
-    fn array_iter_len(target: &Value) -> usize {
-        match target {
+    /// Current length of a live array-iterator source (holes count).
+    /// Generic/proxy sources read `length` through Get on every step.
+    fn array_iter_len(&mut self, src: &ArrayIterSource) -> Result<usize, DynFlow> {
+        if src.lazy {
+            let len_v = if self.proxy_state_of(&src.target).is_some() {
+                self.proxy_get(&src.target, &Value::Str("length".to_string()))?
+            } else {
+                self.field_get_value(&src.target, "length")
+            };
+            let len_f = to_number_js(&len_v);
+            return Ok(if len_f.is_nan() || len_f <= 0.0 {
+                0
+            } else {
+                len_f.min(9_007_199_254_740_991.0) as usize
+            });
+        }
+        Ok(match &src.target {
             Value::Arr(a) => a.borrow().elems.len(),
             _ => 0,
-        }
+        })
     }
 
-    /// Element `i` of a live array-iterator target: holes and
-    /// out-of-range indices read as undefined.
-    fn array_iter_elem(target: &Value, i: usize) -> Value {
-        match target {
+    /// Element `i` of a live array-iterator source: holes and
+    /// out-of-range indices read as undefined. Generic sources read
+    /// the index through Get on every step.
+    fn array_iter_elem(&mut self, src: &ArrayIterSource, i: usize) -> Result<Value, DynFlow> {
+        if src.lazy {
+            let key = Value::Str(i.to_string());
+            return Ok(if self.proxy_state_of(&src.target).is_some() {
+                self.proxy_get(&src.target, &key)?
+            } else {
+                self.field_get_value(&src.target, &i.to_string())
+            });
+        }
+        Ok(match &src.target {
             Value::Arr(a) => match a.borrow().elems.get(i) {
                 Some(Value::Hole) | None => Value::Void,
                 Some(v) => v.clone(),
             },
             _ => Value::Void,
-        }
+        })
     }
 
     /// One step of a live array iterator at index `i`.
-    fn array_iter_step(src: &ArrayIterSource, i: usize) -> Value {
-        let elem = Self::array_iter_elem(&src.target, i);
-        match src.kind {
+    fn array_iter_step(&mut self, src: &ArrayIterSource, i: usize) -> Result<Value, DynFlow> {
+        let elem = self.array_iter_elem(src, i)?;
+        Ok(match src.kind {
             ArrayIterKind::Keys => Value::Num(i as f64),
             ArrayIterKind::Values => elem,
             ArrayIterKind::Entries => Self::arr_value(vec![Value::Num(i as f64), elem]),
-        }
+        })
     }
 
     /// Prototype for iterator objects of one flavor (PAH49): `next`,
@@ -28207,6 +28556,7 @@ impl<'m> DynVm<'m> {
     /// Allocate a live array iterator object (PAH48) over `target`.
     fn new_array_iter(&mut self, target: Value, kind: ArrayIterKind) -> Value {
         let obj = self.empty_obj();
+        let lazy = !matches!(target, Value::Arr(_));
         if let Some(key) = Self::obj_key(&obj) {
             self.iter_states.insert(
                 key,
@@ -28214,7 +28564,7 @@ impl<'m> DynVm<'m> {
                     owner: obj.clone(),
                     items: Vec::new(),
                     index: 0,
-                    array: Some(ArrayIterSource { target, kind }),
+                    array: Some(ArrayIterSource { target, kind, lazy }),
                     regex: None,
                     helper: None,
                 },
@@ -31121,7 +31471,7 @@ impl<'m> DynVm<'m> {
             // receiver prefix and their captures.
             if matches!(
                 cl.func,
-                URL_GET_CODE | URL_SET_CODE | 0xFFFF_FED7 | 0xFFFF_FED8
+                URL_GET_CODE | URL_SET_CODE | 0xFFFF_FED7 | 0xFFFF_FED8 | 0xFFFF_FEDE
             ) {
                 return self.call_fn_value_this(f, recv, args);
             }
@@ -31131,7 +31481,7 @@ impl<'m> DynVm<'m> {
             .tmpl_by_idx(cl.func)
             .ok_or_else(|| format!("D0 closure func index {} out of range", cl.func))?
             .clone();
-        let mut locals2: Vec<Value> = vec![Value::Void; tmpl.locals.len()];
+        let mut locals2: Vec<Value> = self.initial_locals(&tmpl);
         if tmpl.this_offset == 1 && !locals2.is_empty() {
             locals2[0] = recv.clone();
         }
@@ -32308,6 +32658,7 @@ impl<'m> DynVm<'m> {
             source: None,
             generator: false,
             async_fn: false,
+            runtime_global: false,
             code: vec![
                 ByteInst::LoadLocal(0),
                 ByteInst::FieldGet(field.to_string()),
@@ -32339,6 +32690,7 @@ impl<'m> DynVm<'m> {
             source: None,
             generator: false,
             async_fn: false,
+            runtime_global: false,
             code: vec![ByteInst::LoadLocal(0), ByteInst::Return],
         });
         Value::Fn(Rc::new(anagama_interp::ClosureVal {
@@ -32371,6 +32723,7 @@ impl<'m> DynVm<'m> {
             source: None,
             generator: false,
             async_fn: false,
+            runtime_global: false,
             code: vec![ByteInst::LoadGlobal(gi), ByteInst::Return],
         });
         Value::Fn(Rc::new(anagama_interp::ClosureVal {
@@ -32972,6 +33325,9 @@ impl<'m> DynVm<'m> {
                 *site += tbase;
             }
         }
+        if fname == "anonymous" {
+            tmpl.runtime_global = true;
+        }
         self.extra_fns.push(tmpl.clone());
         Ok(tmpl)
     }
@@ -33116,7 +33472,7 @@ impl<'m> DynVm<'m> {
         let meta = self.empty_obj();
         let marker = self.null_proto();
         self.set_proto_link(&meta, marker);
-        let resolve = Self::fn_with_captures(0xFFFF_FEDC, vec![Value::Str(path.clone())]);
+        let resolve = Self::fn_with_captures(0xFFFF_FED9, vec![Value::Str(path.clone())]);
         let _ = self.dyn_field_set(&meta, "dirname", Value::Str(dirname));
         let _ = self.dyn_field_set(&meta, "filename", Value::Str(path.clone()));
         let _ = self.dyn_field_set(&meta, "main", Value::Bool(is_main));
@@ -35600,6 +35956,8 @@ impl<'m> DynVm<'m> {
                         61 => self.urlsp_ctor(),
                         62 => self.sentinel_cached(0xFFFF_FEDA),
                         63 => self.sentinel_cached(0xFFFF_FEDB),
+                        64 => self.builtin_json(),
+                        65 => self.builtin_console(),
                         _ => self.builtin_math(),
                     };
                     stack.push(v);
@@ -35632,7 +35990,7 @@ impl<'m> DynVm<'m> {
                     };
                     // Seed same-named caller locals (reads; cell
                     // locals stay shared) and host globals.
-                    let mut locals2: Vec<Value> = vec![Value::Void; tmpl.locals.len()];
+                    let mut locals2: Vec<Value> = self.initial_locals(&tmpl);
                     for (i, name) in tmpl.locals.iter().enumerate() {
                         let gval = self
                             .module
@@ -36417,7 +36775,7 @@ impl<'m> DynVm<'m> {
                     // Batch PAH53: construction marker for the class
                     // constructor guard (removed after the call).
                     self.mark_constructing(&obj, Value::Fn(cl.clone()));
-                    let mut locals2: Vec<Value> = vec![Value::Void; tmpl.locals.len()];
+                    let mut locals2: Vec<Value> = self.initial_locals(&tmpl);
                     if tmpl.this_offset == 1 && !locals2.is_empty() {
                         locals2[0] = obj.clone();
                     }
@@ -36612,7 +36970,7 @@ impl<'m> DynVm<'m> {
                         .tmpl_by_idx(cl.func)
                         .ok_or_else(|| format!("D0 closure func index {} out of range", cl.func))?
                         .clone();
-                    let mut locals2: Vec<Value> = vec![Value::Void; tmpl.locals.len()];
+                    let mut locals2: Vec<Value> = self.initial_locals(&tmpl);
                     if tmpl.this_offset == 1 && !locals2.is_empty() {
                         locals2[0] = recv.clone();
                     }
@@ -36777,7 +37135,7 @@ impl<'m> DynVm<'m> {
                         .tmpl_by_idx(cl.func)
                         .ok_or_else(|| format!("D0 closure func index {} out of range", cl.func))?
                         .clone();
-                    let mut locals2: Vec<Value> = vec![Value::Void; tmpl.locals.len()];
+                    let mut locals2: Vec<Value> = self.initial_locals(&tmpl);
                     if tmpl.this_offset == 1 && !locals2.is_empty() {
                         locals2[0] = recv.clone();
                     }
@@ -36876,7 +37234,7 @@ impl<'m> DynVm<'m> {
                         stack.push(pobj);
                         continue;
                     }
-                    let mut locals2: Vec<Value> = vec![Value::Void; tmpl.locals.len()];
+                    let mut locals2: Vec<Value> = self.initial_locals(&tmpl);
                     for (i, a) in argv
                         .iter()
                         .take(tmpl.params.len().saturating_sub(tmpl.this_offset))
@@ -36977,7 +37335,7 @@ impl<'m> DynVm<'m> {
                         stack.push(pobj);
                         continue;
                     }
-                    let mut locals2: Vec<Value> = vec![Value::Void; tmpl.locals.len()];
+                    let mut locals2: Vec<Value> = self.initial_locals(&tmpl);
                     for (i, a) in argv
                         .iter()
                         .take(tmpl.params.len().saturating_sub(tmpl.this_offset))
@@ -38826,6 +39184,7 @@ impl<'m> DynVm<'m> {
                                     0xFFFF_FFEB => self.map_proto(),
                                     0xFFFF_FFEC => self.set_proto(),
                                     0xFFFF_FF48 => self.string_proto(),
+                                    0xFFFF_FFC8 => self.promise_proto(),
                                     _ => self.ensure_proto(cl),
                                 };
                                 stack.push(p);
@@ -43091,6 +43450,7 @@ console.log(r.w);
                 source: None,
                 generator: false,
                 async_fn: false,
+                runtime_global: false,
                 code: vec![ByteInst::LoadLocal(3), ByteInst::Return],
             }],
             globals: vec![],
@@ -43121,6 +43481,7 @@ console.log(r.w);
                 source: None,
                 generator: false,
                 async_fn: false,
+                runtime_global: false,
                 code: vec![
                     ByteInst::ConstNum(1.0),
                     ByteInst::StoreLocal(2),
@@ -43156,6 +43517,7 @@ console.log(r.w);
                 source: None,
                 generator: false,
                 async_fn: false,
+                runtime_global: false,
                 code: vec![ByteInst::LoadLocal(0), ByteInst::Return],
             }],
             globals: vec![],

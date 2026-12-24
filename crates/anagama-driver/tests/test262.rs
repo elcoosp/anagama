@@ -3060,6 +3060,88 @@ console.log("\ud800".isWellFormed(), "ab".isWellFormed());
 console.log(JSON.stringify("\ud800".toWellFormed()));
 "#,
     ),
+    (
+        "d0-proxy-array-iterator-lazy",
+        r#"const log = [];
+const arr = [10, 20, 30];
+const p = new Proxy(arr, { get(t, k, r) { log.push(String(k)); return Reflect.get(t, k, r); } });
+const out = [];
+for (const v of p) { out.push(v); }
+console.log(out.join(","));
+console.log(log.join(","));
+log.length = 0;
+const it = Array.prototype.values.call(p);
+console.log(JSON.stringify(it.next()), JSON.stringify(it.next()));
+console.log(log.join(","));
+arr.push(40);
+console.log(JSON.stringify(it.next()));
+console.log(log.join(","));
+"#,
+    ),
+    (
+        "d0-new-function-scope",
+        r#"var y = 1;
+const f = new Function("return y");
+try { console.log(f()); } catch (e) { console.log(e.name + ":" + (e instanceof ReferenceError)); }
+console.log(new Function("return typeof y")());
+console.log(new Function("return typeof setTimeout")());
+console.log(new Function("a", "b", "return a + b")(2, 3));
+function g() { var y = 9; return new Function("return y"); }
+try { console.log(g()()); } catch (e) { console.log(e.name); }
+"#,
+    ),
+    (
+        "d0-bound-named-fn-expr",
+        r#"const f = function named() { return 1; };
+console.log(f.name);
+const b = f.bind(null);
+const d = Object.getOwnPropertyDescriptor(b, "name");
+console.log(b.name, d.value, d.writable, d.enumerable, d.configurable);
+const bb = b.bind(null);
+console.log(bb.name);
+"#,
+    ),
+    (
+        "d0-builtin-length-arity",
+        r#"console.log(Function.length, Function.prototype.length, Object.length, Array.length, String.length, Number.length, Boolean.length, Symbol.length, BigInt.length, RegExp.length);
+console.log(JSON.stringify.length, JSON.parse.length, console.log.length);
+console.log(Math.max.length, Math.min.length, Math.pow.length, parseInt.length, parseFloat.length);
+console.log(Function.prototype.call.length, Function.prototype.apply.length, Function.prototype.bind.length, Function.prototype.toString.length);
+console.log(Array.prototype.map.length, Array.prototype.reduce.length, Array.prototype.slice.length, Array.prototype.values.length, Array.isArray.length);
+console.log(String.prototype.slice.length, String.prototype.includes.length, String.prototype.trim.length);
+console.log(Object.keys.length, Object.assign.length, Object.defineProperty.length, Object.getOwnPropertyDescriptor.length, Object.prototype.hasOwnProperty.length);
+console.log(Reflect.get.length, Reflect.set.length, Promise.length, Promise.prototype.then.length);
+"#,
+    ),
+    (
+        "d0-json-console-prototype-reads",
+        r#"console.log(JSON.stringify.prototype, JSON.parse.prototype, console.log.prototype);
+console.log(typeof JSON.stringify, typeof JSON.parse, typeof console.log);
+console.log(JSON.stringify.name, JSON.parse.name, console.log.name);
+const f = JSON.stringify;
+console.log(f({a:1}));
+const g = JSON.parse;
+console.log(g('{"b":2}').b);
+const log = console.log;
+log("via-ref", JSON.stringify.length);
+"#,
+    ),
+    (
+        "d0-object-symbol-boxing",
+        r#"const s = Symbol("box");
+console.log(JSON.stringify(s));
+console.log(JSON.stringify(Object(s)));
+console.log(JSON.stringify({ s: s, b: Object(s) }));
+const b = Object(s);
+console.log(typeof b, b instanceof Symbol, b.valueOf() === s, b.description);
+console.log(Object.prototype.toString.call(b), Object.prototype.toString.call(s));
+console.log(Object.keys(b).length);
+console.log(b.toString());
+try { console.log(String(b)); } catch (e) { console.log(e.name + ":" + e.message); }
+console.log(String(s));
+console.log(Object.getPrototypeOf(b) === Symbol.prototype);
+"#,
+    ),
 ];
 
 type ModFile<'a> = (&'a str, &'a str);
