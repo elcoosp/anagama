@@ -58,7 +58,7 @@ pub fn normalize_flags(flags: &str) -> Result<String, String> {
 
 /// Length of a JS string in UTF-16 code units.
 pub fn utf16_len(s: &str) -> usize {
-    s.encode_utf16().count()
+    crate::js_units(s).len()
 }
 
 /// Byte offset in `s` for a UTF-16 unit index. A `u`/`v` lastIndex
@@ -81,7 +81,7 @@ fn unit_to_byte(s: &str, unit: usize) -> usize {
 
 /// UTF-16 unit index of a byte offset that sits on a char boundary.
 fn byte_to_unit(s: &str, byte: usize) -> usize {
-    s[..byte.min(s.len())].encode_utf16().count()
+    crate::js_units(&s[..byte.min(s.len())]).len()
 }
 
 /// A `u`/`v` lastIndex inside the low half of a surrogate pair aligns
@@ -131,32 +131,13 @@ pub fn advance_unit(s: &str, unit: usize, unicode: bool) -> usize {
 /// a partially selected surrogate pair contributes U+FFFD per unit
 /// (lone surrogates are unrepresentable in a Rust string).
 pub fn unit_slice(s: &str, start: usize, end: usize) -> String {
+    let units = crate::js_units(s);
+    let start = start.min(units.len());
+    let end = end.min(units.len());
     if start >= end {
         return String::new();
     }
-    let mut out = String::new();
-    let mut u = 0usize;
-    for ch in s.chars() {
-        let len = ch.len_utf16();
-        let (c0, c1) = (u, u + len);
-        u = c1;
-        if c1 <= start {
-            continue;
-        }
-        if c0 >= end {
-            break;
-        }
-        let lo = start.max(c0);
-        let hi = end.min(c1);
-        if lo == c0 && hi == c1 {
-            out.push(ch);
-        } else {
-            for _ in lo..hi {
-                out.push('\u{FFFD}');
-            }
-        }
-    }
-    out
+    crate::js_from_units(&units[start..end])
 }
 
 // ---------- lossless code-unit view ----------
@@ -911,7 +892,7 @@ struct SubjectView {
 
 impl SubjectView {
     fn new(s: &str, start_marks: bool, end_marks: bool) -> Self {
-        let units: Vec<u16> = s.encode_utf16().collect();
+        let units: Vec<u16> = crate::js_units(s);
         let total = units.len();
         let mut encoded = String::new();
         let mut bounds = vec![0usize];
@@ -4381,11 +4362,15 @@ mod tests {
             units(&m.iter().map(|s| s.as_str()).collect::<Vec<_>>()),
             [1, 1, 1, 1]
         );
-        // Surrogate halves are unrepresentable: U+FFFD, one unit each.
-        assert_eq!(m, ["a", "\u{FFFD}", "\u{FFFD}", "b"]);
+        // Lone halves round-trip as internal markers, one unit each.
+        let hs = crate::js_lone_surrogate_char(0xD83D).to_string();
+        let ls = crate::js_lone_surrogate_char(0xDE00).to_string();
+        assert_eq!(m, ["a", hs.as_str(), ls.as_str(), "b"]);
 
         let pairs = host_match("..", "", "a😀b").unwrap();
-        assert_eq!(pairs, ["a\u{FFFD}", "\u{FFFD}b"]);
+        let hl = format!("a{hs}");
+        let lr = format!("{ls}b");
+        assert_eq!(pairs, [hl.as_str(), lr.as_str()]);
 
         // `u` keeps scalar semantics: one match for the astral char.
         assert_eq!(host_match(".", "u", "a😀b").unwrap(), ["a", "😀", "b"]);
@@ -4396,7 +4381,8 @@ mod tests {
         let hs = host_exec("[\\uD800-\\uDBFF]", "", "😀").unwrap().unwrap();
         assert_eq!(hs.index, 0);
         assert_eq!(hs.end, 1);
-        assert_eq!(hs.groups[0].as_deref(), Some("\u{FFFD}"));
+        let hs_ch = crate::js_lone_surrogate_char(0xD83D).to_string();
+        assert_eq!(hs.groups[0].as_deref(), Some(hs_ch.as_str()));
 
         let ls = host_exec("[\\uDE00]", "", "a😀b").unwrap().unwrap();
         assert_eq!((ls.index, ls.end), (2, 3));
@@ -4621,7 +4607,8 @@ mod tests {
         // A match inside a lookahead still maps to unit offsets.
         let m = host_exec("(?=(.))", "", "😀").unwrap().unwrap();
         assert_eq!((m.index, m.end), (0, 0));
-        assert_eq!(m.groups[1].as_deref(), Some("\u{FFFD}"));
+        let hs_ch = crate::js_lone_surrogate_char(0xD83D).to_string();
+        assert_eq!(m.groups[1].as_deref(), Some(hs_ch.as_str()));
         // Bounded repeat and lazy order.
         let m = host_exec("(a{2,3}?)b", "", "aaab").unwrap().unwrap();
         assert_eq!(m.groups[1].as_deref(), Some("aaa"));

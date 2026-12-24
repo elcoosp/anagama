@@ -4519,25 +4519,23 @@ fn json_value_identity(v: &Value) -> Option<usize> {
 /// the UTF-8-backed value type, so the dangling half degrades to U+FFFD
 /// (recorded; Node keeps the lone surrogate).
 fn truncate_utf16(s: &str, max: usize) -> String {
-    let mut out = String::new();
-    let mut n = 0usize;
-    for c in s.chars() {
-        let w = c.len_utf16();
-        if n + w > max {
-            if n < max {
-                out.push('\u{FFFD}');
-            }
-            break;
-        }
-        out.push(c);
-        n += w;
-    }
-    out
+    let mut units = anagama_interp::js_units(s);
+    units.truncate(max);
+    anagama_interp::js_from_units(&units)
 }
 
 fn json_quote(s: &str) -> String {
     let mut out = String::from("\"");
     for c in s.chars() {
+        let cp = c as u32;
+        if (anagama_interp::JS_LONE_SURROGATE_BASE..=anagama_interp::JS_LONE_SURROGATE_BASE + 0x7FF)
+            .contains(&cp)
+        {
+            // Well-formed JSON.stringify escapes a lone surrogate half.
+            let unit = 0xD800 + (cp - anagama_interp::JS_LONE_SURROGATE_BASE);
+            out.push_str(&format!("\\u{unit:04x}"));
+            continue;
+        }
         match c {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
@@ -4710,10 +4708,13 @@ fn path_arg(argv: &[Value], i: usize) -> Result<String, String> {
 /// Encode a string to bytes per Buffer encoding (Batch GI).
 fn encode_bytes(s: &str, enc: &str) -> Result<Vec<u8>, String> {
     match enc {
-        "utf8" | "utf-8" => Ok(s.as_bytes().to_vec()),
+        "utf8" | "utf-8" => Ok(String::from_utf16_lossy(&anagama_interp::js_units(s)).into_bytes()),
         // Node encodes latin1 over UTF-16 code units, truncating each
         // to a byte (astral characters become their surrogate bytes).
-        "latin1" | "binary" => Ok(s.encode_utf16().map(|u| u as u8).collect()),
+        "latin1" | "binary" => Ok(anagama_interp::js_units(s)
+            .into_iter()
+            .map(|u| u as u8)
+            .collect()),
         "ascii" => Ok(s.bytes().map(|b| b & 0x7F).collect()),
         // Node's hex decoder consumes complete valid pairs and stops at
         // the first invalid or dangling one (never throws).
@@ -4741,7 +4742,7 @@ fn encode_bytes(s: &str, enc: &str) -> Result<Vec<u8>, String> {
         "base64" | "base64url" => base64_decode(s),
         "utf16le" => {
             let mut out = Vec::new();
-            for u in s.encode_utf16() {
+            for u in anagama_interp::js_units(s) {
                 out.extend_from_slice(&u.to_le_bytes());
             }
             Ok(out)
@@ -6076,7 +6077,7 @@ fn live_elems(v: &Value) -> Vec<Value> {
 /// JS string ordering compares UTF-16 code units, not Unicode scalar
 /// values (a supplementary character sorts before U+E000..U+FFFF).
 fn js_string_cmp(a: &str, b: &str) -> std::cmp::Ordering {
-    a.encode_utf16().cmp(b.encode_utf16())
+    anagama_interp::js_string_cmp(a, b)
 }
 
 /// Below this length V8 sorts directly with binary insertion sort
@@ -7360,7 +7361,7 @@ fn str_method_value(
                 return Err("TypeError: Cannot convert a Symbol value to a string".into());
             }
             let other = arg.to_display();
-            Value::Num(match s.cmp(&other) {
+            Value::Num(match js_string_cmp(s, &other) {
                 std::cmp::Ordering::Less => -1.0,
                 std::cmp::Ordering::Equal => 0.0,
                 std::cmp::Ordering::Greater => 1.0,
@@ -7372,10 +7373,11 @@ fn str_method_value(
                 if symbol_direct(a) {
                     return Err("TypeError: Cannot convert a Symbol value to a string".into());
                 }
-                out.push_str(&match a {
+                let part = match a {
                     Value::Str(x) => x.clone(),
                     other => other.to_display(),
-                });
+                };
+                out = anagama_interp::js_concat(&out, &part);
             }
             Value::Str(out)
         }
@@ -7472,7 +7474,7 @@ fn str_method_value(
             if pos < 0.0 {
                 return Ok(Value::Void);
             }
-            let units: Vec<u16> = s.encode_utf16().collect();
+            let units = anagama_interp::js_units(s);
             let i = pos as usize;
             if i >= units.len() {
                 return Ok(Value::Void);
@@ -7510,27 +7512,12 @@ fn str_method_value(
             if pad.is_empty() {
                 return Ok(Value::Str(s.to_string()));
             }
-            let need = (target - cur as f64) as usize;
-            let mut fill = String::new();
-            let mut units = 0usize;
-            'fill: loop {
-                for c in pad.chars() {
-                    let n = c.len_utf16();
-                    if units + n > need {
-                        break 'fill;
-                    }
-                    fill.push(c);
-                    units += n;
-                    if units == need {
-                        break 'fill;
-                    }
-                }
-            }
-            if method == "padStart" {
-                Value::Str(format!("{fill}{s}"))
-            } else {
-                Value::Str(format!("{s}{fill}"))
-            }
+            Value::Str(anagama_interp::utf16_pad(
+                s,
+                target as i64,
+                &pad,
+                method == "padStart",
+            ))
         }
         "repeat" => {
             // Batch HT: String.prototype.repeat(count).
@@ -7554,7 +7541,7 @@ fn str_method_value(
                 return Ok(Value::Void);
             }
             return Ok(anagama_interp::utf16_char_at(s, i as usize)
-                .map(|c| Value::Str(c.to_string()))
+                .map(Value::Str)
                 .unwrap_or(Value::Void));
         }
         "charAt" => {
@@ -7563,11 +7550,11 @@ fn str_method_value(
             // unrepresentable and reads "").
             let i = args.first().map(to_number_js).unwrap_or(0.0).trunc();
             let ch = if i < 0.0 {
-                ""
+                String::new()
             } else {
-                anagama_interp::utf16_char_at(s, i as usize).unwrap_or("")
+                anagama_interp::utf16_char_at(s, i as usize).unwrap_or_default()
             };
-            Value::Str(ch.to_string())
+            Value::Str(ch)
         }
         "substring" => {
             // D9: indices are UTF-16 code units; NaN/negative clamp
@@ -7640,7 +7627,7 @@ fn str_method_value(
             // so this half needs no representation compromise).
             let raw = args.first().map(to_number_js).unwrap_or(0.0);
             let i = if raw.is_nan() { 0 } else { raw.trunc() as i64 };
-            let units: Vec<u16> = s.encode_utf16().collect();
+            let units = anagama_interp::js_units(s);
             if i < 0 || i >= units.len() as i64 {
                 Value::Num(f64::NAN)
             } else {
@@ -7712,15 +7699,49 @@ fn str_method_value(
             Value::Str(anagama_interp::str_replace(s, &needle, &repl, true))
         }
         "isWellFormed" => {
-            // Stored strings are UTF-8 scalar values: a lone UTF-16
-            // surrogate half degrades to U+FFFD at creation (recorded),
-            // so every representable string is well-formed.
-            Value::Bool(true)
+            let units = anagama_interp::js_units(s);
+            let mut ok = true;
+            let mut i = 0;
+            while i < units.len() {
+                let u = units[i];
+                if (0xD800..=0xDBFF).contains(&u) {
+                    if i + 1 < units.len() && (0xDC00..=0xDFFF).contains(&units[i + 1]) {
+                        i += 2;
+                        continue;
+                    }
+                    ok = false;
+                    break;
+                }
+                if (0xDC00..=0xDFFF).contains(&u) {
+                    ok = false;
+                    break;
+                }
+                i += 1;
+            }
+            Value::Bool(ok)
         }
         "toWellFormed" => {
-            // Same representation limit: no lone surrogate can exist
-            // in a stored string, so the well-formed copy is itself.
-            Value::Str(s.to_string())
+            let units = anagama_interp::js_units(s);
+            let mut fixed: Vec<u16> = Vec::with_capacity(units.len());
+            let mut i = 0;
+            while i < units.len() {
+                let u = units[i];
+                if (0xD800..=0xDBFF).contains(&u) {
+                    if i + 1 < units.len() && (0xDC00..=0xDFFF).contains(&units[i + 1]) {
+                        fixed.push(u);
+                        fixed.push(units[i + 1]);
+                        i += 2;
+                        continue;
+                    }
+                    fixed.push(0xFFFD);
+                } else if (0xDC00..=0xDFFF).contains(&u) {
+                    fixed.push(0xFFFD);
+                } else {
+                    fixed.push(u);
+                }
+                i += 1;
+            }
+            Value::Str(anagama_interp::js_from_units(&fixed))
         }
         other => return Err(format!("D0 unsupported string method {other}")),
     })
@@ -7947,7 +7968,9 @@ fn dyn_eq(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Num(x), Value::Num(y)) => x == y,
         (Value::Bool(x), Value::Bool(y)) => x == y,
-        (Value::Str(x), Value::Str(y)) => x == y,
+        (Value::Str(x), Value::Str(y)) => {
+            anagama_interp::js_units(x) == anagama_interp::js_units(y)
+        }
         (Value::Void, Value::Void) => true,
         (Value::Null, Value::Null) => true,
         (Value::Arr(a), Value::Arr(b)) => Rc::ptr_eq(a, b),
@@ -8131,7 +8154,10 @@ fn binop(op: BinOpKind, x: Value, y: Value) -> Result<Value, String> {
             let px = prim_value(&x);
             let py = prim_value(&y);
             if matches!(px, Value::Str(_)) || matches!(py, Value::Str(_)) {
-                Value::Str(format!("{}{}", prim_display(&px), prim_display(&py)))
+                Value::Str(anagama_interp::js_concat(
+                    &prim_display(&px),
+                    &prim_display(&py),
+                ))
             } else {
                 match (&px, &py) {
                     (Value::BigInt(a), Value::BigInt(b)) => Value::BigInt(Rc::new(a.add(b))),
@@ -8233,7 +8259,9 @@ fn binop(op: BinOpKind, x: Value, y: Value) -> Result<Value, String> {
         B::Eq | B::Ne => {
             let eq = match (&x, &y) {
                 (Value::Num(a), Value::Num(b)) => a == b,
-                (Value::Str(a), Value::Str(b)) => a == b,
+                (Value::Str(a), Value::Str(b)) => {
+                    anagama_interp::js_units(a) == anagama_interp::js_units(b)
+                }
                 (Value::Bool(a), Value::Bool(b)) => a == b,
                 (Value::Void, Value::Void) => true,
                 (Value::Null, Value::Null) => true,
@@ -8269,12 +8297,15 @@ fn binop(op: BinOpKind, x: Value, y: Value) -> Result<Value, String> {
             let px = prim_value(&x);
             let py = prim_value(&y);
             let r = match (&px, &py) {
-                (Value::Str(a), Value::Str(b)) => match op {
-                    B::Lt => a < b,
-                    B::Le => a <= b,
-                    B::Gt => a > b,
-                    _ => a >= b,
-                },
+                (Value::Str(a), Value::Str(b)) => {
+                    let ord = js_string_cmp(a, b);
+                    match op {
+                        B::Lt => ord.is_lt(),
+                        B::Le => ord.is_le(),
+                        B::Gt => ord.is_gt(),
+                        _ => ord.is_ge(),
+                    }
+                }
                 // BigInt ordering is exact (NaN makes every
                 // comparison false; f64 never equals through
                 // rounding).
@@ -9314,7 +9345,7 @@ impl<'m> DynVm<'m> {
         for j in 0..len {
             let idx = names.iter().position(|n| *n == j.to_string())?;
             match f.get(idx) {
-                Some(Value::Str(x)) => s.push_str(x),
+                Some(Value::Str(x)) => s = anagama_interp::js_concat(&s, x),
                 _ => return None,
             }
         }
@@ -11671,9 +11702,7 @@ impl<'m> DynVm<'m> {
                     && i < anagama_interp::utf16_len(s)
                 {
                     Some(Value::Str(
-                        anagama_interp::utf16_char_at(s, i)
-                            .unwrap_or("")
-                            .to_string(),
+                        anagama_interp::utf16_char_at(s, i).unwrap_or_default(),
                     ))
                 } else {
                     None
@@ -13372,9 +13401,7 @@ impl<'m> DynVm<'m> {
                 for i in 0..anagama_interp::utf16_len(s) {
                     keys.push(Value::Str(i.to_string()));
                     vals.push(Value::Str(
-                        anagama_interp::utf16_char_at(s, i)
-                            .unwrap_or("")
-                            .to_string(),
+                        anagama_interp::utf16_char_at(s, i).unwrap_or_default(),
                     ));
                 }
             }
@@ -13732,11 +13759,7 @@ impl<'m> DynVm<'m> {
                 } else if let Value::Str(s) = &raw_val {
                     (0..anagama_interp::utf16_len(s))
                         .map(|i| {
-                            Value::Str(
-                                anagama_interp::utf16_char_at(s, i)
-                                    .unwrap_or("")
-                                    .to_string(),
-                            )
+                            Value::Str(anagama_interp::utf16_char_at(s, i).unwrap_or_default())
                         })
                         .collect()
                 } else {
@@ -13777,7 +13800,7 @@ impl<'m> DynVm<'m> {
                     if cp < 0.0 || cp > 0x10FFFF as f64 {
                         return Err(self.throw_class_str("RangeError: Invalid code point"));
                     }
-                    match char::from_u32(cp as u32) {
+                    match anagama_interp::js_char_from_code_point(cp as u32) {
                         Some(c) => out.push(c),
                         None => return Err(self.throw_class_str("RangeError: Invalid code point")),
                     }
@@ -16420,19 +16443,19 @@ impl<'m> DynVm<'m> {
                 return Ok(Value::Str(out));
             }
             0xFFFF_FF8B => {
-                // String.fromCharCode subset (Batch GV).
-                let s: String = argv
+                // String.fromCharCode: UTF-16 code units, combining a
+                // valid pair and preserving lone halves.
+                let units: Vec<u16> = argv
                     .iter()
                     .map(|v| {
                         // Batch NF: ToUint16(ToInteger(x)) wraps
                         // mod 2^16 (a saturating cast lost -1).
                         let t = to_number_js(v);
                         let u = if t.is_nan() { 0.0 } else { t.trunc() };
-                        let n = ((u % 65536.0) + 65536.0) % 65536.0;
-                        char::from_u32(n as u32).unwrap_or('\u{FFFD}')
+                        (((u % 65536.0) + 65536.0) % 65536.0) as u16
                     })
                     .collect();
-                return Ok(Value::Str(s));
+                return Ok(Value::Str(anagama_interp::js_from_units(&units)));
             }
             0xFFFF_FEA2 => {
                 // ES2025 Math.sumPrecise: exact sum of an iterable of
@@ -17307,7 +17330,7 @@ impl<'m> DynVm<'m> {
                             // trailing unit reads "" since a lone half is
                             // unrepresentable); length is not enumerable.
                             for i in 0..anagama_interp::utf16_len(s) {
-                                let ch = anagama_interp::utf16_char_at(s, i).unwrap_or("");
+                                let ch = anagama_interp::utf16_char_at(s, i).unwrap_or_default();
                                 self.dyn_field_set(
                                     &target,
                                     &i.to_string(),
@@ -18235,7 +18258,8 @@ impl<'m> DynVm<'m> {
                     None | Some(Value::Void) => String::new(),
                     Some(v) => self.to_string_vm(v)?,
                 };
-                return Ok(self.make_uint8(s.as_bytes()));
+                let lossy = String::from_utf16_lossy(&anagama_interp::js_units(&s));
+                return Ok(self.make_uint8(lossy.as_bytes()));
             }
             0xFFFF_FEC2 => {
                 // TextEncoder.prototype.encodeInto(src, dest): writes
@@ -18270,7 +18294,23 @@ impl<'m> DynVm<'m> {
                 let mut read = 0usize;
                 let mut written = 0usize;
                 let mut out: Vec<u8> = Vec::new();
-                for c in s.chars() {
+                let units = anagama_interp::js_units(&s);
+                let mut ui = 0usize;
+                while ui < units.len() {
+                    let u = units[ui];
+                    let (c, width) = if (0xD800..=0xDBFF).contains(&u)
+                        && ui + 1 < units.len()
+                        && (0xDC00..=0xDFFF).contains(&units[ui + 1])
+                    {
+                        let cp = 0x10000
+                            + (((u as u32) - 0xD800) << 10)
+                            + ((units[ui + 1] as u32) - 0xDC00);
+                        (char::from_u32(cp).unwrap_or('\u{FFFD}'), 2)
+                    } else if (0xD800..=0xDFFF).contains(&u) {
+                        ('\u{FFFD}', 1)
+                    } else {
+                        (char::from_u32(u as u32).unwrap_or('\u{FFFD}'), 1)
+                    };
                     let mut buf = [0u8; 4];
                     let enc = c.encode_utf8(&mut buf).as_bytes();
                     if written + enc.len() > capacity {
@@ -18278,7 +18318,8 @@ impl<'m> DynVm<'m> {
                     }
                     out.extend_from_slice(enc);
                     written += enc.len();
-                    read += c.len_utf16();
+                    read += width;
+                    ui += width;
                 }
                 Self::byte_window_write(&dest, 0, &out);
                 return Ok(self.b64_pair_result(read, written));
@@ -24154,7 +24195,7 @@ impl<'m> DynVm<'m> {
         let mut s = String::new();
         for val in vals.iter().take(len) {
             if let Value::Str(c) = val {
-                s.push_str(c);
+                s = anagama_interp::js_concat(&s, c);
             }
         }
         Some((s, (0..n).collect()))
@@ -24307,7 +24348,7 @@ impl<'m> DynVm<'m> {
                 // pair's trailing unit reads "" (a lone half cannot be
                 // stored, Node reads the lone surrogate).
                 for i in 0..anagama_interp::utf16_len(s) {
-                    let ch = anagama_interp::utf16_char_at(s, i).unwrap_or("");
+                    let ch = anagama_interp::utf16_char_at(s, i).unwrap_or_default();
                     let _ = self.dyn_field_set(&obj, &i.to_string(), Value::Str(ch.to_string()));
                 }
                 let _ = self.dyn_field_set(
@@ -28039,13 +28080,7 @@ impl<'m> DynVm<'m> {
         }
         if let Value::Str(s) = recv {
             return Ok((0..anagama_interp::utf16_len(s))
-                .map(|i| {
-                    Value::Str(
-                        anagama_interp::utf16_char_at(s, i)
-                            .unwrap_or("")
-                            .to_string(),
-                    )
-                })
+                .map(|i| Value::Str(anagama_interp::utf16_char_at(s, i).unwrap_or_default()))
                 .collect());
         }
         if self.proxy_state_of(recv).is_some() {
@@ -28931,7 +28966,7 @@ impl<'m> DynVm<'m> {
         let obj = self.empty_obj();
         let n = anagama_interp::utf16_len(s);
         for i in 0..n {
-            let ch = anagama_interp::utf16_char_at(s, i).unwrap_or("");
+            let ch = anagama_interp::utf16_char_at(s, i).unwrap_or_default();
             let name = i.to_string();
             let _ = self.dyn_field_set(&obj, &name, Value::Str(ch.to_string()));
             self.set_prop_attrs(
@@ -39418,10 +39453,8 @@ mod tests {
         //   JSON.stringify({a:1}, null, "💥"*6)     === "{\n💥💥💥💥💥\"a\": 1\n}"
         //     (gap.substring(0,10) cuts 10 UTF-16 units = 5 emoji; same
         //      for the literal and the runtime json_gap path)
-        // Recorded subset: the UTF-8-backed value type cannot carry a
-        // lone surrogate. Node gives JSON.stringify("\ud800") ===
-        // "\"\\ud800\"" and JSON.parse of it charCodeAt(0) === 0xD800;
-        // we keep U+FFFD (1 code unit, so lengths still agree).
+        // Lone halves round-trip: JSON.stringify escapes them as
+        // \ud800 and JSON.parse preserves the code unit.
         let (_v, out) = run("console.log(JSON.stringify(\"💥\"));\n\
              console.log(JSON.stringify(\"\\ud800\\udc00\"));\n\
              console.log(JSON.stringify(JSON.parse('\"\\\\ud83d\\\\udca5\"')));\n\
@@ -39443,12 +39476,9 @@ mod tests {
                 "1",
                 "{\n💥💥💥💥💥\"a\": 1\n}",
                 "{\n💥💥💥💥💥\"a\": 1\n}",
-                // Recorded: Node is "\"\\ud800\"".
-                "\"�\"",
-                // Recorded: Node is "\"a\\ud800b\"".
-                "\"a�b\"",
-                // Recorded: Node round-trips the lone surrogate.
-                "\"�\"",
+                "\"\\ud800\"",
+                "\"a\\ud800b\"",
+                "\"\\ud800\"",
             ]
         );
     }
@@ -44051,32 +44081,46 @@ console.log("slice-parent:" + v3.join(",") + ":" + JSON.stringify(v3));
 
     #[test]
     fn d0_lone_surrogate_unit_reads() {
-        // Representation limit: UTF-8-backed scalars cannot store a
-        // lone surrogate half. A pair's leading unit reads the whole
-        // scalar and its trailing unit reads ""; charCodeAt/
-        // codePointAt remain exact for both units because the scalar is
-        // whole. This pins D0 to the same table as T0/Clif.
+        // Lone surrogate halves are preserved through indexing and
+        // slicing, matching Node.
         let (_v, out) = run(r#"const s = "\u{1F600}";
-console.log(s[0]);
-console.log(s[1] === "");
+console.log(s[0] === "\ud83d");
+console.log(s[1] === "\ude00");
+console.log(s[0].length, s[1].length);
 console.log(s.charCodeAt(0));
 console.log(s.charCodeAt(1));
 console.log(s.charCodeAt(2));
 console.log(s.codePointAt(0));
 console.log(s.codePointAt(1));
-console.log(s.slice(0, 1));
-console.log(s.substring(1) === "");
+console.log(s.slice(0, 1).charCodeAt(0));
+console.log(s.slice(1).charCodeAt(0));
+console.log(s.substring(1).charCodeAt(0));
+console.log(s[0].charCodeAt(0), s[1].charCodeAt(0));
 const t = "a\u{1F600}b";
-console.log(t[1]);
-console.log(t[2] === "");
+console.log(t[1] === "\ud83d");
+console.log(t[2] === "\ude00");
 console.log(t.charCodeAt(2));
 console.log(t.codePointAt(1));
 "#);
         assert_eq!(
             out,
             vec![
-                "😀", "true", "55357", "56832", "NaN", "128512", "56832", "😀", "true", "😀",
-                "true", "56832", "128512",
+                "true",
+                "true",
+                "1 1",
+                "55357",
+                "56832",
+                "NaN",
+                "128512",
+                "56832",
+                "55357",
+                "56832",
+                "56832",
+                "55357 56832",
+                "true",
+                "true",
+                "56832",
+                "128512",
             ]
         );
     }
@@ -44084,19 +44128,16 @@ console.log(t.codePointAt(1));
     #[test]
     fn d0_utf16_index_length_split_indexof_slice() {
         // D9 remainder in D0: `.length`, `s[i]`, `split("")`,
-        // `indexOf` and `slice` address UTF-16 code units. Lone
-        // surrogates are unrepresentable in the UTF-8-backed value
-        // type, so a trailing surrogate unit reads "" and a leading
-        // unit reads the whole scalar (Node reads the lone halves);
-        // for-of is code-point based through the String Iterator.
+        // `indexOf` and `slice` address UTF-16 code units, including
+        // lone surrogate halves. for-of is code-point based.
         let (_v, out) = run(r#"const s = "\u{1F600}";
 console.log(s.length);
-console.log(s[0] === "\u{1F600}", s[1] === "", s[2]);
+console.log(s[0] === "\ud83d", s[1] === "\ude00", s[2]);
 const t = "a\u{1F600}b";
 console.log(t.length);
-console.log(t[1] === "\u{1F600}", t[2] === "", t[3]);
+console.log(t[1] === "\ud83d", t[2] === "\ude00", t[3]);
 const parts = "\u{1F600}a".split("");
-console.log(parts.length, parts[0] === "\u{1F600}", parts[1] === "", parts[2], parts.join("") === "\u{1F600}a");
+console.log(parts.length, parts[0] === "\ud83d", parts[1] === "\ude00", parts[2], parts.join("") === "\u{1F600}a");
 console.log("\u{1F642}a".indexOf("a"));
 console.log("a\u{1F642}b".indexOf("b"));
 console.log("\u{1F642}a".indexOf("a", 1));
@@ -44110,8 +44151,8 @@ for (const c of "a\u{1F642}b") { n = n + 1; acc = acc + c; }
 console.log(n, acc === "a\u{1F642}b");
 console.log("\u{1F600}".charCodeAt(0), "\u{1F600}".charCodeAt(1), isNaN("\u{1F600}".charCodeAt(2)));
 console.log("a\u{1F600}b".charCodeAt(1), "a\u{1F600}b".charCodeAt(3));
-console.log("\u{1F600}".charAt(0) === "\u{1F600}", "\u{1F600}".charAt(1) === "", "\u{1F600}".charAt(2) === "");
-console.log("\u{1F600}".at(0) === "\u{1F600}", "\u{1F600}".at(1) === "", "\u{1F600}".at(2) === undefined);
+console.log("\u{1F600}".charAt(0) === "\ud83d", "\u{1F600}".charAt(1) === "\ude00", "\u{1F600}".charAt(2) === "");
+console.log("\u{1F600}".at(0) === "\ud83d", "\u{1F600}".at(1) === "\ude00", "\u{1F600}".at(2) === undefined);
 "#);
         assert_eq!(
             out,
@@ -44127,7 +44168,7 @@ console.log("\u{1F600}".at(0) === "\u{1F600}", "\u{1F600}".at(1) === "", "\u{1F6
                 "3 -1",
                 "true",
                 "true",
-                "true",
+                "false",
                 "3 true",
                 "55357 56832 true",
                 "55357 98",
@@ -44324,13 +44365,7 @@ console.log('frozen-length:' + fr.length);
         // startsWith/endsWith/padStart/padEnd, string own-key
         // enumeration (Object.keys/values/entries,
         // getOwnPropertyNames, hasOwnProperty) and String wrappers
-        // all address UTF-16 code units. Lone surrogate halves are
-        // unrepresentable in the UTF-8-backed value type: where Node
-        // returns a lone half we return the whole scalar for a pair's
-        // leading unit and "" for its trailing unit (see
-        // anagama_interp::utf16_char_at), and pad fill stops at the
-        // last whole scalar. Everything asserted below is
-        // Node-verified except the final recorded-subset line.
+        // all address UTF-16 code units, including lone halves.
         let (_v, out) = run(r#"const s = "\u{1F600}a";
 console.log(s.length);
 console.log(s.substring(2));
@@ -44367,7 +44402,7 @@ console.log(w.length, Object.keys(w).join(","));
 console.log(w[2], Object.getOwnPropertyNames(w).join(","));
 console.log(Object.prototype.propertyIsEnumerable.call(s, "1"), Object.hasOwn(s, "2"), Object.hasOwn(s, "3"));
 console.log(Object.assign({}, s)[2]);
-console.log(w[0] === "\u{1F600}", w[1] === "");
+console.log(w[0] === "\ud83d", w[1] === "\ude00");
 "#);
         assert_eq!(
             out,
@@ -44406,8 +44441,6 @@ console.log(w[0] === "\u{1F600}", w[1] === "");
                 "a 0,1,2,length",
                 "true true false",
                 "a",
-                // Recorded subset: Node reads the two lone halves
-                // (false false); we read the scalar then "".
                 "true true",
             ]
         );

@@ -134,7 +134,7 @@ impl P<'_> {
             self.i += end + 1;
             return Ok(s.to_string());
         }
-        let mut out = String::new();
+        let mut units: Vec<u16> = Vec::new();
         loop {
             let c = *self
                 .b
@@ -150,14 +150,14 @@ impl P<'_> {
                         .ok_or_else(|| "unterminated escape".to_string())?;
                     self.i += 1;
                     match e {
-                        b'n' => out.push('\n'),
-                        b't' => out.push('\t'),
-                        b'r' => out.push('\r'),
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'b' => out.push('\u{8}'),
-                        b'f' => out.push('\u{c}'),
+                        b'n' => units.push('\n' as u16),
+                        b't' => units.push('\t' as u16),
+                        b'r' => units.push('\r' as u16),
+                        b'"' => units.push('"' as u16),
+                        b'\\' => units.push('\\' as u16),
+                        b'/' => units.push('/' as u16),
+                        b'b' => units.push(0x08),
+                        b'f' => units.push(0x0C),
                         b'u' => {
                             let hex = self
                                 .b
@@ -169,28 +169,7 @@ impl P<'_> {
                             )
                             .map_err(|_| "bad \\u")?;
                             self.i += 4;
-                            // A high surrogate followed by an escaped low
-                            // surrogate is one supplementary code point.
-                            if (0xD800..=0xDBFF).contains(&cp)
-                                && self.b.get(self.i) == Some(&b'\\')
-                                && self.b.get(self.i + 1) == Some(&b'u')
-                                && let Some(hex2) = self.b.get(self.i + 2..self.i + 6)
-                            {
-                                let cp2 = u32::from_str_radix(
-                                    std::str::from_utf8(hex2).map_err(|_| "bad utf8")?,
-                                    16,
-                                )
-                                .map_err(|_| "bad \\u")?;
-                                if (0xDC00..=0xDFFF).contains(&cp2) {
-                                    self.i += 6;
-                                    let c = 0x10000 + ((cp - 0xD800) << 10) + (cp2 - 0xDC00);
-                                    out.push(char::from_u32(c).unwrap_or('\u{fffd}'));
-                                    continue;
-                                }
-                            }
-                            // Lone surrogates are unrepresentable in the
-                            // UTF-8-backed value type (recorded).
-                            out.push(char::from_u32(cp).unwrap_or('\u{fffd}'));
+                            units.push(cp as u16);
                         }
                         _ => return Err("bad JSON escape".into()),
                     }
@@ -207,11 +186,15 @@ impl P<'_> {
                         2
                     };
                     let end = (start + len).min(self.b.len());
-                    out.push_str(std::str::from_utf8(&self.b[start..end]).map_err(|_| "bad utf8")?);
+                    let txt = std::str::from_utf8(&self.b[start..end]).map_err(|_| "bad utf8")?;
+                    let mut buf = [0u16; 2];
+                    for ch in txt.chars() {
+                        units.extend_from_slice(ch.encode_utf16(&mut buf));
+                    }
                     self.i = end;
                 }
             }
         }
-        Ok(out)
+        Ok(anagama_interp::js_from_units(&units))
     }
 }

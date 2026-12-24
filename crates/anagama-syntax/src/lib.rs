@@ -8470,6 +8470,92 @@ fn convert_for_of_index(ctx: &mut Ctx, f: &ForOfStatement<'_>) -> Option<StmtKin
                 els: vec![],
             },
         });
+        // D9: for-of over a string iterates code points: a trailing low
+        // surrogate unit is skipped when the previous unit was its high
+        // half. Standalone low surrogates still iterate. The code-unit
+        // checks coerce the item through string concatenation so tiers
+        // with non-string element types lower the branch.
+        let char_code_at = |x: Expr| -> Expr {
+            Expr::Call(
+                Box::new(Expr::Member(Box::new(x), "charCodeAt".to_string())),
+                vec![Expr::Num(0.0)],
+            )
+        };
+        let item_code = char_code_at(Expr::BinOp(
+            BinOpKind::Add,
+            Box::new(Expr::Str(String::new())),
+            Box::new(Expr::Ident(item_name.clone())),
+        ));
+        let prev_code = char_code_at(Expr::BinOp(
+            BinOpKind::Add,
+            Box::new(Expr::Str(String::new())),
+            Box::new(Expr::Index(
+                Box::new(Expr::Ident(coll_name.clone())),
+                Box::new(Expr::BinOp(
+                    BinOpKind::Sub,
+                    Box::new(Expr::Ident(idx_name.clone())),
+                    Box::new(Expr::Num(1.0)),
+                )),
+            )),
+        ));
+        let low_half = Expr::Logical {
+            and: true,
+            left: Box::new(Expr::BinOp(
+                BinOpKind::Ge,
+                Box::new(item_code.clone()),
+                Box::new(Expr::Num(0xDC00 as f64)),
+            )),
+            right: Box::new(Expr::BinOp(
+                BinOpKind::Le,
+                Box::new(item_code),
+                Box::new(Expr::Num(0xDFFF as f64)),
+            )),
+        };
+        let high_half = Expr::Logical {
+            and: true,
+            left: Box::new(Expr::BinOp(
+                BinOpKind::Ge,
+                Box::new(prev_code.clone()),
+                Box::new(Expr::Num(0xD800 as f64)),
+            )),
+            right: Box::new(Expr::BinOp(
+                BinOpKind::Le,
+                Box::new(prev_code),
+                Box::new(Expr::Num(0xDBFF as f64)),
+            )),
+        };
+        let pair_skip = Expr::Logical {
+            and: true,
+            left: Box::new(Expr::Logical {
+                and: true,
+                left: Box::new(Expr::BinOp(
+                    BinOpKind::Eq,
+                    Box::new(Expr::Typeof(Box::new(Expr::Ident(coll_name.clone())))),
+                    Box::new(Expr::Str("string".to_string())),
+                )),
+                right: Box::new(Expr::Logical {
+                    and: true,
+                    left: Box::new(Expr::BinOp(
+                        BinOpKind::Gt,
+                        Box::new(Expr::Ident(idx_name.clone())),
+                        Box::new(Expr::Num(0.0)),
+                    )),
+                    right: Box::new(low_half),
+                }),
+            }),
+            right: Box::new(high_half),
+        };
+        body.push(Stmt {
+            id: ctx.id(),
+            kind: StmtKind::If {
+                cond: pair_skip,
+                then: vec![Stmt {
+                    id: ctx.id(),
+                    kind: StmtKind::Continue,
+                }],
+                els: vec![],
+            },
+        });
         if !matches!(pattern, BindingPattern::BindingIdentifier(_)) {
             body.extend(desugar_binding_pattern(
                 ctx,
@@ -8740,7 +8826,11 @@ fn template_quasis(ctx: &mut Ctx, t: &TemplateLiteral<'_>) -> Option<Vec<String>
         match &el.value.cooked {
             Some(c) => Some(
                 c.chars()
-                    .map(|ch| ch.to_char().unwrap_or('\u{FFFD}'))
+                    .map(|c| {
+                        c.to_char().unwrap_or_else(|| {
+                            char::from_u32(0xE000 + (c.to_u32() - 0xD800)).unwrap_or('\u{FFFD}')
+                        })
+                    })
                     .collect(),
             ),
             None => {
@@ -9308,7 +9398,11 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
             // surrogate pairs are already one scalar in `chars()`.
             s.value
                 .chars()
-                .map(|c| c.to_char().unwrap_or('\u{FFFD}'))
+                .map(|c| {
+                    c.to_char().unwrap_or_else(|| {
+                        char::from_u32(0xE000 + (c.to_u32() - 0xD800)).unwrap_or('\u{FFFD}')
+                    })
+                })
                 .collect(),
         )),
         Expression::TemplateLiteral(t) => convert_template(ctx, t),
@@ -9326,7 +9420,12 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                 .map(|el| match &el.value.cooked {
                     Some(c) => Expr::Str(
                         c.chars()
-                            .map(|ch| ch.to_char().unwrap_or('\u{FFFD}'))
+                            .map(|c| {
+                                c.to_char().unwrap_or_else(|| {
+                                    char::from_u32(0xE000 + (c.to_u32() - 0xD800))
+                                        .unwrap_or('\u{FFFD}')
+                                })
+                            })
                             .collect(),
                     ),
                     None => Expr::Ident("undefined".to_string()),
