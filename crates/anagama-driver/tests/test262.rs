@@ -2581,6 +2581,14 @@ const D0_CASES: &[(&str, &str)] = &[
         "const o = {};\nObject.defineProperty(o, \"a\", { value: 1, enumerable: false, writable: false, configurable: false });\nconst d = Object.getOwnPropertyDescriptor(o, \"a\");\nconsole.log(d.value, d.writable, d.enumerable, d.configurable);\nconsole.log(o.a);\nconsole.log(Object.keys(o).length);\ntry { Object.defineProperty(o, \"a\", { value: 3 }); } catch (e) { console.log(e.name); }\nconst p = { get x() { return 7; } };\nconst pd = Object.getOwnPropertyDescriptor(p, \"x\");\nconsole.log(typeof pd.get, typeof pd.set, pd.enumerable, pd.configurable);\nconsole.log(JSON.stringify(Object.getOwnPropertyDescriptor([1], \"0\")));\n",
     ),
     (
+        "d0-process-data-properties",
+        "console.log(Array.isArray(process.argv), process.argv.length >= 1, typeof process.env, typeof process.version, typeof process.platform);\n",
+    ),
+    (
+        "d0-buffer-statics-encodings-and-slice",
+        "function p(l, v) { console.log(l + ':' + v); }\nconst b = Buffer.from('hello');\np('len', b.length);\np('idx', b[0] + ',' + b[4] + ',' + b[9]);\np('isbuf', Buffer.isBuffer(b) + ',' + Buffer.isBuffer([1]));\np('arr', Array.isArray(b));\np('enc', [Buffer.isEncoding('utf8'), Buffer.isEncoding('hex'), Buffer.isEncoding('base64'), Buffer.isEncoding('latin1'), Buffer.isEncoding('utf-8'), Buffer.isEncoding('nope')].join(','));\np('bl', Buffer.byteLength('h\\u00e9llo') + ',' + Buffer.byteLength('6162', 'hex') + ',' + Buffer.byteLength('aGVsbG8=', 'base64'));\np('hex', Buffer.from('68656c6c6f', 'hex').toString('utf8'));\np('b64', Buffer.from('hello').toString('base64'));\np('lat', Buffer.from([0x68, 0xe9]).toString('latin1'));\np('eq', Buffer.from('abc').equals(Buffer.from('abc')) + ',' + Buffer.from('abc').equals(Buffer.from('abd')));\nconst c = Buffer.concat([Buffer.from('ab'), Buffer.from('cd')]);\np('concat', c.toString());\nconst s = b.slice(1, 4);\ns[0] = 88;\np('slice', s.toString() + ',' + b.toString());\n",
+    ),
+    (
         "d0-array-constructor-forms",
         "console.log(new Array(3).length);\nconsole.log(new Array(3)[0]);\nconsole.log(Array(1, 2, 3).join(\"-\"));\nconsole.log(Array.of(3).length, Array.of(3)[0]);\nconsole.log(Array(3).fill(0).join(\",\"));\nconsole.log(new Array(\"3\").length, new Array(\"3\")[0]);\n",
     ),

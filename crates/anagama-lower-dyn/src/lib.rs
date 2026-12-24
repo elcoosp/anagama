@@ -15646,7 +15646,7 @@ impl<'m> DynVm<'m> {
                     _ => return Err(self.throw_class_str("TypeError: algorithm must be a string")),
                 };
                 if !matches!(algo.as_str(), "md5" | "sha1" | "sha256") {
-                    return Err(self.throw_class_str(&format!("Error: Unknown algorithm: {algo}")));
+                    return Err(self.throw_class_str("Error: Digest method not supported"));
                 }
                 let proto = self.hash_proto();
                 let inst = self.empty_obj();
@@ -45688,6 +45688,73 @@ console.log(new URL("mailto:a@b.c").protocol, new URL("mailto:a@b.c").pathname);
                 "TypeError Invalid URL",
                 "https://example.com/y ",
                 "mailto: a@b.c",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_crypto_hash_vectors_and_buffer_statics() {
+        // Node 26 vectors for crypto.createHash (md5/sha1/sha256, hex,
+        // base64 and raw Buffer digests, chained update, hex/Buffer
+        // update inputs, unsupported algorithm message) and the Buffer
+        // static/encoding surface. Expected output verified against
+        // Node 26.15.0 on the same source.
+        //
+        // Recorded remaining subset: digest() is buffered and repeatable
+        // here where Node marks a hash consumed after the first digest.
+        let (_v, out) = run(
+            r#"function p(l: any, v: any): any { console.log(l + ":" + v); }
+const crypto = require("crypto");
+p("md5", crypto.createHash("md5").update("hello").digest("hex"));
+p("md5b64", crypto.createHash("md5").update("hello").digest("base64"));
+p("md5buf", crypto.createHash("md5").update("hello").digest().toString("hex"));
+p("sha1", crypto.createHash("sha1").update("hello").digest("hex"));
+p("sha1b64", crypto.createHash("sha1").update("hello").digest("base64"));
+p("sha1buf", crypto.createHash("sha1").update("hello").digest().toString("hex"));
+p("sha256", crypto.createHash("sha256").update("hello").digest("hex"));
+p("sha256b64", crypto.createHash("sha256").update("hello").digest("base64"));
+p("sha256buf", crypto.createHash("sha256").update("hello").digest().toString("hex"));
+const h = crypto.createHash("sha256");
+const r = h.update("a");
+h.update("b");
+p("chain", (r === h) + "," + h.digest("hex"));
+p("upd-hex", crypto.createHash("md5").update("6162", "hex").digest("hex"));
+p("upd-buf", crypto.createHash("sha1").update(Buffer.from([0, 255, 1])).digest("hex"));
+p("bad", (function () { try { crypto.createHash("nope"); } catch (e) { return e.message; } })());
+p("isbuf", Buffer.isBuffer(Buffer.from("x")) + "," + Buffer.isBuffer([1]));
+p("enc", [Buffer.isEncoding("utf8"), Buffer.isEncoding("hex"), Buffer.isEncoding("base64"), Buffer.isEncoding("latin1"), Buffer.isEncoding("utf-8"), Buffer.isEncoding("nope")].join(","));
+p("bl", Buffer.byteLength("h\u00e9llo") + "," + Buffer.byteLength("6162", "hex") + "," + Buffer.byteLength("aGVsbG8=", "base64"));
+p("eq", Buffer.from("abc").equals(Buffer.from("abc")) + "," + Buffer.from("abc").equals(Buffer.from("abd")));
+p("hex2str", Buffer.from("68656c6c6f", "hex").toString("utf8"));
+p("hex2b64", Buffer.from("68656c6c6f", "hex").toString("base64"));
+p("lat", Buffer.from([0x68, 0xe9]).toString("latin1"));
+p("arr", Array.isArray(Buffer.from("x")));
+"#,
+        );
+        assert_eq!(
+            out,
+            vec![
+                "md5:5d41402abc4b2a76b9719d911017c592",
+                "md5b64:XUFAKrxLKna5cZ2REBfFkg==",
+                "md5buf:5d41402abc4b2a76b9719d911017c592",
+                "sha1:aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d",
+                "sha1b64:qvTGHdzF6KLavt4PO0gs2a6pQ00=",
+                "sha1buf:aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d",
+                "sha256:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+                "sha256b64:LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=",
+                "sha256buf:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+                "chain:true,fb8e20fc2e4c3f248c60c39bd652f3c1347298bb977b8b4d5903b85055620603",
+                "upd-hex:187ef4436122d1cc2f40dc2b92f0eba0",
+                "upd-buf:3c7aeead1d941b685fe0958b19485f8e00c43d34",
+                "bad:Digest method not supported",
+                "isbuf:true,false",
+                "enc:true,true,true,true,true,false",
+                "bl:6,2,5",
+                "eq:true,false",
+                "hex2str:hello",
+                "hex2b64:aGVsbG8=",
+                "lat:h\u{00e9}",
+                "arr:false",
             ]
         );
     }
