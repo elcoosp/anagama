@@ -16942,6 +16942,7 @@ console.log(s + 1);
             source: None,
             generator: false,
             async_fn: false,
+            runtime_global: false,
             code: vec![
                 crate::ByteInst::ConstNum(1.0),
                 crate::ByteInst::ConstNum(2.0),
@@ -16984,6 +16985,7 @@ console.log(s + 1);
             source: None,
             generator: false,
             async_fn: false,
+            runtime_global: false,
             code: vec![crate::ByteInst::LoadLocal(0), crate::ByteInst::Return],
         };
         let main = crate::DynFn {
@@ -16999,6 +17001,7 @@ console.log(s + 1);
             source: None,
             generator: false,
             async_fn: false,
+            runtime_global: false,
             code: vec![
                 crate::ByteInst::ConstNum(1.0),
                 crate::ByteInst::MakeClosure {
