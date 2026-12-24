@@ -3312,6 +3312,74 @@ fn d0_module_interop_vs_node() {
                 "function F() { console.log('F', new.target === undefined ? 'undefined' : new.target.name); }\nF();\nnew F();\nconst C = function () { const f = () => new.target; return f(); };\nconsole.log('arrow', new C() === C);\nclass A { constructor() { console.log('A', new.target.name); } }\nclass B extends A { constructor() { super(); console.log('B', new.target.name); } }\nnew B();\nclass G {}\nReflect.construct(A, [], G);\nconst Bound = F.bind(null);\nnew Bound();\n",
             )],
         ),
+        (
+            "dynamic-import-order",
+            "main.mjs",
+            &[
+                (
+                    "main.mjs",
+                    "console.log('a');\nPromise.resolve().then(() => console.log('p0'));\nimport('./sync.mjs').then((m) => console.log('then-sync', m.x));\nimport('./tla.mjs').then((m) => console.log('then-tla', m.x));\nPromise.resolve().then(() => console.log('p1'));\nconsole.log('b');\n",
+                ),
+                ("sync.mjs", "console.log('dep-sync'); export const x = 1;\n"),
+                (
+                    "tla.mjs",
+                    "console.log('dep-tla-start');\nexport const x = await Promise.resolve(5);\nconsole.log('dep-tla-end');\n",
+                ),
+            ],
+        ),
+        (
+            "dynamic-import-two-tla",
+            "main.mjs",
+            &[
+                (
+                    "main.mjs",
+                    "console.log('a');\nimport('./t1.mjs').then((m) => console.log('then-t1', m.x));\nimport('./t2.mjs').then((m) => console.log('then-t2', m.x));\nPromise.resolve().then(() => console.log('p1'));\nPromise.resolve().then(() => console.log('p2'));\nconsole.log('b');\n",
+                ),
+                (
+                    "t1.mjs",
+                    "console.log('t1-start');\nexport const x = await Promise.resolve(1);\nconsole.log('t1-end');\n",
+                ),
+                (
+                    "t2.mjs",
+                    "console.log('t2-start');\nexport const x = await Promise.resolve(2);\nconsole.log('t2-end');\n",
+                ),
+            ],
+        ),
+        (
+            "require-transitive-tla",
+            "main.cjs",
+            &[
+                (
+                    "main.cjs",
+                    "try { require('./a.mjs'); } catch (e) { console.log(e.name, e.code); }\nconsole.log('after');\n",
+                ),
+                (
+                    "a.mjs",
+                    "import { x } from './b.mjs';\nconsole.log('a', x);\nexport const y = 1;\n",
+                ),
+                (
+                    "b.mjs",
+                    "console.log('b');\nexport const x = await Promise.resolve(5);\n",
+                ),
+            ],
+        ),
+        (
+            "import-meta-resolve-exports",
+            "main.mjs",
+            &[
+                (
+                    "main.mjs",
+                    "console.log(import.meta.resolve('pexp').endsWith('/node_modules/pexp/esm.mjs'));\nconsole.log(import.meta.resolve('pexp/sub').endsWith('/node_modules/pexp/lib/sub.mjs'));\ntry { import.meta.resolve('pexp/nope'); } catch (e) { console.log(e.code); }\ntry { import.meta.resolve('missing-pkg'); } catch (e) { console.log(e.code); }\nconsole.log(import.meta.resolve('node:fs'));\n",
+                ),
+                (
+                    "node_modules/pexp/package.json",
+                    "{\"name\":\"pexp\",\"exports\":{\".\":{\"import\":\"./esm.mjs\",\"require\":\"./cjs.cjs\"},\"./sub\":\"./lib/sub.mjs\"}}\n",
+                ),
+                ("node_modules/pexp/esm.mjs", "export const a = 1;\n"),
+                ("node_modules/pexp/cjs.cjs", "module.exports = 1;\n"),
+                ("node_modules/pexp/lib/sub.mjs", "export const a = 2;\n"),
+            ],
+        ),
     ];
     let dir = std::env::temp_dir().join(format!("anagama-d0-mod-{}", std::process::id()));
     for (name, entry, files) in cases {
@@ -3319,7 +3387,11 @@ fn d0_module_interop_vs_node() {
         std::fs::create_dir_all(&cdir).unwrap();
         let mut host = anagama_host::SimHost::new(0);
         for (rel, src) in files.iter() {
-            std::fs::write(cdir.join(rel), src).unwrap();
+            let fpath = cdir.join(rel);
+            if let Some(parent) = fpath.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(fpath, src).unwrap();
             let vpath = format!("/modtest/{rel}");
             host = host.with_file(&vpath, src);
         }
@@ -3354,6 +3426,45 @@ fn d0_module_interop_vs_node() {
         let node_out = String::from_utf8_lossy(&run.stdout).trim().to_string();
         assert_eq!(d0_out, node_out, "{name}");
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn d0_entry_tla_rejection_vs_node() {
+    // A rejected entry-module top-level-await promise must surface like
+    // Node's unhandled rejection (nonzero exit + error), not be swallowed.
+    let Some(node_bin) = node_bin() else {
+        eprintln!("node unavailable: entry TLA rejection comparison skipped");
+        return;
+    };
+    let src =
+        "console.log('before');\nawait Promise.reject(new Error('boom'));\nconsole.log('after');\n";
+    let outcome =
+        anagama_syntax::parse_source_with_path_keep_await(src, std::path::Path::new("main.mjs"));
+    let hard: Vec<_> = outcome
+        .errors
+        .iter()
+        .filter(|e| !e.contains("ADR-30"))
+        .collect();
+    assert!(hard.is_empty(), "parse {hard:?}");
+    let m = anagama_lower_dyn::lower_dyn(&outcome.module).unwrap();
+    let mut vm = anagama_lower_dyn::DynVm::new(&m);
+    let err = vm
+        .call("main", &[])
+        .expect_err("rejected entry TLA promise must surface");
+    assert!(err.contains("Error: boom"), "{err}");
+    let d0_out = vm.output.join("\n");
+
+    let dir = std::env::temp_dir().join(format!("anagama-d0-tla-rej-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("main.mjs");
+    std::fs::write(&f, src).unwrap();
+    let run = Command::new(&node_bin).arg(&f).output().unwrap();
+    assert!(!run.status.success(), "node should exit nonzero");
+    let node_out = String::from_utf8_lossy(&run.stdout).trim().to_string();
+    let node_err = String::from_utf8_lossy(&run.stderr);
+    assert!(node_err.contains("Error: boom"), "node stderr: {node_err}");
+    assert_eq!(d0_out, node_out);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

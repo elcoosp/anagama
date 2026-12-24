@@ -381,6 +381,10 @@ pub struct SyntaxModule {
     /// imported property; None for a namespace import).
     #[serde(default)]
     pub live_imports: Vec<(String, String, Option<String>)>,
+    /// Static ESM dependency specifiers (import / export-from / export *),
+    /// used by require()'s transitive top-level-await graph check.
+    #[serde(default)]
+    pub static_imports: Vec<String>,
 }
 
 impl SyntaxModule {
@@ -1450,6 +1454,7 @@ fn parse_source_with_type_opts(
                 // namespace properties (module namespace accessors),
                 // not snapshots taken at the import statement.
                 let src = d.source.value.as_str().unwrap_or("").to_string();
+                module.static_imports.push(src.clone());
                 let tmp_raw = format!("__import_{}", ctx.id());
                 let tmp = ctx.declare(&tmp_raw);
                 module.toplevel.push(Stmt {
@@ -1501,6 +1506,7 @@ fn parse_source_with_type_opts(
             }
             Statement::ExportFromDeclaration(d) => {
                 let src = d.source.value.as_str().unwrap_or("").to_string();
+                module.static_imports.push(src.clone());
                 if d.specifiers.is_empty() {
                     module.toplevel.push(Stmt {
                         id: ctx.id(),
@@ -1528,6 +1534,7 @@ fn parse_source_with_type_opts(
             }
             Statement::ExportAllDeclaration(d) => {
                 let src = d.source.value.as_str().unwrap_or("").to_string();
+                module.static_imports.push(src.clone());
                 let call = match &d.exported {
                     Some(n) => Expr::Call(
                         Box::new(Expr::Ident("__anagama_export_ns__".to_string())),

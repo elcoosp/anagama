@@ -10,7 +10,7 @@ pub mod d1;
 use anagama_interp::Value;
 use anagama_syntax::{BinOpKind, Expr, Stmt, StmtKind, SyntaxModule};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -4415,6 +4415,10 @@ pub struct DynVm<'m> {
     /// Promise states by monotonic promise id (Batch GQ;
     /// address keys collide after temporary promises die).
     promises: std::collections::HashMap<usize, PromiseState>,
+    /// TLA module promises with dynamic imports waiting on their settlement.
+    pending_tla_imports: std::collections::HashMap<usize, Vec<PendingImport>>,
+    /// Dynamic import promise keys whose target TLA module was deferred.
+    deferred_imports: HashSet<usize>,
     next_promise_id: usize,
     /// Promise.all accumulators: derived key -> (remaining, results).
     promise_all: std::collections::HashMap<usize, (usize, Vec<Value>)>,
@@ -8524,6 +8528,39 @@ enum Job {
     FromAsyncStep {
         key: usize,
     },
+    /// Deferred dynamic `import()` evaluation: Node evaluates the module
+    /// on a microtask after the `import()` call returns.
+    DynamicImport {
+        key: usize,
+        spec: String,
+    },
+    /// Dynamic import settlement one tick after module evaluation (Node's
+    /// import promise resolves through its async loader).
+    ImportSettle {
+        key: usize,
+        result: Result<Value, Value>,
+    },
+    /// A dynamic import whose target (transitively) has top-level await:
+    /// finalize the namespace once the TLA promise settles.
+    FinishImport {
+        pending: Box<PendingImport>,
+        fulfilled: bool,
+        value: Value,
+    },
+}
+
+/// State captured for a dynamic import of a TLA module, completed when
+/// the module's top-level await promise settles.
+#[derive(Debug, Clone)]
+struct PendingImport {
+    import_key: usize,
+    resolved: String,
+    exports_cell_idx: usize,
+    named: Vec<(String, String)>,
+    globals: Vec<String>,
+    gbase: u32,
+    has_default: bool,
+    default_named: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -9319,6 +9356,8 @@ impl<'m> DynVm<'m> {
             next_timer_seq: 1,
             timer_clock: 0,
             promises: std::collections::HashMap::new(),
+            pending_tla_imports: std::collections::HashMap::new(),
+            deferred_imports: HashSet::new(),
             next_promise_id: 1,
             promise_all: std::collections::HashMap::new(),
             promise_all_settled: std::collections::HashMap::new(),
@@ -22141,6 +22180,19 @@ impl<'m> DynVm<'m> {
                     }
                     work.push(value.clone());
                 }
+                Job::DynamicImport { key, .. } | Job::ImportSettle { key, .. } => {
+                    Self::promise_reach(*key, &mut promise_keep, &mut promise_queue);
+                    if let Job::ImportSettle { result: Err(v), .. } = job {
+                        work.push(v.clone());
+                    }
+                    if let Job::ImportSettle { result: Ok(v), .. } = job {
+                        work.push(v.clone());
+                    }
+                }
+                Job::FinishImport { pending, value, .. } => {
+                    Self::promise_reach(pending.import_key, &mut promise_keep, &mut promise_queue);
+                    work.push(value.clone());
+                }
                 Job::FromAsyncStep { key } => {
                     // The queued step will settle the result promise and
                     // still needs its state (source items, mapFn, ...).
@@ -31612,6 +31664,15 @@ impl<'m> DynVm<'m> {
                 fulfilled,
             });
         }
+        if let Some(list) = self.pending_tla_imports.remove(&key) {
+            for pi in list {
+                self.microtasks.push_back(Job::FinishImport {
+                    pending: Box::new(pi),
+                    fulfilled,
+                    value: value.clone(),
+                });
+            }
+        }
     }
 
     /// Resolve with thenable assimilation (subset: our promises).
@@ -32194,6 +32255,55 @@ impl<'m> DynVm<'m> {
                 Ok(())
             }
             Job::FromAsyncStep { key } => self.array_from_async_step(key),
+            Job::DynamicImport { key, spec } => {
+                match self.require_module_mode_inner(&spec, SpecMode::Import, Some(key)) {
+                    Ok(ns) => {
+                        if !self.deferred_imports.remove(&key) {
+                            self.microtasks.push_back(Job::ImportSettle {
+                                key,
+                                result: Ok(ns),
+                            });
+                        }
+                    }
+                    Err(DynFlow::Throw(v)) => {
+                        self.microtasks.push_back(Job::ImportSettle {
+                            key,
+                            result: Err(v),
+                        });
+                    }
+                    Err(DynFlow::Error(msg)) => {
+                        let msg = msg.strip_prefix("Error: ").unwrap_or(&msg).to_string();
+                        let e = self.make_error(0xFFFF_FF90, &[Value::Str(msg)]);
+                        self.microtasks.push_back(Job::ImportSettle {
+                            key,
+                            result: Err(e),
+                        });
+                    }
+                    Err(DynFlow::Yield(_)) | Err(DynFlow::Await(_)) => {
+                        let e = self.make_error(
+                            0xFFFF_FF90,
+                            &[Value::Str("D0: unexpected suspension".to_string())],
+                        );
+                        self.microtasks.push_back(Job::ImportSettle {
+                            key,
+                            result: Err(e),
+                        });
+                    }
+                }
+                Ok(())
+            }
+            Job::ImportSettle { key, result } => {
+                match result {
+                    Ok(v) => self.resolve_promise(key, v),
+                    Err(v) => self.reject_promise(key, v),
+                }
+                Ok(())
+            }
+            Job::FinishImport {
+                pending,
+                fulfilled,
+                value,
+            } => self.finish_pending_import(*pending, fulfilled, value),
         }
     }
 
@@ -32902,6 +33012,19 @@ impl<'m> DynVm<'m> {
     }
 
     fn require_module_mode(&mut self, spec: &str, mode: SpecMode) -> Result<Value, DynFlow> {
+        self.require_module_mode_inner(spec, mode, None)
+    }
+
+    /// Like [`Self::require_module_mode`], but when `async_import` is set
+    /// (the promise key of a dynamic `import()`), a target with top-level
+    /// await is not synchronously drained: its namespace is finalized when
+    /// the TLA promise settles and the import promise settles a tick later.
+    fn require_module_mode_inner(
+        &mut self,
+        spec: &str,
+        mode: SpecMode,
+        async_import: Option<usize>,
+    ) -> Result<Value, DynFlow> {
         // Node builtin modules (Batch FY/GA): url/path/util/
         // events shims; other builtins resolve as files and
         // Err explicitly.
@@ -33097,8 +33220,11 @@ impl<'m> DynVm<'m> {
                 e.join("; ")
             ))
         })?;
-        if loaded.has_tla && matches!(mode, SpecMode::Require) {
-            return Err(self.async_module_require_error(&resolved));
+        if matches!(mode, SpecMode::Require) {
+            let mut seen = HashSet::new();
+            if self.module_graph_has_tla(&resolved, &out.module, &mut seen)? {
+                return Err(self.async_module_require_error(&resolved));
+            }
         }
         let base_idx = (self.module.functions.len() + self.extra_fns.len()) as u32;
         // Append loaded globals after the host's (Batch FR fix):
@@ -33204,7 +33330,28 @@ impl<'m> DynVm<'m> {
             main_locals[0] = ev;
         }
         let mut r = self.exec_prepared(&main_tmpl, main_locals, &[], None);
-        if loaded.has_tla {
+        let mut deferred: Option<(usize, PendingImport)> = None;
+        if loaded.has_tla
+            && matches!(mode, SpecMode::Import)
+            && let Some(import_key) = async_import
+            && let Ok(p) = &r
+            && let Some(pk) = self.promise_key(p)
+        {
+            deferred = Some((
+                pk,
+                PendingImport {
+                    import_key,
+                    resolved: resolved.clone(),
+                    exports_cell_idx,
+                    named: named_exports.clone(),
+                    globals: loaded.globals.clone(),
+                    gbase,
+                    has_default: loaded.has_default_export,
+                    default_named: loaded.default_export_named,
+                },
+            ));
+        }
+        if loaded.has_tla && deferred.is_none() {
             r = match r {
                 Ok(p) => match self.promise_key(&p) {
                     Some(pk) => match self.drain_jobs(std::slice::from_ref(&p)) {
@@ -33237,6 +33384,35 @@ impl<'m> DynVm<'m> {
             .and_then(|i| self.exports_cells.get(i))
             .map(|c| c.borrow().clone())
             .unwrap_or(Value::Void);
+        if let Some((pk, pi)) = deferred {
+            let settled = self.promises.get(&pk).map(|s| (s.status, s.value.clone()));
+            match settled {
+                Some((0, _)) => {
+                    self.deferred_imports.insert(pi.import_key);
+                    self.pending_tla_imports.entry(pk).or_default().push(pi);
+                    return Ok(Value::Void);
+                }
+                Some((1, _)) => {
+                    self.deferred_imports.insert(pi.import_key);
+                    self.microtasks.push_back(Job::FinishImport {
+                        pending: Box::new(pi),
+                        fulfilled: true,
+                        value: Value::Void,
+                    });
+                    return Ok(Value::Void);
+                }
+                Some((2, v)) => {
+                    self.deferred_imports.insert(pi.import_key);
+                    self.microtasks.push_back(Job::FinishImport {
+                        pending: Box::new(pi),
+                        fulfilled: false,
+                        value: v,
+                    });
+                    return Ok(Value::Void);
+                }
+                _ => {}
+            }
+        }
         let pending = self.pending_modules.remove(&resolved);
         match r {
             Ok(_) => {
@@ -33277,6 +33453,204 @@ impl<'m> DynVm<'m> {
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// Finalize a dynamic import whose target had top-level await.
+    fn finish_pending_import(
+        &mut self,
+        pi: PendingImport,
+        fulfilled: bool,
+        value: Value,
+    ) -> Result<(), DynFlow> {
+        if !fulfilled {
+            self.pending_modules.remove(&pi.resolved);
+            self.reject_promise(pi.import_key, value);
+            return Ok(());
+        }
+        let exports = self
+            .exports_cells
+            .get(pi.exports_cell_idx)
+            .map(|c| c.borrow().clone())
+            .unwrap_or(Value::Void);
+        let pending = self.pending_modules.remove(&pi.resolved);
+        let ns = pending
+            .and_then(|p| p.namespace)
+            .unwrap_or_else(|| self.empty_obj());
+        let spec = EsmNsSpec {
+            named: &pi.named,
+            globals: &pi.globals,
+            gbase: pi.gbase,
+            has_default: pi.has_default,
+            default_named: pi.default_named,
+        };
+        self.fill_esm_namespace(&ns, exports, &spec)?;
+        let has_default = self.esm_namespace_has_default(&ns)?;
+        let req_view = self.require_esm_view(ns.clone(), has_default)?;
+        self.require_cache.insert(pi.resolved.clone(), req_view);
+        self.import_cache.insert(pi.resolved, ns.clone());
+        self.resolve_promise(pi.import_key, ns);
+        Ok(())
+    }
+
+    /// Resolve a static dependency specifier to `(path, text)` through the
+    /// host capability, without executing it (used by the transitive TLA
+    /// graph check).
+    fn resolve_static_dep(
+        &mut self,
+        spec: &str,
+        from_dir: &std::path::Path,
+        mode: SpecMode,
+    ) -> Result<Option<(String, String)>, DynFlow> {
+        let builtin = spec.strip_prefix("node:").unwrap_or(spec);
+        if matches!(
+            builtin,
+            "url"
+                | "path"
+                | "os"
+                | "util"
+                | "events"
+                | "buffer"
+                | "crypto"
+                | "fs"
+                | "http"
+                | "stream"
+                | "zlib"
+        ) {
+            return Ok(None);
+        }
+        let mut spec_owned = spec.to_string();
+        let mut forced: Option<std::path::PathBuf> = None;
+        for _ in 0..8 {
+            if spec_owned.starts_with('#') {
+                self.dir_stack.push(from_dir.to_path_buf());
+                let r = self.resolve_imports_target(&spec_owned, mode);
+                self.dir_stack.pop();
+                match r? {
+                    Some(ImportsTarget::Path(p)) => {
+                        forced = Some(p);
+                        break;
+                    }
+                    Some(ImportsTarget::Bare(b)) => {
+                        spec_owned = b;
+                        continue;
+                    }
+                    None => break,
+                }
+            }
+            let rel = spec_owned.starts_with("./")
+                || spec_owned.starts_with("../")
+                || spec_owned.starts_with('/');
+            if !rel {
+                self.dir_stack.push(from_dir.to_path_buf());
+                let r = self.resolve_bare_exports(&spec_owned, mode);
+                self.dir_stack.pop();
+                if let Some(p) = r? {
+                    forced = Some(p);
+                }
+            }
+            break;
+        }
+        let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+        let rel = spec_owned.starts_with("./")
+            || spec_owned.starts_with("../")
+            || spec_owned.starts_with('/');
+        if let Some(p) = forced {
+            candidates.push(p);
+        } else if rel {
+            let p = if spec_owned.starts_with('/') {
+                std::path::PathBuf::from(&spec_owned)
+            } else {
+                from_dir.join(&spec_owned)
+            };
+            candidates.push(p.clone());
+            candidates.push(p.with_extension("js"));
+            candidates.push(p.with_extension("ts"));
+            candidates.push(std::path::PathBuf::from(format!("{}.js", p.display())));
+            candidates.push(std::path::PathBuf::from(format!("{}.ts", p.display())));
+            candidates.push(p.join("index.js"));
+        } else {
+            let mut mains: Vec<std::path::PathBuf> = Vec::new();
+            let mut anc: Option<&std::path::Path> = Some(from_dir);
+            while let Some(dir) = anc {
+                let pkg = dir.join("node_modules").join(&spec_owned);
+                let pj = pkg.join("package.json");
+                if let Some(text) = self.host_read(&pj.to_string_lossy()) {
+                    if let Ok(anagama_interp::Json::Obj(fields)) = anagama_interp::parse_json(&text)
+                        && let Some(anagama_interp::Json::Str(m)) = fields.get("main")
+                    {
+                        let base = pkg.join(m);
+                        mains.push(base.join("index.js"));
+                        mains.push(base.with_extension("js"));
+                        mains.push(base);
+                    }
+                    break;
+                }
+                anc = dir.parent();
+            }
+            let mut anc: Option<&std::path::Path> = Some(from_dir);
+            while let Some(dir) = anc {
+                let nm = dir.join("node_modules").join(&spec_owned);
+                candidates.push(nm.join("index.js"));
+                candidates.push(nm.with_extension("js"));
+                candidates.push(std::path::PathBuf::from(format!("{}.js", nm.display())));
+                candidates.push(nm);
+                anc = dir.parent();
+            }
+            for m in mains.into_iter().rev() {
+                candidates.insert(0, m);
+            }
+        }
+        for cand in &candidates {
+            let norm = normalize_lexical_path(cand);
+            let key = norm.to_string_lossy().to_string();
+            if let Some(t) = self.host_read(&key) {
+                return Ok(Some((key, t)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// True when the ESM static dependency graph of `module` (parsed at
+    /// `resolved`) contains a module with top-level await.
+    fn module_graph_has_tla(
+        &mut self,
+        resolved: &str,
+        module: &SyntaxModule,
+        seen: &mut HashSet<String>,
+    ) -> Result<bool, DynFlow> {
+        if !seen.insert(resolved.to_string()) {
+            return Ok(false);
+        }
+        if module.has_tla {
+            return Ok(true);
+        }
+        if module.static_imports.is_empty() {
+            return Ok(false);
+        }
+        let path = std::path::Path::new(resolved).to_path_buf();
+        let from_dir = path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("/"))
+            .to_path_buf();
+        for dep in &module.static_imports {
+            if let Some((p, t)) = self.resolve_static_dep(dep, &from_dir, SpecMode::Import)?
+                && !p.ends_with(".json")
+            {
+                let package_type = self.nearest_package_type(&p)?;
+                let kind =
+                    anagama_syntax::module_kind(std::path::Path::new(&p), package_type.as_deref());
+                let out = anagama_syntax::parse_source_with_module_kind_keep_await(
+                    &t,
+                    kind,
+                    anagama_syntax::ForOfLowering::IteratorProtocol,
+                    Some(std::path::Path::new(&p)),
+                );
+                if self.module_graph_has_tla(&p, &out.module, seen)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// Runtime-compile a named function from source text (eval /
@@ -33380,6 +33754,16 @@ impl<'m> DynVm<'m> {
         keep.extend(args.iter().cloned());
         keep.push(v.clone());
         self.drain_jobs(&keep).map_err(|f| self.fmt_flow(f))?;
+        // An entry module promise (top-level await) that ends rejected is
+        // Node's unhandled rejection: surface the error, never swallow it.
+        let rejected = self
+            .promise_key(&v)
+            .and_then(|k| self.promises.get(&k))
+            .filter(|st| st.status == 2)
+            .map(|st| st.value.clone());
+        if let Some(reason) = rejected {
+            return Err(self.fmt_flow(DynFlow::Throw(reason)));
+        }
         Ok(v)
     }
 
@@ -33482,8 +33866,9 @@ impl<'m> DynVm<'m> {
         Ok(meta)
     }
 
-    /// `import.meta.resolve(specifier)` subset: node:/file: URLs,
-    /// relative/absolute paths, and node_modules package directories.
+    /// `import.meta.resolve(specifier)`: node:/file: URLs, relative/absolute
+    /// paths, and bare package specifiers (package `exports` with import
+    /// conditions, self-reference, then main/index.js).
     fn import_meta_resolve(&mut self, base_path: &str, spec: &str) -> Result<Value, DynFlow> {
         if spec.starts_with("node:") || spec.starts_with("file:") {
             return Ok(Value::Str(spec.to_string()));
@@ -33502,21 +33887,65 @@ impl<'m> DynVm<'m> {
             }
             return Ok(Value::Str(path_to_file_url(&norm.to_string_lossy())));
         }
-        let mut dir = Some(base_dir);
-        while let Some(d) = dir {
-            let cand = normalize_lexical_path(&d.join("node_modules").join(spec));
-            if cand.exists() {
-                if let Ok(real) = std::fs::canonicalize(&cand) {
-                    return Ok(Value::Str(path_to_file_url(&real.to_string_lossy())));
-                }
-                return Ok(Value::Str(path_to_file_url(&cand.to_string_lossy())));
-            }
-            dir = d.parent();
+        self.dir_stack.push(base_dir.to_path_buf());
+        let exports_res = self.resolve_bare_exports(spec, SpecMode::Import);
+        self.dir_stack.pop();
+        if let Some(p) = exports_res? {
+            let norm = normalize_lexical_path(&p);
+            let real = self.host_realpath(&norm.to_string_lossy());
+            return Ok(Value::Str(path_to_file_url(&real)));
         }
+        let (pkg_name, subpath) = Self::split_package_spec(spec);
+        let mut pkg_dir: Option<std::path::PathBuf> = None;
+        let mut anc: Option<&std::path::Path> = Some(base_dir);
+        while let Some(dir) = anc {
+            let cand = normalize_lexical_path(&dir.join("node_modules").join(&pkg_name));
+            if self
+                .host_read(&cand.join("package.json").to_string_lossy())
+                .is_some()
+            {
+                pkg_dir = Some(cand);
+                break;
+            }
+            anc = dir.parent();
+        }
+        let pkg_dir = match pkg_dir {
+            Some(d) => d,
+            None => return Err(self.module_not_found(spec, base_path)),
+        };
+        let target = if !subpath.is_empty() {
+            pkg_dir.join(&subpath)
+        } else {
+            let pj = pkg_dir.join("package.json");
+            let main = self
+                .host_read(&pj.to_string_lossy())
+                .and_then(|t| anagama_interp::parse_json(&t).ok())
+                .and_then(|j| match json_get(&j, "main") {
+                    Some(anagama_interp::Json::Str(m)) => Some(m.clone()),
+                    _ => None,
+                });
+            match main {
+                Some(m) => pkg_dir.join(m),
+                None => {
+                    let idx = pkg_dir.join("index.js");
+                    if self.host_read(&idx.to_string_lossy()).is_some() {
+                        idx
+                    } else {
+                        return Err(self.module_not_found(&idx.to_string_lossy(), base_path));
+                    }
+                }
+            }
+        };
+        let norm = normalize_lexical_path(&target);
+        let real = self.host_realpath(&norm.to_string_lossy());
+        Ok(Value::Str(path_to_file_url(&real)))
+    }
+
+    fn module_not_found(&mut self, spec: &str, base_path: &str) -> DynFlow {
         let msg = format!("Cannot find package '{spec}' imported from {base_path}");
         let e = self.make_error(0xFFFF_FF90, &[Value::Str(msg)]);
         let _ = self.dyn_field_set(&e, "code", Value::Str("ERR_MODULE_NOT_FOUND".to_string()));
-        Err(DynFlow::Throw(e))
+        DynFlow::Throw(e)
     }
 
     /// Node's ERR_REQUIRE_ASYNC_MODULE throw for require() of a TLA graph.
@@ -35790,35 +36219,8 @@ impl<'m> DynVm<'m> {
                         other => other.to_display(),
                     };
                     let promise = self.new_promise();
-                    let key = self.promise_key(&promise);
-                    match self.require_module_mode(&spec, SpecMode::Import) {
-                        Ok(ns) => {
-                            if let Some(k) = key {
-                                self.resolve_promise(k, ns);
-                            }
-                        }
-                        Err(DynFlow::Throw(v)) => {
-                            if let Some(k) = key {
-                                self.reject_promise(k, v);
-                            }
-                        }
-                        Err(DynFlow::Error(msg)) => {
-                            let msg = msg.strip_prefix("Error: ").unwrap_or(&msg).to_string();
-                            let e = self.make_error(0xFFFF_FF90, &[Value::Str(msg)]);
-                            if let Some(k) = key {
-                                self.reject_promise(k, e);
-                            }
-                        }
-                        Err(DynFlow::Yield(_)) | Err(DynFlow::Await(_)) => {
-                            let e = self.make_error(
-                                0xFFFF_FF90,
-                                &[Value::Str("D0: unexpected suspension".to_string())],
-                            );
-                            if let Some(k) = key {
-                                self.reject_promise(k, e);
-                            }
-                        }
-                    }
+                    let key = self.promise_key(&promise).unwrap_or(0);
+                    self.microtasks.push_back(Job::DynamicImport { key, spec });
                     stack.push(promise);
                 }
                 ByteInst::MakeRegExp { pattern, flags } => {
@@ -43400,6 +43802,32 @@ console.log(r.w);
         let mut vm = DynVm::new(&m);
         vm.call("main", &[]).unwrap();
         assert_eq!(vm.output, vec!["plain", "F", "true", "A B", "B B"]);
+    }
+
+    #[test]
+    fn d0_tla_never_settling_dependency_is_explicit_err() {
+        // A static dependency whose top-level await never settles must
+        // remain an explicit Err (not silently continue with undefined).
+        let out = anagama_syntax::parse_source_with_path_keep_await(
+            "import { x } from './dep.mjs';\nconsole.log(x);\n",
+            std::path::Path::new("/modtest/main.mjs"),
+        );
+        let hard: Vec<_> = out
+            .errors
+            .iter()
+            .filter(|e| !e.contains("ADR-30"))
+            .collect();
+        assert!(hard.is_empty(), "parse: {:?}", hard);
+        let m = lower_dyn(&out.module).unwrap();
+        let host = anagama_host::SimHost::new(0).with_file(
+            "/modtest/dep.mjs",
+            "export const x = await new Promise(() => {});\n",
+        );
+        let mut vm = DynVm::new(&m)
+            .with_host(Box::new(host))
+            .with_base_dir(std::path::PathBuf::from("/modtest"));
+        let err = vm.call("main", &[]).unwrap_err();
+        assert!(err.contains("did not settle"), "{err}");
     }
 
     #[test]
