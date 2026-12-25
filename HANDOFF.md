@@ -7,8 +7,8 @@ follow-up defect-fix swarm, and the limits-resolution wave on
 ## 1. Where the project stands
 
 The tree is green. The blocking gate (fmt, clippy `-D warnings`, `cargo check`,
-workspace lib tests 615, docs zero-width check) passes, and the driver
-integration suites pass (test262 34, differential 34, corpus 496).
+workspace lib tests 657, docs zero-width check) passes, and the driver
+integration suites pass (test262 38, differential 37, corpus 496).
 
 PAH61 ran a parallel wave: RegExp look-around/backreferences, D1 Error
 `.cause`, a closure-capture shadowing fix, corpus round 50, test262
@@ -39,7 +39,11 @@ RegExp surrogate/unicode parity, D1 row/field/try/catch structure support,
 `import.meta`/async-cycle edges, sealed LIR NaN-boxed dynamic Any values,
 DataView Float16 and typed-array conversion checks, and Corpus round 52 at
 472 run / 21 Err / 3 diff (STATUS rows 1110-1116). Workspace lib tests 615;
-test262 34; differential 34.
+test262 34; differential 34. An eight-agent feature/limits swarm then added
+Q15 source spans + source maps, Q15 coverage/profiler CLI modes, Q14
+deterministic fuzz/security hardening, Q8 npm promotion/@types discovery,
+and further D1/module/RegExp/TypedArray parity fixes (STATUS rows
+1117-1124). Workspace lib tests 657; test262 38; differential 37.
 
 ## 1b. Follow-up defect-fix swarm (2026-12-24)
 
@@ -199,8 +203,8 @@ These are deliberate, documented gaps, not regressions:
 - **Proxy/Function**: trap invariants, revoked positions, lazy array
   iterators, Function/Function.prototype surface, `new Function`/eval global
   scope and inferred names match Node in the covered D0 cases. Typed arrays
-  cover Int8..Float64 plus BigInt64Array/BigUint64Array and DataView; Float16
-  DataView methods remain absent.
+  cover Int8..Float64, Float16Array, BigInt64Array/BigUint64Array and
+  DataView (including Float16 methods).
 - **Intl**: not implemented (out of scope by decision).
 - **Corpus pins**: every pinned Err is an honest recorded loss in
   `examples/corpus/manifest.json` with its exact substring; the `diff` state
@@ -212,7 +216,7 @@ These are deliberate, documented gaps, not regressions:
 - Claims: 883 (`LEDGER.json`, 0 dupes, PAH61 closeout + async frames)
 - Crates: 25 in the 27 envelope
 - Corpus: 496 libs (472 run, 21 pinned Err, 3 recorded divergent runs)
-- test262: 34 driver tests (D0 Node-compared cases + typed skeleton + module interop)
-- workspace lib tests: 615 (seventh swarm included)
+- test262: 38 driver tests (D0 Node-compared cases + typed skeleton + module interop)
+- workspace lib tests: 657 (eighth swarm included)
 - Gate: fmt, clippy `-D warnings`, `whizzler check --workspace`, workspace lib
-  tests, test262 34, differential 34, corpus 1 all pass on this tree.
+  tests, test262 38, differential 37, corpus 1 all pass on this tree.

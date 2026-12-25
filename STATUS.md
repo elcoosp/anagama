@@ -6719,6 +6719,49 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     indexOf/Function ToString coercions, ESM builtin wrapping, catchable
     sync-filesystem errors and cwd-relative path resolution.
 
+1117. **Q15 source spans and source maps**: syntax records `SourceLoc` +
+    `SourceSpanTable` (1-based UTF-16 line/column) for function declarations,
+    calls and new sites; D0 lowers `SetLoc`, tracks per-frame positions and
+    renders Node-style `at name (file:line:column)` frames; driver adds a
+    source-map facility rewriting virtual paths to TS source paths.
+    Pathless runs keep the bare `at name` form.
+
+1118. **Q15 coverage and profiler CLI**: `anagama run --coverage` records
+    per-function call counts and executed bytecode offsets, and
+    `--profile` reports steps, opcode counts and function call counts.
+    Both default to the D0 VM and reject non-D0 tiers with exit 2.
+
+1119. **Q14 fuzz/security harness**: deterministic PRNG fuzz/property tests
+    for TIR/LIR validators, JSON parsers, guards and D0/D1/parser crash
+    resistance; fixed validator range/OOB checks, JSON nesting cap (512) and
+    strict number/control-char parity, and a sparse finally-site allocation.
+
+1120. **Q8 npm promotion and @types discovery**: `anagama-npm` gains
+    `.d.ts` discovery through exports/typesVersions/@types (scoped mangling,
+    `.d.mts`/`.d.cts`), compile-only D->S promotion classification with
+    coded decisions/coverage/delta reports and sanitized output, plus
+    fixture-package integration tests.
+
+1121. **D1 residual structure**: module-global nested VoidNum stores,
+    call-result/param nested rows, NumStr-bearing object JSON, ObjNull object
+    fields/options, VoidNum x Bool/ArrIdx and Regex capture families.
+    Non-re-typeable row sources and some capture families remain explicit.
+
+1122. **Module residual edges**: canonical module cache keys through host
+    realpath, hoisted function exports across pending TLA cycles, require(esm)
+    TLA-graph rechecks, Node module-namespace descriptors, and import.meta
+    resolve legacy-directory/subpath/escaping-target parity.
+
+1123. **RegExp v-class residual**: v-flag set operations over string classes
+    (`\q`, properties of strings), Basic_Emoji table fix, escaped group-name
+    backreferences, legacy quantified lookahead, and raised backtracking
+    repeat bound (10,000).
+
+1124. **TypedArray residual**: shared `%TypedArray%.prototype` ordering,
+    Node-matching Uint8Array own names and method routing, locale-aware
+    `toLocaleString` grouping, `Float16Array` and DataView Float16, and
+    VM-aware ToNumber/ToBigInt conversion edges.
+
 1014. **Class source in toString** (swarm fntostring2): the class
     constructor keeps the whole class source slice; FE0C prefers a stored
     source over the `class Name {}` brand (brand still drives the guard
