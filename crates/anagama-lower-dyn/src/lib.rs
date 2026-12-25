@@ -52714,3 +52714,262 @@ console.log("x\ny");
         );
     }
 }
+
+#[cfg(test)]
+mod fuzz_security_tests {
+    use super::*;
+
+    struct FuzzRng(u64);
+
+    impl FuzzRng {
+        fn new(seed: u64) -> Self {
+            Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+        }
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn below(&mut self, n: u32) -> u32 {
+            (self.next() % u64::from(n)) as u32
+        }
+        fn coin(&mut self) -> bool {
+            self.next() & 1 == 1
+        }
+    }
+
+    const ATOMS: &[&str] = &[
+        "0",
+        "1",
+        "2",
+        "-3",
+        "1.5",
+        "NaN",
+        "Infinity",
+        "\"a\"",
+        "\"\"",
+        "\"\\u0041\"",
+        "\"\\uD83D\\uDCA5\"",
+        "true",
+        "false",
+        "null",
+        "undefined",
+    ];
+
+    fn gen_expr(rng: &mut FuzzRng, depth: u32, vars: &[String]) -> String {
+        if depth == 0 {
+            if !vars.is_empty() && rng.coin() {
+                return vars[rng.below(vars.len() as u32) as usize].clone();
+            }
+            return ATOMS[rng.below(ATOMS.len() as u32) as usize].to_string();
+        }
+        match rng.below(14) {
+            0 => {
+                let a = gen_expr(rng, depth - 1, vars);
+                let b = gen_expr(rng, depth - 1, vars);
+                const OPS: &[&str] = &[
+                    "+", "-", "*", "/", "%", "**", "===", "!==", "<", ">", "&&", "||", "&", "|",
+                    "^", "<<", ">>", ">>>",
+                ];
+                let op = OPS[rng.below(OPS.len() as u32) as usize];
+                format!("(({a}) {op} ({b}))")
+            }
+            1 => {
+                let a = gen_expr(rng, depth - 1, vars);
+                const UN: &[&str] = &["!", "-", "+", "~", "typeof ", "void "];
+                let op = UN[rng.below(UN.len() as u32) as usize];
+                format!("({op}({a}))")
+            }
+            2 => {
+                let a = gen_expr(rng, depth - 1, vars);
+                let b = gen_expr(rng, depth - 1, vars);
+                let c = gen_expr(rng, depth - 1, vars);
+                format!("({a} ? {b} : {c})")
+            }
+            3 => {
+                let a = gen_expr(rng, depth - 1, vars);
+                let b = gen_expr(rng, depth - 1, vars);
+                format!("([{a}, {b}])")
+            }
+            4 => {
+                let a = gen_expr(rng, depth - 1, vars);
+                format!("({{a: {a}}})")
+            }
+            5 => {
+                let a = gen_expr(rng, depth - 1, vars);
+                format!("Math.max({a}, 1)")
+            }
+            6 => {
+                let a = gen_expr(rng, depth - 1, vars);
+                format!("String({a})")
+            }
+            7 => {
+                let a = gen_expr(rng, depth - 1, vars);
+                format!("Number({a})")
+            }
+            8 => {
+                let a = gen_expr(rng, depth - 1, vars);
+                format!("JSON.stringify({a})")
+            }
+            9 => {
+                let a = gen_expr(rng, depth - 1, vars);
+                format!("Array.isArray({a})")
+            }
+            10 => {
+                let a = gen_expr(rng, depth - 1, vars);
+                format!("({a})[0]")
+            }
+            11 => {
+                let a = gen_expr(rng, depth - 1, vars);
+                format!("`x${{{a}}}y`")
+            }
+            12 => {
+                let a = gen_expr(rng, depth - 1, vars);
+                format!("Object.keys({{k: {a}}})")
+            }
+            _ => {
+                let a = gen_expr(rng, depth - 1, vars);
+                format!("isNaN({a})")
+            }
+        }
+    }
+
+    fn gen_program(rng: &mut FuzzRng) -> String {
+        let mut src = String::new();
+        let mut vars = Vec::new();
+        let n = 1 + rng.below(3);
+        for i in 0..n {
+            let depth = 1 + rng.below(3);
+            let expr = gen_expr(rng, depth, &vars);
+            src.push_str(&format!("const v{i} = {expr};\n"));
+            vars.push(format!("v{i}"));
+        }
+        let last = vars.last().unwrap();
+        src.push_str(&format!("console.log({last});\n"));
+        src
+    }
+
+    fn parse_hard_errors(outcome: &anagama_syntax::ParseOutcome) -> Vec<String> {
+        outcome
+            .errors
+            .iter()
+            .filter(|e| !e.contains("ADR-30"))
+            .cloned()
+            .collect()
+    }
+
+    #[test]
+    fn fuzz_parser_d0_d1_structured_programs() {
+        for seed in 0..200u64 {
+            let mut rng = FuzzRng::new(seed ^ 0xD0D1);
+            let src = gen_program(&mut rng);
+            let outcome = anagama_syntax::parse_source(&src);
+            let hard = parse_hard_errors(&outcome);
+            assert!(
+                hard.is_empty(),
+                "seed {seed}: generated program failed parse: {hard:?}\n{src}"
+            );
+            let d0 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let m = lower_dyn(&outcome.module);
+                if let Ok(m) = m {
+                    let mut vm = DynVm::new(&m);
+                    let _ = vm.call("main", &[]);
+                }
+            }));
+            assert!(d0.is_ok(), "seed {seed}: D0 panicked\n{src}");
+            let d1 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if let Ok(m) = lower_dyn(&outcome.module)
+                    && let Ok(lir) = crate::d1::lower_dyn_to_lir(&m)
+                {
+                    anagama_lir::validate(&lir)
+                        .unwrap_or_else(|e| panic!("seed {seed}: D1 emitted invalid LIR: {e:?}"));
+                    let mut vm = anagama_lir::RefVm::new(&lir);
+                    let _ = vm.call("main", &[]);
+                }
+            }));
+            assert!(d1.is_ok(), "seed {seed}: D1 panicked\n{src}");
+        }
+    }
+
+    #[test]
+    fn fuzz_parser_mutated_sources_never_panic() {
+        const SEEDS: &[&str] = &[
+            "const x = 1 + 2; console.log(x);\n",
+            "async function f(){ await Promise.resolve(1); } f();\n",
+            "try { throw new Error(\"x\"); } catch (e) { console.log(e.message); } finally { }\n",
+            "class A { constructor(x){ this.x = x; } get y(){ return this.x; } }\nnew A(1).y;\n",
+            "const r = /a(?<b>b)[\\u{1F600}-\\u{1F64F}]/gu; r.test(\"ab\");\n",
+            "const {a = 1, ...rest} = {a: 2, b: 3}; console.log(a, rest);\n",
+            "function* g(){ yield* [1,2]; } for (const v of g()) console.log(v);\n",
+            "const s = `a${1 + 2}b`; JSON.parse(JSON.stringify({s}));\n",
+            "import(\"./x.mjs\").catch(() => {});\n",
+        ];
+        const CHARS: &[char] = &[
+            '{', '}', '(', ')', '[', ']', ';', ',', ':', '.', '"', '\'', '`', '\\', '/', '*', '+',
+            '-', '=', '<', '>', '!', '?', '$', '#', '@', '_', ' ', '\n', '\t', '\0', '\u{1}',
+            '\u{feff}', 'é', '💥', '0', '1', 'a', 'x', 'f', 'u', 'n',
+        ];
+        for seed in 0..1200u64 {
+            let mut rng = FuzzRng::new(seed ^ 0xFA22);
+            let base = SEEDS[(seed as usize) % SEEDS.len()];
+            let mut chars: Vec<char> = base.chars().collect();
+            let edits = 1 + rng.below(6);
+            for _ in 0..edits {
+                match rng.below(3) {
+                    0 => {
+                        let at = rng.below(chars.len() as u32 + 1) as usize;
+                        chars.insert(at, CHARS[rng.below(CHARS.len() as u32) as usize]);
+                    }
+                    1 if !chars.is_empty() => {
+                        let at = rng.below(chars.len() as u32) as usize;
+                        chars.remove(at);
+                    }
+                    _ if !chars.is_empty() => {
+                        let at = rng.below(chars.len() as u32) as usize;
+                        chars[at] = CHARS[rng.below(CHARS.len() as u32) as usize];
+                    }
+                    _ => {}
+                }
+            }
+            let src: String = chars.into_iter().collect();
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let a = anagama_syntax::parse_source(&src);
+                let _ = anagama_syntax::parse_source_keep_await(&src);
+                if let Ok(m) = lower_dyn(&a.module)
+                    && let Ok(lir) = crate::d1::lower_dyn_to_lir(&m)
+                {
+                    let _ = anagama_lir::validate(&lir);
+                }
+            }));
+            assert!(
+                outcome.is_ok(),
+                "seed {seed}: parser/D0/D1 panicked on input {src:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fuzz_random_source_bytes_never_panic() {
+        const CHARS: &[char] = &[
+            'a', 'b', 'c', '0', '1', ' ', '\n', '\r', '\t', '(', ')', '{', '}', '[', ']', '"',
+            '\'', '`', '\\', '/', '*', '+', '-', '=', '!', '?', ':', ';', ',', '.', '<', '>', '$',
+            '#', '\0', '\u{1}', '\u{7f}', '\u{feff}', 'é', '💥',
+        ];
+        for seed in 0..800u64 {
+            let mut rng = FuzzRng::new(seed ^ 0xB17E);
+            let len = rng.below(64);
+            let src: String = (0..len)
+                .map(|_| CHARS[rng.below(CHARS.len() as u32) as usize])
+                .collect();
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let a = anagama_syntax::parse_source(&src);
+                let _ = anagama_syntax::parse_source_keep_await(&src);
+                let _ = lower_dyn(&a.module);
+            }));
+            assert!(outcome.is_ok(), "seed {seed}: parser panicked on {src:?}");
+        }
+    }
+}

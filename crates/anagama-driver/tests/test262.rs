@@ -4762,3 +4762,188 @@ fn d0_error_stack_source_positions_vs_node() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Q14: deterministic structure-aware fuzz smoke for the parser, D0 and D1
+/// pipelines. Bounded source programs (no loops/recursion) are lowered and
+/// executed; malformed mutations only exercise the compile paths. Any panic
+/// fails the test with the seed.
+#[test]
+fn q14_parser_d0_d1_fuzz_smoke() {
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0
+        }
+        fn below(&mut self, n: u32) -> u32 {
+            (self.next() >> 33) as u32 % n
+        }
+        fn coin(&mut self) -> bool {
+            self.next() & 1 == 1
+        }
+    }
+    const ATOMS: &[&str] = &[
+        "0",
+        "1",
+        "-2",
+        "1.5",
+        "NaN",
+        "Infinity",
+        "\"a\"",
+        "\"\\uD83D\\uDCA5\"",
+        "true",
+        "false",
+        "null",
+        "undefined",
+    ];
+    const OPS: &[&str] = &["+", "-", "*", "/", "%", "===", "<", "&&", "||", "|"];
+    const CALLS: &[&str] = &[
+        "String",
+        "Number",
+        "Math.abs",
+        "Math.floor",
+        "JSON.stringify",
+    ];
+    fn expr(rng: &mut Lcg, depth: u32, vars: &[String]) -> String {
+        if depth == 0 {
+            if !vars.is_empty() && rng.coin() {
+                return vars[rng.below(vars.len() as u32) as usize].clone();
+            }
+            return ATOMS[rng.below(ATOMS.len() as u32) as usize].to_string();
+        }
+        match rng.below(5) {
+            0 => {
+                let a = expr(rng, depth - 1, vars);
+                let b = expr(rng, depth - 1, vars);
+                format!(
+                    "(({a}) {} ({b}))",
+                    OPS[rng.below(OPS.len() as u32) as usize]
+                )
+            }
+            1 => {
+                let a = expr(rng, depth - 1, vars);
+                format!("({} {a})", if rng.coin() { "!" } else { "-" })
+            }
+            2 => {
+                let a = expr(rng, depth - 1, vars);
+                format!("({a}, [1, 2])[{ara}]", ara = rng.below(2))
+            }
+            3 => {
+                let a = expr(rng, depth - 1, vars);
+                format!("{}({a})", CALLS[rng.below(CALLS.len() as u32) as usize])
+            }
+            _ => {
+                let a = expr(rng, depth - 1, vars);
+                let b = expr(rng, depth - 1, vars);
+                format!("({a} ? {b} : 0)")
+            }
+        }
+    }
+
+    let mut rng = Lcg(0x51F0_0D15_1234_ABCD);
+    for case in 0..48u32 {
+        let mut src = String::new();
+        let mut vars = Vec::new();
+        for i in 0..1 + rng.below(2) {
+            let depth = 1 + rng.below(3);
+            let e = expr(&mut rng, depth, &vars);
+            src.push_str(&format!("const v{i} = {e};\n"));
+            vars.push(format!("v{i}"));
+        }
+        src.push_str(&format!("console.log({});\n", vars.last().unwrap()));
+        let outcome = anagama_syntax::parse_source(&src);
+        let hard: Vec<_> = outcome
+            .errors
+            .iter()
+            .filter(|e| !e.contains("ADR-30"))
+            .collect();
+        assert!(hard.is_empty(), "case {case}: parse {hard:?}\n{src}");
+        let d0 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if let Ok(m) = anagama_lower_dyn::lower_dyn(&outcome.module) {
+                let mut vm = anagama_lower_dyn::DynVm::new(&m);
+                let _ = vm.call("main", &[]);
+            }
+        }));
+        assert!(d0.is_ok(), "case {case}: D0 panicked\n{src}");
+        let d1 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if let Ok(m) = anagama_lower_dyn::lower_dyn(&outcome.module)
+                && let Ok(lir) = anagama_lower_dyn::d1::lower_dyn_to_lir(&m)
+            {
+                anagama_lir::validate(&lir)
+                    .unwrap_or_else(|e| panic!("case {case}: D1 invalid LIR {e:?}"));
+                let mut vm = anagama_lir::RefVm::new(&lir);
+                let _ = vm.call("main", &[]);
+            }
+        }));
+        assert!(d1.is_ok(), "case {case}: D1 panicked\n{src}");
+    }
+
+    // Byte-level mutations of valid sources exercise error paths only.
+    const SEEDS: &[&str] = &[
+        "const x = 1 + 2; console.log(x);\n",
+        "class A { m(){ return 1; } } new A().m();\n",
+        "try { throw 1; } catch (e) { e + 1; } finally { }\n",
+        "const r = /a[\\u{1F600}]/u; r.test(\"a\");\n",
+    ];
+    const CHARS: &[char] = &[
+        '{', '}', '(', ')', '[', ']', ';', ',', '.', '"', '\'', '`', '\\', '/', '*', '+', '-', '=',
+        '<', '>', '!', '?', '$', ' ', '\n', '\0', '\u{1}', '\u{feff}', 'é', '💥', '0', 'a',
+    ];
+    for case in 0..200u32 {
+        let src0 = SEEDS[(case as usize) % SEEDS.len()];
+        let mut chars: Vec<char> = src0.chars().collect();
+        for _ in 0..1 + rng.below(5) {
+            match rng.below(3) {
+                0 => {
+                    let at = rng.below(chars.len() as u32 + 1) as usize;
+                    chars.insert(at, CHARS[rng.below(CHARS.len() as u32) as usize]);
+                }
+                1 if !chars.is_empty() => {
+                    let at = rng.below(chars.len() as u32) as usize;
+                    chars.remove(at);
+                }
+                _ if !chars.is_empty() => {
+                    let at = rng.below(chars.len() as u32) as usize;
+                    chars[at] = CHARS[rng.below(CHARS.len() as u32) as usize];
+                }
+                _ => {}
+            }
+        }
+        let src: String = chars.into_iter().collect();
+        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let a = anagama_syntax::parse_source(&src);
+            let _ = anagama_syntax::parse_source_keep_await(&src);
+            if let Ok(m) = anagama_lower_dyn::lower_dyn(&a.module)
+                && let Ok(lir) = anagama_lower_dyn::d1::lower_dyn_to_lir(&m)
+            {
+                let _ = anagama_lir::validate(&lir);
+            }
+        }));
+        assert!(run.is_ok(), "case {case}: parser/D0/D1 panicked on {src:?}");
+    }
+}
+
+/// Q14: deeply nested JSON must return an Err from the shared parser rather
+/// than overflowing the stack, and D0 must surface it as a catchable throw.
+#[test]
+fn q14_d0_deep_json_parse_is_bounded() {
+    let payload = format!("{}{}", "[".repeat(6000), "]".repeat(6000));
+    let src = format!(
+        "try {{ JSON.parse(\"{payload}\"); console.log(\"ok\"); }} catch (e) {{ console.log(\"threw\"); }}\n"
+    );
+    let outcome = anagama_syntax::parse_source(&src);
+    let hard: Vec<_> = outcome
+        .errors
+        .iter()
+        .filter(|e| !e.contains("ADR-30"))
+        .collect();
+    assert!(hard.is_empty(), "parse {hard:?}");
+    let m = anagama_lower_dyn::lower_dyn(&outcome.module).unwrap();
+    let mut vm = anagama_lower_dyn::DynVm::new(&m);
+    vm.call("main", &[])
+        .expect("deep JSON must throw, not abort");
+    assert_eq!(vm.output, vec!["threw".to_string()]);
+}

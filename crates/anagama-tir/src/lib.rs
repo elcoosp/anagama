@@ -741,9 +741,33 @@ pub fn validate(m: &Module) -> Result<(), Vec<String>> {
         {
             errs.push(format!("{}: rest index {ri} >= params", f.name));
         }
+        if f.params.len() as u32 > f.value_count {
+            errs.push(format!(
+                "{}: {} params exceed value_count {}",
+                f.name,
+                f.params.len(),
+                f.value_count
+            ));
+        }
         // Param ids occupy [0, params.len()); dsts must be < value_count, dense not required.
         let known_ty = |id: u32| -> bool { id < f.value_count };
         for (bi, b) in f.blocks.iter().enumerate() {
+            if b.params.len() != b.param_ids.len() {
+                errs.push(format!(
+                    "{} bb{bi}: {} params but {} param ids",
+                    f.name,
+                    b.params.len(),
+                    b.param_ids.len()
+                ));
+            }
+            for id in &b.param_ids {
+                if !known_ty(*id) {
+                    errs.push(format!(
+                        "{} bb{bi}: block param id v{id} >= value_count",
+                        f.name
+                    ));
+                }
+            }
             let check_ids = |ids: &[u32], where_: &str, errs: &mut Vec<String>| {
                 for id in ids {
                     if !known_ty(*id) {
@@ -760,22 +784,22 @@ pub fn validate(m: &Module) -> Result<(), Vec<String>> {
                 let mut used = Vec::new();
                 collect_used(&inst.op, &mut used);
                 check_ids(&used, "inst", &mut errs);
-                if let Op::FieldGet { shape, offset, .. } = &inst.op {
-                    match m.shapes.get(*shape as usize) {
-                        Some(sh) if (*offset as usize) < sh.fields.len() => {}
-                        _ => errs.push(format!(
-                            "{} bb{bi}: bad field get shape{shape}[{offset}]",
-                            f.name
-                        )),
+                match &inst.op {
+                    Op::FieldGet { shape, offset, .. } | Op::FieldSet { shape, offset, .. } => {
+                        match m.shapes.get(*shape as usize) {
+                            Some(sh) if (*offset as usize) < sh.fields.len() => {}
+                            _ => errs.push(format!(
+                                "{} bb{bi}: bad field access shape{shape}[{offset}]",
+                                f.name
+                            )),
+                        }
                     }
-                }
-                if let Op::JsonDecodeInto { shape, .. } = &inst.op
-                    && m.shapes.get(*shape as usize).is_none()
-                {
-                    errs.push(format!(
-                        "{} bb{bi}: bad json-decode-into shape{shape}",
-                        f.name
-                    ));
+                    Op::JsonParse { shape, .. } | Op::JsonDecodeInto { shape, .. }
+                        if m.shapes.get(*shape as usize).is_none() =>
+                    {
+                        errs.push(format!("{} bb{bi}: bad json shape{shape}", f.name));
+                    }
+                    _ => {}
                 }
                 if let Op::ObjectDefineProperties { shape, .. } = &inst.op
                     && m.shapes.get(*shape as usize).is_none()
@@ -825,7 +849,11 @@ pub fn validate(m: &Module) -> Result<(), Vec<String>> {
                 check_ids(&t.args, "branch", errs);
             };
             match &b.term {
-                Terminator::Return(_) => {}
+                Terminator::Return(v) => {
+                    if let Some(id) = v {
+                        check_ids(&[*id], "return", &mut errs);
+                    }
+                }
                 Terminator::Branch(t) => check_target(t, &mut errs),
                 Terminator::CondBranch { cond, then, els } => {
                     check_ids(&[*cond], "cond", &mut errs);
@@ -1061,5 +1089,401 @@ fn collect_used(op: &Op, out: &mut Vec<u32>) {
         Op::TryBegin { .. } | Op::TryEnd | Op::EnterFinally { .. } | Op::CatchValue => {}
         Op::SlotGet { .. } => {}
         Op::SlotSet { value, .. } | Op::FieldGetDyn { obj: value, .. } => out.push(*value),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FuzzRng(u64);
+
+    impl FuzzRng {
+        fn new(seed: u64) -> Self {
+            Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+        }
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn below(&mut self, n: u32) -> u32 {
+            (self.next() % u64::from(n)) as u32
+        }
+        fn coin(&mut self) -> bool {
+            self.next() & 1 == 1
+        }
+    }
+
+    fn random_kind(rng: &mut FuzzRng) -> String {
+        const KINDS: &[&str] = &[
+            "any", "number", "string", "boolean", "object", "", "Number", "💥", "null",
+        ];
+        if rng.coin() {
+            KINDS[rng.below(KINDS.len() as u32) as usize].to_string()
+        } else {
+            let n = rng.below(12);
+            (0..n)
+                .map(|_| char::from(b'a' + rng.below(26) as u8))
+                .collect()
+        }
+    }
+
+    fn random_ty(rng: &mut FuzzRng, shape_count: u32) -> Ty {
+        match rng.below(10) {
+            0 => Ty::Null,
+            1 => Ty::Num,
+            2 => Ty::Bool,
+            3 => Ty::Str,
+            4 => Ty::Void,
+            5 => Ty::Any,
+            6 => Ty::Arr(Box::new(Ty::Num)),
+            7 => Ty::Union(vec![Ty::Num, Ty::Str]),
+            8 => Ty::Obj(rng.below(shape_count + 1)),
+            _ => Ty::Fn(Box::new(Ty::Any)),
+        }
+    }
+
+    fn random_op(rng: &mut FuzzRng, vc: u32, shapes: u32, blocks: usize, slots: u32) -> Op {
+        let id = |r: &mut FuzzRng| r.below(vc + 2);
+        let ids = |r: &mut FuzzRng| {
+            let n = r.below(4);
+            (0..n).map(|_| id(r)).collect::<Vec<_>>()
+        };
+        match rng.below(24) {
+            0 => Op::ConstNull,
+            1 => Op::ConstNum(f64::from(rng.below(50)) / 3.0),
+            2 => Op::ConstBool(rng.coin()),
+            3 => Op::ConstStr("x".into()),
+            4 => Op::BinOp(BinOp::Add, id(rng), id(rng)),
+            5 => Op::Cmp(CmpOp::Lt, id(rng), id(rng)),
+            6 => Op::Guard {
+                kind: random_kind(rng),
+                value: id(rng),
+            },
+            7 => Op::FieldGet {
+                obj: id(rng),
+                shape: rng.below(shapes + 1),
+                offset: rng.below(4),
+            },
+            8 => Op::FieldSet {
+                obj: id(rng),
+                shape: rng.below(shapes + 1),
+                offset: rng.below(4),
+                val: id(rng),
+            },
+            9 => Op::ObjectNew {
+                shape: rng.below(shapes + 1),
+                values: ids(rng),
+            },
+            10 => Op::ArrayNew { values: ids(rng) },
+            11 => Op::ArrayGet {
+                arr: id(rng),
+                idx: id(rng),
+            },
+            12 => Op::Print {
+                value: id(rng),
+                newline: rng.coin(),
+            },
+            13 => Op::Call {
+                func: if rng.coin() {
+                    "main".into()
+                } else {
+                    "missing".into()
+                },
+                args: ids(rng),
+            },
+            14 => Op::TryBegin {
+                catch: rng.coin().then(|| rng.below(blocks as u32 + 1) as usize),
+                finally: rng.coin().then(|| rng.below(blocks as u32 + 1) as usize),
+                site: rng.below(8),
+            },
+            15 => Op::TryEnd,
+            16 => Op::SlotGet {
+                slot: rng.below(slots + 2),
+            },
+            17 => Op::SlotSet {
+                slot: rng.below(slots + 2),
+                value: id(rng),
+            },
+            18 => Op::JsonParse {
+                shape: rng.below(shapes + 1),
+                src: id(rng),
+            },
+            19 => Op::JsonDecodeInto {
+                shape: rng.below(shapes + 1),
+                src: id(rng),
+                dst: id(rng),
+            },
+            20 => Op::ObjectDefineProperties {
+                target: id(rng),
+                props: id(rng),
+                shape: rng.below(shapes + 1),
+            },
+            21 => Op::Intrinsic {
+                kind: rng.below(8) as u8,
+                args: ids(rng),
+            },
+            22 => Op::TypeOfDyn(id(rng)),
+            _ => Op::IterStep { iter: id(rng) },
+        }
+    }
+
+    fn random_module(rng: &mut FuzzRng) -> Module {
+        let shape_count = rng.below(3);
+        let shapes: Vec<Shape> = (0..shape_count)
+            .map(|i| Shape {
+                name: format!("S{i}"),
+                fields: (0..rng.below(4))
+                    .map(|j| (format!("f{j}"), random_ty(rng, shape_count)))
+                    .collect(),
+            })
+            .collect();
+        let vc = 1 + rng.below(6);
+        let slots = rng.below(4);
+        let block_count = 1 + rng.below(3) as usize;
+        let mut blocks: Vec<Block> = (0..block_count)
+            .map(|_| {
+                let pn = rng.below(3);
+                let params: Vec<Ty> = (0..pn).map(|_| random_ty(rng, shape_count)).collect();
+                let param_ids: Vec<u32> = (0..pn).map(|_| rng.below(vc + 2)).collect();
+                let insts: Vec<Inst> = (0..rng.below(4))
+                    .map(|_| Inst {
+                        dst: rng.coin().then(|| rng.below(vc + 2)),
+                        op: random_op(rng, vc, shape_count, block_count, slots),
+                    })
+                    .collect();
+                let term = match rng.below(6) {
+                    0 => Terminator::Return(rng.coin().then(|| rng.below(vc + 2))),
+                    1 => Terminator::Branch(BranchTarget {
+                        block: rng.below(block_count as u32 + 1) as usize,
+                        args: (0..rng.below(3)).map(|_| rng.below(vc + 2)).collect(),
+                    }),
+                    2 => Terminator::CondBranch {
+                        cond: rng.below(vc + 2),
+                        then: BranchTarget {
+                            block: rng.below(block_count as u32 + 1) as usize,
+                            args: (0..rng.below(3)).map(|_| rng.below(vc + 2)).collect(),
+                        },
+                        els: BranchTarget {
+                            block: rng.below(block_count as u32 + 1) as usize,
+                            args: (0..rng.below(3)).map(|_| rng.below(vc + 2)).collect(),
+                        },
+                    },
+                    3 => Terminator::Throw(rng.coin().then(|| rng.below(vc + 2))),
+                    4 => Terminator::JumpFinally {
+                        target: rng.below(block_count as u32 + 1) as usize,
+                        unwind_to: rng.below(block_count as u32 + 1) as usize,
+                    },
+                    _ => Terminator::EndFinally {
+                        site: rng.below(8),
+                        normal: rng.below(block_count as u32 + 1) as usize,
+                    },
+                };
+                Block {
+                    params,
+                    param_ids,
+                    insts,
+                    term,
+                }
+            })
+            .collect();
+        // Keep the entry block param-free so completed modules are callable.
+        blocks[0].params.clear();
+        blocks[0].param_ids.clear();
+        let params: Vec<(String, Ty)> = (0..rng.below(3))
+            .map(|i| (format!("p{i}"), random_ty(rng, shape_count)))
+            .collect();
+        Module {
+            shapes,
+            functions: vec![Function {
+                name: "main".into(),
+                params,
+                ret: Ty::Void,
+                blocks,
+                value_count: vc,
+                slots,
+                rest: rng.coin().then(|| rng.below(vc + 2) as usize),
+            }],
+        }
+    }
+
+    fn validate_ok(m: &Module) -> bool {
+        validate(m).is_ok()
+    }
+
+    fn assert_invariants(m: &Module) {
+        for f in &m.functions {
+            for b in &f.blocks {
+                for id in &b.param_ids {
+                    assert!(*id < f.value_count, "block param id {id}");
+                }
+                for inst in &b.insts {
+                    let mut used = Vec::new();
+                    collect_used(&inst.op, &mut used);
+                    for id in used {
+                        assert!(id < f.value_count, "op operand v{id}");
+                    }
+                    match &inst.op {
+                        Op::FieldGet { shape, offset, .. } | Op::FieldSet { shape, offset, .. } => {
+                            let sh = &m.shapes[*shape as usize];
+                            assert!((*offset as usize) < sh.fields.len());
+                        }
+                        Op::JsonParse { shape, .. }
+                        | Op::JsonDecodeInto { shape, .. }
+                        | Op::ObjectDefineProperties { shape, .. } => {
+                            assert!((*shape as usize) < m.shapes.len());
+                        }
+                        _ => {}
+                    }
+                }
+                match &b.term {
+                    Terminator::Return(Some(id)) | Terminator::Throw(Some(id)) => {
+                        assert!(*id < f.value_count, "term value v{id}");
+                    }
+                    Terminator::CondBranch { cond, .. } => {
+                        assert!(*cond < f.value_count, "cond v{cond}");
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn validate_rejects_bad_field_set_offset() {
+        let m = Module {
+            shapes: vec![Shape {
+                name: "S".into(),
+                fields: vec![("a".into(), Ty::Num)],
+            }],
+            functions: vec![Function {
+                name: "main".into(),
+                params: vec![],
+                ret: Ty::Void,
+                blocks: vec![Block {
+                    params: vec![],
+                    param_ids: vec![],
+                    insts: vec![
+                        Inst {
+                            dst: Some(0),
+                            op: Op::ConstNum(1.0),
+                        },
+                        Inst {
+                            dst: None,
+                            op: Op::FieldSet {
+                                obj: 0,
+                                shape: 0,
+                                offset: 9,
+                                val: 0,
+                            },
+                        },
+                    ],
+                    term: Terminator::Return(None),
+                }],
+                value_count: 1,
+                slots: 0,
+                rest: None,
+            }],
+        };
+        let errs = validate(&m).expect_err("out-of-bounds field set must be rejected");
+        assert!(
+            errs.iter().any(|e| e.contains("bad field access")),
+            "{errs:?}"
+        );
+    }
+
+    #[test]
+    fn validate_rejects_out_of_range_return_and_edge_values() {
+        let base = |blocks: Vec<Block>, shapes: Vec<Shape>| Module {
+            shapes,
+            functions: vec![Function {
+                name: "main".into(),
+                params: vec![],
+                ret: Ty::Void,
+                blocks,
+                value_count: 1,
+                slots: 0,
+                rest: None,
+            }],
+        };
+        let block = |insts: Vec<Inst>, term: Terminator, param_ids: Vec<u32>| Block {
+            params: vec![Ty::Num; param_ids.len()],
+            param_ids,
+            insts,
+            term,
+        };
+
+        let m = base(
+            vec![block(vec![], Terminator::Return(Some(7)), vec![])],
+            vec![],
+        );
+        assert!(!validate_ok(&m), "return id must be range-checked");
+
+        let m = base(
+            vec![block(
+                vec![],
+                Terminator::Branch(BranchTarget {
+                    block: 0,
+                    args: vec![3],
+                }),
+                vec![],
+            )],
+            vec![],
+        );
+        assert!(!validate_ok(&m), "branch arg must be range-checked");
+
+        let m = base(
+            vec![block(vec![], Terminator::Return(None), vec![5])],
+            vec![],
+        );
+        assert!(!validate_ok(&m), "block param id must be range-checked");
+
+        let m = base(
+            vec![block(
+                vec![Inst {
+                    dst: None,
+                    op: Op::JsonParse { shape: 3, src: 0 },
+                }],
+                Terminator::Return(None),
+                vec![],
+            )],
+            vec![Shape {
+                name: "S".into(),
+                fields: vec![],
+            }],
+        );
+        assert!(!validate_ok(&m), "json shape must be range-checked");
+
+        let m = base(
+            vec![block(
+                vec![Inst {
+                    dst: None,
+                    op: Op::TryBegin {
+                        catch: Some(4),
+                        finally: None,
+                        site: u32::MAX,
+                    },
+                }],
+                Terminator::Return(None),
+                vec![],
+            )],
+            vec![],
+        );
+        assert!(!validate_ok(&m), "try handler block must exist");
+    }
+
+    #[test]
+    fn fuzz_validator_never_panics_and_is_sound() {
+        for seed in 0..1500u64 {
+            let mut rng = FuzzRng::new(seed);
+            let m = random_module(&mut rng);
+            if validate(&m).is_ok() {
+                assert_invariants(&m);
+            }
+        }
     }
 }

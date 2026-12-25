@@ -1403,7 +1403,7 @@ enum Completion {
 #[derive(Debug, Default)]
 struct HandlerStack {
     entries: Vec<Handler>,
-    pending: Vec<Option<Completion>>,
+    pending: std::collections::HashMap<u32, Completion>,
 }
 
 impl HandlerStack {
@@ -1414,14 +1414,10 @@ impl HandlerStack {
         self.entries.pop()
     }
     fn set_pending(&mut self, site: u32, c: Completion) {
-        let i = site as usize;
-        if self.pending.len() <= i {
-            self.pending.resize(i + 1, None);
-        }
-        self.pending[i] = Some(c);
+        self.pending.insert(site, c);
     }
     fn take_pending(&mut self, site: u32) -> Option<Completion> {
-        self.pending.get_mut(site as usize).and_then(|s| s.take())
+        self.pending.remove(&site)
     }
 }
 
@@ -4556,11 +4552,14 @@ pub fn to_int32_js(v: &Value) -> i32 {
     }
 }
 
+const MAX_JSON_DEPTH: usize = 512;
+
 pub fn parse_json(s: &str) -> Result<Json, String> {
     let decoded = js_json_text(s);
     let mut p = JsonParser {
         b: decoded.as_bytes(),
         i: 0,
+        depth: 0,
     };
     let v = p.value()?;
     p.ws();
@@ -4571,7 +4570,7 @@ pub fn parse_json(s: &str) -> Result<Json, String> {
 }
 
 /// Strict JSON number grammar: `-? (0 | [1-9][0-9]*) (. [0-9]+)? ([eE] [+-]? [0-9]+)?`.
-fn is_json_number(s: &str) -> bool {
+pub fn is_json_number(s: &str) -> bool {
     let b = s.as_bytes();
     let mut i = 0;
     if b.get(i) == Some(&b'-') {
@@ -4620,6 +4619,7 @@ fn is_json_number(s: &str) -> bool {
 struct JsonParser<'a> {
     b: &'a [u8],
     i: usize,
+    depth: usize,
 }
 
 impl JsonParser<'_> {
@@ -4638,10 +4638,15 @@ impl JsonParser<'_> {
     fn value(&mut self) -> Result<Json, String> {
         match self.peek()? {
             b'{' => {
+                if self.depth >= MAX_JSON_DEPTH {
+                    return Err("JSON nesting too deep".into());
+                }
+                self.depth += 1;
                 self.i += 1;
                 let mut m = JsonObj::new();
                 if self.peek()? == b'}' {
                     self.i += 1;
+                    self.depth -= 1;
                     return Ok(Json::Obj(m));
                 }
                 loop {
@@ -4664,13 +4669,19 @@ impl JsonParser<'_> {
                         _ => return Err("expected , or } in JSON object".into()),
                     }
                 }
+                self.depth -= 1;
                 Ok(Json::Obj(m))
             }
             b'[' => {
+                if self.depth >= MAX_JSON_DEPTH {
+                    return Err("JSON nesting too deep".into());
+                }
+                self.depth += 1;
                 self.i += 1;
                 let mut a = Vec::new();
                 if self.peek()? == b']' {
                     self.i += 1;
+                    self.depth -= 1;
                     return Ok(Json::Arr(a));
                 }
                 loop {
@@ -4684,6 +4695,7 @@ impl JsonParser<'_> {
                         _ => return Err("expected , or ] in JSON array".into()),
                     }
                 }
+                self.depth -= 1;
                 Ok(Json::Arr(a))
             }
             b'"' => Ok(Json::Str(self.string()?)),
@@ -5717,5 +5729,230 @@ console.log(t.codePointAt(1));
              console.log(m.get(2));\n",
         );
         assert_eq!(lines, vec!["3", "1", "2", "3", "2", "20"]);
+    }
+}
+
+#[cfg(test)]
+mod fuzz_tests {
+    use super::*;
+    use anagama_tir::{Block, Function, Inst, Module, Op, Shape, Terminator, Ty};
+
+    struct FuzzRng(u64);
+
+    impl FuzzRng {
+        fn new(seed: u64) -> Self {
+            Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+        }
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn below(&mut self, n: u32) -> u32 {
+            (self.next() % u64::from(n)) as u32
+        }
+        fn coin(&mut self) -> bool {
+            self.next() & 1 == 1
+        }
+    }
+
+    fn random_kind(rng: &mut FuzzRng) -> String {
+        const KINDS: &[&str] = &[
+            "any",
+            "number",
+            "string",
+            "boolean",
+            "object",
+            "undefined",
+            "function",
+            "object",
+            "",
+            "Number",
+            "💥",
+        ];
+        if rng.coin() {
+            KINDS[rng.below(KINDS.len() as u32) as usize].to_string()
+        } else {
+            let n = rng.below(10);
+            (0..n)
+                .map(|_| char::from(b'a' + rng.below(26) as u8))
+                .collect()
+        }
+    }
+
+    fn module_with(
+        insts: Vec<Inst>,
+        term: Terminator,
+        value_count: u32,
+        shapes: Vec<Shape>,
+    ) -> Module {
+        Module {
+            shapes,
+            functions: vec![Function {
+                name: "main".into(),
+                params: vec![],
+                ret: Ty::Void,
+                blocks: vec![Block {
+                    params: vec![],
+                    param_ids: vec![],
+                    insts,
+                    term,
+                }],
+                value_count,
+                slots: 0,
+                rest: None,
+            }],
+        }
+    }
+
+    #[test]
+    fn fuzz_validated_tir_execution_never_panics() {
+        for seed in 0..600u64 {
+            let mut rng = FuzzRng::new(seed ^ 0x5EED);
+            let shape_count = rng.below(3);
+            let shapes: Vec<Shape> = (0..shape_count)
+                .map(|i| Shape {
+                    name: format!("S{i}"),
+                    fields: (0..rng.below(3))
+                        .map(|j| {
+                            let ty = match rng.below(5) {
+                                0 => Ty::Num,
+                                1 => Ty::Str,
+                                2 => Ty::Bool,
+                                3 => Ty::Any,
+                                _ => Ty::Arr(Box::new(Ty::Num)),
+                            };
+                            (format!("f{j}"), ty)
+                        })
+                        .collect(),
+                })
+                .collect();
+            let vc = 2 + rng.below(5);
+            let id = |r: &mut FuzzRng| r.below(vc + 1);
+            let insts: Vec<Inst> = (0..rng.below(5))
+                .map(|_| {
+                    let dst = Some(rng.below(vc + 1));
+                    let op = match rng.below(16) {
+                        0 => Op::ConstNum(f64::from(rng.below(9)) / 2.0),
+                        1 => Op::ConstStr(if rng.coin() { "s" } else { "" }.into()),
+                        2 => Op::ConstBool(rng.coin()),
+                        3 => Op::ConstNull,
+                        4 => Op::ConstUndef,
+                        5 => Op::Guard {
+                            kind: random_kind(&mut rng),
+                            value: id(&mut rng),
+                        },
+                        6 => Op::FieldGet {
+                            obj: id(&mut rng),
+                            shape: rng.below(shape_count + 1),
+                            offset: rng.below(4),
+                        },
+                        7 => Op::FieldSet {
+                            obj: id(&mut rng),
+                            shape: rng.below(shape_count + 1),
+                            offset: rng.below(4),
+                            val: id(&mut rng),
+                        },
+                        8 => Op::ObjectNew {
+                            shape: rng.below(shape_count + 1),
+                            values: (0..rng.below(3)).map(|_| id(&mut rng)).collect(),
+                        },
+                        9 => Op::ArrayNew {
+                            values: (0..rng.below(3)).map(|_| id(&mut rng)).collect(),
+                        },
+                        10 => Op::ArrayGet {
+                            arr: id(&mut rng),
+                            idx: id(&mut rng),
+                        },
+                        11 => Op::JsonParse {
+                            shape: rng.below(shape_count + 1),
+                            src: id(&mut rng),
+                        },
+                        12 => Op::Print {
+                            value: id(&mut rng),
+                            newline: rng.coin(),
+                        },
+                        13 => Op::BinOp(anagama_tir::BinOp::Add, id(&mut rng), id(&mut rng)),
+                        14 => Op::TypeOfDyn(id(&mut rng)),
+                        _ => Op::ArrayLen(id(&mut rng)),
+                    };
+                    Inst { dst, op }
+                })
+                .collect();
+            let term = if rng.coin() {
+                Terminator::Return(Some(id(&mut rng)))
+            } else {
+                Terminator::Return(None)
+            };
+            let m = module_with(insts, term, vc, shapes);
+            let validated = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                anagama_tir::validate(&m).is_ok()
+            }));
+            assert!(validated.is_ok(), "seed {seed}: TIR validator panicked");
+            if !validated.unwrap() {
+                continue;
+            }
+            let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut vm = Vm::new(&m);
+                let _ = vm.call("main", &[]);
+            }));
+            assert!(run.is_ok(), "seed {seed}: T0 panicked on validated TIR");
+        }
+    }
+
+    #[test]
+    fn fuzz_guard_kinds_never_panic_and_enforce_types() {
+        for seed in 0..300u64 {
+            let mut rng = FuzzRng::new(seed ^ 0x6A4D);
+            let (value_op, expected_kind) = match rng.below(5) {
+                0 => (Op::ConstNum(1.5), "number"),
+                1 => (Op::ConstStr("x".into()), "string"),
+                2 => (Op::ConstBool(true), "boolean"),
+                3 => (Op::ConstNull, "object"),
+                _ => (Op::ConstUndef, "undefined"),
+            };
+            let kind = random_kind(&mut rng);
+            let m = module_with(
+                vec![
+                    Inst {
+                        dst: Some(0),
+                        op: value_op,
+                    },
+                    Inst {
+                        dst: Some(1),
+                        op: Op::Guard {
+                            kind: kind.clone(),
+                            value: 0,
+                        },
+                    },
+                ],
+                Terminator::Return(Some(1)),
+                2,
+                vec![],
+            );
+            assert!(anagama_tir::validate(&m).is_ok());
+            let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut vm = Vm::new(&m);
+                vm.call("main", &[])
+            }));
+            let result = run.unwrap_or_else(|_| panic!("seed {seed}: guard panicked"));
+            let should_pass = kind == "any" || kind == expected_kind;
+            assert_eq!(
+                result.is_ok(),
+                should_pass,
+                "seed {seed}: guard kind {kind:?} against {expected_kind} returned {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_json_deep_nesting_is_bounded() {
+        let deep = format!("{}{}", "[".repeat(20_000), "]".repeat(20_000));
+        assert!(parse_json(&deep).is_err());
+        let ok = format!("{}{}", "[".repeat(128), "]".repeat(128));
+        assert!(parse_json(&ok).is_ok());
     }
 }

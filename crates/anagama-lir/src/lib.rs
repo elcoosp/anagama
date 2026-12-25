@@ -2325,6 +2325,21 @@ impl LirEmitter {
     }
 }
 
+fn arg_pool_span(inst: &Inst, pool_len: usize) -> (bool, usize, usize) {
+    let start = inst.imm;
+    if start < 0 {
+        return (false, 0, 0);
+    }
+    let cnt = i64::from(inst.c);
+    let Some(end) = start.checked_add(cnt) else {
+        return (false, 0, 0);
+    };
+    if end > pool_len as i64 {
+        return (false, 0, 0);
+    }
+    (true, start as usize, cnt as usize)
+}
+
 pub fn validate(m: &LirModule) -> Result<(), Vec<String>> {
     let mut errs = Vec::new();
     for f in &m.functions {
@@ -2332,29 +2347,33 @@ pub fn validate(m: &LirModule) -> Result<(), Vec<String>> {
             errs.push(format!("{}: no blocks", f.name));
             continue;
         }
-        let mut defined: Vec<bool> = vec![false; f.value_count as usize];
-        for (i, _) in f.params.iter().enumerate() {
-            if i < defined.len() {
-                defined[i] = true;
-            }
+        let value_count = f.value_count;
+        if f.params.len() as u32 > value_count {
+            errs.push(format!(
+                "{}: {} params exceed value_count {value_count}",
+                f.name,
+                f.params.len()
+            ));
         }
         for b in &f.blocks {
+            if b.param_ids.len() != b.param_tys.len() {
+                errs.push(format!(
+                    "{}: {} param tys but {} param ids",
+                    f.name,
+                    b.param_tys.len(),
+                    b.param_ids.len()
+                ));
+            }
             for id in &b.param_ids {
-                if (*id as usize) < defined.len() {
-                    defined[*id as usize] = true;
-                } else {
+                if *id >= value_count {
                     errs.push(format!("{}: param id {id} >= value_count", f.name));
                 }
             }
         }
         for (bi, b) in f.blocks.iter().enumerate() {
             for inst in &b.insts {
-                if inst.dst != NO_DST {
-                    if (inst.dst as usize) >= defined.len() {
-                        errs.push(format!("{} bb{bi}: dst {} out of range", f.name, inst.dst));
-                    } else {
-                        defined[inst.dst as usize] = true;
-                    }
+                if inst.dst != NO_DST && inst.dst >= value_count {
+                    errs.push(format!("{} bb{bi}: dst {} out of range", f.name, inst.dst));
                 }
                 // Pool/index checks for ops whose operands index module
                 // tables (RefVm and backends assume these hold).
@@ -2414,9 +2433,8 @@ pub fn validate(m: &LirModule) -> Result<(), Vec<String>> {
                     op::LOAD_GLOBAL => vec![],
                     op::STORE_GLOBAL => vec![inst.a],
                     op::CALL_INDIRECT => {
-                        let start = inst.imm as usize;
-                        let cnt = inst.c as usize;
-                        if start + cnt > f.arg_pool.len() {
+                        let (ok, start, cnt) = arg_pool_span(inst, f.arg_pool.len());
+                        if !ok {
                             errs.push(format!(
                                 "{} bb{bi}: indirect call arg pool out of range",
                                 f.name
@@ -2429,9 +2447,8 @@ pub fn validate(m: &LirModule) -> Result<(), Vec<String>> {
                         }
                     }
                     op::HOST_CALL | op::HOST_IO => {
-                        let start = inst.imm as usize;
-                        let cnt = inst.c as usize;
-                        if start + cnt > f.arg_pool.len() {
+                        let (ok, start, cnt) = arg_pool_span(inst, f.arg_pool.len());
+                        if !ok {
                             errs.push(format!(
                                 "{} bb{bi}: host call arg pool out of range",
                                 f.name
@@ -2442,22 +2459,15 @@ pub fn validate(m: &LirModule) -> Result<(), Vec<String>> {
                         }
                     }
                     op::CALL => {
-                        let start = inst.imm as usize;
-                        let cnt = inst.c as usize;
-                        if start + cnt > f.arg_pool.len() {
+                        let (ok, start, cnt) = arg_pool_span(inst, f.arg_pool.len());
+                        if !ok {
                             errs.push(format!("{} bb{bi}: call arg pool out of range", f.name));
                             vec![]
                         } else {
                             f.arg_pool[start..start + cnt].to_vec()
                         }
                     }
-                    _ => vec![inst.a, inst.b, inst.c]
-                        .into_iter()
-                        .filter(|x| {
-                            // c is only a use for STORE_ARR; harmless to include defined checks loosely
-                            *x != 0 || inst.op == op::STORE_ARR
-                        })
-                        .collect(),
+                    _ => vec![inst.a, inst.b, inst.c],
                 };
                 for u in uses {
                     if (u as usize) >= f.value_count as usize {
@@ -2465,8 +2475,8 @@ pub fn validate(m: &LirModule) -> Result<(), Vec<String>> {
                     }
                 }
             }
-            let check_branch =
-                |block: usize, args: &[u32], errs: &mut Vec<String>| match f.blocks.get(block) {
+            let check_branch = |block: usize, args: &[u32], errs: &mut Vec<String>| {
+                match f.blocks.get(block) {
                     Some(tb) => {
                         if tb.param_ids.len() != args.len() {
                             errs.push(format!(
@@ -2478,17 +2488,32 @@ pub fn validate(m: &LirModule) -> Result<(), Vec<String>> {
                         }
                     }
                     None => errs.push(format!("{} bb{bi}: missing block {block}", f.name)),
-                };
+                }
+                for u in args {
+                    if *u >= value_count {
+                        errs.push(format!("{} bb{bi}: branch use v{u} out of range", f.name));
+                    }
+                }
+            };
             match &b.term {
-                LTerm::Return(_) => {}
+                LTerm::Return(v) => {
+                    if let Some(id) = v
+                        && *id >= value_count
+                    {
+                        errs.push(format!("{} bb{bi}: return use v{id} out of range", f.name));
+                    }
+                }
                 LTerm::Branch { block, args } => check_branch(*block, args, &mut errs),
                 LTerm::CondBranch {
+                    cond,
                     then_block,
                     then_args,
                     else_block,
                     else_args,
-                    ..
                 } => {
+                    if *cond >= value_count {
+                        errs.push(format!("{} bb{bi}: cond use v{cond} out of range", f.name));
+                    }
                     check_branch(*then_block, then_args, &mut errs);
                     check_branch(*else_block, else_args, &mut errs);
                 }
@@ -4597,5 +4622,384 @@ mod witness_tests {
         let mut vm = RefVm::new(&m);
         let r = vm.call("bench_existential", &[]).unwrap();
         assert_eq!(f64::from_bits(r as u64), 180000.0);
+    }
+}
+
+#[cfg(test)]
+mod fuzz_tests {
+    use super::*;
+
+    struct FuzzRng(u64);
+
+    impl FuzzRng {
+        fn new(seed: u64) -> Self {
+            Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+        }
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn below(&mut self, n: u32) -> u32 {
+            (self.next() % u64::from(n)) as u32
+        }
+        fn coin(&mut self) -> bool {
+            self.next() & 1 == 1
+        }
+    }
+
+    const ATTR_OPS: &[u8] = &[
+        op::CONST_NUM,
+        op::CONST_INT,
+        op::CONST_STR,
+        op::ADD_F,
+        op::SUB_F,
+        op::MUL_F,
+        op::DIV_F,
+        op::NEG_F,
+        op::TO_INT_F,
+        op::GUARD,
+        op::COPY,
+        op::ALLOC_OBJ,
+        op::ALLOC_ARR,
+        op::LOAD_ARR,
+        op::STORE_ARR,
+        op::ARR_LEN,
+        op::PRINT_NUM,
+        op::PRINT_STR,
+        op::JSON_PARSE,
+        op::JSON_DECODE_INTO,
+        op::CALL,
+        op::CALL_INDIRECT,
+        op::HOST_CALL,
+        op::HOST_IO,
+        op::NOP,
+    ];
+
+    fn random_inst(rng: &mut FuzzRng, vc: u32, consts: usize, strings: usize) -> Inst {
+        let id = |r: &mut FuzzRng| r.below(vc + 2);
+        let op_dst = rng.pick_op();
+        let dst = if rng.coin() {
+            NO_DST
+        } else {
+            rng.below(vc + 2)
+        };
+        let imm = if op_dst == op::CONST_NUM && consts > 0 {
+            i64::from(rng.below(consts as u32))
+        } else {
+            match rng.below(8) {
+                0 => -1,
+                1 => 0,
+                2 => 1,
+                3 => i64::MAX,
+                4 => i64::MIN,
+                _ => i64::from(rng.below(6)) - 2,
+            }
+        };
+        let aux = if op_dst == op::CONST_STR && strings > 0 {
+            rng.below(strings as u32)
+        } else {
+            rng.below(4)
+        };
+        Inst::new(op_dst, LTy::F64, dst, id(rng), id(rng), id(rng), imm, aux)
+    }
+
+    impl FuzzRng {
+        fn pick_op(&mut self) -> u8 {
+            if self.coin() {
+                ATTR_OPS[self.below(ATTR_OPS.len() as u32) as usize]
+            } else {
+                self.below(136) as u8
+            }
+        }
+    }
+
+    fn random_module(rng: &mut FuzzRng) -> LirModule {
+        let shapes: Vec<LShape> = (0..rng.below(3))
+            .map(|i| LShape {
+                name: format!("S{i}"),
+                fields: (0..rng.below(4))
+                    .map(|j| (format!("f{j}"), LTy::F64))
+                    .collect(),
+            })
+            .collect();
+        let vc = rng.below(6);
+        let consts: Vec<f64> = (0..rng.below(3)).map(|_| f64::from(rng.below(9))).collect();
+        let strings: Vec<String> = (0..rng.below(3)).map(|i| format!("s{i}")).collect();
+        let arg_pool: Vec<u32> = (0..rng.below(4)).map(|_| rng.below(vc + 2)).collect();
+        let block_count = 1 + rng.below(3) as usize;
+        let mut blocks: Vec<LBlock> = (0..block_count)
+            .map(|_| {
+                let pn = rng.below(3);
+                let param_tys: Vec<LTy> = (0..pn).map(|_| LTy::F64).collect();
+                let param_ids: Vec<u32> = (0..pn).map(|_| rng.below(vc + 2)).collect();
+                let insts: Vec<Inst> = (0..rng.below(4))
+                    .map(|_| random_inst(rng, vc, consts.len(), strings.len()))
+                    .collect();
+                let term = match rng.below(4) {
+                    0 => LTerm::Return(rng.coin().then(|| rng.below(vc + 2))),
+                    1 => LTerm::Branch {
+                        block: rng.below(block_count as u32 + 1) as usize,
+                        args: (0..rng.below(3)).map(|_| rng.below(vc + 2)).collect(),
+                    },
+                    2 => LTerm::CondBranch {
+                        cond: rng.below(vc + 2),
+                        then_block: rng.below(block_count as u32 + 1) as usize,
+                        then_args: (0..rng.below(3)).map(|_| rng.below(vc + 2)).collect(),
+                        else_block: rng.below(block_count as u32 + 1) as usize,
+                        else_args: (0..rng.below(3)).map(|_| rng.below(vc + 2)).collect(),
+                    },
+                    _ => LTerm::Return(None),
+                };
+                LBlock {
+                    param_tys,
+                    param_ids,
+                    insts,
+                    term,
+                }
+            })
+            .collect();
+        blocks[0].param_tys.clear();
+        blocks[0].param_ids.clear();
+        let params: Vec<LTy> = (0..rng.below(3)).map(|_| LTy::F64).collect();
+        LirModule {
+            shapes,
+            functions: vec![LirFunction {
+                name: "main".into(),
+                params,
+                ret: LTy::F64,
+                blocks,
+                consts,
+                strings,
+                arg_pool,
+                value_count: vc,
+            }],
+        }
+    }
+
+    fn assert_invariants(m: &LirModule) {
+        for f in &m.functions {
+            assert!(f.params.len() as u32 <= f.value_count);
+            for b in &f.blocks {
+                for id in &b.param_ids {
+                    assert!(*id < f.value_count);
+                }
+                for inst in &b.insts {
+                    if inst.dst != NO_DST {
+                        assert!(inst.dst < f.value_count);
+                    }
+                    if matches!(
+                        inst.op,
+                        op::CALL | op::CALL_INDIRECT | op::HOST_CALL | op::HOST_IO
+                    ) {
+                        let start = inst.imm;
+                        let cnt = i64::from(inst.c);
+                        assert!(start >= 0);
+                        assert!(
+                            start
+                                .checked_add(cnt)
+                                .is_some_and(|e| e <= f.arg_pool.len() as i64)
+                        );
+                    }
+                }
+                match &b.term {
+                    LTerm::Return(Some(id)) => assert!(*id < f.value_count),
+                    LTerm::Branch { args, .. } => {
+                        for id in args {
+                            assert!(*id < f.value_count);
+                        }
+                    }
+                    LTerm::CondBranch {
+                        cond,
+                        then_args,
+                        else_args,
+                        ..
+                    } => {
+                        assert!(*cond < f.value_count);
+                        for id in then_args.iter().chain(else_args) {
+                            assert!(*id < f.value_count);
+                        }
+                    }
+                    LTerm::Return(None) => {}
+                }
+            }
+        }
+    }
+
+    fn empty_module(blocks: Vec<LBlock>, value_count: u32, params: Vec<LTy>) -> LirModule {
+        LirModule {
+            shapes: vec![],
+            functions: vec![LirFunction {
+                name: "main".into(),
+                params,
+                ret: LTy::F64,
+                blocks,
+                consts: vec![1.0],
+                strings: vec![],
+                arg_pool: vec![],
+                value_count,
+            }],
+        }
+    }
+
+    fn block(insts: Vec<Inst>, term: LTerm) -> LBlock {
+        LBlock {
+            param_tys: vec![],
+            param_ids: vec![],
+            insts,
+            term,
+        }
+    }
+
+    #[test]
+    fn validate_rejects_bad_arg_pool_spans() {
+        for (opc, imm, c) in [
+            (op::CALL, -1, 1),
+            (op::CALL, i64::MAX, 1),
+            (op::HOST_CALL, i64::MAX, 1),
+            (op::CALL_INDIRECT, 3, 2),
+        ] {
+            let m = empty_module(
+                vec![block(
+                    vec![Inst::new(opc, LTy::F64, NO_DST, 0, 0, c, imm, 0)],
+                    LTerm::Return(None),
+                )],
+                1,
+                vec![],
+            );
+            assert!(
+                validate(&m).is_err(),
+                "bad arg pool span must be rejected for op {opc}: imm={imm} c={c}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_rejects_out_of_range_uses() {
+        let m = empty_module(
+            vec![block(
+                vec![Inst::new(op::ADD_F, LTy::F64, 0, 0, 0, 0, 0, 0)],
+                LTerm::Return(None),
+            )],
+            0,
+            vec![],
+        );
+        assert!(validate(&m).is_err(), "value 0 must not pass value_count=0");
+
+        let m = empty_module(vec![block(vec![], LTerm::Return(Some(4)))], 1, vec![]);
+        assert!(validate(&m).is_err(), "return value must be range-checked");
+
+        let m = empty_module(
+            vec![block(
+                vec![],
+                LTerm::Branch {
+                    block: 0,
+                    args: vec![4],
+                },
+            )],
+            1,
+            vec![],
+        );
+        assert!(validate(&m).is_err(), "branch arg must be range-checked");
+
+        let m = empty_module(
+            vec![block(
+                vec![],
+                LTerm::CondBranch {
+                    cond: 4,
+                    then_block: 0,
+                    then_args: vec![],
+                    else_block: 0,
+                    else_args: vec![],
+                },
+            )],
+            1,
+            vec![],
+        );
+        assert!(validate(&m).is_err(), "cond must be range-checked");
+
+        let m = empty_module(vec![block(vec![], LTerm::Return(None))], 0, vec![LTy::F64]);
+        assert!(validate(&m).is_err(), "params exceed value_count");
+    }
+
+    #[test]
+    fn fuzz_validator_never_panics_and_is_sound() {
+        for seed in 0..1500u64 {
+            let mut rng = FuzzRng::new(seed);
+            let m = random_module(&mut rng);
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| validate(&m)));
+            assert!(outcome.is_ok(), "seed {seed}: validator panicked");
+            if outcome.unwrap().is_ok() {
+                assert_invariants(&m);
+            }
+        }
+    }
+
+    #[test]
+    fn fuzz_validated_acyclic_modules_execute_without_panic() {
+        const NUM_OPS: &[u8] = &[
+            op::CONST_NUM,
+            op::CONST_INT,
+            op::ADD_F,
+            op::SUB_F,
+            op::MUL_F,
+            op::DIV_F,
+            op::NEG_F,
+            op::TO_INT_F,
+            op::COPY,
+            op::PRINT_NUM,
+            op::NOP,
+        ];
+        for seed in 0..600u64 {
+            let mut rng = FuzzRng::new(seed ^ 0xABCD);
+            let vc = 1 + rng.below(5);
+            let consts: Vec<f64> = (0..1 + rng.below(3)).map(|i| i as f64 + 0.5).collect();
+            let insts: Vec<Inst> = (0..rng.below(6))
+                .map(|_| {
+                    let opc = NUM_OPS[rng.below(NUM_OPS.len() as u32) as usize];
+                    let dst = if rng.coin() { NO_DST } else { rng.below(vc) };
+                    let a = rng.below(vc);
+                    let b = rng.below(vc);
+                    let imm = if opc == op::CONST_NUM {
+                        rng.below(consts.len() as u32) as i64
+                    } else {
+                        0
+                    };
+                    Inst::new(opc, LTy::F64, dst, a, b, 0, imm, 0)
+                })
+                .collect();
+            let term = if rng.coin() {
+                LTerm::Return(Some(rng.below(vc)))
+            } else {
+                LTerm::Return(None)
+            };
+            let m = LirModule {
+                shapes: vec![],
+                functions: vec![LirFunction {
+                    name: "main".into(),
+                    params: vec![],
+                    ret: LTy::F64,
+                    blocks: vec![block(insts, term)],
+                    consts,
+                    strings: vec![],
+                    arg_pool: vec![],
+                    value_count: vc,
+                }],
+            };
+            if validate(&m).is_err() {
+                continue;
+            }
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut vm = RefVm::new(&m);
+                let _ = vm.call("main", &[]);
+            }));
+            assert!(
+                outcome.is_ok(),
+                "seed {seed}: RefVm panicked on validated LIR"
+            );
+        }
     }
 }
