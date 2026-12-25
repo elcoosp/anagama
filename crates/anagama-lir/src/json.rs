@@ -13,8 +13,9 @@ pub enum Json {
 }
 
 pub fn parse_json(s: &str) -> Result<Json, String> {
+    let decoded = anagama_interp::js_json_text(s);
     let mut p = P {
-        b: s.as_bytes(),
+        b: decoded.as_bytes(),
         i: 0,
     };
     let v = p.value()?;

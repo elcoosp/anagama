@@ -3100,7 +3100,7 @@ impl<'m> RefVm<'m> {
                     anagama_host::HOST_RANDOM => fbits(host.random_f64()),
                     anagama_host::HOST_READ_FILE => {
                         let text = host.read_file(read_path.as_deref().unwrap())?;
-                        self.alloc(HeapObj::Str(text))
+                        self.alloc(HeapObj::Str(anagama_interp::js_encode_str(&text)))
                     }
                     _ => return Err("bad host io kind".into()),
                 };
@@ -3325,7 +3325,7 @@ impl<'m> RefVm<'m> {
             if !self.line.is_empty() {
                 self.line.push(' ');
             }
-            self.line.push_str(s);
+            self.line.push_str(&anagama_interp::js_decode_lossy(s));
         }
     }
     fn str_of(&self, id: i64) -> String {
@@ -3346,29 +3346,39 @@ impl<'m> RefVm<'m> {
 /// clif host serializer (Batch FC), matching D0's json_stringify
 /// escaping rules for the flat-object slice.
 pub fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
+    let units = anagama_interp::js_units(s);
+    let mut out = String::with_capacity(units.len() + 2);
     out.push('"');
-    for ch in s.chars() {
-        let cp = ch as u32;
-        if (anagama_interp::JS_LONE_SURROGATE_BASE..=anagama_interp::JS_LONE_SURROGATE_BASE + 0x7FF)
-            .contains(&cp)
+    let mut i = 0;
+    while i < units.len() {
+        let u = units[i];
+        if (0xD800..=0xDBFF).contains(&u)
+            && i + 1 < units.len()
+            && (0xDC00..=0xDFFF).contains(&units[i + 1])
         {
-            let unit = 0xD800 + (cp - anagama_interp::JS_LONE_SURROGATE_BASE);
-            out.push_str(&format!("\\u{unit:04x}"));
+            let cp = 0x10000 + (((u as u32) - 0xD800) << 10) + ((units[i + 1] as u32) - 0xDC00);
+            out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+            i += 2;
             continue;
         }
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
+        if (0xD800..=0xDFFF).contains(&u) {
+            out.push_str(&format!("\\u{u:04x}"));
+            i += 1;
+            continue;
         }
+        match u {
+            0x22 => out.push_str("\\\""),
+            0x5C => out.push_str("\\\\"),
+            0x0A => out.push_str("\\n"),
+            0x0D => out.push_str("\\r"),
+            0x09 => out.push_str("\\t"),
+            c if c < 0x20 => out.push_str(&format!("\\u{:04x}", c)),
+            c => out.push(char::from_u32(c as u32).unwrap_or('\u{FFFD}')),
+        }
+        i += 1;
     }
     out.push('"');
-    out
+    anagama_interp::js_encode_str(&out)
 }
 
 /// Serialize flat shape fields to compact JSON (Batch FC).
@@ -3514,6 +3524,23 @@ pub fn utf16_pad(s: &str, target: i64, pad: &str, start: bool) -> String {
 /// Canonical JS string concatenation (recombines split surrogate pairs).
 pub fn js_concat(a: &str, b: &str) -> String {
     anagama_interp::js_concat(a, b)
+}
+
+/// Internal JS string encoding helpers (canonical in interp).
+pub fn js_from_units(units: &[u16]) -> String {
+    anagama_interp::js_from_units(units)
+}
+
+pub fn js_encode_str(s: &str) -> String {
+    anagama_interp::js_encode_str(s)
+}
+
+pub fn js_decode_lossy(s: &str) -> String {
+    anagama_interp::js_decode_lossy(s)
+}
+
+pub fn js_json_text(s: &str) -> String {
+    anagama_interp::js_json_text(s)
 }
 
 /// Canonical JS string equality (UTF-16 code-unit equality).

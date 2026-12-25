@@ -309,6 +309,10 @@ const CASES: &[Case] = &[
         name: "utf16-lone-surrogate-numeric-typed",
         ts: "export function calc(): number { const s: string = \"\\u{1F600}\"; const a = s.charCodeAt(0) === 55357 ? 1 : 0; const b = s.charCodeAt(1) === 56832 ? 1 : 0; const c = s.codePointAt(0) === 128512 ? 1 : 0; const d = s.codePointAt(1) === 56832 ? 1 : 0; return a * 1000 + b * 100 + c * 10 + d; }\nconsole.log(calc());\n",
     },
+    Case {
+        name: "utf16-real-pua-and-surrogates-typed",
+        ts: "export function calc(): number { const p = \"\\uE000\\uE001\\uE7FF\"; const m = \"A\\uE000\\uD83D\\uDE00\\uD800\\uE7FF\"; let n = 0; for (const ch of m) { n = n + 1; } const a = p.length === 3 ? 1 : 0; const b = p.charCodeAt(1) === 57345 ? 1 : 0; const c = m.length === 6 ? 1 : 0; const d = m.charCodeAt(4) === 55296 ? 1 : 0; const e = m.charCodeAt(5) === 59391 ? 1 : 0; const f = p.slice(1, 3).charCodeAt(0) === 57345 ? 1 : 0; const g = n === 5 ? 1 : 0; return a * 1000000 + b * 100000 + c * 10000 + d * 1000 + e * 100 + f * 10 + g; }\nconsole.log(calc());\n",
+    },
     // Batch PAH52: features landed in PAH49-51 are D0-only at this
     // HEAD (sealed lowering rejects BigInt literals, `new`,
     // `instanceof`, Symbol calls, tagged templates, RegExp split,
@@ -3052,6 +3056,53 @@ console.log(JSON.stringify("\ud83d") + JSON.stringify("\ude00"));
 console.log("x".padStart(4, "\ud83d").length);
 console.log("\ud800".isWellFormed(), "ab".isWellFormed());
 console.log(JSON.stringify("\ud800".toWellFormed()));
+"#,
+    ),
+    (
+        // Real private-use characters and lone surrogate halves coexist:
+        // the internal escape no longer collides with U+E000..U+E7FF.
+        "d0-real-pua-and-lone-surrogates",
+        r#"const p = "\uE000\uE001\uE7FF";
+console.log(p.length, p.charCodeAt(0), p.charCodeAt(1), p.charCodeAt(2), p.codePointAt(2));
+console.log(p.slice(1, 3).length, p.slice(1, 3).charCodeAt(0), p.slice(1, 3).charCodeAt(1));
+console.log(JSON.stringify(p) === '"' + p + '"');
+const jp = JSON.parse(JSON.stringify(p));
+console.log(jp.charCodeAt(0), jp.charCodeAt(2));
+console.log(JSON.stringify("\uE000").length, JSON.stringify("\uD800").length);
+const tricky = "\uE000\uE800\uEFFF\uE000";
+console.log(tricky.length, tricky.charCodeAt(0), tricky.charCodeAt(1), tricky.charCodeAt(2), tricky.charCodeAt(3));
+const mixed = "A\uE000\uD83D\uDE00\uD800\uE7FF";
+console.log(mixed.length, mixed.charCodeAt(1), mixed.charCodeAt(4), mixed.charCodeAt(5));
+console.log(mixed.codePointAt(2), mixed.codePointAt(3), mixed.codePointAt(4));
+const cps = [...mixed];
+console.log(cps.length, cps.map(c => c.charCodeAt(0)).join(","));
+console.log(cps[2].charCodeAt(0), cps[2].charCodeAt(1));
+let itChars = 0;
+let last = -1;
+for (const ch of mixed) { itChars++; last = ch.charCodeAt(0); }
+console.log(itChars, last);
+console.log(Array.from(mixed).length, Array.from(mixed)[3].length);
+console.log(String.fromCharCode(0xE000).length, String.fromCharCode(0xE000).charCodeAt(0));
+console.log(String.fromCodePoint(0xE000).charCodeAt(0), String.fromCodePoint(0xE7FF).charCodeAt(0));
+console.log(String.fromCodePoint(0xD800).charCodeAt(0), String.fromCodePoint(0x1F600).length);
+const re = /[\uE000-\uE7FF]+/;
+const m = re.exec("\uE000\uE001x\uE7FF");
+console.log(m[0].length, m.index, m[0].charCodeAt(0), m[0].charCodeAt(1));
+console.log(/[\uD800-\uDFFF]/.test(mixed), /[\uD800-\uDFFF]/.test(p));
+console.log(new RegExp("\uE000").test(p), new RegExp("\uD800").test(mixed), new RegExp("\uD800").test(p));
+console.log(mixed.match(/./g).length);
+const lj = JSON.parse('"a\\ud800b"');
+console.log(lj.length, lj.charCodeAt(1), lj.charCodeAt(2));
+console.log(JSON.stringify(lj) === '"a\\ud800b"');
+const eb = new TextEncoder().encode("\uE000\uD800");
+console.log(eb.length, eb[0], eb[1], eb[2], eb[3], eb[4], eb[5]);
+console.log(new TextDecoder().decode(new Uint8Array([0xEE, 0x80, 0x80])).charCodeAt(0));
+console.log(Buffer.from("\uE000", "utf8").toString("hex"));
+console.log(Buffer.from("\uD800", "utf8").toString("hex"));
+console.log(Buffer.from("\uE000", "utf16le").toString("hex"));
+console.log(Buffer.from("\uD800", "utf16le").toString("hex"));
+console.log(Buffer.from([0xee, 0x80, 0x80]).toString("utf8").charCodeAt(0));
+console.log(Buffer.from([0x00, 0xd8]).toString("utf16le").charCodeAt(0));
 "#,
     ),
 ];
