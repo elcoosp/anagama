@@ -1,8 +1,9 @@
-//! `anagama-npm` resolver v0 (ADR-51, Q2 row): Node-style specifier resolution
-//! over a local filesystem tree — bare specifiers via node_modules walk-up,
-//! package.json `exports` (exact, conditional, pattern) and `main`,
-//! `#imports`, format detection (.mjs/.cjs/package type). No network, no
-//! .d.ts discovery yet (promotion pipeline is later Q8 work).
+//! `anagama-npm` (ADR-51): Node-style specifier resolution over a local
+//! filesystem tree — bare specifiers via node_modules walk-up, package.json
+//! `exports` (exact, conditional, pattern) and `main`, `#imports`, format
+//! detection (.mjs/.cjs/package type). Types discovery (`.d.ts`, `@types`,
+//! `typesVersions`) and the D->S promotion pipeline live in `types` and
+//! `promote`; see docs/ARCHITECTURE.md ADR-51 (Q8 milestone).
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
@@ -92,12 +93,12 @@ impl std::fmt::Display for ResolveError {
 }
 impl std::error::Error for ResolveError {}
 
-fn read_json(path: &Path) -> Option<Json> {
+pub(crate) fn read_json(path: &Path) -> Option<Json> {
     let text = std::fs::read_to_string(path).ok()?;
     serde_json::from_str(&text).ok()
 }
 
-fn is_file(p: &Path) -> bool {
+pub(crate) fn is_file(p: &Path) -> bool {
     p.is_file()
 }
 
@@ -179,7 +180,7 @@ pub fn format_of_path(path: &Path) -> Result<Format, ResolveError> {
     })
 }
 
-fn active_conditions(mode: Mode, custom: &[&str]) -> Vec<String> {
+pub(crate) fn active_conditions(mode: Mode, custom: &[&str]) -> Vec<String> {
     let mut v = vec!["node".to_string()];
     v.push(match mode {
         Mode::Import => "import".into(),
@@ -194,7 +195,7 @@ fn active_conditions(mode: Mode, custom: &[&str]) -> Vec<String> {
 
 /// Resolve a conditional-exports target value. Returns the chosen target
 /// string (with `*` substituted) or None if not exported / no condition hit.
-fn resolve_target(
+pub(crate) fn resolve_target(
     target: &Json,
     conditions: &[String],
     capture: Option<&str>,
@@ -492,13 +493,10 @@ fn resolve_imports(
     }
 }
 
-fn resolve_bare(
-    spec: &str,
-    from_file: &Path,
-    mode: Mode,
-    conditions: &[String],
-) -> Result<Resolved, ResolveError> {
-    let (pkg_name, subpath) = if let Some(rest) = spec.strip_prefix('@') {
+/// Split a bare specifier into its package name (`@scope/name` or `name`)
+/// and package-relative subpath (`""` for the root entry).
+pub(crate) fn split_package_spec(spec: &str) -> (String, String) {
+    if let Some(rest) = spec.strip_prefix('@') {
         match rest.split_once('/') {
             Some((scope, rem)) => match rem.split_once('/') {
                 Some((name, sub)) => (format!("@{scope}/{name}"), sub.to_string()),
@@ -511,7 +509,16 @@ fn resolve_bare(
             Some((name, sub)) => (name.to_string(), sub.to_string()),
             None => (spec.to_string(), String::new()),
         }
-    };
+    }
+}
+
+fn resolve_bare(
+    spec: &str,
+    from_file: &Path,
+    mode: Mode,
+    conditions: &[String],
+) -> Result<Resolved, ResolveError> {
+    let (pkg_name, subpath) = split_package_spec(spec);
     let from_dir = from_file.parent().unwrap_or(Path::new("."));
     // LOAD_SELF_REFERENCE: a package resolves itself by name through
     // its own `exports` before any node_modules walk (Node
@@ -1065,366 +1072,15 @@ mod tests {
     }
 }
 
-// ---------------- .d.ts discovery + promotion-attempt logging (Q2) ----------------
+mod promote;
+mod types;
 
-#[derive(Debug, Clone, PartialEq)]
-pub enum PromotionAttempt {
-    /// Types found; promotion *would* be attempted by the Q8 pipeline.
-    /// v0 only logs the attempt — no promotion is executed here.
-    Ready { types: PathBuf },
-    /// No declaration file found anywhere we look.
-    NoTypes,
-    /// JSON modules and other non-JS formats are not promotable.
-    NotPromotable { reason: String },
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum PromotionOutcome {
-    /// Entry compiled through the sealed pipeline (types present, all
-    /// functions sealable after classification).
-    Promoted { types: PathBuf, sealed_fns: usize },
-    /// Logged attempt failed; package stays at its current rung.
-    StayDynamic { reason: String },
-}
-
-/// Execute a logged promotion attempt (Q2 row): parse the resolved entry,
-/// classify with anagama-seal, and lower through the sealed pipeline when
-/// every function is S/G. Never executes untrusted code — compile only.
-pub fn attempt_promotion(r: &Resolved, types: &Path) -> PromotionOutcome {
-    let src = match std::fs::read_to_string(&r.path) {
-        Ok(s) => s,
-        Err(e) => {
-            return PromotionOutcome::StayDynamic {
-                reason: format!("unreadable entry: {e}"),
-            };
-        }
-    };
-    let outcome = anagama_syntax::parse_source(&src);
-    let hard: Vec<&String> = outcome
-        .errors
-        .iter()
-        .filter(|e| !e.contains("ADR-30"))
-        .collect();
-    if !hard.is_empty() {
-        return PromotionOutcome::StayDynamic {
-            reason: format!("parse: {}", hard[0]),
-        };
-    }
-    let placements = anagama_seal::classify(&outcome.module);
-    if placements
-        .iter()
-        .any(|p| p.rung == anagama_seal::Rung::Dynamic)
-    {
-        let dyn_fns: Vec<&str> = placements
-            .iter()
-            .filter(|p| p.rung == anagama_seal::Rung::Dynamic)
-            .map(|p| p.function.as_str())
-            .collect();
-        return PromotionOutcome::StayDynamic {
-            reason: format!(
-                "implicit types in entry (dynamic rung): {}",
-                dyn_fns.join(",")
-            ),
-        };
-    }
-    let resolved_types = anagama_types::from_syntax(&outcome.module, "anagama-npm:promotion");
-    match anagama_lower::lower_module(&outcome.module, &resolved_types) {
-        Ok(_) => PromotionOutcome::Promoted {
-            types: types.to_path_buf(),
-            sealed_fns: placements.len(),
-        },
-        Err(es) => PromotionOutcome::StayDynamic {
-            reason: format!("sealed lowering: {}", es.join("; ")),
-        },
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct CoverageEntry {
-    pub spec: String,
-    pub resolved: Option<Resolved>,
-    pub error: Option<String>,
-    pub types: Option<PathBuf>,
-    pub promotion: PromotionAttempt,
-    /// Executed attempt outcome (Some only when promotion was Ready).
-    pub executed: Option<PromotionOutcome>,
-}
-
-fn types_from_exports(exports: &Json, pkg_dir: &Path, pkg_path: &Path) -> Option<PathBuf> {
-    // Look for a "types" condition at the "." entry (exact key only in v0).
-    let dot = match exports {
-        Json::Object(m) => m.get(".")?,
-        _ => return None,
-    };
-    let target = resolve_target(dot, &["types".to_string()], None, pkg_path).ok()??;
-    let p = pkg_dir.join(&target);
-    if is_file(&p) { Some(p) } else { None }
-}
-
-/// Discover declaration files for a resolved package entry, in Node/@types
-/// lookup order: package.json `types`/`typings` field, exports "." types
-/// condition, sibling `.d.ts` next to the entry file, `@types/<name>` in
-/// enclosing node_modules, then `index.d.ts` at the package root.
-pub fn discover_types(r: &Resolved) -> Option<PathBuf> {
-    if r.format == Format::Json {
-        return None;
-    }
-    let pj_path = r.package_json.clone()?;
-    let pkg_dir = pj_path.parent()?.to_path_buf();
-    let v = read_json(&pj_path)?;
-    for field in ["types", "typings"] {
-        if let Some(t) = v.get(field).and_then(|x| x.as_str()) {
-            let p = pkg_dir.join(t);
-            if is_file(&p) {
-                return Some(p);
-            }
-        }
-    }
-    if let Some(exports) = v.get("exports")
-        && let Some(p) = types_from_exports(exports, &pkg_dir, &pj_path)
-    {
-        return Some(p);
-    }
-    // sibling .d.ts
-    let sibling = r.path.with_extension("d.ts");
-    if is_file(&sibling) {
-        return Some(sibling);
-    }
-    // @types/<name> (scoped packages map @scope/name -> @types/scope__name)
-    if let Some(name) = v.get("name").and_then(|n| n.as_str()) {
-        let types_name = if let Some(rest) = name.strip_prefix('@') {
-            match rest.split_once('/') {
-                Some((scope, pkg)) => format!("{scope}__{pkg}"),
-                None => rest.to_string(),
-            }
-        } else {
-            name.to_string()
-        };
-        let mut dir = Some(pkg_dir.clone());
-        while let Some(d) = dir {
-            let cand = d.join(format!("../@types/{types_name}"));
-            // normalize .. segments lexically via components join is fine for existence checks
-            for entry in ["index.d.ts", "index.d.mts"] {
-                let p = cand.join(entry);
-                if is_file(&p) {
-                    return Some(p);
-                }
-            }
-            dir = d.parent().map(|p| p.to_path_buf());
-        }
-    }
-    let idx = pkg_dir.join("index.d.ts");
-    if is_file(&idx) {
-        return Some(idx);
-    }
-    None
-}
-
-pub fn promotion_attempt(r: &Resolved) -> PromotionAttempt {
-    if r.format == Format::Json {
-        return PromotionAttempt::NotPromotable {
-            reason: "json module".into(),
-        };
-    }
-    match discover_types(r) {
-        Some(types) => PromotionAttempt::Ready { types },
-        None => PromotionAttempt::NoTypes,
-    }
-}
-
-/// Resolve a list of specifiers and log promotion attempts (v0: logging only).
-pub fn coverage_report(
-    specs: &[&str],
-    from_file: &Path,
-    mode: Mode,
-    custom_conditions: &[&str],
-) -> Vec<CoverageEntry> {
-    specs
-        .iter()
-        .map(
-            |spec| match resolve(spec, from_file, mode, custom_conditions) {
-                Ok(r) => {
-                    let promotion = promotion_attempt(&r);
-                    let types = match &promotion {
-                        PromotionAttempt::Ready { types } => Some(types.clone()),
-                        _ => None,
-                    };
-                    let executed = types.as_ref().map(|tp| attempt_promotion(&r, tp));
-                    CoverageEntry {
-                        spec: (*spec).to_string(),
-                        resolved: Some(r),
-                        error: None,
-                        types,
-                        promotion,
-                        executed,
-                    }
-                }
-                Err(e) => CoverageEntry {
-                    spec: (*spec).to_string(),
-                    resolved: None,
-                    error: Some(e.to_string()),
-                    types: None,
-                    promotion: PromotionAttempt::NoTypes,
-                    executed: None,
-                },
-            },
-        )
-        .collect()
-}
-
-pub fn render_coverage(entries: &[CoverageEntry]) -> String {
-    let mut s =
-        String::from("anagama coverage (promotion attempts are logged, not executed in v0)\n");
-    for e in entries {
-        match &e.resolved {
-            Some(r) => {
-                let promo = match &e.promotion {
-                    PromotionAttempt::Ready { types } => {
-                        format!("ready(types={})", types.display())
-                    }
-                    PromotionAttempt::NoTypes => "no-types".to_string(),
-                    PromotionAttempt::NotPromotable { reason } => {
-                        format!("not-promotable({reason})")
-                    }
-                };
-                let exec = match &e.executed {
-                    Some(PromotionOutcome::Promoted { sealed_fns, .. }) => {
-                        format!(" executed=Promoted({sealed_fns} fns)")
-                    }
-                    Some(PromotionOutcome::StayDynamic { reason }) => {
-                        format!(" executed=StayDynamic({reason})")
-                    }
-                    None => String::new(),
-                };
-                s.push_str(&format!(
-                    "{} -> {} [{:?}] promotion={promo}{exec}\n",
-                    e.spec,
-                    r.path.display(),
-                    r.format
-                ));
-            }
-            None => s.push_str(&format!(
-                "{} -> ERROR {}\n",
-                e.spec,
-                e.error.clone().unwrap_or_default()
-            )),
-        }
-    }
-    s
-}
-
-#[cfg(test)]
-mod types_tests {
-    use super::tests::Tree;
-    use super::*;
-
-    #[test]
-    fn discovers_types_field_and_sibling_and_at_types() {
-        let t = Tree::new("types");
-        // package with explicit types field
-        t.w(
-            "node_modules/pkg/package.json",
-            r#"{"name":"pkg","main":"index.js","types":"index.d.ts"}"#,
-        );
-        t.w("node_modules/pkg/index.js", "module.exports=1");
-        t.w("node_modules/pkg/index.d.ts", "declare const x: number;");
-        let r = resolve("pkg", &t.from(), Mode::Require, &[]).unwrap();
-        assert_eq!(
-            promotion_attempt(&r),
-            PromotionAttempt::Ready {
-                types: t.root.join("node_modules/pkg/index.d.ts")
-            }
-        );
-
-        // sibling .d.ts only
-        let t2 = Tree::new("types2");
-        t2.w(
-            "node_modules/pkg/package.json",
-            r#"{"name":"pkg","main":"lib.js"}"#,
-        );
-        t2.w("node_modules/pkg/lib.js", "1");
-        t2.w("node_modules/pkg/lib.d.ts", "declare const y: number;");
-        let r2 = resolve("pkg", &t2.from(), Mode::Require, &[]).unwrap();
-        assert!(matches!(
-            promotion_attempt(&r2),
-            PromotionAttempt::Ready { .. }
-        ));
-
-        // @types fallback
-        let t3 = Tree::new("types3");
-        t3.w(
-            "node_modules/pkg/package.json",
-            r#"{"name":"pkg","main":"index.js"}"#,
-        );
-        t3.w("node_modules/pkg/index.js", "1");
-        t3.w(
-            "node_modules/@types/pkg/index.d.ts",
-            "declare const z: number;",
-        );
-        let r3 = resolve("pkg", &t3.from(), Mode::Require, &[]).unwrap();
-        let at_types = promotion_attempt(&r3);
-        assert!(
-            matches!(&at_types, PromotionAttempt::Ready { types } if types.ends_with("@types/pkg/index.d.ts")),
-            "{at_types:?}"
-        );
-
-        // coverage report renders all three states
-        let cov = coverage_report(&["pkg", "missing-pkg"], &t3.from(), Mode::Require, &[]);
-        let text = render_coverage(&cov);
-        assert!(text.contains("promotion=ready"), "{text}");
-        assert!(text.contains("ERROR"), "{text}");
-    }
-}
-
-#[cfg(test)]
-mod promotion_tests {
-    use super::tests::Tree;
-    use super::*;
-
-    #[test]
-    fn promotion_executes_for_typed_entry() {
-        let t = Tree::new("promo");
-        t.w(
-            "node_modules/pkg/package.json",
-            r#"{"name":"pkg","main":"index.ts","types":"index.d.ts"}"#,
-        );
-        t.w(
-            "node_modules/pkg/index.ts",
-            "export function dbl(x: number): number { return x * 2; }\n",
-        );
-        t.w(
-            "node_modules/pkg/index.d.ts",
-            "export declare function dbl(x: number): number;",
-        );
-        let cov = coverage_report(&["pkg"], &t.from(), Mode::Require, &[]);
-        match &cov[0].executed {
-            Some(PromotionOutcome::Promoted { sealed_fns, .. }) => assert!(*sealed_fns >= 1),
-            other => panic!("expected Promoted, got {other:?}"),
-        }
-        assert!(render_coverage(&cov).contains("executed=Promoted"));
-    }
-
-    #[test]
-    fn promotion_stays_dynamic_for_untyped_entry() {
-        let t = Tree::new("promo2");
-        t.w(
-            "node_modules/pkg/package.json",
-            r#"{"name":"pkg","main":"index.js","types":"index.d.ts"}"#,
-        );
-        t.w(
-            "node_modules/pkg/index.js",
-            "function dbl(x) { return x * 2; }\nmodule.exports = dbl;\n",
-        );
-        t.w(
-            "node_modules/pkg/index.d.ts",
-            "declare function dbl(x: number): number;",
-        );
-        let cov = coverage_report(&["pkg"], &t.from(), Mode::Require, &[]);
-        match &cov[0].executed {
-            Some(PromotionOutcome::StayDynamic { reason }) => {
-                assert!(reason.contains("implicit"), "{reason}")
-            }
-            other => panic!("expected StayDynamic, got {other:?}"),
-        }
-    }
-}
+pub use promote::{
+    Class, ClassTally, CoverageEntry, DecisionCode, PackageClass, PromotionDelta, PromotionOutcome,
+    StayCode, attempt_promotion, classify_packages, coverage_report, promotion_delta,
+    render_classification, render_coverage, render_delta, sanitize_field,
+};
+pub use types::{
+    PromotionAttempt, TYPESCRIPT_VERSION, discover_types, discover_types_for,
+    discover_types_with_version, package_name, promotion_attempt, promotion_attempt_for,
+};
