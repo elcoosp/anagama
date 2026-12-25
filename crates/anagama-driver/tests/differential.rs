@@ -1863,6 +1863,90 @@ fn d1_remaining_structure_errors_match_node() {
 }
 
 #[test]
+fn d1_residual_structure_limits_match_node() {
+    // Residual D1 structure limits: module-global nested stores,
+    // call-result/param rows, NumStr-bearing JSON.stringify, ObjNull
+    // object fields/options unions, and further mixed capture families.
+    let bin = env!("CARGO_BIN_EXE_anagama");
+    let dir = std::env::temp_dir().join(format!("anagama-d1-residual-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sources = [
+        r#"const h = [[5, 6]];
+const k = [[[1, 8]]];
+function f() { h[0][0] = "a".codePointAt(9); console.log(h[0][0]); console.log(h[0][0] === undefined); console.log(h[0][1]); }
+function g() { k[0][0][0] = "a".codePointAt(9); console.log(k[0][0][0]); console.log(k[0][0][0] === undefined); console.log(k[0][0][1]); }
+function mk() { return [1, 2]; }
+function c1() { const a = [mk()]; a[0][0] = "a".codePointAt(9); console.log(a[0][0]); console.log(a[0][0] === undefined); console.log(a[0][1]); }
+function mk2() { const r = [3, 4]; return r; }
+function c2() { const a = [mk2()]; a[0][1] = "b".codePointAt(9); console.log(a[0][1]); console.log(a[0][1] === undefined); console.log(a[0][0]); }
+function fill(a) { a[0][0] = "a".codePointAt(9); console.log(a[0][0]); console.log(a[0][0] === undefined); console.log(a[0][1]); }
+function fill2(row) { const a = [row]; a[0][0] = "a".codePointAt(9); console.log(a[0][0]); console.log(a[0][0] === undefined); console.log(row[0]); }
+f(); g(); c1(); c2(); fill([[5, 6]]); fill2([7]);
+"#,
+        r#"function f(c) { const q = c ? 7 : "x"; const r = {x: q, y: 2}; console.log(JSON.stringify(r)); const n = {a: {b: q}}; console.log(JSON.stringify(n)); }
+f(true); f(false);
+const arr = [{x: (true ? 1 : "s"), y: 2}];
+console.log(JSON.stringify(arr));
+"#,
+        r#"function f(c) {
+  const o = {a: 1, b: 2};
+  const q = c ? o : null;
+  const r = {x: q, y: 3};
+  console.log(r.x === null);
+  console.log(r.x === o);
+  console.log(JSON.stringify(r));
+  r.x = c ? null : o;
+  console.log(r.x === null);
+  const opts = c ? {cause: 7} : null;
+  const e = new Error("m", opts);
+  console.log(e.cause);
+  if (c) { console.log(q.a); q.a = 2; console.log(q.a); }
+  else { try { console.log(q.a); } catch (e) { console.log(e.name); } }
+}
+f(true); f(false);
+"#,
+        r#"function cb(c) { const b = c ? 1 : true; const g = () => { console.log(b); console.log(typeof b); }; g(); }
+function rr(c) { const r = c ? /a/ : new RegExp("b", "g"); const g = () => { console.log(r.test("a")); console.log(r.test("b")); }; g(); }
+cb(true); cb(false); rr(true); rr(false);
+"#,
+    ];
+    let run_tier = |file: &std::path::Path, tier: &str| {
+        let out = Command::new(bin)
+            .args(["run", file.to_str().unwrap(), "--tier", tier])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "--tier {tier} {}: {}",
+            file.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    for (i, src) in sources.iter().enumerate() {
+        let file = dir.join(format!("residual{i}.js"));
+        std::fs::write(&file, src).unwrap();
+        let d1 = run_tier(&file, "d1");
+        let d0 = run_tier(&file, "d0");
+        assert_eq!(d1, d0, "residual case {i}: d1 vs d0");
+        if let Some(node) = node_path() {
+            let out = Command::new(node).arg(&file).output().unwrap();
+            assert!(
+                out.status.success(),
+                "node residual case {i}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                d1,
+                String::from_utf8_lossy(&out.stdout),
+                "residual case {i}: d1 vs node"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn d1_error_cause_globals_loops_caught_match_node() {
     // D1 Error `.cause` beyond straight-line locals: module globals
     // (including across a function boundary), loops, caught Errors, and
