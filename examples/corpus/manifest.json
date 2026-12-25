@@ -1088,11 +1088,9 @@
         "fooBar",
         "fooBar"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "TypeError: undefined is not a function"
-      ],
-      "losses": "PAH61: look-around/backreferences landed; the probe now fails later with the pinned error."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Flipped to run in Corpus round 52 (D0 fixes: bound native methods/prototype-chain method lookup/computed string methods/process builtin module/RegExp.prototype exec/catchable host errors/string-method throws/console newline split/relative path cwd)."
     },
     {
       "name": "lodash.isfunction",
@@ -1548,11 +1546,9 @@
         "Fred",
         "Fred"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "TypeError: undefined is not a function"
-      ],
-      "losses": "PAH61: look-around/backreferences landed; the probe now fails later with the pinned error."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Flipped to run in Corpus round 52 (D0 fixes: bound native methods/prototype-chain method lookup/computed string methods/process builtin module/RegExp.prototype exec/catchable host errors/string-method throws/console newline split/relative path cwd)."
     },
     {
       "name": "lodash.upperfirst",
@@ -1567,11 +1563,9 @@
         "Fred",
         ""
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "TypeError: undefined is not a function"
-      ],
-      "losses": "PAH61: look-around/backreferences landed; the probe now fails later with the pinned error."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Flipped to run in Corpus round 52 (D0 fixes: bound native methods/prototype-chain method lookup/computed string methods/process builtin module/RegExp.prototype exec/catchable host errors/string-method throws/console newline split/relative path cwd)."
     },
     {
       "name": "lodash.ismap",
@@ -3123,9 +3117,9 @@
       ],
       "expected_anagama": "err",
       "expected_err_substrings": [
-        "TypeError: Function arguments must be strings"
+        "SyntaxError: unsupported statement at span"
       ],
-      "losses": "PAH61: look-around/backreferences landed; the probe now fails later with the pinned error."
+      "losses": "Load-time Err after Function-constructor coercion fix: lodash.template compiles a with-statement body, which the D0 converter rejects (unsupported statement)."
     },
     {
       "name": "lodash.result",
@@ -3520,11 +3514,9 @@
       "expected_node_output": [
         "[2.1,1]"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "D0 object has no method push"
-      ],
-      "losses": "PAH61: look-around/backreferences landed; the probe now fails later with the pinned error."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Flipped to run in Corpus round 52 (D0 fixes: bound native methods/prototype-chain method lookup/computed string methods/process builtin module/RegExp.prototype exec/catchable host errors/string-method throws/console newline split/relative path cwd)."
     },
     {
       "name": "lodash.sorteduniq",
@@ -3691,11 +3683,9 @@
       "expected_node_output": [
         "{\"1\":[\"a\",\"c\"],\"2\":[\"b\"]}"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "TypeError: property name must be a string"
-      ],
-      "losses": "PAH61: look-around/backreferences landed; the probe now fails later with the pinned error."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Flipped to run in Corpus round 52 (D0 fixes: bound native methods/prototype-chain method lookup/computed string methods/process builtin module/RegExp.prototype exec/catchable host errors/string-method throws/console newline split/relative path cwd)."
     },
     {
       "name": "lodash.indexof",
@@ -3823,11 +3813,9 @@
       "expected_node_output": [
         "\"Foo Bar\""
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "TypeError: undefined is not a function"
-      ],
-      "losses": "PAH61: look-around/backreferences landed; the probe now fails later with the pinned error."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Flipped to run in Corpus round 52 (D0 fixes: bound native methods/prototype-chain method lookup/computed string methods/process builtin module/RegExp.prototype exec/catchable host errors/string-method throws/console newline split/relative path cwd)."
     },
     {
       "name": "lodash.set",
@@ -4124,11 +4112,9 @@
         "",
         "_Fred"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "TypeError: undefined is not a function"
-      ],
-      "losses": "PAH61: look-around/backreferences landed; the probe now fails later with the pinned error."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Flipped to run in Corpus round 52 (D0 fixes: bound native methods/prototype-chain method lookup/computed string methods/process builtin module/RegExp.prototype exec/catchable host errors/string-method throws/console newline split/relative path cwd)."
     },
     {
       "name": "lodash.at",
@@ -4186,11 +4172,9 @@
         "false",
         "true"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "Cannot find module 'process'"
-      ],
-      "losses": "Err: bare 'process' import unresolved by the D0 loader in harness context (scouted round 8)."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Flipped to run in Corpus round 52 (D0 fixes: bound native methods/prototype-chain method lookup/computed string methods/process builtin module/RegExp.prototype exec/catchable host errors/string-method throws/console newline split/relative path cwd)."
     },
     {
       "name": "color-name",
@@ -4746,11 +4730,9 @@
         "date-like-str:false",
         "typeof:function"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "TypeError: undefined is not a function"
-      ],
-      "losses": "Load-time Err: get-intrinsic's %String.prototype.indexOf% lookup returns undefined and is called (call-bound chain). Repinned round 51: the hasown bind.call fix removed the earlier bind-sentinel abort and execution now reaches get-intrinsic."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Flipped to run in Corpus round 52 (D0 fixes: bound native methods/prototype-chain method lookup/computed string methods/process builtin module/RegExp.prototype exec/catchable host errors/string-method throws/console newline split/relative path cwd)."
     },
     {
       "name": "is-arguments",
@@ -4782,11 +4764,9 @@
         "legacy-arraylike:true",
         "legacy-array:false"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "TypeError: undefined is not a function"
-      ],
-      "losses": "Load-time Err: get-intrinsic's %String.prototype.indexOf% lookup returns undefined and is called (call-bound chain). Repinned round 51: the bind.call fix removed the bind-sentinel abort and execution now reaches get-intrinsic."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Flipped to run in Corpus round 52 (D0 fixes: bound native methods/prototype-chain method lookup/computed string methods/process builtin module/RegExp.prototype exec/catchable host errors/string-method throws/console newline split/relative path cwd)."
     },
     {
       "name": "is-string",
@@ -4822,11 +4802,34 @@
         "symbol-prim:false",
         "symbol-obj:false"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "TypeError: undefined is not a function"
-      ],
-      "losses": "Load-time Err: get-intrinsic's %String.prototype.indexOf% lookup returns undefined and is called (call-bound chain). Repinned round 51: the bind.call fix removed the bind-sentinel abort and execution now reaches get-intrinsic."
+      "expected_anagama": "diff",
+      "expected_err_substrings": [],
+      "losses": "Runs but diverges from Node in Corpus round 52: boxed primitive brand checks (String.prototype.valueOf / Number.prototype.toString) accept foreign wrappers; typed-array brand detection over boxed/TypedArray values is a D0 subset edge.",
+      "expected_anagama_output": [
+        "prim-x:true",
+        "prim-empty:true",
+        "prim-long:true",
+        "missing:false",
+        "noarg:false",
+        "num42:false",
+        "num0:false",
+        "booltrue:false",
+        "null:false",
+        "arr:false",
+        "emptyarr:false",
+        "obj:false",
+        "emptyobj:false",
+        "func:false",
+        "regexp:false",
+        "wrap-y:true",
+        "wrap-empty:true",
+        "wrap-num:true",
+        "objwrap-str:true",
+        "wrap-number-obj:true",
+        "wrap-bool-obj:true",
+        "symbol-prim:false",
+        "symbol-obj:false"
+      ]
     },
     {
       "name": "is-boolean",
@@ -4862,7 +4865,6 @@
       ],
       "expected_anagama": "run",
       "expected_err_substrings": [],
-      
       "losses": "D0 globals/builtins surface: CJS exports = module.exports reassignment now updates the alias, so output matches Node."
     },
     {
@@ -4896,11 +4898,9 @@
         "wrap-bool:false",
         "fake-toStringTag-sym:false"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "TypeError: undefined is not a function"
-      ],
-      "losses": "Load-time Err: get-intrinsic's %String.prototype.indexOf% lookup returns undefined and is called (call-bound chain). Repinned round 51: the bind.call fix removed the bind-sentinel abort and execution now reaches get-intrinsic."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Flipped to run in Corpus round 52 (D0 fixes: bound native methods/prototype-chain method lookup/computed string methods/process builtin module/RegExp.prototype exec/catchable host errors/string-method throws/console newline split/relative path cwd)."
     },
     {
       "name": "is-function",
@@ -5053,11 +5053,35 @@
         "regexp:false",
         "date0:false"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "TypeError: undefined is not a function"
-      ],
-      "losses": "Load-time Err: get-intrinsic's %String.prototype.indexOf% lookup returns undefined and is called (call-bound chain). Repinned round 51: the bind.call fix removed the bind-sentinel abort and execution now reaches get-intrinsic."
+      "expected_anagama": "diff",
+      "expected_err_substrings": [],
+      "losses": "Runs but diverges from Node in Corpus round 52: boxed primitive brand checks (String.prototype.valueOf / Number.prototype.toString) accept foreign wrappers; typed-array brand detection over boxed/TypedArray values is a D0 subset edge.",
+      "expected_anagama_output": [
+        "typeof:function",
+        "uint8:false",
+        "int16:false",
+        "float64:false",
+        "uint8clamped:false",
+        "bigint64:false",
+        "buffer:false",
+        "arraybuffer:false",
+        "dataview:false",
+        "array:false",
+        "arraylike:false",
+        "object:false",
+        "emptystr:false",
+        "str:false",
+        "zero:false",
+        "num42:false",
+        "bool:false",
+        "null:false",
+        "undef:false",
+        "noarg:false",
+        "func:false",
+        "proto_fake:false",
+        "regexp:false",
+        "date0:false"
+      ]
     },
     {
       "name": "is-date-object",
@@ -5094,9 +5118,9 @@
       ],
       "expected_anagama": "err",
       "expected_err_substrings": [
-        "TypeError: undefined is not a function"
+        "base intrinsic for Date.prototype.getDay exists, but the property is not available."
       ],
-      "losses": "Load-time Err: get-intrinsic's %String.prototype.indexOf% lookup returns undefined and is called (call-bound chain). Repinned round 51: the bind.call fix removed the bind-sentinel abort and execution now reaches get-intrinsic."
+      "losses": "Load-time Err: get-intrinsic looks up Date.prototype.getDay as a first-class property, which the D0 Date prototype does not expose."
     },
     {
       "name": "is-empty",
@@ -5384,11 +5408,9 @@
         "num=THROW:TypeError",
         "obj=THROW:TypeError"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "Cannot find module 'node:process'"
-      ],
-      "losses": "Load-time Err: Cannot find module 'node:process' (node: specifier unresolved in D0 builtin loading; scouted round 23)."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Flipped to run in Corpus round 52 (D0 fixes: bound native methods/prototype-chain method lookup/computed string methods/process builtin module/RegExp.prototype exec/catchable host errors/string-method throws/console newline split/relative path cwd)."
     },
     {
       "name": "is-extglob",
@@ -5493,11 +5515,49 @@
         "uint8:false",
         "boxed_valueOf:true"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "TypeError: undefined is not a function"
-      ],
-      "losses": "Load-time Err: get-intrinsic's %String.prototype.indexOf% lookup returns undefined and is called (call-bound chain). Repinned round 51: the bind.call fix removed the bind-sentinel abort and execution now reaches get-intrinsic."
+      "expected_anagama": "diff",
+      "expected_err_substrings": [],
+      "losses": "Runs but diverges from Node in Corpus round 52: boxed primitive brand checks (String.prototype.valueOf / Number.prototype.toString) accept foreign wrappers; typed-array brand detection over boxed/TypedArray values is a D0 subset edge.",
+      "expected_anagama_output": [
+        "typeof:function",
+        "num42:true",
+        "num0:true",
+        "num_negzero:true",
+        "num_nan:true",
+        "num_inf:true",
+        "num_neginf:true",
+        "num_float:true",
+        "num_max:true",
+        "boxed42:true",
+        "boxed0:true",
+        "boxed_nan:true",
+        "boxed_inf:true",
+        "obj42:true",
+        "empty:false",
+        "str42:false",
+        "noarg:false",
+        "undef:false",
+        "null:false",
+        "bool_true:false",
+        "bool_false:false",
+        "obj:false",
+        "obj_create_numproto:false",
+        "fake_tag:false",
+        "nullproto:false",
+        "array:false",
+        "array_num:false",
+        "func:false",
+        "regexp:false",
+        "date0:false",
+        "str_obj:true",
+        "bool_obj:true",
+        "bigint10:false",
+        "bigint0:false",
+        "symbol:false",
+        "buffer:false",
+        "uint8:false",
+        "boxed_valueOf:true"
+      ]
     },
     {
       "name": "is-absolute-url",
@@ -5701,11 +5761,9 @@
         "obj:ERR:TypeError",
         "arr:ERR:TypeError"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "D0 string method"
-      ],
-      "losses": "Load/call-time Err: D0 field access on non-object via toLocaleUpperCase/LowerCase on missing/invalid input in splice-harness mode (bare-specifier resolution also fails by-name; scouted round 26). | PAH9: property read on a primitive is now undefined instead of a fatal; the next unsupported call Errs explicitly."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Flipped to run in Corpus round 52 (D0 fixes: bound native methods/prototype-chain method lookup/computed string methods/process builtin module/RegExp.prototype exec/catchable host errors/string-method throws/console newline split/relative path cwd)."
     },
     {
       "name": "is-lower-case",
@@ -5748,11 +5806,9 @@
         "obj:ERR:TypeError",
         "arr:ERR:TypeError"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "D0 string method"
-      ],
-      "losses": "Load/call-time Err: D0 field access on non-object via toLocaleUpperCase/LowerCase on missing/invalid input in splice-harness mode (bare-specifier resolution also fails by-name; scouted round 26). | PAH9: property read on a primitive is now undefined instead of a fatal; the next unsupported call Errs explicitly."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Flipped to run in Corpus round 52 (D0 fixes: bound native methods/prototype-chain method lookup/computed string methods/process builtin module/RegExp.prototype exec/catchable host errors/string-method throws/console newline split/relative path cwd)."
     },
     {
       "name": "big.js",
@@ -7967,14 +8023,14 @@
         "  \"a\": 1",
         "}"
       ],
-      "expected_anagama": "diff",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
       "expected_anagama_output": [
         "{\"a\":1,\"b\":[2,3],\"self\":\"[Circular ~]\"}",
         "{\"z\":5}",
         "{\n  \"a\": 1\n}"
       ],
-      "losses": "D0 exports assignment now runs; multi-line console.log payload stays one output entry (Node splits lines)."
+      "losses": "Flipped to run in Corpus round 52 (D0 fixes: bound native methods/prototype-chain method lookup/computed string methods/process builtin module/RegExp.prototype exec/catchable host errors/string-method throws/console newline split/relative path cwd)."
     },
     {
       "name": "tiny-invariant",
@@ -8006,11 +8062,9 @@
         "false",
         "false"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "stat /.dockerenv: No such file or directory"
-      ],
-      "losses": "Host fs.statSync throws for a missing path and the JS try/catch does not intercept the host error; Node catches the stat error and returns false."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Flipped to run in Corpus round 52 (D0 fixes: bound native methods/prototype-chain method lookup/computed string methods/process builtin module/RegExp.prototype exec/catchable host errors/string-method throws/console newline split/relative path cwd)."
     },
     {
       "name": "strip-ansi",
@@ -8139,9 +8193,9 @@
       ],
       "expected_anagama": "err",
       "expected_err_substrings": [
-        "D0 object has no method push"
+        "TypeError: undefined is not a function"
       ],
-      "losses": "Generator functions now convert (PAH57), so the pin moved to the next unsupported feature: a missing push method on an internal object. Recorded Err, not run."
+      "losses": "Prototype method calls now resolve; the probe reaches a later missing callable (undefined is not a function) in the generator/list path."
     },
     {
       "name": "char-regex",
@@ -8432,11 +8486,9 @@
         "true",
         "true"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "D0 object has no method match"
-      ],
-      "losses": "Entry parses and the first line matches, then addr.match(ipaddr.parseCIDR(...)) Errs: D0 object has no method match. Loss: method dispatch on parsed address/CIDR objects."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Flipped to run in Corpus round 52 (D0 fixes: bound native methods/prototype-chain method lookup/computed string methods/process builtin module/RegExp.prototype exec/catchable host errors/string-method throws/console newline split/relative path cwd)."
     },
     {
       "name": "trim",
@@ -8658,9 +8710,9 @@
       ],
       "expected_anagama": "err",
       "expected_err_substrings": [
-        "D0: spread in JSON.parse calls unsupported"
+        "do-while with break/continue unsupported in subset"
       ],
-      "losses": "D0 now resolves the exports assignment; lower then hits spread in a JSON.parse call in internal/debug.js."
+      "losses": "Load-time Err in required module semver/classes/semver.js: do-while with break/continue unsupported in subset."
     },
     {
       "name": "js-tokens",
@@ -8861,11 +8913,9 @@
         "例え.テスト",
         "2.3.1"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "D0: spread in JSON.parse calls unsupported"
-      ],
-      "losses": "D0 cannot lower the spread argument passed to JSON.parse in punycode's domain-mapping path."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Flipped to run in Corpus round 52 (D0 fixes: bound native methods/prototype-chain method lookup/computed string methods/process builtin module/RegExp.prototype exec/catchable host errors/string-method throws/console newline split/relative path cwd)."
     },
     {
       "name": "util-deprecate",
@@ -8900,9 +8950,9 @@
       ],
       "expected_anagama": "err",
       "expected_err_substrings": [
-        "TypeError: Cannot read properties of undefined (reading 'call')"
+        "Cannot read properties of undefined (reading 'custom')"
       ],
-      "losses": "D0 host call on an undefined value while evaluating object-inspect's entry (stringWidth/util.inspect path); the probe only loads the module.",
+      "losses": "Load-time Err: object-inspect reads .custom from an undefined Symbol-based inspect key lookup.",
       "multi_file": true
     },
     {
