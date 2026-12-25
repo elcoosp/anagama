@@ -4502,6 +4502,11 @@ struct PendingModule {
     default_named: bool,
     cjs_named: Vec<String>,
     namespace: Option<Value>,
+    /// Module evaluation is asynchronous (its own TLA or a TLA
+    /// dependency): `import()` / static dependents wait for completion.
+    async_pending: bool,
+    /// Promise key of the module's own top-level-await evaluation.
+    tla_key: Option<usize>,
 }
 
 struct EsmNsSpec<'a> {
@@ -4512,10 +4517,17 @@ struct EsmNsSpec<'a> {
     default_named: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SpecMode {
     Require,
     Import,
+}
+
+/// Result of loading a module: ready now, or evaluation is deferred
+/// (its own top-level await or a TLA static dependency).
+enum ModuleOutcome {
+    Ready(Value),
+    Pending(String),
 }
 
 impl SpecMode {
@@ -5045,6 +5057,10 @@ pub struct DynVm<'m> {
     promises: std::collections::HashMap<usize, PromiseState>,
     /// TLA module promises with dynamic imports waiting on their settlement.
     pending_tla_imports: std::collections::HashMap<usize, Vec<PendingImport>>,
+    /// TLA promise key -> resolved module path (finalize on settlement).
+    tla_modules: std::collections::HashMap<usize, String>,
+    /// Pending module path -> evaluations/imports waiting for completion.
+    module_waiters: std::collections::HashMap<String, Vec<ModuleWaiter>>,
     /// Dynamic import promise keys whose target TLA module was deferred.
     deferred_imports: HashSet<usize>,
     next_promise_id: usize,
@@ -9287,6 +9303,13 @@ enum Job {
         fulfilled: bool,
         value: Value,
     },
+    /// A TLA module promise settled: finalize the module, then resume
+    /// static dependents waiting on it.
+    FinishTlaModule {
+        resolved: String,
+        fulfilled: bool,
+        value: Value,
+    },
 }
 
 /// State captured for a dynamic import of a TLA module, completed when
@@ -9295,12 +9318,28 @@ enum Job {
 struct PendingImport {
     import_key: usize,
     resolved: String,
+}
+
+/// A loaded module whose body still waits on TLA static dependencies
+/// (or on the module's own TLA evaluation before finalization).
+#[derive(Debug, Clone)]
+struct PreparedModuleEval {
+    resolved: String,
+    has_tla: bool,
+    main_tmpl: DynFn,
     exports_cell_idx: usize,
-    named: Vec<(String, String)>,
-    globals: Vec<String>,
-    gbase: u32,
-    has_default: bool,
-    default_named: bool,
+    mode: SpecMode,
+    async_import: Option<usize>,
+    async_eval: bool,
+    deps: Vec<String>,
+    from_dir: std::path::PathBuf,
+}
+
+/// Work waiting for a pending module to finish evaluating.
+#[derive(Debug, Clone)]
+enum ModuleWaiter {
+    Eval(Box<PreparedModuleEval>),
+    Import(PendingImport),
 }
 
 #[derive(Debug, Clone)]
@@ -10097,6 +10136,8 @@ impl<'m> DynVm<'m> {
             timer_clock: 0,
             promises: std::collections::HashMap::new(),
             pending_tla_imports: std::collections::HashMap::new(),
+            tla_modules: std::collections::HashMap::new(),
+            module_waiters: std::collections::HashMap::new(),
             deferred_imports: HashSet::new(),
             next_promise_id: 1,
             promise_all: std::collections::HashMap::new(),
@@ -24307,6 +24348,9 @@ impl<'m> DynVm<'m> {
                     Self::promise_reach(pending.import_key, &mut promise_keep, &mut promise_queue);
                     work.push(value.clone());
                 }
+                Job::FinishTlaModule { value, .. } => {
+                    work.push(value.clone());
+                }
                 Job::FromAsyncStep { key } => {
                     // The queued step will settle the result promise and
                     // still needs its state (source items, mapFn, ...).
@@ -34094,6 +34138,13 @@ impl<'m> DynVm<'m> {
                 fulfilled,
             });
         }
+        if let Some(resolved) = self.tla_modules.remove(&key) {
+            self.microtasks.push_back(Job::FinishTlaModule {
+                resolved,
+                fulfilled,
+                value: value.clone(),
+            });
+        }
         if let Some(list) = self.pending_tla_imports.remove(&key) {
             for pi in list {
                 self.microtasks.push_back(Job::FinishImport {
@@ -34686,8 +34737,8 @@ impl<'m> DynVm<'m> {
             }
             Job::FromAsyncStep { key } => self.array_from_async_step(key),
             Job::DynamicImport { key, spec } => {
-                match self.require_module_mode_inner(&spec, SpecMode::Import, Some(key)) {
-                    Ok(ns) => {
+                match self.require_module_mode_inner(&spec, SpecMode::Import, Some(key), true) {
+                    Ok(ModuleOutcome::Ready(ns)) => {
                         if !self.deferred_imports.remove(&key) {
                             self.microtasks.push_back(Job::ImportSettle {
                                 key,
@@ -34695,6 +34746,7 @@ impl<'m> DynVm<'m> {
                             });
                         }
                     }
+                    Ok(ModuleOutcome::Pending(_)) => {}
                     Err(DynFlow::Throw(v)) => {
                         self.microtasks.push_back(Job::ImportSettle {
                             key,
@@ -34734,6 +34786,11 @@ impl<'m> DynVm<'m> {
                 fulfilled,
                 value,
             } => self.finish_pending_import(*pending, fulfilled, value),
+            Job::FinishTlaModule {
+                resolved,
+                fulfilled,
+                value,
+            } => self.finish_tla_module(&resolved, fulfilled, value),
         }
     }
 
@@ -35445,7 +35502,12 @@ impl<'m> DynVm<'m> {
     }
 
     fn require_module_mode(&mut self, spec: &str, mode: SpecMode) -> Result<Value, DynFlow> {
-        self.require_module_mode_inner(spec, mode, None)
+        match self.require_module_mode_inner(spec, mode, None, false)? {
+            ModuleOutcome::Ready(v) => Ok(v),
+            ModuleOutcome::Pending(r) => Err(DynFlow::Error(format!(
+                "D0: module {r} is still pending in a synchronous import"
+            ))),
+        }
     }
 
     /// Like [`Self::require_module_mode`], but when `async_import` is set
@@ -35457,22 +35519,23 @@ impl<'m> DynVm<'m> {
         spec: &str,
         mode: SpecMode,
         async_import: Option<usize>,
-    ) -> Result<Value, DynFlow> {
+        async_static: bool,
+    ) -> Result<ModuleOutcome, DynFlow> {
         // Node builtin modules (Batch FY/GA): url/path/util/
         // events shims; other builtins resolve as files and
         // Err explicitly.
         match spec.strip_prefix("node:").unwrap_or(spec) {
-            "url" => return Ok(self.builtin_url()),
-            "path" => return Ok(self.builtin_path()),
-            "os" => return Ok(self.builtin_os()),
-            "util" => return Ok(self.builtin_util()),
-            "events" => return Ok(self.builtin_events()),
-            "buffer" => return Ok(self.builtin_buffer_module()),
-            "crypto" => return Ok(self.builtin_crypto()),
-            "fs" => return Ok(self.builtin_fs()),
-            "http" => return Ok(self.builtin_http()),
-            "stream" => return Ok(self.builtin_stream()),
-            "zlib" => return Ok(self.builtin_zlib()),
+            "url" => return Ok(ModuleOutcome::Ready(self.builtin_url())),
+            "path" => return Ok(ModuleOutcome::Ready(self.builtin_path())),
+            "os" => return Ok(ModuleOutcome::Ready(self.builtin_os())),
+            "util" => return Ok(ModuleOutcome::Ready(self.builtin_util())),
+            "events" => return Ok(ModuleOutcome::Ready(self.builtin_events())),
+            "buffer" => return Ok(ModuleOutcome::Ready(self.builtin_buffer_module())),
+            "crypto" => return Ok(ModuleOutcome::Ready(self.builtin_crypto())),
+            "fs" => return Ok(ModuleOutcome::Ready(self.builtin_fs())),
+            "http" => return Ok(ModuleOutcome::Ready(self.builtin_http())),
+            "stream" => return Ok(ModuleOutcome::Ready(self.builtin_stream())),
+            "zlib" => return Ok(ModuleOutcome::Ready(self.builtin_zlib())),
             _ => {}
         }
         // Pre-resolve `#imports` and package `exports` to a concrete
@@ -35588,10 +35651,41 @@ impl<'m> DynVm<'m> {
                 SpecMode::Require => self.require_cache.get(&key),
             };
             if let Some(v) = cached {
-                return Ok(v.clone());
+                return Ok(ModuleOutcome::Ready(v.clone()));
             }
             if let Some(pm) = self.pending_modules.get(&key).cloned() {
-                return self.pending_module_value(&key, pm, mode);
+                if pm.async_pending && (async_static || async_import.is_some()) {
+                    if let Some(ikey) = async_import {
+                        let pi = PendingImport {
+                            import_key: ikey,
+                            resolved: key.clone(),
+                        };
+                        self.deferred_imports.insert(ikey);
+                        if let Some(pk) = pm.tla_key {
+                            if let Some(st) = self.promises.get(&pk).map(|s| s.status) {
+                                if st == 0 {
+                                    self.pending_tla_imports.entry(pk).or_default().push(pi);
+                                } else {
+                                    self.microtasks.push_back(Job::FinishImport {
+                                        pending: Box::new(pi),
+                                        fulfilled: st == 1,
+                                        value: Value::Void,
+                                    });
+                                }
+                            } else {
+                                self.pending_tla_imports.entry(pk).or_default().push(pi);
+                            }
+                        } else {
+                            self.module_waiters
+                                .entry(key.clone())
+                                .or_default()
+                                .push(ModuleWaiter::Import(pi));
+                        }
+                    }
+                    return Ok(ModuleOutcome::Pending(key));
+                }
+                let v = self.pending_module_value(&key, pm, mode)?;
+                return Ok(ModuleOutcome::Ready(v));
             }
             let host = self
                 .host
@@ -35619,7 +35713,7 @@ impl<'m> DynVm<'m> {
             let v = self.dyn_json_to_value(&parsed);
             self.require_cache.insert(resolved.clone(), v.clone());
             self.import_cache.insert(resolved, v.clone());
-            return Ok(v);
+            return Ok(ModuleOutcome::Ready(v));
         }
         // Module kind follows the resolved file's own package scope:
         // .mjs/.cjs by extension, .js by nearest package.json "type".
@@ -35699,6 +35793,8 @@ impl<'m> DynVm<'m> {
                 default_named: loaded.default_export_named,
                 cjs_named: cjs_named.clone(),
                 namespace: None,
+                async_pending: false,
+                tla_key: None,
             },
         );
         // Reserve template-object cache slots for this module's sites
@@ -35741,6 +35837,99 @@ impl<'m> DynVm<'m> {
         }
         let main_tmpl = main_tmpl
             .ok_or_else(|| DynFlow::Error(format!("required module {resolved} has no main")))?;
+        let from_dir = std::path::Path::new(&self.host_realpath(&resolved))
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("/"))
+            .to_path_buf();
+        let async_eval = async_static || async_import.is_some();
+        let ev = PreparedModuleEval {
+            resolved: resolved.clone(),
+            has_tla: loaded.has_tla,
+            main_tmpl,
+            exports_cell_idx,
+            mode,
+            async_import,
+            async_eval,
+            deps: if async_eval {
+                out.module.static_imports.clone()
+            } else {
+                Vec::new()
+            },
+            from_dir,
+        };
+        match self.drive_prepared_eval(ev)? {
+            Some(v) => Ok(ModuleOutcome::Ready(v)),
+            None => Ok(ModuleOutcome::Pending(resolved)),
+        }
+    }
+
+    /// Evaluate static dependencies first when this module is being
+    /// loaded for a dynamic `import()` or as an async dependency. A
+    /// dependency with top-level await defers this module's body until
+    /// its evaluation promise settles, matching Node's async ordering.
+    fn drive_prepared_eval(
+        &mut self,
+        mut ev: PreparedModuleEval,
+    ) -> Result<Option<Value>, DynFlow> {
+        if ev.async_eval {
+            while let Some(dep) = ev.deps.first().cloned() {
+                ev.deps.remove(0);
+                self.dir_stack.push(ev.from_dir.clone());
+                let r = self.require_module_mode_inner(&dep, SpecMode::Import, None, true);
+                self.dir_stack.pop();
+                let outcome = match r {
+                    Ok(o) => o,
+                    Err(e) => {
+                        self.pending_modules.remove(&ev.resolved);
+                        let reason = match &e {
+                            DynFlow::Throw(v) => v.clone(),
+                            _ => Value::Void,
+                        };
+                        self.trigger_module_waiters(&ev.resolved, false, reason)?;
+                        return Err(e);
+                    }
+                };
+                match outcome {
+                    ModuleOutcome::Ready(_) => {}
+                    ModuleOutcome::Pending(resolved_dep) => {
+                        if let Some(pm) = self.pending_modules.get_mut(&ev.resolved) {
+                            pm.async_pending = true;
+                        }
+                        if let Some(ikey) = ev.async_import.take() {
+                            self.module_waiters
+                                .entry(ev.resolved.clone())
+                                .or_default()
+                                .push(ModuleWaiter::Import(PendingImport {
+                                    import_key: ikey,
+                                    resolved: ev.resolved.clone(),
+                                }));
+                        }
+                        self.module_waiters
+                            .entry(resolved_dep)
+                            .or_default()
+                            .push(ModuleWaiter::Eval(Box::new(ev)));
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        self.exec_module_body(ev)
+    }
+
+    /// Execute a prepared module body and finalize it (or register its
+    /// TLA promise for asynchronous settlement).
+    fn exec_module_body(&mut self, ev: PreparedModuleEval) -> Result<Option<Value>, DynFlow> {
+        let PreparedModuleEval {
+            resolved,
+            has_tla,
+            main_tmpl,
+            exports_cell_idx,
+            mode,
+            async_import,
+            async_eval,
+            deps: _,
+            from_dir: _,
+        } = ev;
         self.exports_stack.push(exports_cell_idx);
         if self.depth > self.depth_limit {
             self.exports_stack.pop();
@@ -35751,8 +35940,6 @@ impl<'m> DynVm<'m> {
             self.dir_stack.push(parent.to_path_buf());
         }
         self.depth += 1;
-        // Batch PAH21: required-module toplevel `this` is the new
-        // module's exports object.
         let mut main_locals = vec![Value::Void; main_tmpl.locals.len()];
         if main_tmpl.this_offset == 1 && !main_locals.is_empty() && !main_tmpl.strict {
             let ev = self
@@ -35763,28 +35950,13 @@ impl<'m> DynVm<'m> {
             main_locals[0] = ev;
         }
         let mut r = self.exec_prepared(&main_tmpl, main_locals, &[], None);
-        let mut deferred: Option<(usize, PendingImport)> = None;
-        if loaded.has_tla
-            && matches!(mode, SpecMode::Import)
-            && let Some(import_key) = async_import
-            && let Ok(p) = &r
-            && let Some(pk) = self.promise_key(p)
-        {
-            deferred = Some((
-                pk,
-                PendingImport {
-                    import_key,
-                    resolved: resolved.clone(),
-                    exports_cell_idx,
-                    named: named_exports.clone(),
-                    globals: loaded.globals.clone(),
-                    gbase,
-                    has_default: loaded.has_default_export,
-                    default_named: loaded.default_export_named,
-                },
-            ));
-        }
-        if loaded.has_tla && deferred.is_none() {
+        let tla_pk = match &r {
+            Ok(p) if has_tla => self.promise_key(p),
+            _ => None,
+        };
+        let deferred_tla =
+            async_eval && has_tla && matches!(mode, SpecMode::Import) && tla_pk.is_some();
+        if has_tla && !deferred_tla {
             r = match r {
                 Ok(p) => match self.promise_key(&p) {
                     Some(pk) => match self.drain_jobs(std::slice::from_ref(&p)) {
@@ -35803,89 +35975,196 @@ impl<'m> DynVm<'m> {
             };
         }
         self.depth -= 1;
-        if !self.dir_stack.is_empty() {
-            // Only pop if we pushed (parent existed). The push
-            // above is unconditional when parent() is Some —
-            // Path::new(&resolved).parent() is Some for any
-            // non-empty relative/absolute path with a separator;
-            // for bare filenames it is Some("") so push happened.
-            let _ = self.dir_stack.pop();
-        }
-        let exports = self
-            .exports_stack
-            .pop()
-            .and_then(|i| self.exports_cells.get(i))
-            .map(|c| c.borrow().clone())
-            .unwrap_or(Value::Void);
-        if let Some((pk, pi)) = deferred {
+        let _ = self.dir_stack.pop();
+        let _ = self.exports_stack.pop();
+        if deferred_tla {
+            let pk = tla_pk.unwrap_or(0);
             let settled = self.promises.get(&pk).map(|s| (s.status, s.value.clone()));
+            if let Some(pm) = self.pending_modules.get_mut(&resolved) {
+                pm.async_pending = true;
+                pm.tla_key = Some(pk);
+            }
             match settled {
                 Some((0, _)) => {
-                    self.deferred_imports.insert(pi.import_key);
-                    self.pending_tla_imports.entry(pk).or_default().push(pi);
-                    return Ok(Value::Void);
+                    self.tla_modules.insert(pk, resolved.clone());
+                    if let Some(ikey) = async_import {
+                        let pi = PendingImport {
+                            import_key: ikey,
+                            resolved: resolved.clone(),
+                        };
+                        self.deferred_imports.insert(ikey);
+                        self.pending_tla_imports.entry(pk).or_default().push(pi);
+                    }
+                    return Ok(None);
                 }
-                Some((1, _)) => {
-                    self.deferred_imports.insert(pi.import_key);
-                    self.microtasks.push_back(Job::FinishImport {
-                        pending: Box::new(pi),
-                        fulfilled: true,
-                        value: Value::Void,
-                    });
-                    return Ok(Value::Void);
+                Some((1, v)) => {
+                    self.finalize_pending_module(&resolved)?;
+                    self.trigger_module_waiters(&resolved, true, v)?;
+                    if let Some(ikey) = async_import {
+                        let pi = PendingImport {
+                            import_key: ikey,
+                            resolved: resolved.clone(),
+                        };
+                        self.deferred_imports.insert(ikey);
+                        self.microtasks.push_back(Job::FinishImport {
+                            pending: Box::new(pi),
+                            fulfilled: true,
+                            value: Value::Void,
+                        });
+                    }
+                    return Ok(None);
                 }
                 Some((2, v)) => {
-                    self.deferred_imports.insert(pi.import_key);
-                    self.microtasks.push_back(Job::FinishImport {
-                        pending: Box::new(pi),
-                        fulfilled: false,
-                        value: v,
-                    });
-                    return Ok(Value::Void);
+                    self.pending_modules.remove(&resolved);
+                    self.trigger_module_waiters(&resolved, false, v.clone())?;
+                    if let Some(ikey) = async_import {
+                        let pi = PendingImport {
+                            import_key: ikey,
+                            resolved: resolved.clone(),
+                        };
+                        self.deferred_imports.insert(ikey);
+                        self.microtasks.push_back(Job::FinishImport {
+                            pending: Box::new(pi),
+                            fulfilled: false,
+                            value: v,
+                        });
+                    }
+                    return Ok(None);
                 }
                 _ => {}
             }
         }
-        let pending = self.pending_modules.remove(&resolved);
         match r {
             Ok(_) => {
-                if loaded.is_module {
-                    // Node v26: require(esm) and import() both return
-                    // the module namespace; require() adds an
-                    // enumerable __esModule marker when a default
-                    // export is present.
-                    let ns = pending
-                        .and_then(|p| p.namespace)
-                        .unwrap_or_else(|| self.empty_obj());
-                    let spec = EsmNsSpec {
-                        named: &named_exports,
-                        globals: &loaded.globals,
-                        gbase,
-                        has_default: loaded.has_default_export,
-                        default_named: loaded.default_export_named,
-                    };
-                    self.fill_esm_namespace(&ns, exports.clone(), &spec)?;
-                    let has_default = self.esm_namespace_has_default(&ns)?;
-                    let req_view = self.require_esm_view(ns.clone(), has_default)?;
-                    self.require_cache
-                        .insert(resolved.clone(), req_view.clone());
-                    self.import_cache.insert(resolved, ns.clone());
-                    match mode {
-                        SpecMode::Import => Ok(ns),
-                        SpecMode::Require => Ok(req_view),
+                let ns = self
+                    .finalize_pending_module(&resolved)?
+                    .unwrap_or_else(|| self.empty_obj());
+                let v = match mode {
+                    SpecMode::Import => ns,
+                    SpecMode::Require => self
+                        .require_cache
+                        .get(&resolved)
+                        .cloned()
+                        .unwrap_or(Value::Void),
+                };
+                self.trigger_module_waiters(&resolved, true, Value::Void)?;
+                Ok(Some(v))
+            }
+            Err(DynFlow::Throw(v)) => {
+                self.pending_modules.remove(&resolved);
+                self.trigger_module_waiters(&resolved, false, v.clone())?;
+                Err(DynFlow::Throw(v))
+            }
+            Err(e) => {
+                self.pending_modules.remove(&resolved);
+                Err(e)
+            }
+        }
+    }
+
+    /// Resume modules/imports waiting on a module's evaluation.
+    fn trigger_module_waiters(
+        &mut self,
+        resolved: &str,
+        fulfilled: bool,
+        value: Value,
+    ) -> Result<(), DynFlow> {
+        let waiters = self.module_waiters.remove(resolved).unwrap_or_default();
+        for w in waiters {
+            match w {
+                ModuleWaiter::Import(pi) => {
+                    if fulfilled {
+                        let ns = self
+                            .import_cache
+                            .get(resolved)
+                            .cloned()
+                            .unwrap_or_else(|| self.empty_obj());
+                        self.microtasks.push_back(Job::ImportSettle {
+                            key: pi.import_key,
+                            result: Ok(ns),
+                        });
+                    } else {
+                        self.reject_promise(pi.import_key, value.clone());
                     }
-                } else {
-                    let namespace = self.cjs_namespace(exports.clone(), &cjs_named)?;
-                    self.require_cache.insert(resolved.clone(), exports.clone());
-                    self.import_cache.insert(resolved, namespace.clone());
-                    match mode {
-                        SpecMode::Import => Ok(namespace),
-                        SpecMode::Require => Ok(exports),
+                }
+                ModuleWaiter::Eval(ev) => {
+                    if fulfilled {
+                        let key = ev.async_import;
+                        if let Some(ns) = self.drive_prepared_eval(*ev)?
+                            && let Some(k) = key
+                        {
+                            self.microtasks.push_back(Job::ImportSettle {
+                                key: k,
+                                result: Ok(ns),
+                            });
+                        }
+                    } else {
+                        if let Some(k) = ev.async_import {
+                            self.reject_promise(k, value.clone());
+                        } else {
+                            let sub = ev.resolved.clone();
+                            self.pending_modules.remove(&sub);
+                            self.trigger_module_waiters(&sub, false, value.clone())?;
+                        }
                     }
                 }
             }
-            Err(e) => Err(e),
         }
+        Ok(())
+    }
+
+    /// Finalize a pending module into its cached import namespace (and
+    /// the require view for ESM). Idempotent: an already-finalized module
+    /// returns the same namespace object for concurrent importers.
+    fn finalize_pending_module(&mut self, resolved: &str) -> Result<Option<Value>, DynFlow> {
+        if let Some(ns) = self.import_cache.get(resolved) {
+            return Ok(Some(ns.clone()));
+        }
+        let Some(p) = self.pending_modules.remove(resolved) else {
+            return Ok(None);
+        };
+        let exports = self
+            .exports_cells
+            .get(p.exports_cell)
+            .map(|c| c.borrow().clone())
+            .unwrap_or(Value::Void);
+        if p.is_module {
+            let ns = p.namespace.unwrap_or_else(|| self.empty_obj());
+            let spec = EsmNsSpec {
+                named: &p.named,
+                globals: &p.globals,
+                gbase: p.gbase,
+                has_default: p.has_default,
+                default_named: p.default_named,
+            };
+            self.fill_esm_namespace(&ns, exports, &spec)?;
+            let has_default = self.esm_namespace_has_default(&ns)?;
+            let req_view = self.require_esm_view(ns.clone(), has_default)?;
+            self.require_cache.insert(resolved.to_string(), req_view);
+            self.import_cache.insert(resolved.to_string(), ns.clone());
+            Ok(Some(ns))
+        } else {
+            let ns = self.cjs_namespace(exports.clone(), &p.cjs_named)?;
+            self.require_cache.insert(resolved.to_string(), exports);
+            self.import_cache.insert(resolved.to_string(), ns.clone());
+            Ok(Some(ns))
+        }
+    }
+
+    /// Finalize a TLA module once its evaluation promise settles, then
+    /// resume modules/imports that were waiting for it.
+    fn finish_tla_module(
+        &mut self,
+        resolved: &str,
+        fulfilled: bool,
+        value: Value,
+    ) -> Result<(), DynFlow> {
+        if fulfilled {
+            let _ = self.finalize_pending_module(resolved)?;
+        } else {
+            self.pending_modules.remove(resolved);
+        }
+        self.trigger_module_waiters(resolved, fulfilled, value)
     }
 
     /// Finalize a dynamic import whose target had top-level await.
@@ -35900,27 +36179,14 @@ impl<'m> DynVm<'m> {
             self.reject_promise(pi.import_key, value);
             return Ok(());
         }
-        let exports = self
-            .exports_cells
-            .get(pi.exports_cell_idx)
-            .map(|c| c.borrow().clone())
-            .unwrap_or(Value::Void);
-        let pending = self.pending_modules.remove(&pi.resolved);
-        let ns = pending
-            .and_then(|p| p.namespace)
-            .unwrap_or_else(|| self.empty_obj());
-        let spec = EsmNsSpec {
-            named: &pi.named,
-            globals: &pi.globals,
-            gbase: pi.gbase,
-            has_default: pi.has_default,
-            default_named: pi.default_named,
+        let ns = match self.finalize_pending_module(&pi.resolved)? {
+            Some(ns) => ns,
+            None => self
+                .import_cache
+                .get(&pi.resolved)
+                .cloned()
+                .unwrap_or_else(|| self.empty_obj()),
         };
-        self.fill_esm_namespace(&ns, exports, &spec)?;
-        let has_default = self.esm_namespace_has_default(&ns)?;
-        let req_view = self.require_esm_view(ns.clone(), has_default)?;
-        self.require_cache.insert(pi.resolved.clone(), req_view);
-        self.import_cache.insert(pi.resolved, ns.clone());
         self.resolve_promise(pi.import_key, ns);
         Ok(())
     }

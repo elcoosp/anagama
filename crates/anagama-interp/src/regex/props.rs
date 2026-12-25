@@ -6364,11 +6364,14 @@ fn range_lookup(
         .map(|(_, r)| Property::Ranges(r))
 }
 
+/// Surrogate code units are not Unicode scalar values, but JS u/v
+/// regex subjects and classes can contain lone surrogate units.
+const SURROGATE_RANGES: &[(u32, u32)] = &[(0xD800, 0xDFFF)];
+
 fn resolve_gc(value: &str) -> Option<Property> {
     let canon = lookup(GC_VALUES, value)?;
     if canon == "gc=Surrogate" {
-        // A UTF-8 subject never holds a surrogate; in u/v mode this is empty.
-        return Some(Property::Ranges(&[]));
+        return Some(Property::Ranges(SURROGATE_RANGES));
     }
     Some(Property::CodePoint(canon))
 }
@@ -6391,7 +6394,7 @@ fn resolve_binary(name: &str) -> Option<Property> {
         return Some(Property::Ranges(CWKCF_RANGES));
     }
     if canon == "Surrogate" {
-        return Some(Property::Ranges(&[]));
+        return Some(Property::Ranges(SURROGATE_RANGES));
     }
     Some(Property::CodePoint(canon))
 }

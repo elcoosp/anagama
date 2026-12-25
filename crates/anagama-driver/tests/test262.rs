@@ -2185,6 +2185,12 @@ const D0_CASES: &[(&str, &str)] = &[
         "const rows = [\n  [\"gc\", \"\\\\p{General_Category=Uppercase_Letter}\", \"u\", \"A\"],\n  [\"gcShort\", \"\\\\p{gc=Lu}\", \"u\", \"a\"],\n  [\"script\", \"\\\\p{Script=Greek}\", \"u\", \"α\"],\n  [\"scx\", \"\\\\p{scx=Grek}\", \"u\", \"α\"],\n  [\"newScript\", \"\\\\p{sc=Beria_Erfe}\", \"u\", \"\\u{16EA0}\"],\n  [\"unknown\", \"\\\\p{sc=Unknown}\", \"u\", \"\\u0378\"],\n  [\"unknownAscii\", \"\\\\p{sc=Unknown}\", \"u\", \"A\"],\n  [\"cwkcf\", \"\\\\p{Changes_When_NFKC_Casefolded}\", \"u\", \"A\"],\n  [\"cwkcfLower\", \"\\\\p{CWKCF}\", \"u\", \"a\"],\n  [\"surrogate\", \"\\\\p{General_Category=Surrogate}\", \"u\", \"A\"],\n  [\"negSurrogate\", \"\\\\P{General_Category=Surrogate}\", \"u\", \"A\"],\n  [\"loose\", \"\\\\p{ascii}\", \"u\", \"A\"],\n  [\"bareScript\", \"\\\\p{Han}\", \"u\", \"\\u6F22\"],\n  [\"rgiU\", \"\\\\p{RGI_Emoji}\", \"u\", \"😀\"],\n  [\"propI\", \"\\\\p{Lowercase}\", \"iu\", \"A\"],\n  [\"negPropIU\", \"\\\\P{Lowercase}\", \"iu\", \"A\"],\n  [\"negPropIV\", \"\\\\P{Lowercase}\", \"iv\", \"A\"],\n  [\"negClassIV\", \"[^\\\\p{Lowercase}]\", \"iv\", \"A\"],\n  [\"classNegIU\", \"[^\\\\p{Lowercase}]\", \"iu\", \"A\"],\n  [\"surPair\", \"\\\\uD83D\\\\uDE00\", \"u\", \"😀\"],\n  [\"surLone\", \"\\\\uD800\", \"u\", \"\\uFFFD\"],\n];\nfor (const [name, p, f, s] of rows) {\n  try { console.log(name + \":\" + new RegExp(p, f).test(s)); } catch (e) { console.log(name + \":ERR\"); }\n}\n",
     ),
     (
+        // u/v scalar regexes preserve lone surrogate code units instead of
+        // conflating them with U+FFFD (Node-compared).
+        "d0-regexp-unicode-lone-surrogates",
+        "const s = \"\\uD800\";\nconst code = (m) => m ? m[0].charCodeAt(0) : \"null\";\nconsole.log(/\\uFFFD/u.test(s), /\\uFFFD/v.test(s));\nconsole.log(/\\uD800/u.test(s), /\\uD800/v.test(s));\nconsole.log(code(/./u.exec(s)), code(/./v.exec(s)));\nconsole.log(code(/[\\uD800-\\uDFFF]/u.exec(s)));\nconsole.log(/\\uD800/u.test(\"\\uFFFD\"), /\\uD800/v.test(\"\\uFFFD\"));\nconsole.log(\"a\\uD800b\".replace(/\\uD800/u, \"X\").length, \"a\\uD800b\".split(/\\uD800/u).length);\nconsole.log(/\\p{General_Category=Surrogate}/u.test(s), /\\p{General_Category=Surrogate}/v.test(s));\nconsole.log(\"😀\".match(/\\uDE00/u));\nconsole.log(/^.$/u.test(\"😀\"), /^..$/u.test(\"😀\"));\nconsole.log(/[^\\uD800]/u.test(s), /[^a]/u.test(s));\nconsole.log(code(s.match(/[\\s\\S]/u)));\n",
+    ),
+    (
         // Properties of strings (RGI_Emoji family) in v mode: standalone matching, quantifiers, captures, lookbehind, class unions, \\q longest-string matching, and invalid uses. Compared against Node.
         "d0-regexp-string-properties",
         "const rows = [\n  [\"rgiReplace\", \"\\\\p{RGI_Emoji}\", \"v\", \"a😀b\"],\n  [\"basicReplace\", \"\\\\p{Basic_Emoji}\", \"v\", \"©️\"],\n  [\"keycap\", \"\\\\p{Emoji_Keycap_Sequence}\", \"v\", \"1️⃣\"],\n  [\"modSeq\", \"\\\\p{RGI_Emoji_Modifier_Sequence}\", \"v\", \"👍🏽\"],\n  [\"flag\", \"\\\\p{RGI_Emoji_Flag_Sequence}\", \"v\", \"🇫🇷\"],\n  [\"tag\", \"\\\\p{RGI_Emoji_Tag_Sequence}\", \"v\", \"🏴󠁧󠁢󠁳󠁣󠁴󠁿\"],\n  [\"zwj\", \"\\\\p{RGI_Emoji_ZWJ_Sequence}\", \"v\", \"👨‍👩‍👧‍👦\"],\n  [\"rgiSeq\", \"\\\\p{RGI_Emoji}\", \"v\", \"👨‍👩‍👧‍👦\"],\n  [\"basicInU\", \"\\\\p{Basic_Emoji}\", \"u\", \"😀\"],\n  [\"negRgi\", \"\\\\P{RGI_Emoji}\", \"v\", \"a\"],\n];\nfor (const [name, p, f, s] of rows) {\n  try { console.log(name + \":\" + new RegExp(p, f).test(s)); } catch (e) { console.log(name + \":ERR\"); }\n}\nconsole.log(\"quant\", \"😀😀x\".replace(/\\p{RGI_Emoji}*/gv, \"-\"));\nconsole.log(\"capture\", /(?<e>\\p{RGI_Emoji})/v.exec(\"😀\").groups.e.length);\nconsole.log(\"lookbehind\", /(?<=\\p{RGI_Emoji})x/v.test(\"😀x\"), /(?<=\\p{RGI_Emoji})x/v.test(\"x\"));\nconsole.log(\"class\", /[\\p{Basic_Emoji}]/v.test(\"😀\"), /[a\\p{Basic_Emoji}]/v.test(\"a\"));\nconsole.log(\"lazy\", \"😀😀\".match(/\\p{RGI_Emoji}+?/v)[0].length);\nconsole.log(\"qLongest\", \"ab\".match(/[\\q{a|ab}]/v)[0]);\nconsole.log(\"qBt\", \"xy!\".replace(/[\\q{xy}](?=.)/gv, \"-\"));\nlet bad = false;\ntry { new RegExp(\"[^\\\\p{Basic_Emoji}]\", \"v\"); } catch (e) { bad = e.name === \"SyntaxError\"; }\nconsole.log(\"negClass\", bad);\n",
@@ -3731,6 +3737,56 @@ fn d0_module_interop_vs_node() {
                 (
                     "t2.mjs",
                     "console.log('t2-start');\nexport const x = await Promise.resolve(2);\nconsole.log('t2-end');\n",
+                ),
+            ],
+        ),
+        (
+            "dynamic-import-same-tla",
+            "main.mjs",
+            &[
+                (
+                    "main.mjs",
+                    "console.log('a');\nimport('./tla.mjs').then((m) => console.log('then1', m.x));\nimport('./tla.mjs').then((m) => console.log('then2', m.x));\nPromise.resolve().then(() => console.log('p1'));\nPromise.resolve().then(() => console.log('p2'));\nconsole.log('b');\n",
+                ),
+                (
+                    "tla.mjs",
+                    "console.log('tla-start');\nexport const x = await Promise.resolve(5);\nconsole.log('tla-end');\n",
+                ),
+            ],
+        ),
+        (
+            "dynamic-import-static-tla-dep",
+            "main.mjs",
+            &[
+                (
+                    "main.mjs",
+                    "console.log('a');\nimport('./a.mjs').then((m) => console.log('then-a', m.y));\nPromise.resolve().then(() => console.log('p1')).then(() => console.log('p2')).then(() => console.log('p3'));\nconsole.log('b');\n",
+                ),
+                (
+                    "a.mjs",
+                    "import { x } from './b.mjs';\nconsole.log('a-body', x);\nexport const y = x + 1;\n",
+                ),
+                (
+                    "b.mjs",
+                    "console.log('b-start');\nexport const x = await Promise.resolve(5);\nconsole.log('b-end');\n",
+                ),
+            ],
+        ),
+        (
+            "dynamic-import-static-tla-dep-concurrent",
+            "main.mjs",
+            &[
+                (
+                    "main.mjs",
+                    "console.log('a');\nimport('./a.mjs').then((m) => console.log('then1', m.y));\nimport('./a.mjs').then((m) => console.log('then2', m.y));\nPromise.resolve().then(() => console.log('p1'));\nPromise.resolve().then(() => console.log('p2'));\nconsole.log('b');\n",
+                ),
+                (
+                    "a.mjs",
+                    "import { x } from './b.mjs';\nconsole.log('a-body', x);\nexport const y = x + 1;\n",
+                ),
+                (
+                    "b.mjs",
+                    "console.log('b-start');\nexport const x = await Promise.resolve(5);\nconsole.log('b-end');\n",
                 ),
             ],
         ),

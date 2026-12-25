@@ -24,11 +24,13 @@
 //! quantifiers apply to that view. Results are decoded back to strings
 //! and offsets are reported as UTF-16 code-unit indices, as JS does.
 //!
-//! A lone surrogate is not representable in a Rust `String`, so a
-//! match (or replacement prefix/suffix) that starts or ends inside an
-//! astral character reports U+FFFD for each unpaired unit. The match
-//! offsets stay exact; the recorded divergence is the text of the
-//! unpaired half.
+//! A lone surrogate is not representable in a Rust `String`; lone
+//! surrogate units are mapped to a reserved Plane 15 private-use block
+//! in both the code-unit and scalar views, so they match and capture
+//! like any other code point and are decoded back from the original
+//! subject with exact offsets. Subset limit: a real scalar in
+//! U+F0000..U+F07FF shares the sentinel encoding in the scalar (`u`/`v`)
+//! fast path (the code-unit view never encodes a real scalar there).
 
 mod props;
 
@@ -971,53 +973,85 @@ impl SubjectView {
 /// per code point so offsets map back exactly.
 struct ScalarView {
     text: String,
+    /// Original UTF-16 unit offset at each scalar-view char.
+    unit_bounds: Vec<usize>,
+    /// Encoded byte offset of each scalar-view char.
+    byte_bounds: Vec<usize>,
+    total_units: usize,
 }
 
 impl ScalarView {
     fn new(s: &str) -> Self {
         let units = crate::js_units(s);
         let mut text = String::with_capacity(units.len());
+        let mut unit_bounds = Vec::new();
+        let mut byte_bounds = Vec::new();
+        let mut u = 0usize;
         let mut i = 0;
         while i < units.len() {
-            let u = units[i];
-            if (0xD800..=0xDBFF).contains(&u)
+            unit_bounds.push(u);
+            byte_bounds.push(text.len());
+            let unit = units[i];
+            if (0xD800..=0xDBFF).contains(&unit)
                 && i + 1 < units.len()
                 && (0xDC00..=0xDFFF).contains(&units[i + 1])
             {
-                let cp = 0x10000 + (((u as u32) - 0xD800) << 10) + ((units[i + 1] as u32) - 0xDC00);
+                let cp =
+                    0x10000 + (((unit as u32) - 0xD800) << 10) + ((units[i + 1] as u32) - 0xDC00);
                 text.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+                u += 2;
                 i += 2;
-            } else if (0xD800..=0xDFFF).contains(&u) {
-                text.push('\u{FFFD}');
+            } else if (0xD800..=0xDFFF).contains(&unit) {
+                text.push(encode_unit(unit));
+                u += 1;
                 i += 1;
             } else {
-                text.push(char::from_u32(u as u32).unwrap_or('\u{FFFD}'));
+                text.push(char::from_u32(unit as u32).unwrap_or('\u{FFFD}'));
+                u += 1;
                 i += 1;
             }
         }
-        Self { text }
+        Self {
+            text,
+            unit_bounds,
+            byte_bounds,
+            total_units: u,
+        }
+    }
+
+    fn units(&self) -> usize {
+        self.total_units
     }
 
     /// Byte offset of the char containing `unit` (aligns a position
     /// inside a surrogate pair back to the pair start).
     fn unit_start_byte(&self, unit: usize) -> usize {
-        let mut u = 0usize;
-        for (b, ch) in self.text.char_indices() {
-            let n = ch.len_utf16();
-            if unit < u + n {
-                return b;
-            }
-            u += n;
+        if unit >= self.total_units || self.unit_bounds.is_empty() {
+            return self.text.len();
         }
-        self.text.len()
+        let idx = self
+            .unit_bounds
+            .partition_point(|&b| b <= unit)
+            .saturating_sub(1);
+        if idx < self.byte_bounds.len() {
+            self.byte_bounds[idx]
+        } else {
+            self.text.len()
+        }
     }
 
     /// UTF-16 unit offset of a byte boundary in the scalar view.
     fn unit_of_byte(&self, byte: usize) -> usize {
-        self.text[..byte.min(self.text.len())]
-            .chars()
-            .map(char::len_utf16)
-            .sum()
+        match self.byte_bounds.binary_search(&byte) {
+            Ok(i) => self.unit_bounds[i],
+            Err(i) => {
+                if i >= self.unit_bounds.len() {
+                    self.units()
+                } else {
+                    self.unit_bounds[i]
+                }
+            }
+        }
     }
 }
 
@@ -3581,15 +3615,10 @@ impl<'a> BtParser<'a> {
         Ok(vec![self.lit_unit('u' as u16)])
     }
 
-    /// One atom for a code point in `u` mode. A lone surrogate escape
-    /// cannot occur in our string values; it degrades to U+FFFD like
-    /// the fast path does.
+    /// One atom for a code point in `u` mode. The backtracking engine
+    /// runs on UTF-16 symbol units, so a lone surrogate matches its
+    /// code unit directly.
     fn code_point_nodes(&self, v: u32) -> Vec<BtNode> {
-        if (0xD800..=0xDFFF).contains(&v) {
-            // A lone surrogate cannot occur in our UTF-8 string values;
-            // match it never rather than confusing it with U+FFFD.
-            return vec![BtNode::Atom(BtAtom::Class(BtClass::empty(), self.case()))];
-        }
         vec![BtNode::Atom(BtAtom::Lit(v, self.case()))]
     }
 
