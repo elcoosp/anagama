@@ -2201,6 +2201,168 @@ const D0_CASES: &[(&str, &str)] = &[
         "const rows = [\n  [\"stickyMiss\", \"/a/y\", \"ba\"],\n  [\"stickyHit\", \"/a/y\", \"ba\"],\n];\nconst r = /a/y;\nr.lastIndex = \"1\";\nconsole.log(\"coerce\", r.test(\"ba\"), r.lastIndex);\nconst z = /(?:)/y;\nz.lastIndex = 1;\nconsole.log(\"zero\", z.exec(\"ab\").index, z.lastIndex);\nconst m = /(?<x>a)(b)?/d.exec(\"a\");\nconsole.log(\"indices\", JSON.stringify(m.indices));\nconsole.log(\"dgroups\", JSON.stringify(m.indices.groups));\nconst g = \"xy\".matchAll(/(?:(?<a>x)|(?<a>y))/gd);\nconst out = [];\nfor (const hit of g) out.push(hit.groups.a + \":\" + hit.indices.groups.a.join(\"-\"));\nconsole.log(out.join(\",\"));\nconsole.log(\"source\", new RegExp(\"\").source, new RegExp(\"a/b\").source);\nconsole.log(\"toString\", new RegExp(\"a/b\", \"g\").toString());\nconsole.log(\"emptyV\", new RegExp(\"[]\", \"v\").test(\"a\"), /[^]/v.test(\"a\"));\nconsole.log(\"dupCapture\", /(?:(?<a>x)|(?<a>y))+/.exec(\"xyx\").slice(1).map(x => x === undefined ? \"U\" : x).join(\",\"));\nconsole.log(\"quantClear\", /((a)?b)+/.exec(\"abb\").slice(1).map(x => x === undefined ? \"U\" : x).join(\",\"));\nconsole.log(\"stickyUnicode\", (() => { const u = /./uy; u.lastIndex = 1; return [u.exec(\"😀\").index, u.lastIndex, u.exec(\"x\"), u.lastIndex].join(\",\"); })());\n",
     ),
     (
+        // u/v scalar regexes with lone surrogates must not collide with real
+        // scalars in the old Plane 15 sentinel block, and surrogate code
+        // points keep their JS property classification. Node-compared.
+        "d0-regexp-lone-surrogate-parity",
+        r#"const lone = "\uD800";
+const real = "\u{F0000}";
+const rows = [
+  ["realF0000", "\\u{F0000}", "u", lone],
+  ["realRange", "[\\u{F0000}-\\u{F07FF}]", "u", lone],
+  ["loneReal", "\\uD800", "u", real],
+  ["dotLone", ".", "u", lone],
+  ["propCo", "\\p{Co}", "u", lone],
+  ["propNegCo", "\\P{Co}", "u", lone],
+  ["propAssigned", "\\p{Assigned}", "u", lone],
+  ["propNegAssigned", "\\P{Assigned}", "u", lone],
+  ["propAny", "\\p{Any}", "u", lone],
+  ["propNegAny", "\\P{Any}", "u", lone],
+  ["propUnknown", "\\p{sc=Unknown}", "u", lone],
+  ["propNegUnknown", "\\P{sc=Unknown}", "u", lone],
+  ["propC", "\\p{gc=C}", "u", lone],
+  ["propNegC", "\\P{gc=C}", "u", lone],
+  ["propL", "\\P{L}", "u", lone],
+  ["propCs", "\\p{Cs}", "u", lone],
+  ["propNegClass", "[^\\p{Co}]", "u", lone],
+  ["propSurAscii", "\\p{General_Category=Surrogate}", "u", "A"],
+  ["propCoReal", "\\p{Co}", "u", real],
+];
+for (const [name, p, f, s] of rows) {
+  try { console.log(name + ":" + new RegExp(p, f).test(s)); } catch (e) { console.log(name + ":ERR"); }
+}
+const mixed = "a\uD800b";
+const m = /(?:a)(.)(?:b)/u.exec(mixed);
+console.log("offset", m.index, m[1].charCodeAt(0), m[0].length);
+console.log("matchAll", Array.from(mixed.matchAll(/./gu), (x) => x.index + ":" + x[0].charCodeAt(0)).join(","));
+console.log("replace", mixed.replace(/./gu, (c) => c.charCodeAt(0)));
+console.log("split", mixed.split(/./u).map((x) => x.length).join(","));
+console.log("lookbehind", /(?<=\uD800)b/u.exec(mixed).index);
+console.log("vSur", /[\uD800-\uDFFF]/v.test(lone), /[^\uD800]/v.test(lone));
+console.log("dotReal", /^.$/u.exec(real)[0].length);
+const uy = /./uy;
+uy.lastIndex = 1;
+console.log("lastIndexPair", uy.exec("\uD83D\uDE00").index, uy.lastIndex);
+"#,
+    ),
+    (
+        // Property escape, unicode-set, lookbehind/backreference, sticky/
+        // indices and edge-syntax parity rows audited against Node v26.
+        "d0-regexp-parity-edges",
+        r#"const testRe = (p, f, s) => { try { return new RegExp(p, f).test(s); } catch (e) { return "ERR:" + e.name; } };
+const propRows = [
+  ["pLowerNegI", "\\P{Lowercase}", "iu", "A"],
+  ["pLowerNegV", "\\P{Lowercase}", "iv", "A"],
+  ["pClassNegIV", "[^\\p{Lowercase}]", "iv", "A"],
+  ["pClassNegIU", "[^\\p{Lowercase}]", "iu", "A"],
+  ["pSc", "\\p{Script=Greek}", "u", "α"],
+  ["pScx", "\\p{scx=Grek}", "u", "α"],
+  ["pScxNeg", "\\P{scx=Grek}", "u", "α"],
+  ["pEmoji", "\\p{Emoji}", "u", "😀"],
+  ["pExtended", "\\p{Extended_Pictographic}", "u", "😀"],
+  ["pUnknown", "\\p{sc=Unknown}", "u", "\u0378"],
+  ["pLooseBad", "\\p{lu}", "u", "A"],
+  ["pScBeria", "\\p{sc=Beria_Erfe}", "u", "\u{16EA0}"],
+  ["rgiU", "\\p{RGI_Emoji}", "u", "😀"],
+  ["rgiV", "\\p{RGI_Emoji}", "v", "😀"],
+  ["negRgi", "\\P{RGI_Emoji}", "v", "a"],
+];
+for (const [name, p, f, s] of propRows) console.log(name + ":" + testRe(p, f, s));
+const vRows = [
+  ["inter", "[\\p{Lu}&&\\p{ASCII}]", "v", "A"],
+  ["interMiss", "[\\p{Lu}&&\\p{ASCII}]", "v", "a"],
+  ["sub", "[\\p{ASCII}--[A-Z]]", "v", "a"],
+  ["subUpper", "[\\p{ASCII}--[A-Z]]", "v", "A"],
+  ["nested", "[[a-z]&&[aeiou]]", "v", "e"],
+  ["qAlt", "[\\q{abc|ab}]", "v", "ab"],
+  ["qLong", "[\\q{abc|ab}]", "v", "abc"],
+  ["qNeg", "[^\\q{ab}]", "v", "a"],
+  ["emptyV", "[]", "v", "a"],
+  ["negEmptyV", "[^]", "v", "a"],
+  ["wordInter", "[\\w&&\\d]", "v", "1"],
+  ["wordInterA", "[\\w&&\\d]", "v", "a"],
+  ["dashV", "[a-z--[aeiou]]", "v", "b"],
+  ["reservedV", "[\\p{ASCII}&&\\p{Letter}]", "v", "A"],
+  ["emptyInter", "[\\p{ASCII}&&\\p{Greek}]", "v", "a"],
+  ["vComp", "[^[a]]", "v", "a"],
+  ["vCompB", "[^[a]]", "v", "b"],
+  ["vInterNest", "[[a-z]&&[^aeiou]]", "v", "b"],
+  ["vSubNest", "[[a-z]--[aeiou]]", "v", "e"],
+  ["vRangeAstral", "[😀-😄]", "v", "😁"],
+  ["vPropString", "[\\p{Basic_Emoji}a]", "v", "a"],
+  ["vAmpLiteral", "[a&&b]", "v", "a"],
+  ["vIntersectEmpty", "[[a]&&[b]]", "v", "a"],
+];
+for (const [name, p, f, s] of vRows) console.log("v." + name + ":" + testRe(p, f, s));
+const execInfo = (p, f, s) => {
+  const m = new RegExp(p, f).exec(s);
+  if (!m) return "null";
+  return JSON.stringify([m.index, m[0], m.length, Array.from(m, (x) => x === undefined ? null : x).length, m.groups ? m.groups : null]);
+};
+const lookRows = [
+  ["lbSimple", "(?<=a)b", "", "ab"],
+  ["lbVar", "(?<=a+)b", "", "aaab"],
+  ["lbAlt", "(?<=ab|c)d", "", "abd"],
+  ["lbCap", "(?<=([a-c]+))d", "", "abd"],
+  ["lbNeg", "(?<!a)b", "", "ab"],
+  ["lbUni", "(?<=😀)x", "u", "😀x"],
+  ["lbBound", "(?<=\\b)x", "", " x"],
+  ["backref", "(a)\\1", "", "aa"],
+  ["backrefUnmatched", "(a)?\\1b", "", "b"],
+  ["backrefFwd", "\\1(a)", "", "a"],
+  ["backrefNamed", "(?<x>ab)\\k<x>", "", "abab"],
+  ["backrefI", "(a)\\1", "i", "aA"],
+  ["backrefUni", "(😀)\\1", "u", "😀😀"],
+  ["lookaheadCap", "(?!(x))(.)", "", "y"],
+  ["lookboth", "(?<=a(?=b))b", "", "ab"],
+  ["lookQuant", "(?=(a+))\\1b", "", "aaab"],
+  ["lbRepeatCap", "(?<=(a+))b", "", "aaab"],
+  ["lbAltCap", "(?<=(a)|(b))c", "", "bc"],
+  ["backrefNamedDup", "(?<x>a)|(?<x>b)\\k<x>", "u", "bb"],
+  ["lookBehindLone", "(?<=\\uD800)x", "u", "\uD800x"],
+  ["lookQuantLazy", "(?=(a+?))\\1b", "", "aaab"],
+];
+for (const [name, p, f, s] of lookRows) console.log("look." + name + ":" + execInfo(p, f, s));
+const r = /a/y;
+r.lastIndex = "1";
+console.log("sticky.coerce", r.test("ba"), r.lastIndex);
+const zn = /a/y;
+zn.lastIndex = -1;
+console.log("sticky.neg", zn.test("ba"), zn.lastIndex);
+const zq = /(?:)/y;
+zq.lastIndex = 2;
+console.log("sticky.zero", zq.exec("ab").index, zq.lastIndex);
+const m = /(?<x>a)(b)?/d.exec("a");
+console.log("indices", JSON.stringify(m.indices), JSON.stringify(m.indices.groups));
+const flags = new RegExp("a", "yusgimd");
+console.log("flags", flags.flags, flags.hasIndices, flags.unicode, flags.sticky);
+const synRows = [
+  ["uBadIdentity", "\\a", "u", "a"],
+  ["uBadDash", "\\-", "u", "-"],
+  ["uBadClassEscape", "[\\a]", "u", "a"],
+  ["uQuantDouble", "a**", "u", "aa"],
+  ["uQuantPlusStar", "a+*", "u", "aa"],
+  ["uQuantNothing", "*a", "u", "a"],
+  ["uRangeOrder", "[z-a]", "u", "a"],
+  ["uBraceOver", "\\u{110000}", "u", "x"],
+  ["uLoneBrace", "{", "u", "{"],
+  ["loneBrace", "{", "", "{"],
+  ["uBraceComma", "a{1,}", "u", "aaa"],
+  ["uBraceLazy", "a{1,2}?", "u", "aa"],
+  ["uNamedBad", "(?<1x>a)", "u", "a"],
+  ["uSurrogatePairLit", "\\uD83D\\uDE00", "u", "😀"],
+  ["uSurrogatePairLone", "\\uD83D\\uDE00", "u", "\uD83Dx"],
+  ["uClassAstralRange", "[\\u{1F600}-\\u{1F64F}]", "u", "😀"],
+  ["vBareAmp", "[a&b]", "v", "a"],
+  ["vDoubleDashNoClass", "[a--b]", "v", "a"],
+  ["vDashLiteral", "[-]", "v", "-"],
+  ["invalidFlagUv", "a", "uv", "a"],
+  ["invalidFlagX", "a", "x", "a"],
+];
+for (const [name, p, f, s] of synRows) console.log("syn." + name + ":" + testRe(p, f, s));
+"#,
+    ),
+    (
         "d0-weakref-fr-live",
         // Batch OS: live-entry WeakRef/FinalizationRegistry
         // surface (deterministic in both engines). Death-timing

@@ -24,13 +24,13 @@
 //! quantifiers apply to that view. Results are decoded back to strings
 //! and offsets are reported as UTF-16 code-unit indices, as JS does.
 //!
-//! A lone surrogate is not representable in a Rust `String`; lone
-//! surrogate units are mapped to a reserved Plane 15 private-use block
-//! in both the code-unit and scalar views, so they match and capture
-//! like any other code point and are decoded back from the original
-//! subject with exact offsets. Subset limit: a real scalar in
-//! U+F0000..U+F07FF shares the sentinel encoding in the scalar (`u`/`v`)
-//! fast path (the code-unit view never encodes a real scalar there).
+//! A lone surrogate is not representable in a Rust `String`. In the
+//! code-unit view each UTF-16 unit, surrogate or not, occupies exactly
+//! one private-use char, so no real scalar is ever encoded there. In the
+//! scalar (`u`/`v`) view a subject containing a lone surrogate routes
+//! through the backtracking engine, which matches UTF-16 code units
+//! directly (including surrogates) without any sentinel alphabet, so
+//! real scalars in U+F0000..U+F07FF cannot collide with surrogate units.
 
 mod props;
 
@@ -969,8 +969,9 @@ impl SubjectView {
 }
 
 /// Valid-Unicode view of an internal JS subject for the scalar (`u`/`v`)
-/// engine. A lone surrogate becomes U+FFFD, preserving one UTF-16 unit
-/// per code point so offsets map back exactly.
+/// regex-crate path. Subjects with lone surrogates normally take the
+/// backtracking engine instead; this view is only used when that
+/// fallback cannot be built.
 struct ScalarView {
     text: String,
     /// Original UTF-16 unit offset at each scalar-view char.
@@ -1155,6 +1156,10 @@ impl JsCaptures {
 pub struct JsRegex {
     inner: regex::Regex,
     bt: Option<BtProgram>,
+    /// Pattern source for building the backtracking program on demand
+    /// when a `u`/`v` subject contains lone surrogates.
+    bt_source: Option<BtSource>,
+    bt_fallback: RefCell<Option<Option<BtProgram>>>,
     code_units: bool,
     /// The translated pattern uses line-start / line-end markers.
     marks_start: bool,
@@ -1163,9 +1168,87 @@ pub struct JsRegex {
     names: Vec<Option<String>>,
 }
 
+/// Everything needed to rebuild the backtracking program for a fast-path
+/// `u`/`v` pattern. Used when a subject contains a lone surrogate, which
+/// the `regex` crate cannot represent collision-free.
+struct BtSource {
+    chars: Vec<char>,
+    unicode: bool,
+    vflag: bool,
+    icase: bool,
+    dot_all: bool,
+    multiline: bool,
+    total_groups: usize,
+    names: Vec<Option<String>>,
+}
+
+fn build_bt_program(src: &BtSource) -> Result<BtProgram, String> {
+    let mut p = BtParser {
+        chars: &src.chars,
+        i: 0,
+        unicode: src.unicode,
+        vflag: src.vflag,
+        icase: src.icase,
+        dot_all: src.dot_all,
+        multiline: src.multiline,
+        total_groups: src.total_groups,
+        next_group: 1,
+        names: src.names.clone(),
+        subs: Vec::new(),
+        next_scratch: 0,
+    };
+    let ast = p.parse()?;
+    let base = 2 * p.names.len();
+    let mut next = p.next_scratch;
+    let insts = bt_compile_main(&ast, base, &mut next);
+    let slots = base + next;
+    let names = std::mem::take(&mut p.names);
+    Ok(BtProgram {
+        insts,
+        subs: p.subs,
+        ngroups: names.len(),
+        slots,
+    })
+}
+
+/// Does the subject contain a lone surrogate code unit?
+fn subject_has_lone_surrogate(subject: &str) -> bool {
+    let units = crate::js_units(subject);
+    let mut i = 0usize;
+    while i < units.len() {
+        let u = units[i];
+        if (0xD800..=0xDBFF).contains(&u) {
+            if i + 1 < units.len() && (0xDC00..=0xDFFF).contains(&units[i + 1]) {
+                i += 2;
+                continue;
+            }
+            return true;
+        }
+        if (0xDC00..=0xDFFF).contains(&u) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 impl JsRegex {
     pub fn is_unicode(&self) -> bool {
         !self.code_units
+    }
+
+    /// True when this fast-path `u`/`v` regex has a backtracking fallback
+    /// ready for lone-surrogate subjects (built lazily, once).
+    fn ensure_bt_fallback(&self) -> bool {
+        let mut cell = self.bt_fallback.borrow_mut();
+        if cell.is_none() {
+            let built = self
+                .bt_source
+                .as_ref()
+                .and_then(|src| build_bt_program(src).ok());
+            *cell = Some(built);
+        }
+        cell.as_ref().is_some_and(Option::is_some)
     }
 
     /// Capture names in group order (None for unnamed groups).
@@ -1189,6 +1272,12 @@ impl JsRegex {
         if let Some(bt) = &self.bt {
             return bt.captures_at(subject, start_unit, self.is_unicode());
         }
+        if !self.code_units && subject_has_lone_surrogate(subject) && self.ensure_bt_fallback() {
+            let cell = self.bt_fallback.borrow();
+            if let Some(Some(bt)) = cell.as_ref() {
+                return bt.captures_at(subject, start_unit, true);
+            }
+        }
         if self.code_units {
             let view = self.view(subject);
             let start = start_unit.min(view.units());
@@ -1208,6 +1297,12 @@ impl JsRegex {
         if let Some(bt) = &self.bt {
             return bt.captures_at(subject, 0, self.is_unicode()).is_some();
         }
+        if !self.code_units && subject_has_lone_surrogate(subject) && self.ensure_bt_fallback() {
+            let cell = self.bt_fallback.borrow();
+            if let Some(Some(bt)) = cell.as_ref() {
+                return bt.captures_at(subject, 0, true).is_some();
+            }
+        }
         if self.code_units {
             let view = self.view(subject);
             self.inner.is_match(&view.encoded)
@@ -1220,7 +1315,12 @@ impl JsRegex {
     /// All non-overlapping full matches (the regex crate's leftmost
     /// scan, which advances by one unit/char after an empty match).
     pub fn find_iter(&self, subject: &str) -> Vec<JsCaptures> {
-        if self.bt.is_some() || (self.code_units && (self.marks_start || self.marks_end)) {
+        let lone_surrogate_bt =
+            !self.code_units && subject_has_lone_surrogate(subject) && self.ensure_bt_fallback();
+        if self.bt.is_some()
+            || lone_surrogate_bt
+            || (self.code_units && (self.marks_start || self.marks_end))
+        {
             // A backtracking or marker-consuming match can map to an empty
             // span; the regex crate would then advance past the marker
             // rather than past the code unit, so drive the scan ourselves
@@ -1572,6 +1672,56 @@ fn validate_class_syntax(
                     } else if e == 'c' {
                         i += 1;
                     }
+                    if unicode {
+                        let syntax_escape = matches!(
+                            e,
+                            'b' | 'f'
+                                | 'n'
+                                | 'r'
+                                | 't'
+                                | 'v'
+                                | '0'
+                                | '-'
+                                | '.'
+                                | '\\'
+                                | '|'
+                                | '/'
+                                | '?'
+                                | '+'
+                                | '*'
+                                | '^'
+                                | '$'
+                                | '('
+                                | ')'
+                                | '['
+                                | ']'
+                                | '{'
+                                | '}'
+                                | 'u'
+                                | 'x'
+                                | 'c'
+                                | 'k'
+                        ) || (vflag
+                            && matches!(
+                                e,
+                                ',' | ':'
+                                    | ';'
+                                    | '!'
+                                    | '@'
+                                    | '#'
+                                    | '%'
+                                    | '&'
+                                    | '='
+                                    | '<'
+                                    | '>'
+                                    | '~'
+                            ));
+                        if !syntax_escape {
+                            return Err(
+                                "SyntaxError: invalid escape in character class".to_string()
+                            );
+                        }
+                    }
                     toks.push(VTokKind::Single);
                 }
             }
@@ -1603,11 +1753,176 @@ fn validate_class_syntax(
     Err("SyntaxError: unterminated character class".to_string())
 }
 
+/// Reject stacked quantifiers ("a**", "a+*") and a quantifier with no
+/// atom, honoring a single lazy `?` suffix. The regex crate accepts
+/// some redundant repetitions that JS rejects in unicode mode.
+fn validate_quantifier_syntax(chars: &[char], unicode: bool, vflag: bool) -> Result<(), String> {
+    #[derive(Clone, Copy)]
+    struct State {
+        atom: bool,
+        quant: Option<bool>,
+    }
+    let mut st = State {
+        atom: false,
+        quant: None,
+    };
+    let mut stack: Vec<(State, bool)> = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => {
+                i += 1;
+                if let Some(&e) = chars.get(i) {
+                    i += 1;
+                    match e {
+                        'u' => {
+                            if chars.get(i) == Some(&'{') {
+                                while i < chars.len() && chars[i] != '}' {
+                                    i += 1;
+                                }
+                                i += usize::from(i < chars.len());
+                            } else {
+                                i += 4;
+                            }
+                        }
+                        'x' => i += 2,
+                        'p' | 'P' | 'q' => {
+                            if chars.get(i) == Some(&'{') {
+                                while i < chars.len() && chars[i] != '}' {
+                                    i += 1;
+                                }
+                                i += usize::from(i < chars.len());
+                            }
+                        }
+                        'c' => i += 1,
+                        'k' if chars.get(i) == Some(&'<') => {
+                            while i < chars.len() && chars[i] != '>' {
+                                i += 1;
+                            }
+                            i += usize::from(i < chars.len());
+                        }
+                        'k' => {}
+                        _ => {}
+                    }
+                }
+                st = State {
+                    atom: true,
+                    quant: None,
+                };
+            }
+            '[' => {
+                i = validate_class_syntax(chars, i, unicode, vflag)?;
+                st = State {
+                    atom: true,
+                    quant: None,
+                };
+            }
+            '(' => {
+                let mut j = i + 1;
+                let mut look = false;
+                if chars.get(j) == Some(&'?') {
+                    j += 1;
+                    if chars.get(j) == Some(&'<') {
+                        if matches!(chars.get(j + 1), Some('=') | Some('!')) {
+                            look = true;
+                            j += 2;
+                        } else if chars.get(j) == Some(&'<') {
+                            while j < chars.len() && chars[j] != '>' {
+                                j += 1;
+                            }
+                            j += usize::from(j < chars.len());
+                        }
+                    } else if matches!(chars.get(j), Some('=') | Some('!')) {
+                        look = true;
+                        j += 1;
+                    } else {
+                        while chars
+                            .get(j)
+                            .is_some_and(|c| c.is_ascii_alphabetic() || *c == '-')
+                        {
+                            j += 1;
+                        }
+                        if chars.get(j) == Some(&':') {
+                            j += 1;
+                        }
+                    }
+                }
+                stack.push((st, look));
+                st = State {
+                    atom: false,
+                    quant: None,
+                };
+                i = j;
+            }
+            ')' => {
+                let (prev, look) = stack.pop().unwrap_or((
+                    State {
+                        atom: true,
+                        quant: None,
+                    },
+                    false,
+                ));
+                st = State {
+                    atom: !look,
+                    quant: None,
+                };
+                let _ = prev;
+                i += 1;
+            }
+            '|' => {
+                st = State {
+                    atom: false,
+                    quant: None,
+                };
+                i += 1;
+            }
+            '*' | '+' | '?' => {
+                if let Some(lazy) = st.quant {
+                    if lazy || chars[i] != '?' {
+                        return Err("SyntaxError: nothing to repeat".to_string());
+                    }
+                    st.quant = Some(true);
+                } else {
+                    if !st.atom {
+                        return Err("SyntaxError: nothing to repeat".to_string());
+                    }
+                    st.quant = Some(false);
+                }
+                i += 1;
+            }
+            '{' => {
+                if let Some(end) = quantifier_end(chars, i) {
+                    if st.quant.is_some() || !st.atom {
+                        return Err("SyntaxError: nothing to repeat".to_string());
+                    }
+                    st.quant = Some(false);
+                    i = end;
+                } else {
+                    st = State {
+                        atom: true,
+                        quant: None,
+                    };
+                    i += 1;
+                }
+            }
+            _ => {
+                st = State {
+                    atom: true,
+                    quant: None,
+                };
+                i += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Syntax validation the regex crate is too permissive about (or that
 /// our fast path would otherwise let through), plus escapes the
 /// backtracking engine must handle (\\c, \\0).
 fn validate_regex_syntax(pattern: &str, unicode: bool, vflag: bool) -> Result<bool, String> {
     let chars: Vec<char> = pattern.chars().collect();
+    validate_quantifier_syntax(&chars, unicode, vflag)?;
     let mut i = 0usize;
     let mut force_bt = false;
     while i < chars.len() {
@@ -1655,6 +1970,43 @@ fn validate_regex_syntax(pattern: &str, unicode: bool, vflag: bool) -> Result<bo
                     }
                     i += 2;
                     continue;
+                }
+                if unicode
+                    && e != 'k'
+                    && !e.is_ascii_digit()
+                    && !matches!(
+                        e,
+                        'b' | 'B'
+                            | 'c'
+                            | 'd'
+                            | 'D'
+                            | 'f'
+                            | 'n'
+                            | 'r'
+                            | 's'
+                            | 'S'
+                            | 't'
+                            | 'v'
+                            | 'w'
+                            | 'W'
+                            | '.'
+                            | '\\'
+                            | '|'
+                            | '/'
+                            | '?'
+                            | '+'
+                            | '*'
+                            | '^'
+                            | '$'
+                            | '('
+                            | ')'
+                            | '['
+                            | ']'
+                            | '{'
+                            | '}'
+                    )
+                {
+                    return Err(format!("SyntaxError: invalid escape \\{e}"));
                 }
                 i += 1;
             }
@@ -1757,7 +2109,7 @@ fn validate_properties(pattern: &str, vflag: bool, icase: bool) -> Result<bool, 
                     force_bt = true;
                 }
             }
-            Property::Ranges(_) => force_bt = true,
+            Property::Ranges(_) | Property::RangesWithSurrogates(_) => force_bt = true,
             Property::Strings(_) => {
                 if negated {
                     return Err(format!(
@@ -1842,6 +2194,8 @@ pub fn compile(pattern: &str, flags: &str) -> Result<JsRegex, String> {
             // Unused placeholder: every method dispatches on `bt`.
             inner: regex::Regex::new("a^").map_err(|e| e.to_string())?,
             bt: Some(prog),
+            bt_source: None,
+            bt_fallback: RefCell::new(None),
             code_units: !unicode,
             marks_start: false,
             marks_end: false,
@@ -2003,6 +2357,17 @@ pub fn compile(pattern: &str, flags: &str) -> Result<JsRegex, String> {
     Ok(JsRegex {
         inner,
         bt: None,
+        bt_source: unicode.then(|| BtSource {
+            chars: chars.clone(),
+            unicode,
+            vflag: flags.contains('v'),
+            icase: flags.contains('i'),
+            dot_all: flags.contains('s'),
+            multiline: flags.contains('m'),
+            total_groups: ncap,
+            names: names.clone(),
+        }),
+        bt_fallback: RefCell::new(None),
         code_units: !unicode,
         marks_start,
         marks_end,
@@ -2617,8 +2982,9 @@ struct BtAssert {
 #[derive(Debug, Clone)]
 enum ClassExpr {
     Ranges(Vec<(u32, u32)>),
-    /// Property escape as (negated, `^\p{Name}$`).
-    Prop(bool, regex::Regex),
+    /// Property escape as (negated, `^\p{Name}$`, positive membership
+    /// of a lone surrogate code point).
+    Prop(bool, regex::Regex, bool),
     Or(Box<ClassExpr>, Box<ClassExpr>),
     And(Box<ClassExpr>, Box<ClassExpr>),
     Sub(Box<ClassExpr>, Box<ClassExpr>),
@@ -2629,12 +2995,12 @@ impl ClassExpr {
     fn contains(&self, c: u32) -> bool {
         match self {
             ClassExpr::Ranges(r) => r.iter().any(|&(a, b)| a <= c && c <= b),
-            ClassExpr::Prop(neg, re) => match char::from_u32(c) {
+            ClassExpr::Prop(neg, re, surrogate) => match char::from_u32(c) {
                 Some(ch) => {
                     let mut buf = [0u8; 4];
                     re.is_match(ch.encode_utf8(&mut buf)) != *neg
                 }
-                None => false,
+                None => *surrogate != *neg,
             },
             ClassExpr::Or(a, b) => a.contains(c) || b.contains(c),
             ClassExpr::And(a, b) => a.contains(c) && b.contains(c),
@@ -2651,8 +3017,11 @@ fn class_expr_of(c: BtClass) -> ClassExpr {
         return *e;
     }
     let mut e = ClassExpr::Ranges(c.ranges.clone());
-    for (neg, re) in &c.props {
-        e = ClassExpr::Or(Box::new(e), Box::new(ClassExpr::Prop(*neg, re.clone())));
+    for (neg, re, surrogate) in &c.props {
+        e = ClassExpr::Or(
+            Box::new(e),
+            Box::new(ClassExpr::Prop(*neg, re.clone(), *surrogate)),
+        );
     }
     if c.negated {
         ClassExpr::Not(Box::new(e))
@@ -2670,8 +3039,9 @@ fn class_expr_of(c: BtClass) -> ClassExpr {
 struct BtClass {
     negated: bool,
     ranges: Vec<(u32, u32)>,
-    /// Property escapes as (negated, `^\p{Name}$`).
-    props: Vec<(bool, regex::Regex)>,
+    /// Property escapes as (negated, `^\p{Name}$`, positive membership
+    /// of a lone surrogate code point).
+    props: Vec<(bool, regex::Regex, bool)>,
     /// Properties of strings: lists of sequence tables.
     seqs: Vec<&'static [&'static [&'static str]]>,
     /// v-mode `\q{...}` string alternatives as symbol sequences.
@@ -2701,11 +3071,11 @@ impl BtClass {
             return true;
         }
         let Some(ch) = char::from_u32(c) else {
-            return false;
+            return self.props.iter().any(|(neg, _, surf)| *surf != *neg);
         };
         let mut buf = [0u8; 4];
         let s: &str = ch.encode_utf8(&mut buf);
-        self.props.iter().any(|(neg, re)| re.is_match(s) != *neg)
+        self.props.iter().any(|(neg, re, _)| re.is_match(s) != *neg)
     }
 
     /// Longest property-of-strings sequence matching at `pos` (or
@@ -3753,13 +4123,26 @@ impl<'a> BtParser<'a> {
                 let re = regex::Regex::new(&src).map_err(|e| {
                     format!("SyntaxError: invalid property escape \\p{{{name}}}: {e}")
                 })?;
-                cl.props.push((negated, re));
+                let surrogate = matches!(
+                    canon,
+                    "Any" | "Assigned" | "gc=Other" | "sc=Unknown" | "scx=Unknown"
+                );
+                cl.props.push((negated, re, surrogate));
             }
             Property::Ranges(ranges) => {
                 if negated {
                     cl.ranges = complement_ranges(ranges, 0x10FFFF);
                 } else {
                     cl.ranges.extend_from_slice(ranges);
+                }
+            }
+            Property::RangesWithSurrogates(ranges) => {
+                let mut all = ranges.to_vec();
+                all.push((0xD800, 0xDFFF));
+                if negated {
+                    cl.ranges = complement_ranges(&all, 0x10FFFF);
+                } else {
+                    cl.ranges = all;
                 }
             }
             Property::Strings(tables) => {
@@ -4144,7 +4527,7 @@ impl<'a> BtParser<'a> {
             return Err("SyntaxError: v-flag set notation is not supported".to_string());
         }
         let mut ranges: Vec<(u32, u32)> = Vec::new();
-        let mut props: Vec<(bool, regex::Regex)> = Vec::new();
+        let mut props: Vec<(bool, regex::Regex, bool)> = Vec::new();
         let mut k = 0;
         while k < toks.len() {
             if k + 2 < toks.len()
@@ -5552,5 +5935,85 @@ mod tests {
         // Inline flags around an assertion.
         assert!(host_exec("(?i:a)(?=B)", "", "aB").unwrap().is_some());
         assert!(host_exec("(?i)(?=A)a", "", "aA").unwrap().is_some());
+    }
+
+    #[test]
+    fn u_scalar_lone_surrogates_do_not_collide_with_plane15() {
+        let lone = crate::js_lone_surrogate_string(0xD83D);
+        let real = "\u{F003D}";
+        // A real scalar in the old sentinel block must not match a lone
+        // surrogate, and vice versa.
+        assert!(
+            host_exec("\\u{F003D}", "u", lone.as_str())
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            host_exec("[\\u{F0000}-\\u{F07FF}]", "u", lone.as_str())
+                .unwrap()
+                .is_none()
+        );
+        assert!(host_exec("\\p{Co}", "u", lone.as_str()).unwrap().is_none());
+        assert!(host_exec("\\u{F003D}", "u", real).unwrap().is_some());
+        // Surrogate classification under properties (Node v26).
+        assert!(host_exec("\\P{Co}", "u", lone.as_str()).unwrap().is_some());
+        assert!(
+            host_exec("\\p{Assigned}", "u", lone.as_str())
+                .unwrap()
+                .is_some()
+        );
+        assert!(host_exec("\\p{Any}", "u", lone.as_str()).unwrap().is_some());
+        assert!(host_exec("\\P{Any}", "u", lone.as_str()).unwrap().is_none());
+        assert!(
+            host_exec("\\p{sc=Unknown}", "u", lone.as_str())
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            host_exec("\\P{sc=Unknown}", "u", lone.as_str())
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            host_exec("\\p{gc=Other}", "u", lone.as_str())
+                .unwrap()
+                .is_some()
+        );
+        assert!(host_exec("\\P{L}", "u", lone.as_str()).unwrap().is_some());
+        // Lone surrogates still match generic atoms and keep unit offsets.
+        let m = host_exec(".", "u", lone.as_str()).unwrap().unwrap();
+        assert_eq!((m.index, m.end), (0, 1));
+        assert!(host_exec("[^a]", "u", lone.as_str()).unwrap().is_some());
+        let mixed = format!("a{lone}b");
+        let m = host_exec("a.b", "u", &mixed).unwrap().unwrap();
+        assert_eq!((m.index, m.end), (0, 3));
+        assert_eq!(
+            host_match(".", "gu", &mixed).unwrap(),
+            ["a", lone.as_str(), "b"]
+        );
+        // The default code-unit view never encodes a real scalar there.
+        assert!(host_exec("\u{F003D}", "", lone.as_str()).unwrap().is_none());
+    }
+
+    #[test]
+    fn unicode_syntax_rejects_invalid_escapes_and_stacked_quantifiers() {
+        for pat in ["\\a", "\\-", "[\\a]", "a**", "a+*", "a{1}*"] {
+            assert!(
+                compile(pat, "u").is_err(),
+                "pattern {pat:?} must be rejected"
+            );
+        }
+        assert!(compile("[\\-]", "u").is_ok());
+        assert!(compile("\\-", "").is_ok());
+        assert!(compile("a*?", "u").is_ok());
+        assert!(compile("a??", "u").is_ok());
+        assert!(compile("a{1,2}?", "u").is_ok());
+        assert!(compile("(?<x>a)*", "u").is_ok());
+        assert!(compile("a**", "").is_err());
+        // `\` escapes for reserved v-class punctuators are accepted.
+        assert!(compile("[\\&]", "v").is_ok());
+        assert!(compile("[\\&]", "u").is_err());
+        assert!(compile("\\cA", "u").is_ok());
+        assert!(compile("\\d\\w\\s", "u").is_ok());
     }
 }
