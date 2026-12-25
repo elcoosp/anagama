@@ -5327,6 +5327,8 @@ pub struct DynVm<'m> {
     /// exports so a module required first still imports with Node's
     /// namespace shape.
     import_cache: std::collections::HashMap<String, Value>,
+    /// Resolved paths that are ESM (for Node's cache-hit TLA graph check).
+    esm_paths: HashSet<String>,
     /// Map/Set states by monotonic collection id (Batch HE;
     /// SameValueZero key equality, insertion order preserved).
     map_states: std::collections::HashMap<usize, Vec<(Value, Value)>>,
@@ -9079,6 +9081,26 @@ fn accessor_parts(v: &Value) -> Option<(Value, Value)> {
     ))
 }
 
+/// Module namespace live bindings are backed by internal accessors but
+/// present Node's Module Namespace exotic data-property descriptor.
+fn is_module_binding_accessor(v: &Value) -> bool {
+    let Value::Arr(a) = v else {
+        return false;
+    };
+    matches!(
+        a.borrow().prop("__anagama_module_binding"),
+        Some(Value::Bool(true))
+    )
+}
+
+fn module_data_attrs() -> PropAttrs {
+    PropAttrs {
+        writable: true,
+        enumerable: true,
+        configurable: false,
+    }
+}
+
 /// Export name -> local binding name pairs from an ESM module's lowered
 /// toplevel: the `module.exports.<name> = <local>` assignments the syntax
 /// layer emits for named exports. Values that are not bare identifiers
@@ -10426,6 +10448,7 @@ impl<'m> DynVm<'m> {
             strict_code: false,
             require_cache: std::collections::HashMap::new(),
             import_cache: std::collections::HashMap::new(),
+            esm_paths: HashSet::new(),
             emitter_listeners: std::collections::HashMap::new(),
             dir_stack: Vec::new(),
             hash_states: std::collections::HashMap::new(),
@@ -13141,6 +13164,17 @@ impl<'m> DynVm<'m> {
                     configurable: false,
                 };
             }
+        }
+        if is_module_binding_accessor(&v) {
+            let value = match accessor_parts(&v) {
+                Some((getter, _)) if matches!(getter, Value::Fn(_)) => {
+                    self.call_accessor(&getter, target, &[])?
+                }
+                _ => Value::Void,
+            };
+            let desc = self.empty_obj();
+            self.fill_own_desc(&desc, value, module_data_attrs(), false);
+            return Ok(desc);
         }
         let accessor = accessor_parts(&v).is_some();
         let desc = self.empty_obj();
@@ -35423,6 +35457,23 @@ impl<'m> DynVm<'m> {
         DynFlow::Throw(e)
     }
 
+    /// Node's ERR_INVALID_PACKAGE_TARGET for a non-`./` or escaping
+    /// exports target (distinct from an unparsable package.json).
+    fn invalid_package_target(&mut self, target: &str, key: &str) -> DynFlow {
+        let e = self.make_error(
+            0xFFFF_FF90,
+            &[Value::Str(format!(
+                "Invalid \"exports\" target {target} defined for '{key}' in the package config {key}"
+            ))],
+        );
+        let _ = self.dyn_field_set(
+            &e,
+            "code",
+            Value::Str("ERR_INVALID_PACKAGE_TARGET".to_string()),
+        );
+        DynFlow::Throw(e)
+    }
+
     /// Build a catchable `ERR_PACKAGE_PATH_NOT_EXPORTED` Error.
     fn package_path_not_exported(&mut self, spec: &str, pkg_dir: &std::path::Path) -> DynFlow {
         let pj = pkg_dir.join("package.json");
@@ -35655,11 +35706,8 @@ impl<'m> DynVm<'m> {
         };
         match target {
             Some(t) => {
-                if !t.starts_with("./") {
-                    return Err(self.invalid_package_config(
-                        key,
-                        &format!("exports target must start with ./: {t}"),
-                    ));
+                if !t.starts_with("./") || t.split('/').any(|seg| seg == "..") {
+                    return Err(self.invalid_package_target(&t, key));
                 }
                 Ok(pkg_dir.join(t))
             }
@@ -35865,7 +35913,17 @@ impl<'m> DynVm<'m> {
     fn install_getter(&mut self, target: &Value, name: &str, getter: Value) {
         let mut av = anagama_interp::ArrVal::new(vec![getter, Value::Void]);
         av.set_prop("__anagama_accessor", Value::Bool(true));
+        av.set_prop("__anagama_module_binding", Value::Bool(true));
         let _ = self.dyn_field_set(target, name, Value::Arr(Rc::new(RefCell::new(av))));
+        self.set_prop_attrs(
+            target,
+            name,
+            PropAttrs {
+                writable: true,
+                enumerable: true,
+                configurable: false,
+            },
+        );
     }
 
     /// Live getter over a module global slot.
@@ -35911,6 +35969,7 @@ impl<'m> DynVm<'m> {
         let named = spec.named;
         if has_default && !spec.default_named {
             let _ = self.dyn_field_set(ns, "default", surface);
+            self.set_prop_attrs(ns, "default", module_data_attrs());
             self.install_module_tag(ns);
             return Ok(());
         }
@@ -35987,6 +36046,7 @@ impl<'m> DynVm<'m> {
         for k in keys {
             if k == "__esModule" {
                 let _ = self.dyn_field_set(&view, "__esModule", Value::Bool(true));
+                self.set_prop_attrs(&view, "__esModule", module_data_attrs());
             } else {
                 let getter = self.forwarding_getter(ns.clone(), &k);
                 self.install_getter(&view, &k, getter);
@@ -36029,6 +36089,7 @@ impl<'m> DynVm<'m> {
                 Value::Void
             };
             let _ = self.dyn_field_set(&ns, &k, v);
+            self.set_prop_attrs(&ns, &k, module_data_attrs());
         }
         self.install_module_tag(&ns);
         let marker = self.null_proto();
@@ -36293,13 +36354,22 @@ impl<'m> DynVm<'m> {
                     other => norm.push(other.as_os_str()),
                 }
             }
-            let key = norm.to_string_lossy().to_string();
+            let key = self.host_realpath(&norm.to_string_lossy());
             let cached = match mode {
-                SpecMode::Import => self.import_cache.get(&key),
-                SpecMode::Require => self.require_cache.get(&key),
+                SpecMode::Import => self.import_cache.get(&key).cloned(),
+                SpecMode::Require => self.require_cache.get(&key).cloned(),
             };
             if let Some(v) = cached {
-                return Ok(ModuleOutcome::Ready(v.clone()));
+                // Node keeps rejecting require() of an ESM module whose
+                // static graph contains top-level await even after an
+                // earlier import() evaluated and cached it.
+                if mode == SpecMode::Require
+                    && self.esm_paths.contains(&key)
+                    && self.module_path_has_tla(&key)?
+                {
+                    return Err(self.async_module_require_error(&key));
+                }
+                return Ok(ModuleOutcome::Ready(v));
             }
             if let Some(pm) = self.pending_modules.get(&key).cloned() {
                 if pm.async_pending && (async_static || async_import.is_some()) {
@@ -36402,6 +36472,9 @@ impl<'m> DynVm<'m> {
                 e.join("; ")
             ))
         })?;
+        if loaded.is_module {
+            self.esm_paths.insert(resolved.clone());
+        }
         if matches!(mode, SpecMode::Require) {
             let mut seen = HashSet::new();
             if self.module_graph_has_tla(&resolved, &out.module, &mut seen)? {
@@ -36495,6 +36568,13 @@ impl<'m> DynVm<'m> {
         }
         let main_tmpl = main_tmpl
             .ok_or_else(|| DynFlow::Error(format!("required module {resolved} has no main")))?;
+        self.instantiate_function_exports(
+            &loaded,
+            &out.module,
+            exports_cell_idx,
+            base_idx,
+            &named_exports,
+        )?;
         let from_dir = std::path::Path::new(&self.host_realpath(&resolved))
             .parent()
             .unwrap_or_else(|| std::path::Path::new("/"))
@@ -36519,6 +36599,62 @@ impl<'m> DynVm<'m> {
             Some(v) => Ok(ModuleOutcome::Ready(v)),
             None => Ok(ModuleOutcome::Pending(resolved)),
         }
+    }
+
+    /// Instantiate ESM function declarations before any dependency is
+    /// evaluated: Node initializes function exports during module
+    /// instantiation, so a circular importer can observe them while the
+    /// exporting module is still pending.
+    fn instantiate_function_exports(
+        &mut self,
+        loaded: &DynModule,
+        module: &anagama_syntax::SyntaxModule,
+        exports_cell_idx: usize,
+        base_idx: u32,
+        named: &[(String, String)],
+    ) -> Result<(), DynFlow> {
+        if !loaded.is_module {
+            return Ok(());
+        }
+        let surface = self
+            .exports_cells
+            .get(exports_cell_idx)
+            .map(|c| c.borrow().clone())
+            .unwrap_or(Value::Void);
+        let fn_idx = |name: &str| -> Option<u32> {
+            loaded
+                .functions
+                .iter()
+                .position(|f| f.name == name)
+                .map(|i| base_idx + i as u32)
+        };
+        if Self::is_object_value(&surface) {
+            for (exported, local) in named {
+                if let Some(fi) = fn_idx(local) {
+                    let fv = self.memo_closure(fi);
+                    let _ = self.dyn_field_set(&surface, exported, fv);
+                }
+            }
+        }
+        if loaded.has_default_export && !loaded.default_export_named {
+            use anagama_syntax::{Expr, StmtKind};
+            for s in &module.toplevel {
+                if let StmtKind::ExprStmt(Expr::AssignVal(target, value)) = &s.kind
+                    && let Expr::Member(base, field) = target.as_ref()
+                    && matches!(base.as_ref(), Expr::Ident(m) if m == "module")
+                    && field == "exports"
+                    && let Expr::Ident(local) = value.as_ref()
+                    && let Some(fi) = fn_idx(local)
+                {
+                    let fv = self.memo_closure(fi);
+                    if let Some(c) = self.exports_cells.get(exports_cell_idx) {
+                        *c.borrow_mut() = fv;
+                    }
+                    break;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Evaluate static dependencies first when this module is being
@@ -36970,6 +37106,26 @@ impl<'m> DynVm<'m> {
         Ok(None)
     }
 
+    /// Parse one resolved file and check whether its static dependency
+    /// graph contains top-level await (used when a require() hits a
+    /// cached ESM module namespace).
+    fn module_path_has_tla(&mut self, resolved: &str) -> Result<bool, DynFlow> {
+        let Some(text) = self.host_read(resolved) else {
+            return Ok(false);
+        };
+        let package_type = self.nearest_package_type(resolved)?;
+        let kind =
+            anagama_syntax::module_kind(std::path::Path::new(resolved), package_type.as_deref());
+        let out = anagama_syntax::parse_source_with_module_kind_keep_await(
+            &text,
+            kind,
+            anagama_syntax::ForOfLowering::IteratorProtocol,
+            Some(std::path::Path::new(resolved)),
+        );
+        let mut seen = HashSet::new();
+        self.module_graph_has_tla(resolved, &out.module, &mut seen)
+    }
+
     /// True when the ESM static dependency graph of `module` (parsed at
     /// `resolved`) contains a module with top-level await.
     fn module_graph_has_tla(
@@ -37127,7 +37283,10 @@ impl<'m> DynVm<'m> {
             && self.module.has_tla
         {
             // Node exits with code 13 when the entry top-level await never
-            // settles; an explicit Err keeps the trap from looking green.
+            // settles (and also keeps pre-await stdout, which the driver
+            // flushes before printing this error). The VM has already
+            // emptied its microtask/timer queues, so this path returns
+            // instead of hanging.
             return Err(format!(
                 "D0: top-level await in entry module did not settle (promise {k})"
             ));
@@ -37259,9 +37418,14 @@ impl<'m> DynVm<'m> {
                 self.dir_stack.pop();
                 match r? {
                     Some(ImportsTarget::Path(p)) => {
+                        let trailing = p.to_string_lossy().ends_with('/');
                         let norm = normalize_lexical_path(&p);
                         let real = self.host_realpath(&norm.to_string_lossy());
-                        return Ok(Value::Str(path_to_file_url(&real)));
+                        let mut url = path_to_file_url(&real);
+                        if trailing && !url.ends_with('/') {
+                            url.push('/');
+                        }
+                        return Ok(Value::Str(url));
                     }
                     Some(ImportsTarget::Bare(b)) => {
                         if !b.starts_with('#') {
@@ -37290,12 +37454,19 @@ impl<'m> DynVm<'m> {
         let exports_res = self.resolve_bare_exports(spec, SpecMode::Import);
         self.dir_stack.pop();
         if let Some(p) = exports_res? {
+            let trailing = p.to_string_lossy().ends_with('/');
             let norm = normalize_lexical_path(&p);
             let real = self.host_realpath(&norm.to_string_lossy());
-            return Ok(Value::Str(path_to_file_url(&real)));
+            let mut url = path_to_file_url(&real);
+            if trailing && !url.ends_with('/') {
+                url.push('/');
+            }
+            return Ok(Value::Str(url));
         }
         let (pkg_name, subpath) = Self::split_package_spec(spec);
+        let trailing_slash = spec.ends_with('/');
         let mut pkg_dir: Option<std::path::PathBuf> = None;
+        let mut legacy_dir: Option<std::path::PathBuf> = None;
         let mut anc: Option<&std::path::Path> = Some(base_dir);
         while let Some(dir) = anc {
             let cand = normalize_lexical_path(&dir.join("node_modules").join(&pkg_name));
@@ -37306,38 +37477,57 @@ impl<'m> DynVm<'m> {
                 pkg_dir = Some(cand);
                 break;
             }
+            if legacy_dir.is_none()
+                && self
+                    .host_read(&cand.join("index.js").to_string_lossy())
+                    .is_some()
+            {
+                legacy_dir = Some(cand);
+            }
             anc = dir.parent();
         }
-        let pkg_dir = match pkg_dir {
+        let pkg_dir = match pkg_dir.or(legacy_dir) {
             Some(d) => d,
             None => return Err(self.module_not_found(spec, base_path)),
         };
-        let target = if !subpath.is_empty() {
-            pkg_dir.join(&subpath)
-        } else {
-            let pj = pkg_dir.join("package.json");
-            let main = self
-                .host_read(&pj.to_string_lossy())
-                .and_then(|t| anagama_interp::parse_json(&t).ok())
-                .and_then(|j| match json_get(&j, "main") {
-                    Some(anagama_interp::Json::Str(m)) => Some(m.clone()),
-                    _ => None,
-                });
-            match main {
-                Some(m) => pkg_dir.join(m),
-                None => {
-                    let idx = pkg_dir.join("index.js");
-                    if self.host_read(&idx.to_string_lossy()).is_some() {
-                        idx
-                    } else {
-                        return Err(self.module_not_found(&idx.to_string_lossy(), base_path));
-                    }
+        let url_for = |vm: &mut Self, target: &std::path::Path, trailing: bool| {
+            let norm = normalize_lexical_path(target);
+            let real = vm.host_realpath(&norm.to_string_lossy());
+            let mut url = path_to_file_url(&real);
+            if trailing && !url.ends_with('/') {
+                url.push('/');
+            }
+            url
+        };
+        if trailing_slash && subpath.is_empty() {
+            return Ok(Value::Str(url_for(self, &pkg_dir, true)));
+        }
+        if !subpath.is_empty() {
+            // Node's ESM package resolver constructs the URL without
+            // probing extensions or checking file existence.
+            let target = pkg_dir.join(&subpath);
+            return Ok(Value::Str(url_for(self, &target, trailing_slash)));
+        }
+        let pj = pkg_dir.join("package.json");
+        let main = self
+            .host_read(&pj.to_string_lossy())
+            .and_then(|t| anagama_interp::parse_json(&t).ok())
+            .and_then(|j| match json_get(&j, "main") {
+                Some(anagama_interp::Json::Str(m)) => Some(m.clone()),
+                _ => None,
+            });
+        let target = match main {
+            Some(m) => pkg_dir.join(m),
+            None => {
+                let idx = pkg_dir.join("index.js");
+                if self.host_read(&idx.to_string_lossy()).is_some() {
+                    idx
+                } else {
+                    return Err(self.module_not_found(&idx.to_string_lossy(), base_path));
                 }
             }
         };
-        let norm = normalize_lexical_path(&target);
-        let real = self.host_realpath(&norm.to_string_lossy());
-        Ok(Value::Str(path_to_file_url(&real)))
+        Ok(Value::Str(url_for(self, &target, false)))
     }
 
     fn module_not_found(&mut self, spec: &str, base_path: &str) -> DynFlow {
@@ -52356,6 +52546,171 @@ console.log("x\ny");
                 "TypeError",
                 "x\ny"
             ]
+        );
+    }
+
+    #[test]
+    fn d0_async_cycle_pre_instantiates_function_exports() {
+        // Node instantiates ESM function declarations before evaluating a
+        // dependency cycle, so the pending namespace already exposes the
+        // hoisted function while a TLA member awaits.
+        let out = anagama_syntax::parse_source_with_path_keep_await(
+            "console.log('start');\nimport('./a.mjs').then(function (m) { console.log('then', m.a, m.fa()); });\n",
+            std::path::Path::new("/modtest/main.mjs"),
+        );
+        let hard: Vec<_> = out
+            .errors
+            .iter()
+            .filter(|e| !e.contains("ADR-30"))
+            .collect();
+        assert!(hard.is_empty(), "parse: {hard:?}");
+        let m = lower_dyn(&out.module).unwrap();
+        let host = anagama_host::SimHost::new(0)
+            .with_file(
+                "/modtest/a.mjs",
+                "import { b } from './b.mjs';\nconsole.log('a-body', typeof b);\nexport const a = 'a';\nexport function fa() { return 'fa'; }\n",
+            )
+            .with_file(
+                "/modtest/b.mjs",
+                "import { a, fa } from './a.mjs';\nconsole.log('b-body', typeof fa, (() => { try { return a; } catch (e) { return e.name; } })());\nexport const b = await Promise.resolve('b');\nconsole.log('b-after');\n",
+            );
+        let mut vm = DynVm::new(&m)
+            .with_host(Box::new(host))
+            .with_base_dir(std::path::PathBuf::from("/modtest"));
+        vm.call("main", &[]).unwrap();
+        assert_eq!(
+            vm.output,
+            vec![
+                "start",
+                "b-body function ReferenceError",
+                "b-after",
+                "a-body string",
+                "then a fa"
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_symlinked_module_path_dedupes_realpath() {
+        let out = anagama_syntax::parse_source_with_path_keep_await(
+            "import('./real/a.mjs').then(function (m1) { import('./node_modules/p/a.mjs').then(function (m2) { console.log(m1 === m2); }); });\n",
+            std::path::Path::new("/modtest/main.mjs"),
+        );
+        let hard: Vec<_> = out
+            .errors
+            .iter()
+            .filter(|e| !e.contains("ADR-30"))
+            .collect();
+        assert!(hard.is_empty(), "parse: {hard:?}");
+        let m = lower_dyn(&out.module).unwrap();
+        let host = anagama_host::SimHost::new(0)
+            .with_file(
+                "/modtest/real/a.mjs",
+                "console.log('eval');\nexport const x = 1;\n",
+            )
+            .with_link("/modtest/node_modules/p/a.mjs", "../../real/a.mjs");
+        let mut vm = DynVm::new(&m)
+            .with_host(Box::new(host))
+            .with_base_dir(std::path::PathBuf::from("/modtest"));
+        vm.call("main", &[]).unwrap();
+        assert_eq!(vm.output, vec!["eval", "true"]);
+    }
+
+    #[test]
+    fn d0_import_meta_resolve_legacy_and_target_errors() {
+        let out = anagama_syntax::parse_source_with_path_keep_await(
+            "console.log('legacy', import.meta.resolve('legacy').endsWith('/node_modules/legacy/index.js'));\nconsole.log('legacy-sub', import.meta.resolve('legacy/sub').endsWith('/node_modules/legacy/sub'));\nconsole.log('legacy-dir', import.meta.resolve('legacy/').endsWith('/node_modules/legacy/'));\nconsole.log('dirtarget', import.meta.resolve('dirtarget/lib').endsWith('/node_modules/dirtarget/lib/'));\ntry { import.meta.resolve('bad/x'); } catch (e) { console.log('bad-x', e.code); }\ntry { import.meta.resolve('bad/y'); } catch (e) { console.log('bad-y', e.code); }\n",
+            std::path::Path::new("/modtest/main.mjs"),
+        );
+        let hard: Vec<_> = out
+            .errors
+            .iter()
+            .filter(|e| !e.contains("ADR-30"))
+            .collect();
+        assert!(hard.is_empty(), "parse: {hard:?}");
+        let m = lower_dyn(&out.module).unwrap();
+        let host = anagama_host::SimHost::new(0)
+            .with_file(
+                "/modtest/package.json",
+                r#"{"name":"mroot","type":"module"}"#,
+            )
+            .with_file(
+                "/modtest/node_modules/legacy/index.js",
+                "export const a = 1;\n",
+            )
+            .with_file(
+                "/modtest/node_modules/dirtarget/package.json",
+                r#"{"name":"dirtarget","exports":{"./lib":"./lib/"}}"#,
+            )
+            .with_file(
+                "/modtest/node_modules/dirtarget/lib/x.mjs",
+                "export const a = 1;\n",
+            )
+            .with_file(
+                "/modtest/node_modules/bad/package.json",
+                r#"{"name":"bad","exports":{"./x":"/abs.mjs","./y":"../up.mjs"}}"#,
+            );
+        let mut vm = DynVm::new(&m)
+            .with_host(Box::new(host))
+            .with_base_dir(std::path::PathBuf::from("/modtest"));
+        vm.call("main", &[]).unwrap();
+        assert_eq!(
+            vm.output,
+            vec![
+                "legacy true",
+                "legacy-sub true",
+                "legacy-dir true",
+                "dirtarget true",
+                "bad-x ERR_INVALID_PACKAGE_TARGET",
+                "bad-y ERR_INVALID_PACKAGE_TARGET"
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_module_namespace_descriptor_is_live_data() {
+        let out = anagama_syntax::parse_source(
+            "const d = require('./dep.mjs');\nconst desc = Object.getOwnPropertyDescriptor(d, 'n');\nconsole.log(desc.value, desc.writable, desc.enumerable, desc.configurable, 'get' in desc);\ntry { Object.defineProperty(d, 'n', { value: 9 }); console.log('define ok'); } catch (e) { console.log('define', e.name); }\nconsole.log('reflect', Reflect.defineProperty(d, 'n', { value: 9 }));\nconsole.log('n', d.n);\nimport('./dep.mjs').then(function (ns) {\n  const nd = Object.getOwnPropertyDescriptor(ns, 'n');\n  console.log('ns', nd.value, nd.writable, nd.enumerable, nd.configurable, 'get' in nd);\n  ns.inc(); console.log('live', ns.n);\n});\n",
+        );
+        let m = lower_dyn(&out.module).unwrap();
+        let host = anagama_host::SimHost::new(0).with_file(
+            "/modtest/dep.mjs",
+            "export let n = 1;\nexport function inc() { n++; }\nexport default 42;\n",
+        );
+        let mut vm = DynVm::new(&m)
+            .with_host(Box::new(host))
+            .with_base_dir(std::path::PathBuf::from("/modtest"));
+        vm.call("main", &[]).unwrap();
+        assert_eq!(
+            vm.output,
+            vec![
+                "1 true true false false",
+                "define TypeError",
+                "reflect false",
+                "n 1",
+                "ns 1 true true false false",
+                "live 2"
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_require_esm_tla_after_import_rejects() {
+        let out = anagama_syntax::parse_source(
+            "import('./tla.mjs').then(function (m) {\n  console.log('imported', m.x);\n  try { const r = require('./tla.mjs'); console.log('required', r.x); }\n  catch (e) { console.log('ERR', e.name, e.code); }\n});\n",
+        );
+        let m = lower_dyn(&out.module).unwrap();
+        let host = anagama_host::SimHost::new(0).with_file(
+            "/modtest/tla.mjs",
+            "export const x = await Promise.resolve(5);\n",
+        );
+        let mut vm = DynVm::new(&m)
+            .with_host(Box::new(host))
+            .with_base_dir(std::path::PathBuf::from("/modtest"));
+        vm.call("main", &[]).unwrap();
+        assert_eq!(
+            vm.output,
+            vec!["imported 5", "ERR Error ERR_REQUIRE_ASYNC_MODULE"]
         );
     }
 }

@@ -4292,6 +4292,140 @@ fn d0_module_interop_vs_node() {
                 ("c.cjs", "module.exports = { a: 2 };\n"),
             ],
         ),
+        (
+            "async-cycle-hoisted-fn",
+            "main.mjs",
+            &[
+                (
+                    "main.mjs",
+                    "console.log('start');\nimport('./a.mjs').then(function (m) { console.log('then', m.a, m.fa()); });\n",
+                ),
+                (
+                    "a.mjs",
+                    "import { b } from './b.mjs';\nconsole.log('a-body', typeof b);\nexport const a = 'a';\nexport function fa() { return 'fa'; }\n",
+                ),
+                (
+                    "b.mjs",
+                    "import { a, fa } from './a.mjs';\nconsole.log('b-body', typeof fa, (() => { try { return a; } catch (e) { return e.name; } })());\nexport const b = await Promise.resolve('b');\nconsole.log('b-after');\n",
+                ),
+            ],
+        ),
+        (
+            "async-cycle-concurrent-imports",
+            "main.mjs",
+            &[
+                (
+                    "main.mjs",
+                    "console.log('start');\nimport('./a.mjs').then(function (m) { console.log('t1', m.a, m.b, Object.keys(m).join(',')); });\nimport('./b.mjs').then(function (m) { console.log('t2', m.a, m.b, Object.keys(m).join(',')); });\n",
+                ),
+                (
+                    "a.mjs",
+                    "import { b } from './b.mjs';\nexport const a = 'a';\nexport const fromB = b;\n",
+                ),
+                (
+                    "b.mjs",
+                    "import { a } from './a.mjs';\nexport const b = await Promise.resolve('b');\nexport const fromA = (() => { try { return a; } catch (e) { return e.name; } })();\n",
+                ),
+            ],
+        ),
+        (
+            "require-esm-tla-after-import",
+            "main.cjs",
+            &[
+                (
+                    "main.cjs",
+                    "import('./tla.mjs').then(function (m) {\n  console.log('imported', m.x);\n  try { const r = require('./tla.mjs'); console.log('required', r.x); }\n  catch (e) { console.log('ERR', e.name, e.code); }\n});\n",
+                ),
+                ("tla.mjs", "export const x = await Promise.resolve(5);\n"),
+            ],
+        ),
+        (
+            "require-esm-tla-graph-after-import",
+            "main.cjs",
+            &[
+                (
+                    "main.cjs",
+                    "import('./b.mjs').then(function () {\n  import('./a.mjs').then(function (m) {\n    console.log('imported', m.y);\n    try { require('./a.mjs'); console.log('ok'); } catch (e) { console.log('ERR', e.name, e.code); }\n  });\n});\n",
+                ),
+                ("b.mjs", "export const x = await Promise.resolve(5);\n"),
+                (
+                    "a.mjs",
+                    "import { x } from './b.mjs';\nexport const y = x + 1;\n",
+                ),
+            ],
+        ),
+        (
+            "namespace-descriptors",
+            "main.cjs",
+            &[
+                (
+                    "main.cjs",
+                    "const d = require('./dep.mjs');\nconsole.log('keys', Object.keys(d).join(','));\nconst desc = Object.getOwnPropertyDescriptor(d, 'n');\nconsole.log('desc', desc.value, desc.writable, desc.enumerable, desc.configurable, 'get' in desc);\ntry { Object.defineProperty(d, 'n', { value: 9 }); console.log('define ok'); } catch (e) { console.log('define', e.name); }\nconsole.log('reflect', Reflect.defineProperty(d, 'n', { value: 9 }));\nconsole.log('n', d.n);\nconsole.log('tag', String(Object.getOwnPropertyDescriptor(d, Symbol.toStringTag).value));\nimport('./dep.mjs').then(function (ns) {\n  const nd = Object.getOwnPropertyDescriptor(ns, 'n');\n  console.log('ns', nd.value, nd.writable, nd.enumerable, nd.configurable, 'get' in nd);\n  try { ns.n = 5; console.log('ns assign ok'); } catch (e) { console.log('ns assign', e.name); }\n  ns.inc(); console.log('live', ns.n);\n});\n",
+                ),
+                (
+                    "dep.mjs",
+                    "export let n = 1;\nexport function inc() { n++; }\nexport default 42;\n",
+                ),
+            ],
+        ),
+        (
+            "import-meta-resolve-edges",
+            "main.mjs",
+            &[
+                (
+                    "main.mjs",
+                    "console.log('legacy', import.meta.resolve('legacy').endsWith('/node_modules/legacy/index.js'));\nconsole.log('legacy-sub', import.meta.resolve('legacy/sub').endsWith('/node_modules/legacy/sub'));\nconsole.log('legacy-dir', import.meta.resolve('legacy/').endsWith('/node_modules/legacy/'));\nconsole.log('dirtarget', import.meta.resolve('dirtarget/lib').endsWith('/node_modules/dirtarget/lib/'));\nconsole.log('pat-a', import.meta.resolve('pat/a').endsWith('/node_modules/pat/sub/a.mjs'));\nconsole.log('pat-missing', import.meta.resolve('pat/missing').endsWith('/node_modules/pat/sub/missing.mjs'));\ntry { import.meta.resolve('bad/x'); } catch (e) { console.log('bad-x', e.code); }\ntry { import.meta.resolve('bad/y'); } catch (e) { console.log('bad-y', e.code); }\n",
+                ),
+                ("package.json", "{\"name\":\"mroot\",\"type\":\"module\"}\n"),
+                ("node_modules/legacy/index.js", "export const a = 1;\n"),
+                (
+                    "node_modules/dirtarget/package.json",
+                    "{\"name\":\"dirtarget\",\"exports\":{\"./lib\":\"./lib/\"}}\n",
+                ),
+                ("node_modules/dirtarget/lib/x.mjs", "export const a = 1;\n"),
+                (
+                    "node_modules/bad/package.json",
+                    "{\"name\":\"bad\",\"exports\":{\"./x\":\"/abs.mjs\",\"./y\":\"../up.mjs\"}}\n",
+                ),
+                (
+                    "node_modules/pat/package.json",
+                    "{\"name\":\"pat\",\"exports\":{\"./*\":\"./sub/*.mjs\"}}\n",
+                ),
+                ("node_modules/pat/sub/a.mjs", "export const a = 1;\n"),
+            ],
+        ),
+        (
+            "dynamic-import-never-settles",
+            "main.mjs",
+            &[
+                (
+                    "main.mjs",
+                    "console.log('before');\nimport('./never.mjs').then(function () { console.log('then'); });\nconsole.log('after');\n",
+                ),
+                (
+                    "never.mjs",
+                    "console.log('never-start');\nexport const x = await new Promise(() => {});\nconsole.log('never-end');\n",
+                ),
+            ],
+        ),
+        (
+            "reexport-live-cycle",
+            "main.mjs",
+            &[
+                (
+                    "main.mjs",
+                    "console.log('start');\nimport('./a.mjs').then(function (m) {\n  console.log('keys', Object.keys(m).join(','));\n  console.log('vals', m.n, m.fromB);\n  m.set(7);\n  console.log('live', m.n, m.alias);\n});\n",
+                ),
+                (
+                    "a.mjs",
+                    "export { n, set, alias } from './b.mjs';\nexport { b as fromB } from './b.mjs';\nconsole.log('a-body');\n",
+                ),
+                (
+                    "b.mjs",
+                    "export let n = 1;\nexport function set(v) { n = v; }\nexport { n as alias };\nexport const b = await Promise.resolve('b');\nconsole.log('b-body');\n",
+                ),
+            ],
+        ),
     ];
     let dir = std::env::temp_dir().join(format!("anagama-d0-mod-{}", std::process::id()));
     for (name, entry, files) in cases {
@@ -4412,6 +4546,58 @@ fn d0_entry_tla_never_settles_vs_node() {
     std::fs::write(&f, src).unwrap();
     let run = Command::new(&node_bin).arg(&f).output().unwrap();
     assert_eq!(run.status.code(), Some(13), "node unsettled TLA exit");
+    let node_out = String::from_utf8_lossy(&run.stdout).trim().to_string();
+    assert_eq!(d0_out, node_out);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn d0_static_tla_never_settles_vs_node() {
+    // A statically imported module whose top-level await never settles:
+    // Node exits with code 13 and keeps the pre-await stdout; D0 raises an
+    // explicit Err (drain_jobs empties the queue, the entry promise stays
+    // pending) and never hangs. This is the documented trade (Node's
+    // process-level unsettled-TLA exit cannot be represented as a value).
+    let Some(node_bin) = node_bin() else {
+        eprintln!("node unavailable: static TLA never-settles comparison skipped");
+        return;
+    };
+    let main_src = "import { x } from './dep.mjs';\nconsole.log('main', x);\n";
+    let dep_src = "console.log('dep-start');\nexport const x = await new Promise(() => {});\nconsole.log('dep-end');\n";
+    let outcome = anagama_syntax::parse_source_with_path_keep_await(
+        main_src,
+        std::path::Path::new("/modtest/main.mjs"),
+    );
+    let hard: Vec<_> = outcome
+        .errors
+        .iter()
+        .filter(|e| !e.contains("ADR-30"))
+        .collect();
+    assert!(hard.is_empty(), "parse {hard:?}");
+    let m = anagama_lower_dyn::lower_dyn(&outcome.module).unwrap();
+    let host = anagama_host::SimHost::new(0).with_file("/modtest/dep.mjs", dep_src);
+    let mut vm = anagama_lower_dyn::DynVm::new(&m)
+        .with_host(Box::new(host))
+        .with_base_dir(std::path::PathBuf::from("/modtest"));
+    let err = vm
+        .call("main", &[])
+        .expect_err("never-settling static TLA must surface");
+    assert!(err.contains("did not settle"), "{err}");
+    let d0_out = vm.output.join("\n");
+
+    let dir = std::env::temp_dir().join(format!("anagama-d0-tla-static-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("main.mjs"), main_src).unwrap();
+    std::fs::write(dir.join("dep.mjs"), dep_src).unwrap();
+    let run = Command::new(&node_bin)
+        .arg(dir.join("main.mjs"))
+        .output()
+        .unwrap();
+    assert_eq!(
+        run.status.code(),
+        Some(13),
+        "node unsettled static TLA exit"
+    );
     let node_out = String::from_utf8_lossy(&run.stdout).trim().to_string();
     assert_eq!(d0_out, node_out);
     let _ = std::fs::remove_dir_all(&dir);
