@@ -4522,3 +4522,57 @@ fn d0_async_gen_yield_star_delegates() {
     vm.call("__anagama_toplevel__", &[]).unwrap();
     assert_eq!(vm.output, vec!["1".to_string(), "2".to_string()]);
 }
+
+/// D0 Error.stack source positions (`file:line:column`) for named calls
+/// and `new Error` sites, compared against Node on a CommonJS script.
+/// Recorded limit: user frames only (Node's internal loader frames are
+/// not modeled); anonymous/arrow frames use declaration/fallback labels.
+#[test]
+fn d0_error_stack_source_positions_vs_node() {
+    let Some(node_bin) = node_bin() else {
+        eprintln!("node unavailable: D0 stack source-position comparison skipped");
+        return;
+    };
+    let src = "function inner() { return new Error(\"deep\"); }\nfunction outer() { return inner(); }\nconst e = outer();\nconsole.log(e.stack);\nfunction rec(n) { if (n === 0) { return new Error(\"deep\"); } return rec(n - 1); }\nconst r = rec(2);\nconsole.log(r.stack);\n";
+    let dir = std::env::temp_dir().join(format!("anagama-d0-stack-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("stack.js");
+    std::fs::write(&f, src).unwrap();
+    let real = std::fs::canonicalize(&f).unwrap();
+    let outcome = anagama_syntax::parse_source_with_path_keep_await(src, &real);
+    let hard: Vec<_> = outcome
+        .errors
+        .iter()
+        .filter(|e| !e.contains("ADR-30"))
+        .collect();
+    assert!(hard.is_empty(), "parse {hard:?}");
+    let m = anagama_lower_dyn::lower_dyn(&outcome.module).unwrap();
+    let mut vm = anagama_lower_dyn::DynVm::new(&m);
+    vm.call("__anagama_toplevel__", &[]).unwrap();
+    let d0_out = vm.output.join("\n");
+
+    let run = Command::new(&node_bin).arg(&real).output().unwrap();
+    assert!(
+        run.status.success(),
+        "node {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let node_raw = String::from_utf8_lossy(&run.stdout).trim_end().to_string();
+    // Node interleaves its internal loader frames; D0 models user
+    // frames only, so drop Node's `node:internal/` lines before the
+    // exact comparison.
+    let node_out = node_raw
+        .lines()
+        .filter(|l| !l.contains("node:internal/"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(d0_out, node_out, "node:\n{node_raw}");
+    let p = real.display();
+    assert_eq!(
+        d0_out,
+        format!(
+            "Error: deep\n    at inner ({p}:1:27)\n    at outer ({p}:2:27)\n    at Object.<anonymous> ({p}:3:11)\nError: deep\n    at rec ({p}:5:41)\n    at rec ({p}:5:69)\n    at rec ({p}:5:69)\n    at Object.<anonymous> ({p}:6:11)"
+        )
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

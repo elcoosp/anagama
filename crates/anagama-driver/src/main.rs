@@ -52,9 +52,12 @@ fn real_main() -> ExitCode {
     let d0_run = cmd == "run"
         && (tier_flag.as_deref() == Some("d0") || ((coverage || profile) && tier_flag.is_none()));
     if d0_run {
-        // D0 runs async functions as native frames (await kept).
-        let outcome =
-            anagama_syntax::parse_source_with_path_keep_await(&source, std::path::Path::new(&file));
+        // D0 runs async functions as native frames (await kept). Use
+        // the resolved TS path so Error.stack positions carry a real
+        // file path, matching Node's absolute frame paths.
+        let source_path =
+            std::fs::canonicalize(&file).unwrap_or_else(|_| std::path::PathBuf::from(&file));
+        let outcome = anagama_syntax::parse_source_with_path_keep_await(&source, &source_path);
         let hard: Vec<&String> = outcome
             .errors
             .iter()
@@ -71,7 +74,7 @@ fn real_main() -> ExitCode {
                 // Big-stack thread: deep recursion (thousands of
                 // frames) works; default-thread VMs stay at the
                 // conservative MAX_CALL_DEPTH (Batch DW).
-                let base_dir = std::path::PathBuf::from(&file)
+                let base_dir = source_path
                     .parent()
                     .map(|p| p.to_path_buf())
                     .unwrap_or_else(|| std::path::PathBuf::from("."));

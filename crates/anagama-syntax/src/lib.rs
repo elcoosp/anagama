@@ -380,6 +380,23 @@ pub struct TypeAlias {
     pub exported: bool,
 }
 
+/// 1-based source position (line, UTF-16 column), matching V8 stack
+/// frame positions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceLoc {
+    pub line: u32,
+    pub column: u32,
+}
+
+/// Source positions for D0 `Error.stack` frames: function declarations
+/// keyed by their (declared) name, and call/new sites keyed by the
+/// enclosing function name and callee display label in source order.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct SourceSpanTable {
+    pub functions: Vec<(String, SourceLoc)>,
+    pub calls: Vec<(String, String, SourceLoc)>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct SyntaxModule {
     pub functions: Vec<FunctionDecl>,
@@ -419,6 +436,11 @@ pub struct SyntaxModule {
     /// used by require()'s transitive top-level-await graph check.
     #[serde(default)]
     pub static_imports: Vec<String>,
+    /// Source positions for D0 stack frames (function declarations and
+    /// call sites; recorded during conversion, spans only where oxc
+    /// gives them).
+    #[serde(default)]
+    pub source_spans: SourceSpanTable,
 }
 
 impl SyntaxModule {
@@ -548,6 +570,11 @@ struct Ctx {
     fn_decls: Vec<String>,
     /// Path of the module being converted (import.meta.url/dirname).
     module_path: Option<String>,
+    /// Recorded source positions for D0 stack frames.
+    source_spans: SourceSpanTable,
+    /// Enclosing source function names (innermost last), for attributing
+    /// call sites to the frame that contains them.
+    fn_ctx: Vec<String>,
 }
 
 /// Class element context for `super` desugar (Batch PAH51): the local
@@ -576,6 +603,53 @@ impl Ctx {
     }
     fn err(&mut self, msg: impl Into<String>) {
         self.errors.push(msg.into());
+    }
+    /// 1-based line and UTF-16 column of a byte offset in the source.
+    fn loc_of(&self, span: oxc_span::Span) -> SourceLoc {
+        let upto = &self.source.as_bytes()[..span.start.min(self.source.len() as u32) as usize];
+        let mut line = 1u32;
+        let mut line_start = 0usize;
+        for (i, b) in upto.iter().enumerate() {
+            if *b == b'\n' {
+                line += 1;
+                line_start = i + 1;
+            }
+        }
+        let column = self
+            .source
+            .get(line_start..(span.start as usize).min(self.source.len()))
+            .map(|s| s.chars().map(|c| c.len_utf16()).sum::<usize>() as u32 + 1)
+            .unwrap_or(1);
+        SourceLoc { line, column }
+    }
+    fn push_fn_ctx(&mut self, name: &str) {
+        self.fn_ctx.push(name.to_string());
+    }
+    fn pop_fn_ctx(&mut self) {
+        self.fn_ctx.pop();
+    }
+    fn record_fn_loc(&mut self, name: &str, span: oxc_span::Span) {
+        let loc = self.loc_of(span);
+        self.source_spans.functions.push((name.to_string(), loc));
+    }
+    /// Record a call/new site under the nearest enclosing named
+    /// function (or the module toplevel). Unknown callee shapes are
+    /// skipped; the table is a hint for D0 stack positions only.
+    fn record_call_site(&mut self, callee: &Expression<'_>, span: oxc_span::Span) {
+        let label = match callee {
+            Expression::Identifier(id) => id.name.to_string(),
+            Expression::StaticMemberExpression(m) => m.property.name.to_string(),
+            Expression::PrivateFieldExpression(m) => m.field.name.to_string(),
+            Expression::Super(_) => "super".to_string(),
+            _ => return,
+        };
+        let caller = self
+            .fn_ctx
+            .last()
+            .cloned()
+            .unwrap_or_else(|| "__anagama_toplevel__".to_string());
+        let loc = self.loc_of(span);
+        self.source_spans.calls.push((caller, label, loc));
     }
     fn push_scope(&mut self) {
         self.scopes.push(Vec::new());
@@ -1321,6 +1395,8 @@ fn parse_source_with_type_opts(
         live_imports: Vec::new(),
         fn_decls: Vec::new(),
         module_path: module_path.clone(),
+        source_spans: SourceSpanTable::default(),
+        fn_ctx: Vec::new(),
     };
     for d in &ret.diagnostics {
         ctx.err(format!("parse: {d}"));
@@ -1666,6 +1742,7 @@ fn parse_source_with_type_opts(
     module.has_tla = module.is_module && stmts_have_tla(&module.toplevel);
     module.live_imports = std::mem::take(&mut ctx.live_imports);
     module.functions.append(&mut ctx.hoisted);
+    module.source_spans = std::mem::take(&mut ctx.source_spans);
     ParseOutcome {
         module,
         semantic_diagnostics,
@@ -4534,6 +4611,8 @@ fn convert_function(ctx: &mut Ctx, f: &Function<'_>) -> Option<FunctionDecl> {
             .unwrap_or(false);
     ctx.strict = strict;
     ctx.push_scope();
+    ctx.record_fn_loc(&name, f.span);
+    ctx.push_fn_ctx(&name);
     let mut params = Vec::new();
     let mut defaults: Vec<Option<Expr>> = Vec::new();
     let this_name = if ctx.for_of == ForOfLowering::NativeProtocol {
@@ -4599,6 +4678,7 @@ fn convert_function(ctx: &mut Ctx, f: &Function<'_>) -> Option<FunctionDecl> {
         }
         None => Vec::new(),
     };
+    ctx.pop_fn_ctx();
     let is_async = f.r#async && ctx.async_lowering == AsyncLowering::KeepAwait;
     if f.r#async && !is_async {
         body = async_desugar(ctx, &name, body)?;
@@ -8488,6 +8568,8 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                     .unwrap_or(false);
             ctx.strict = strict;
             ctx.push_scope();
+            ctx.record_fn_loc(&name, f.span);
+            ctx.push_fn_ctx(&name);
             let (mut params, mut rest, mut defaults) = fn_param_names(ctx, &f.params);
             let this_name = if ctx.for_of == ForOfLowering::NativeProtocol {
                 let raw = format!("__this_{}", ctx.id());
@@ -8509,6 +8591,7 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                     .collect(),
                 None => Vec::new(),
             };
+            ctx.pop_fn_ctx();
             let is_async = f.r#async && ctx.async_lowering == AsyncLowering::KeepAwait;
             if f.r#async && !is_async {
                 body = async_desugar(ctx, &name, body)?;
@@ -9649,6 +9732,7 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
         Expression::NullLiteral(_) => Some(Expr::Ident("null".to_string())),
         Expression::ThisExpression(_) => Some(Expr::Ident("this".to_string())),
         Expression::NewExpression(c) => {
+            ctx.record_call_site(&c.callee, c.span);
             let callee = convert_expr(ctx, &c.callee)?;
             let args = convert_call_args(ctx, &c.arguments)?;
             Some(Expr::New(Box::new(callee), args))
@@ -10014,6 +10098,7 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
             }
         }
         Expression::CallExpression(c) => {
+            ctx.record_call_site(&c.callee, c.span);
             // `super(...)` / `super.m(...)` desugar through the class
             // context into ordinary calls (Batch PAH51).
             match &c.callee {
@@ -10441,6 +10526,10 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
             // scope so body references resolve to it instead of
             // leaking to an undeclared global (TDZ at recursion).
             let self_name = f.id.as_ref().map(|id| ctx.declare(&id.name));
+            if let Some(n) = &self_name {
+                ctx.record_fn_loc(n, f.span);
+                ctx.push_fn_ctx(n);
+            }
             let (mut params, mut rest, mut defaults) = fn_param_names(ctx, &f.params);
             let this_name = if ctx.for_of == ForOfLowering::NativeProtocol {
                 let raw = format!("__this_{}", ctx.id());
@@ -10464,6 +10553,9 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                 }
                 None => Vec::new(),
             };
+            if self_name.is_some() {
+                ctx.pop_fn_ctx();
+            }
             let is_async = f.r#async && ctx.async_lowering == AsyncLowering::KeepAwait;
             if f.r#async && !is_async {
                 body = async_desugar(ctx, "<fn-expr>", body)?;

@@ -5819,6 +5819,7 @@ fn lower_fn_full(
             lo.cur_pc = pc;
             pc += 1;
             match inst {
+                ByteInst::SetLoc(_) => {}
                 ByteInst::ConstNum(n) => {
                     let v = lo.const_f(*n);
                     lo.push(v);
@@ -19339,6 +19340,7 @@ f();
             is_module: false,
             has_tla: false,
             module_path: None,
+            locations: Vec::new(),
         };
         let lir = lower_dyn_to_lir(&m).unwrap();
         let mut vm = anagama_lir::RefVm::new(&lir);
@@ -19411,6 +19413,7 @@ f();
             is_module: false,
             has_tla: false,
             module_path: None,
+            locations: Vec::new(),
         };
         // Num x Bool has no shared capture kind and must Err explicitly.
         let e = lower_dyn_to_lir(&m).unwrap_err();
@@ -19543,6 +19546,7 @@ two(true); two(false); field(true); field(false); causesub();
             is_module: false,
             has_tla: false,
             module_path: None,
+            locations: Vec::new(),
         };
         let lir = lower_dyn_to_lir(&m).unwrap();
         let mut vm = anagama_lir::RefVm::new(&lir);
