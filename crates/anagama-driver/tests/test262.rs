@@ -3508,6 +3508,116 @@ console.log(new Uint8Array(ab).byteOffset, new Uint8Array(ab, 4).byteOffset, sub
 "#,
     ),
     (
+        "d0-dataview-float16",
+        r#"const ab = new ArrayBuffer(16);
+const dv = new DataView(ab);
+console.log(typeof dv.getFloat16, typeof dv.setFloat16);
+console.log(DataView.prototype.getFloat16.length, DataView.prototype.setFloat16.length);
+console.log(Object.getOwnPropertyNames(DataView.prototype).join(","));
+console.log(Object.getOwnPropertySymbols(DataView.prototype).map(String).join(","));
+console.log(Object.prototype.toString.call(DataView.prototype));
+const vals = [0, -0, 1, -1, 1.5, 0.1, 1 / 3, 65504, 65519, 65520, 65536, -65520, 1e-8, 2 ** -24, 2 ** -25, 2 ** -14, 1.0009765625, 1.00048828125, 1.00146484375, NaN, Infinity, -Infinity];
+for (const v of vals) {
+  dv.setFloat16(0, v, true);
+  const got = dv.getFloat16(0, true);
+  console.log(Object.is(got, -0) ? "-0" : String(got));
+}
+dv.setFloat16(0, 1.5, true);
+console.log(new Uint8Array(ab, 0, 2).join(","));
+dv.setFloat16(0, 1.5, false);
+console.log(new Uint8Array(ab, 0, 2).join(","));
+for (const [b0, b1] of [[0x00, 0x3c], [0x00, 0x7e], [0x01, 0x7e], [0xff, 0x7b], [0x00, 0xfc], [0x00, 0x80], [0x00, 0x00], [0x01, 0x04]]) {
+  new Uint8Array(ab)[0] = b0; new Uint8Array(ab)[1] = b1;
+  const be = dv.getFloat16(0, false), le = dv.getFloat16(0, true);
+  console.log(Number.isNaN(be) ? "NaN" : String(be * 16777216), Number.isNaN(le) ? "NaN" : String(le * 16777216));
+}
+try { dv.setFloat16(0, 1n); } catch (e) { console.log(e.name); }
+try { dv.setInt32(0, 1n); } catch (e) { console.log(e.name); }
+try { dv.setUint8(0, -1n); } catch (e) { console.log(e.name); }
+try { dv.getInt8(0n); } catch (e) { console.log(e.name); }
+try { new DataView(ab, 1n); } catch (e) { console.log(e.name); }
+try { Object.getOwnPropertyDescriptor(DataView.prototype, "byteLength").get.call(new Uint8Array(2)); } catch (e) { console.log(e.name); }
+console.log(dv.byteLength, dv.byteOffset, dv.buffer === ab);
+const dv2 = new DataView(ab, 4, 8);
+console.log(dv2.byteOffset, dv2.byteLength);
+"#,
+    ),
+    (
+        "d0-typed-array-prototype-audit",
+        r#"const n = new Int32Array([5, 6, 7, 8]);
+console.log(n.join(), n.join("-"), n.join(3), n.join(undefined), n.join(null));
+console.log(n.toString(), n.toString("-"));
+console.log(n.includes(6), n.includes(6, 2), n.includes(6, -3), n.includes("6"), n.includes(6n));
+console.log(n.indexOf(6), n.indexOf(6, 2), n.indexOf(6, -3), n.indexOf("6"), n.indexOf(6n));
+console.log(n.lastIndexOf(6), n.lastIndexOf(6, -3), n.lastIndexOf(6, -5), n.lastIndexOf(6, 100), n.lastIndexOf(6n, 100));
+console.log(n.findLast((x) => x > 5), n.findLastIndex((x) => x > 5), n.findLast((x) => x > 100), n.findLastIndex((x) => x > 100));
+n.findLast(function (x, i, a) { console.log(x, i, a === n); return false; });
+console.log(n.every((x) => x > 0), n.every((x) => x > 5), new Int32Array(0).every(() => false));
+console.log(n.some((x) => x > 7), n.some((x) => x > 8), new Int32Array(0).some(() => true));
+console.log(n.reduceRight((a, b) => a + "-" + b), n.reduceRight((a, b) => a - b, 100));
+console.log([...n.entries()].map((p) => p.join(":")).join(","));
+console.log([...n.keys()].join(","), [...n.values()].join(","), [...n].join(","));
+console.log(n[Symbol.iterator] === n.values);
+const b = new BigInt64Array([1n, 2n, 3n]);
+console.log([...b].join(","), [...b.entries()].map((p) => p[0] + ":" + p[1]).join(","), [...b.keys()].join(","));
+console.log(b[Symbol.iterator] === b.values, b.join(), b.toString(), b.join(2n));
+console.log(b.findLast((x) => x < 3n), b.findLastIndex((x) => x < 3n), b.includes(2n), b.indexOf(2n), b.lastIndexOf(1n));
+const u8 = new Uint8Array([1, 2, 3]);
+console.log([...u8].join(","), [...u8.entries()].map((p) => p.join(":")).join(";"), [...u8.keys()].join(","));
+console.log(u8[Symbol.iterator] === u8.values);
+const it = u8.values();
+console.log(typeof it.next, it.next().value, [...it].join(","), Object.prototype.toString.call(u8.values()));
+const m = new Int32Array([1, 2, 3]);
+const it2 = m.values(); m[1] = 9;
+console.log([...it2].join(","));
+try { n.findLast(1); } catch (e) { console.log(e.name); }
+try { n.findLastIndex(1); } catch (e) { console.log(e.name); }
+try { new Int32Array(0).reduceRight((a, b) => a + b); } catch (e) { console.log(e.name); }
+"#,
+    ),
+    (
+        "d0-typed-array-mixed-conversions",
+        r#"const big = new BigInt64Array([1n, 2n]);
+const ints = new Int32Array([1, 2]);
+const cases = [
+  ["Int32Array from big", () => new Int32Array(big)],
+  ["Uint8Array from big", () => new Uint8Array(big)],
+  ["Float64Array from big", () => new Float64Array(big)],
+  ["Uint8ClampedArray from big", () => new Uint8ClampedArray(big)],
+  ["BigInt64Array from ints", () => new BigInt64Array(ints)],
+  ["BigUint64Array from ints", () => new BigUint64Array(ints)],
+  ["Int32Array.from big", () => Int32Array.from(big)],
+  ["Uint8Array.from big", () => Uint8Array.from(big)],
+  ["Uint8Array.of big", () => Uint8Array.of(1n)],
+  ["Uint8Array ctor mix", () => new Uint8Array([1, 2n])],
+  ["Uint8Array set array", () => new Uint8Array(2).set([1n])],
+  ["Uint8Array set big", () => new Uint8Array(2).set(big)],
+  ["Uint8Array fill big", () => new Uint8Array(2).fill(1n)],
+  ["Int32Array set big", () => new Int32Array(2).set(big)],
+  ["Int32Array fill big", () => new Int32Array(2).fill(1n)],
+  ["BigInt64Array set ints", () => new BigInt64Array(2).set(ints)],
+  ["BigInt64Array fill num", () => new BigInt64Array(2).fill(1)],
+  ["Uint8Array map big", () => new Uint8Array(1).map(() => 1n)],
+  ["Int32Array map big", () => new Int32Array(1).map(() => 1n)],
+  ["BigInt64Array map num", () => new BigInt64Array(1).map(() => 1)],
+  ["BigInt64Array from map num", () => BigInt64Array.from([1], (x) => x)],
+];
+for (const [name, fn] of cases) {
+  try { fn(); console.log(name, "ok"); } catch (e) { console.log(name, e.name); }
+}
+for (const m of ["setInt8", "setUint8", "setInt16", "setUint16", "setInt32", "setUint32", "setFloat32", "setFloat64", "setFloat16"]) {
+  try { const dv = new DataView(new ArrayBuffer(8)); dv[m](0, 1n); console.log(m, "ok"); } catch (e) { console.log(m, e.name); }
+}
+for (const m of ["setBigInt64", "setBigUint64"]) {
+  try { const dv = new DataView(new ArrayBuffer(8)); dv[m](0, 1); console.log(m, "ok"); } catch (e) { console.log(m, e.name); }
+}
+console.log(new Uint8Array(ints).join(","), new Int32Array(new Uint8Array([1, 2])).join(","));
+console.log(new BigInt64Array(BigInt64Array.from([1, 2], (x) => BigInt(x))).join(","));
+console.log(new Uint8Array([1.9, -1, 257]).join(","), new Uint8Array(Array.from(big).map(Number)).join(","));
+console.log(Uint8Array.from([1n], (x) => 1).join(","), Uint8Array.from("12").join(","));
+"#,
+    ),
+    (
         "d0-typed-array-copy-methods",
         r#"const n = new Int16Array([5, 1, 4, 1]);
 console.log(n.toSorted().join(","), n.join(","));
