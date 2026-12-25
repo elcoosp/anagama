@@ -7069,9 +7069,19 @@ fn arr_method_value(
     method: &str,
     args: &[Value],
 ) -> Result<Value, DynFlow> {
+    let arr = Value::Arr(a.clone());
+    // RegExp.prototype.toString over the boxed regex representation.
+    if method == "toString"
+        && let Some((pat, flags)) = DynVm::regex_of(&arr)
+    {
+        return Ok(Value::Str(format!(
+            "/{}/{}",
+            inspect_regex_source(&pat),
+            flags
+        )));
+    }
     // PAH49: mutators on an array carrying integrity constraints take
     // the checked (throwing) path; ordinary arrays keep the fast path.
-    let arr = Value::Arr(a.clone());
     if matches!(
         method,
         "push" | "pop" | "shift" | "unshift" | "splice" | "reverse"
@@ -7463,12 +7473,22 @@ fn str_method_arity(name: &str) -> usize {
     }
 }
 
-/// lastIndex of a RegExp value (an Arr); 0 when absent.
+/// lastIndex of a RegExp value (an Arr), coerced with ToLength; 0
+/// when absent or not coercible to a positive number.
 fn regex_last_index(v: Option<&Value>) -> usize {
     match v {
         Some(Value::Arr(a)) => match a.borrow().prop("lastIndex") {
-            Some(Value::Num(n)) => n.max(0.0) as usize,
-            _ => 0,
+            Some(val) => {
+                let n = to_number_js(&val);
+                if n.is_nan() || n <= 0.0 {
+                    0
+                } else if n.is_infinite() {
+                    usize::MAX
+                } else {
+                    n.min(usize::MAX as f64) as usize
+                }
+            }
+            None => 0,
         },
         _ => 0,
     }
@@ -13197,6 +13217,34 @@ impl<'m> DynVm<'m> {
         }
     }
 
+    /// `indices.groups` object: one entry per named group, an
+    /// `[start, end]` UTF-16 span array or undefined when it did not
+    /// participate.
+    fn make_named_indices_obj(&mut self, entries: Vec<(String, Option<(usize, usize)>)>) -> Value {
+        let names: Vec<String> = entries.iter().map(|(n, _)| n.clone()).collect();
+        let shape_id = {
+            let mut shapes = self.shapes.borrow_mut();
+            match shapes.iter().position(|s| *s == names) {
+                Some(i) => i as u32,
+                None => {
+                    shapes.push(names);
+                    (shapes.len() - 1) as u32
+                }
+            }
+        };
+        let fields: Vec<Value> = entries
+            .into_iter()
+            .map(|(_, span)| match span {
+                Some((s, e)) => Self::arr_value(vec![Value::Num(s as f64), Value::Num(e as f64)]),
+                None => Value::Void,
+            })
+            .collect();
+        Value::Obj {
+            shape: Rc::new(Cell::new(shape_id)),
+            fields: Rc::new(RefCell::new(fields)),
+        }
+    }
+
     /// Feed a String-method result into the stack. A JS error message
     /// ("TypeError: ...") unwinds to the nearest catch handler rather
     /// than aborting the D0 run; subset errors stay fatal.
@@ -13295,12 +13343,33 @@ impl<'m> DynVm<'m> {
         start_at: usize,
         exec_mode: bool,
     ) -> Result<(Value, usize), String> {
-        let (v, next, named) = anagama_interp::regex::exec_value_with_groups(
+        let (v, next, named, spans, names) = anagama_interp::regex::exec_value_with_groups_full(
             pattern, flags, subject, global, start_at, exec_mode,
         )?;
-        if let (Value::Arr(a), Some(named)) = (&v, named) {
-            let groups = self.make_groups_obj(named);
-            a.borrow_mut().set_prop("groups", groups);
+        if let Value::Arr(a) = &v {
+            if let Some(named) = named {
+                let groups = self.make_groups_obj(named);
+                a.borrow_mut().set_prop("groups", groups);
+            }
+            if flags.contains('d')
+                && let Some(Value::Arr(idx)) = a.borrow().prop("indices")
+                && names.iter().skip(1).any(|n| n.is_some())
+            {
+                let mut entries: Vec<(String, Option<(usize, usize)>)> = Vec::new();
+                for (i, n) in names.iter().enumerate().skip(1) {
+                    let Some(name) = n else { continue };
+                    let span = spans.get(i).copied().flatten();
+                    if let Some(entry) = entries.iter_mut().find(|(k, _)| k == name) {
+                        if entry.1.is_none() {
+                            entry.1 = span;
+                        }
+                    } else {
+                        entries.push((name.clone(), span));
+                    }
+                }
+                let groups = self.make_named_indices_obj(entries);
+                idx.borrow_mut().set_prop("groups", groups);
+            }
         }
         Ok((v, next))
     }
@@ -36624,12 +36693,10 @@ impl<'m> DynVm<'m> {
                         // Batch GE: lastIndex read/update (g/y).
                         // Non-global, non-sticky regexes ignore it.
                         let anchored = flags.contains('g') || flags.contains('y');
-                        let start_at = match &recv {
-                            Value::Arr(a) if anchored => match a.borrow().prop("lastIndex") {
-                                Some(Value::Num(n)) => n.max(0.0) as usize,
-                                _ => 0,
-                            },
-                            _ => 0,
+                        let start_at = if anchored {
+                            regex_last_index(Some(&recv))
+                        } else {
+                            0
                         };
                         let (r, next) = self.regex_exec_value(
                             &pattern,
@@ -39209,13 +39276,7 @@ impl<'m> DynVm<'m> {
                         // leaves lastIndex at 0 after the final miss.
                         let sticky = flags.contains('y');
                         let start_at = if sticky && !global {
-                            match &argv[0] {
-                                Value::Arr(a) => match a.borrow().prop("lastIndex") {
-                                    Some(Value::Num(n)) => n.max(0.0) as usize,
-                                    _ => 0,
-                                },
-                                _ => 0,
-                            }
+                            regex_last_index(argv.first())
                         } else {
                             0
                         };
@@ -39452,13 +39513,7 @@ impl<'m> DynVm<'m> {
                         // leaves lastIndex at 0 after the final miss.
                         let sticky = flags.contains('y');
                         let start_at = if sticky && !global {
-                            match &argv[0] {
-                                Value::Arr(a) => match a.borrow().prop("lastIndex") {
-                                    Some(Value::Num(n)) => n.max(0.0) as usize,
-                                    _ => 0,
-                                },
-                                _ => 0,
-                            }
+                            regex_last_index(argv.first())
                         } else {
                             0
                         };
@@ -39930,7 +39985,7 @@ impl<'m> DynVm<'m> {
                             // on tagged regex values.
                             match Self::regex_of(&obj) {
                                 Some((pat, flags)) => match name.as_str() {
-                                    "source" => Value::Str(pat),
+                                    "source" => Value::Str(inspect_regex_source(&pat)),
                                     "flags" => Value::Str(flags),
                                     "global" => Value::Bool(flags.contains('g')),
                                     "ignoreCase" => Value::Bool(flags.contains('i')),

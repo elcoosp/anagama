@@ -30,7 +30,10 @@
 //! offsets stay exact; the recorded divergence is the text of the
 //! unpaired half.
 
+mod props;
+
 use crate::{ArrVal, Value};
+use props::Property;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -1285,6 +1288,401 @@ fn rewrite_unicode_classes(pattern: &str) -> String {
     out
 }
 
+/// Whether a v-mode pattern needs the backtracking engine on syntax
+/// grounds: an empty class `[]`/`[^]` (the regex crate rejects empty
+/// classes), or a `\q{...}` string class (the backtracking engine
+/// implements longest-string matching and reports set operations on
+/// string classes explicitly).
+fn has_empty_v_class(chars: &[char]) -> bool {
+    let mut i = 0usize;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => {
+                if chars.get(i + 1) == Some(&'q') && chars.get(i + 2) == Some(&'{') {
+                    return true;
+                }
+                i += 2;
+            }
+            '[' => {
+                let mut j = i + 1;
+                if chars.get(j) == Some(&'^') {
+                    j += 1;
+                }
+                if chars.get(j) == Some(&']') {
+                    return true;
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+/// End index just past a quantifier starting at `i`, if one starts there.
+fn quantifier_end(chars: &[char], i: usize) -> Option<usize> {
+    match chars.get(i)? {
+        '*' | '+' | '?' => Some(i + 1),
+        '{' => {
+            let mut j = i + 1;
+            let start = j;
+            while chars.get(j).is_some_and(|c| c.is_ascii_digit()) {
+                j += 1;
+            }
+            if j == start {
+                return None;
+            }
+            if chars.get(j) == Some(&',') {
+                j += 1;
+                while chars.get(j).is_some_and(|c| c.is_ascii_digit()) {
+                    j += 1;
+                }
+            }
+            (chars.get(j) == Some(&'}')).then_some(j + 1)
+        }
+        _ => None,
+    }
+}
+
+/// Token kinds for v-flag class syntax validation.
+#[derive(Clone, Copy, PartialEq)]
+enum VTokKind {
+    Single,
+    Set,
+    Dash,
+    And,
+    Sub,
+}
+
+/// Validate one class starting at `start` (`chars[start] == '['`) and
+/// return the index just past its closing `]`.
+fn validate_class_syntax(
+    chars: &[char],
+    start: usize,
+    unicode: bool,
+    vflag: bool,
+) -> Result<usize, String> {
+    let mut i = start + 1;
+    if chars.get(i) == Some(&'^') {
+        i += 1;
+    }
+    if chars.get(i) == Some(&']') {
+        return Ok(i + 1);
+    }
+    let mut toks: Vec<VTokKind> = Vec::new();
+    while i < chars.len() {
+        match chars[i] {
+            ']' => {
+                let mut k = 0;
+                while k < toks.len() {
+                    if vflag
+                        && matches!(toks[k], VTokKind::And | VTokKind::Sub)
+                        && (k == 0
+                            || k + 1 == toks.len()
+                            || matches!(toks[k - 1], VTokKind::And | VTokKind::Sub)
+                            || matches!(toks[k + 1], VTokKind::And | VTokKind::Sub))
+                    {
+                        return Err(
+                            "SyntaxError: invalid set operation in character class".to_string()
+                        );
+                    }
+                    k += 1;
+                }
+                if vflag {
+                    let mut k = 0;
+                    while k < toks.len() {
+                        match toks[k] {
+                            VTokKind::Dash => {
+                                let ok = k > 0
+                                    && k + 1 < toks.len()
+                                    && toks[k - 1] == VTokKind::Single
+                                    && toks[k + 1] == VTokKind::Single;
+                                if !ok {
+                                    return Err(
+                                        "SyntaxError: invalid character in character class"
+                                            .to_string(),
+                                    );
+                                }
+                                k += 1;
+                            }
+                            VTokKind::Single
+                                if k + 2 < toks.len()
+                                    && toks[k + 1] == VTokKind::Dash
+                                    && toks[k + 2] == VTokKind::Single =>
+                            {
+                                if (k > 0 && matches!(toks[k - 1], VTokKind::And | VTokKind::Sub))
+                                    || (k + 3 < toks.len()
+                                        && matches!(toks[k + 3], VTokKind::And | VTokKind::Sub))
+                                {
+                                    return Err(
+                                        "SyntaxError: invalid set operation in character class"
+                                            .to_string(),
+                                    );
+                                }
+                                k += 3;
+                            }
+                            _ => k += 1,
+                        }
+                    }
+                } else if unicode {
+                    // u mode still forbids a class escape as a range bound.
+                    for (k, t) in toks.iter().enumerate() {
+                        if *t == VTokKind::Dash {
+                            let prev = k.checked_sub(1).map(|p| toks[p]);
+                            let next = toks.get(k + 1).copied();
+                            if prev == Some(VTokKind::Set) || next == Some(VTokKind::Set) {
+                                return Err(
+                                    "SyntaxError: invalid character class range".to_string()
+                                );
+                            }
+                        }
+                    }
+                }
+                return Ok(i + 1);
+            }
+            '\\' => {
+                i += 1;
+                let Some(&e) = chars.get(i) else {
+                    return Err("SyntaxError: \\ at end of pattern".to_string());
+                };
+                if e == 'q' && vflag && chars.get(i + 1) == Some(&'{') {
+                    i += 2;
+                    while i < chars.len() && chars[i] != '}' {
+                        if chars[i] == '\\' {
+                            i += 1;
+                        }
+                        i += 1;
+                    }
+                    i += 1;
+                    toks.push(VTokKind::Set);
+                } else if e == 'p' || e == 'P' {
+                    i += 1;
+                    if unicode && chars.get(i) == Some(&'{') {
+                        while i < chars.len() && chars[i] != '}' {
+                            i += 1;
+                        }
+                        i += 1;
+                    }
+                    toks.push(VTokKind::Set);
+                } else if matches!(e, 'd' | 'D' | 'w' | 'W' | 's' | 'S') {
+                    i += 1;
+                    toks.push(VTokKind::Set);
+                } else {
+                    i += 1;
+                    if e == 'u' && chars.get(i) == Some(&'{') {
+                        while i < chars.len() && chars[i] != '}' {
+                            i += 1;
+                        }
+                        i += 1;
+                    } else if e == 'u' || e == 'x' {
+                        i += if e == 'u' { 4 } else { 2 };
+                    } else if e == 'c' {
+                        i += 1;
+                    }
+                    toks.push(VTokKind::Single);
+                }
+            }
+            '[' if vflag => {
+                i = validate_class_syntax(chars, i, unicode, vflag)?;
+                toks.push(VTokKind::Set);
+            }
+            '&' if vflag && chars.get(i + 1) == Some(&'&') => {
+                i += 2;
+                toks.push(VTokKind::And);
+            }
+            '-' if vflag && chars.get(i + 1) == Some(&'-') => {
+                i += 2;
+                toks.push(VTokKind::Sub);
+            }
+            '|' if vflag && chars.get(i + 1) == Some(&'|') => {
+                return Err("SyntaxError: invalid character in character class".to_string());
+            }
+            '-' => {
+                i += 1;
+                toks.push(VTokKind::Dash);
+            }
+            _ => {
+                i += 1;
+                toks.push(VTokKind::Single);
+            }
+        }
+    }
+    Err("SyntaxError: unterminated character class".to_string())
+}
+
+/// Syntax validation the regex crate is too permissive about (or that
+/// our fast path would otherwise let through), plus escapes the
+/// backtracking engine must handle (\\c, \\0).
+fn validate_regex_syntax(pattern: &str, unicode: bool, vflag: bool) -> Result<bool, String> {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut i = 0usize;
+    let mut force_bt = false;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => {
+                i += 1;
+                let Some(&e) = chars.get(i) else {
+                    return Err("SyntaxError: \\ at end of pattern".to_string());
+                };
+                if e == 'p' || e == 'P' {
+                    i += 1;
+                    if unicode && chars.get(i) == Some(&'{') {
+                        while i < chars.len() && chars[i] != '}' {
+                            i += 1;
+                        }
+                        i += 1;
+                    }
+                    continue;
+                }
+                if e == 'q' && unicode {
+                    return Err("SyntaxError: invalid escape \\q outside a class".to_string());
+                }
+                if e == 'u' {
+                    i += 1;
+                    if chars.get(i) == Some(&'{') {
+                        while i < chars.len() && chars[i] != '}' {
+                            i += 1;
+                        }
+                        i += 1;
+                    } else {
+                        i += 4;
+                    }
+                    continue;
+                }
+                if e == 'x' {
+                    i += 3;
+                    continue;
+                }
+                if (e == 'c' || e == '0') && unicode {
+                    force_bt = true;
+                }
+                if e == 'b' || e == 'B' {
+                    if quantifier_end(&chars, i + 1).is_some() {
+                        return Err("SyntaxError: nothing to repeat".to_string());
+                    }
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+            }
+            '[' => {
+                i = validate_class_syntax(&chars, i, unicode, vflag)?;
+            }
+            ']' | '}' if unicode => {
+                return Err("SyntaxError: lone quantifier bracket".to_string());
+            }
+            '{' if unicode => {
+                if let Some(end) = quantifier_end(&chars, i) {
+                    i = end;
+                } else {
+                    return Err("SyntaxError: lone quantifier bracket".to_string());
+                }
+            }
+            '^' | '$' => {
+                if quantifier_end(&chars, i + 1).is_some() {
+                    return Err("SyntaxError: nothing to repeat".to_string());
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    Ok(force_bt)
+}
+
+/// Validate `\p{...}` / `\P{...}` escapes in a `u`/`v` pattern with the
+/// ECMAScript alias rules and report whether the pattern needs the
+/// backtracking engine (a property of strings, or a Unicode 17 property
+/// the regex crate does not know).
+fn validate_properties(pattern: &str, vflag: bool, icase: bool) -> Result<bool, String> {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut i = 0usize;
+    let mut force_bt = false;
+    while i < chars.len() {
+        if chars[i] != '\\' {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        let Some(&e) = chars.get(i) else {
+            break;
+        };
+        // A lone surrogate escape (or surrogate pair) in u/v mode needs
+        // the backtracking engine: the regex crate cannot express it.
+        if e == 'u' {
+            if chars.get(i + 1) == Some(&'{') {
+                let mut j = i + 2;
+                let mut v: u32 = 0;
+                while j < chars.len() && chars[j].is_ascii_hexdigit() {
+                    v = v
+                        .saturating_mul(16)
+                        .saturating_add(chars[j].to_digit(16).unwrap_or(0));
+                    j += 1;
+                }
+                if (0xD800..=0xDFFF).contains(&v) {
+                    force_bt = true;
+                }
+            } else if let Some(v) = hex4(&chars, i + 1)
+                && (0xD800..=0xDFFF).contains(&v)
+            {
+                force_bt = true;
+            }
+            i += 1;
+            continue;
+        }
+        if e != 'p' && e != 'P' {
+            i += 1;
+            continue;
+        }
+        let negated = e == 'P';
+        i += 1;
+        if chars.get(i) != Some(&'{') {
+            return Err("SyntaxError: invalid property escape".to_string());
+        }
+        i += 1;
+        let start = i;
+        while i < chars.len() && chars[i] != '}' {
+            i += 1;
+        }
+        if i >= chars.len() {
+            return Err("SyntaxError: unterminated property escape".to_string());
+        }
+        let name: String = chars[start..i].iter().collect();
+        i += 1;
+        let Some(prop) = props::resolve(&name) else {
+            return Err(format!(
+                "SyntaxError: invalid property name \\{}{{{}}}",
+                if negated { 'P' } else { 'p' },
+                name
+            ));
+        };
+        match prop {
+            Property::CodePoint(_) => {
+                // JS closes a negated property escape under `i` before
+                // complementing in a way the regex crate does not model.
+                if icase && negated {
+                    force_bt = true;
+                }
+            }
+            Property::Ranges(_) => force_bt = true,
+            Property::Strings(_) => {
+                if negated {
+                    return Err(format!(
+                        "SyntaxError: properties of strings cannot be negated: \\P{{{name}}}"
+                    ));
+                }
+                if !vflag {
+                    return Err(format!(
+                        "SyntaxError: property of strings requires the v flag: \\p{{{name}}}"
+                    ));
+                }
+                force_bt = true;
+            }
+        }
+    }
+    Ok(force_bt)
+}
+
 /// Compile a JS regex (subset) via the regex crate. Non-`u`/`v`
 /// patterns are translated to run over a UTF-16 code-unit view;
 /// `u`/`v` patterns keep scalar semantics. Patterns with lookaround or
@@ -1307,7 +1705,19 @@ pub fn compile(pattern: &str, flags: &str) -> Result<JsRegex, String> {
     if !dup.is_empty() && !duplicate_names_valid(&chars) {
         return Err("SyntaxError: duplicate capture group name".to_string());
     }
-    if bt_needed(&chars, ncap, named) || has_repeated_captures(&chars) {
+    let prop_force_bt = if unicode {
+        validate_properties(pattern, flags.contains('v'), flags.contains('i'))?
+    } else {
+        false
+    };
+    let syntax_force_bt = validate_regex_syntax(pattern, unicode, flags.contains('v'))?;
+    let empty_v_class = flags.contains('v') && has_empty_v_class(&chars);
+    if bt_needed(&chars, ncap, named)
+        || has_repeated_captures(&chars)
+        || prop_force_bt
+        || syntax_force_bt
+        || empty_v_class
+    {
         let mut p = BtParser {
             chars: &chars,
             i: 0,
@@ -1421,7 +1831,10 @@ pub fn compile(pattern: &str, flags: &str) -> Result<JsRegex, String> {
                         // made only of `\q` items is a set of strings,
                         // which the regex crate cannot express as a
                         // class; lower it to an alternation.
-                        if vflag && let Some((alts, rest, next)) = v_class_strings(&chars, i) {
+                        if vflag && let Some((mut alts, rest, next)) = v_class_strings(&chars, i) {
+                            // A class set of strings matches the longest
+                            // string that fits, so try longer items first.
+                            alts.sort_by_key(|a| std::cmp::Reverse(a.chars().count()));
                             fixed.push_str("(?:");
                             for (k, a) in alts.iter().enumerate() {
                                 if k > 0 {
@@ -1687,6 +2100,30 @@ pub fn exec_value_with_groups(
     start_at: usize,
     exec_mode: bool,
 ) -> Result<(Value, usize, NamedGroups), String> {
+    let (v, next, named, _, _) =
+        exec_value_with_groups_full(pattern, flags, subject, global, start_at, exec_mode)?;
+    Ok((v, next, named))
+}
+
+/// Full exec result: match value (`indices` attached when the `d`
+/// flag is set, with the named `indices.groups` entry left for the VM),
+/// next lastIndex, named strings, capture spans and capture names.
+pub type ExecFull = (
+    Value,
+    usize,
+    NamedGroups,
+    Vec<Option<(usize, usize)>>,
+    Vec<Option<String>>,
+);
+
+pub fn exec_value_with_groups_full(
+    pattern: &str,
+    flags: &str,
+    subject: &str,
+    global: bool,
+    start_at: usize,
+    exec_mode: bool,
+) -> Result<ExecFull, String> {
     let re = compile(pattern, flags)?;
     // lastIndex only participates for global/sticky regexes;
     // a plain /a/ starts at 0 no matter what lastIndex holds.
@@ -1723,30 +2160,38 @@ pub fn exec_value_with_groups(
                 .collect();
         }
         if all.is_empty() {
-            return Ok((Value::Null, 0, None));
+            return Ok((Value::Null, 0, None, Vec::new(), Vec::new()));
         }
-        return Ok((Value::Arr(Rc::new(RefCell::new(ArrVal::new(all)))), 0, None));
+        return Ok((
+            Value::Arr(Rc::new(RefCell::new(ArrVal::new(all)))),
+            0,
+            None,
+            Vec::new(),
+            Vec::new(),
+        ));
     }
     // A lastIndex past the end means no match (RegExpBuiltinExec resets
     // lastIndex and returns null); clamping would re-match the empty tail.
     if start_at > total {
-        return Ok((Value::Null, 0, None));
+        return Ok((Value::Null, 0, None, Vec::new(), Vec::new()));
     }
     match re.captures_at(subject, start_at) {
-        None => Ok((Value::Null, 0, None)),
+        None => Ok((Value::Null, 0, None, Vec::new(), Vec::new())),
         Some(caps) => {
             let (start, end) = caps.span(0).unwrap();
             // Sticky is an anchored match: a hit later in the
             // subject means failure at this lastIndex.
             if flags.contains('y') && start != start_at {
-                return Ok((Value::Null, 0, None));
+                return Ok((Value::Null, 0, None, Vec::new(), Vec::new()));
             }
             let mut elems: Vec<Value> = Vec::new();
+            let mut spans: Vec<Option<(usize, usize)>> = Vec::new();
             for i in 0..caps.len() {
                 match caps.get(i) {
                     Some(m) => elems.push(Value::Str(m.to_string())),
                     None => elems.push(Value::Void),
                 }
+                spans.push(caps.span(i));
             }
             let mut av = ArrVal::new(elems);
             // `match.index` is a UTF-16 code-unit offset (Node); the
@@ -1754,8 +2199,32 @@ pub fn exec_value_with_groups(
             av.set_prop("index", Value::Num(start as f64));
             av.set_prop("input", Value::Str(subject.to_string()));
             let groups = named_groups(&re, &caps);
+            if flags.contains('d') {
+                let idx_elems: Vec<Value> = spans
+                    .iter()
+                    .map(|span| match span {
+                        Some((s, e)) => Value::Arr(Rc::new(RefCell::new(ArrVal::new(vec![
+                            Value::Num(*s as f64),
+                            Value::Num(*e as f64),
+                        ])))),
+                        None => Value::Void,
+                    })
+                    .collect();
+                let mut iav = ArrVal::new(idx_elems);
+                if groups.is_some() {
+                    iav.set_prop("groups", Value::Void);
+                }
+                av.set_prop("indices", Value::Arr(Rc::new(RefCell::new(iav))));
+            }
             let next = if anchored { end } else { start_at };
-            Ok((Value::Arr(Rc::new(RefCell::new(av))), next, groups))
+            let names = re.names.clone();
+            Ok((
+                Value::Arr(Rc::new(RefCell::new(av))),
+                next,
+                groups,
+                spans,
+                names,
+            ))
         }
     }
 }
@@ -2100,13 +2569,19 @@ fn class_expr_of(c: BtClass) -> ClassExpr {
 
 /// A JS character class in the engine's symbol space: a union of code
 /// point ranges and property escapes, optionally negated, or a full
-/// predicate expression for v-mode set notation.
+/// predicate expression for v-mode set notation. A v-mode class may
+/// also contain properties of strings (emoji sequences); those are
+/// matched as multi-symbol alternatives.
 #[derive(Debug, Clone)]
 struct BtClass {
     negated: bool,
     ranges: Vec<(u32, u32)>,
     /// Property escapes as (negated, `^\p{Name}$`).
     props: Vec<(bool, regex::Regex)>,
+    /// Properties of strings: lists of sequence tables.
+    seqs: Vec<&'static [&'static [&'static str]]>,
+    /// v-mode `\q{...}` string alternatives as symbol sequences.
+    raw_seqs: Vec<Vec<u32>>,
     /// v-mode set expression; when present it is the membership
     /// predicate (and `negated` is already folded in).
     expr: Option<Box<ClassExpr>>,
@@ -2118,6 +2593,8 @@ impl BtClass {
             negated: false,
             ranges: Vec::new(),
             props: Vec::new(),
+            seqs: Vec::new(),
+            raw_seqs: Vec::new(),
             expr: None,
         }
     }
@@ -2137,6 +2614,66 @@ impl BtClass {
         self.props.iter().any(|(neg, re)| re.is_match(s) != *neg)
     }
 
+    /// Longest property-of-strings sequence matching at `pos` (or
+    /// ending at `pos` in reverse). Returns the far end of the span.
+    fn seq_end(&self, syms: &[u32], pos: usize, rev: bool) -> Option<usize> {
+        let mut best: Option<usize> = None;
+        for tables in &self.seqs {
+            for table in tables.iter() {
+                for seq in table.iter() {
+                    let len = seq.chars().count();
+                    if len == 0 {
+                        continue;
+                    }
+                    let eq = if rev {
+                        pos >= len
+                            && seq
+                                .chars()
+                                .map(|c| c as u32)
+                                .eq(syms[pos - len..pos].iter().copied())
+                    } else {
+                        pos + len <= syms.len()
+                            && seq
+                                .chars()
+                                .map(|c| c as u32)
+                                .eq(syms[pos..pos + len].iter().copied())
+                    };
+                    if !eq {
+                        continue;
+                    }
+                    let far = if rev { pos - len } else { pos + len };
+                    best = Some(match best {
+                        Some(b) if rev => b.min(far),
+                        Some(b) => b.max(far),
+                        None => far,
+                    });
+                }
+            }
+        }
+        for seq in &self.raw_seqs {
+            let len = seq.len();
+            if len == 0 {
+                continue;
+            }
+            let eq = if rev {
+                pos >= len && syms[pos - len..pos].iter().copied().eq(seq.iter().copied())
+            } else {
+                pos + len <= syms.len()
+                    && syms[pos..pos + len].iter().copied().eq(seq.iter().copied())
+            };
+            if !eq {
+                continue;
+            }
+            let far = if rev { pos - len } else { pos + len };
+            best = Some(match best {
+                Some(b) if rev => b.min(far),
+                Some(b) => b.max(far),
+                None => far,
+            });
+        }
+        best
+    }
+
     fn contains(&self, c: u32) -> bool {
         self.raw_contains(c) != self.negated
     }
@@ -2147,9 +2684,37 @@ impl BtClass {
         if !case.icase {
             return self.contains(c);
         }
-        bt_case_variants(c, case.unicode)
+        // Case closure applies to the positive set; a negated class is
+        // its complement, so `[^a]` with `i` rejects `A` as well.
+        let in_set = bt_case_variants(c, case.unicode)
             .iter()
-            .any(|&v| self.contains(v))
+            .any(|&v| self.raw_contains(v));
+        in_set != self.negated
+    }
+}
+
+/// One-symbol or longer sequence match of a class atom. A class that
+/// holds properties of strings prefers the longest matching string.
+fn bt_class_atom_end(
+    cl: &BtClass,
+    case: BtCase,
+    syms: &[u32],
+    pos: usize,
+    rev: bool,
+) -> Option<usize> {
+    let seq = cl.seq_end(syms, pos, rev);
+    let single = if rev {
+        pos.checked_sub(1).and_then(|p| {
+            let c = *syms.get(p)?;
+            cl.matches(c, case).then_some(p)
+        })
+    } else {
+        syms.get(pos)
+            .and_then(|&c| cl.matches(c, case).then_some(pos + 1))
+    };
+    match (seq, single) {
+        (Some(a), Some(b)) => Some(if rev { a.min(b) } else { a.max(b) }),
+        (a, b) => a.or(b),
     }
 }
 
@@ -2564,7 +3129,14 @@ impl<'a> BtParser<'a> {
             let Some(last) = atoms.pop() else {
                 return Err("SyntaxError: nothing to repeat".to_string());
             };
-            if self.unicode && matches!(&last, BtNode::Assert(_) | BtNode::Look { .. }) {
+            let bad_quantified = match &last {
+                BtNode::Assert(_) => true,
+                BtNode::Look { kind, .. } => {
+                    self.unicode || matches!(kind, BtLook::Behind | BtLook::BehindNot)
+                }
+                _ => false,
+            };
+            if bad_quantified {
                 return Err("SyntaxError: nothing to repeat".to_string());
             }
             atoms.push(BtNode::Repeat {
@@ -2658,6 +3230,7 @@ impl<'a> BtParser<'a> {
             }
             '(' => self.parse_group(),
             '*' | '+' | '?' => Err("SyntaxError: nothing to repeat".to_string()),
+            '}' if self.unicode => Err("SyntaxError: lone quantifier bracket".to_string()),
             _ => {
                 self.i += 1;
                 Ok(self.lit(c))
@@ -2892,6 +3465,9 @@ impl<'a> BtParser<'a> {
                 self.i += 2;
                 return Ok(vec![self.lit_unit(v)]);
             }
+            if self.unicode {
+                return Err("SyntaxError: incomplete \\c escape".to_string());
+            }
             self.i += 1;
             return Ok(vec![self.lit_unit('c' as u16)]);
         }
@@ -2922,6 +3498,18 @@ impl<'a> BtParser<'a> {
             return Err("SyntaxError: invalid Unicode escape".to_string());
         }
         if let Some(v) = hex4(self.chars, self.i + 1) {
+            if self.unicode && (0xD800..=0xDBFF).contains(&v) {
+                let next = self.i + 5;
+                if self.chars.get(next) == Some(&'\\')
+                    && self.chars.get(next + 1) == Some(&'u')
+                    && let Some(lo) = hex4(self.chars, next + 2)
+                    && (0xDC00..=0xDFFF).contains(&lo)
+                {
+                    let cp = 0x10000 + (((v as u32) - 0xD800) << 10) + ((lo as u32) - 0xDC00);
+                    self.i = next + 6;
+                    return Ok(self.code_point_nodes(cp));
+                }
+            }
             self.i += 5;
             return Ok(if self.unicode {
                 self.code_point_nodes(v as u32)
@@ -2937,11 +3525,11 @@ impl<'a> BtParser<'a> {
     /// cannot occur in our string values; it degrades to U+FFFD like
     /// the fast path does.
     fn code_point_nodes(&self, v: u32) -> Vec<BtNode> {
-        let v = if (0xD800..=0xDFFF).contains(&v) {
-            0xFFFD
-        } else {
-            v
-        };
+        if (0xD800..=0xDFFF).contains(&v) {
+            // A lone surrogate cannot occur in our UTF-8 string values;
+            // match it never rather than confusing it with U+FFFD.
+            return vec![BtNode::Atom(BtAtom::Class(BtClass::empty(), self.case()))];
+        }
         vec![BtNode::Atom(BtAtom::Lit(v, self.case()))]
     }
 
@@ -3059,10 +3647,46 @@ impl<'a> BtParser<'a> {
         if !closed {
             return Err("SyntaxError: unterminated property escape".to_string());
         }
-        let re = regex::Regex::new(&format!("^\\p{{{name}}}$"))
-            .map_err(|e| format!("SyntaxError: invalid property escape \\p{{{name}}}: {e}"))?;
+        let prop = props::resolve(&name)
+            .ok_or_else(|| format!("SyntaxError: invalid property escape \\p{{{name}}}"))?;
         let mut cl = BtClass::empty();
-        cl.props.push((negated, re));
+        match prop {
+            Property::CodePoint(canon) => {
+                // In v mode with `i` a negated property complements the
+                // case-closed positive set (Node v26); fold that into
+                // the predicate so it stays correct inside set algebra.
+                let v_neg_i = negated && self.vflag && self.icase;
+                let src = if v_neg_i {
+                    format!("^(?i)\\p{{{canon}}}$")
+                } else {
+                    format!("^\\p{{{canon}}}$")
+                };
+                let re = regex::Regex::new(&src).map_err(|e| {
+                    format!("SyntaxError: invalid property escape \\p{{{name}}}: {e}")
+                })?;
+                cl.props.push((negated, re));
+            }
+            Property::Ranges(ranges) => {
+                if negated {
+                    cl.ranges = complement_ranges(ranges, 0x10FFFF);
+                } else {
+                    cl.ranges.extend_from_slice(ranges);
+                }
+            }
+            Property::Strings(tables) => {
+                if negated {
+                    return Err(format!(
+                        "SyntaxError: properties of strings cannot be negated: \\P{{{name}}}"
+                    ));
+                }
+                if !self.vflag {
+                    return Err(format!(
+                        "SyntaxError: property of strings requires the v flag: \\p{{{name}}}"
+                    ));
+                }
+                cl.seqs.push(tables);
+            }
+        }
         Ok(cl)
     }
 
@@ -3099,6 +3723,7 @@ impl<'a> BtParser<'a> {
         enum VTok {
             Unit(u32),
             Set(BtClass),
+            Strings(Vec<Vec<u32>>),
             Dash,
             And,
             Sub,
@@ -3116,14 +3741,80 @@ impl<'a> BtParser<'a> {
                     toks.push(VTok::Set(cl));
                 }
                 Some('\\') => {
-                    self.i += 1;
-                    let mut items = Vec::new();
-                    self.class_escape_char(&mut items)?;
-                    for it in items {
-                        match it {
-                            ClItem::Unit(u) => toks.push(VTok::Unit(u)),
-                            ClItem::Set(c) => toks.push(VTok::Set(c)),
-                            ClItem::Dash => toks.push(VTok::Dash),
+                    if self.chars.get(self.i + 1) == Some(&'q')
+                        && self.chars.get(self.i + 2) == Some(&'{')
+                    {
+                        self.i += 3; // past '\q{'
+                        let mut alts: Vec<Vec<u32>> = Vec::new();
+                        let mut cur: Vec<u32> = Vec::new();
+                        while let Some(c) = self.peek() {
+                            self.i += 1;
+                            match c {
+                                '}' => {
+                                    alts.push(std::mem::take(&mut cur));
+                                    break;
+                                }
+                                '|' => alts.push(std::mem::take(&mut cur)),
+                                '\\' => {
+                                    let e = self.peek().ok_or_else(|| {
+                                        "SyntaxError: \\ at end of pattern".to_string()
+                                    })?;
+                                    self.i += 1;
+                                    let v = match e {
+                                        'n' => Some(0x0A),
+                                        'r' => Some(0x0D),
+                                        't' => Some(0x09),
+                                        'f' => Some(0x0C),
+                                        'v' => Some(0x0B),
+                                        'x' => hex2(self.chars, self.i).map(|h| {
+                                            self.i += 2;
+                                            h as u32
+                                        }),
+                                        'u' => {
+                                            if self.chars.get(self.i) == Some(&'{') {
+                                                let mut j = self.i + 1;
+                                                let mut v: u32 = 0;
+                                                let mut any = false;
+                                                while j < self.chars.len()
+                                                    && self.chars[j].is_ascii_hexdigit()
+                                                {
+                                                    v = v.saturating_mul(16).saturating_add(
+                                                        self.chars[j].to_digit(16).unwrap_or(0),
+                                                    );
+                                                    j += 1;
+                                                    any = true;
+                                                }
+                                                if any && self.chars.get(j) == Some(&'}') {
+                                                    self.i = j + 1;
+                                                    Some(v)
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                hex4(self.chars, self.i).map(|h| {
+                                                    self.i += 4;
+                                                    h as u32
+                                                })
+                                            }
+                                        }
+                                        _ => Some(e as u32),
+                                    };
+                                    cur.push(v.unwrap_or(e as u32));
+                                }
+                                c => cur.push(c as u32),
+                            }
+                        }
+                        toks.push(VTok::Strings(alts));
+                    } else {
+                        self.i += 1;
+                        let mut items = Vec::new();
+                        self.class_escape_char(&mut items)?;
+                        for it in items {
+                            match it {
+                                ClItem::Unit(u) => toks.push(VTok::Unit(u)),
+                                ClItem::Set(c) => toks.push(VTok::Set(c)),
+                                ClItem::Dash => toks.push(VTok::Dash),
+                            }
                         }
                     }
                 }
@@ -3156,6 +3847,35 @@ impl<'a> BtParser<'a> {
                     }
                 }
             }
+        }
+        if toks.is_empty() {
+            let mut cl = BtClass::empty();
+            cl.negated = negated;
+            return Ok(cl);
+        }
+        let mut string_tables: Vec<&'static [&'static [&'static str]]> = Vec::new();
+        let mut raw_seqs: Vec<Vec<u32>> = Vec::new();
+        let mut has_set_op = false;
+        for t in &toks {
+            match t {
+                VTok::Set(cl) => {
+                    string_tables.extend(cl.seqs.iter().copied());
+                    raw_seqs.extend(cl.raw_seqs.iter().cloned());
+                }
+                VTok::Strings(alts) => raw_seqs.extend(alts.iter().cloned()),
+                VTok::And | VTok::Sub => has_set_op = true,
+                _ => {}
+            }
+        }
+        let has_strings = !string_tables.is_empty() || !raw_seqs.is_empty();
+        if has_strings && negated {
+            return Err("SyntaxError: negated character class may contain strings".to_string());
+        }
+        if has_strings && has_set_op {
+            return Err(
+                "SyntaxError: v-flag set operations on properties of strings are unsupported (subset)"
+                    .to_string(),
+            );
         }
         enum Part {
             Set(ClassExpr),
@@ -3199,7 +3919,20 @@ impl<'a> BtParser<'a> {
                     parts.push(Part::Set(class_expr_of(cl.clone())));
                     k += 1;
                 }
+                VTok::Strings(_) => {
+                    k += 1;
+                }
             }
+        }
+        if has_strings && parts.is_empty() {
+            return Ok(BtClass {
+                negated: false,
+                ranges: Vec::new(),
+                props: Vec::new(),
+                seqs: string_tables,
+                raw_seqs,
+                expr: Some(Box::new(ClassExpr::Ranges(Vec::new()))),
+            });
         }
         // Left fold: union binds tighter than && / --.
         let mut result: Option<ClassExpr> = None;
@@ -3247,6 +3980,16 @@ impl<'a> BtParser<'a> {
             }
             None => r,
         };
+        if !string_tables.is_empty() || !raw_seqs.is_empty() {
+            return Ok(BtClass {
+                negated: false,
+                ranges: Vec::new(),
+                props: Vec::new(),
+                seqs: string_tables,
+                raw_seqs,
+                expr: Some(Box::new(out)),
+            });
+        }
         if negated {
             out = ClassExpr::Not(Box::new(out));
         }
@@ -3254,6 +3997,8 @@ impl<'a> BtParser<'a> {
             negated: false,
             ranges: Vec::new(),
             props: Vec::new(),
+            seqs: Vec::new(),
+            raw_seqs: Vec::new(),
             expr: Some(Box::new(out)),
         })
     }
@@ -3341,6 +4086,8 @@ impl<'a> BtParser<'a> {
             negated,
             ranges,
             props,
+            seqs: Vec::new(),
+            raw_seqs: Vec::new(),
             expr: None,
         })
     }
@@ -3525,9 +4272,55 @@ fn bt_emit_repeat(
     }
 }
 
+/// Expand a class carrying string properties / `\q` alternatives into
+/// an ordered alternation (longest strings first) so the backtracking
+/// engine can retry shorter alternatives when the rest of the pattern
+/// fails.
+fn bt_class_alternation(cl: &BtClass, case: BtCase) -> Option<BtNode> {
+    if cl.seqs.is_empty() && cl.raw_seqs.is_empty() {
+        return None;
+    }
+    let mut seqs: Vec<Vec<u32>> = Vec::new();
+    for tables in &cl.seqs {
+        for table in tables.iter() {
+            for seq in table.iter() {
+                seqs.push(seq.chars().map(|c| c as u32).collect());
+            }
+        }
+    }
+    seqs.extend(cl.raw_seqs.iter().cloned());
+    seqs.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    let mut alts: Vec<BtNode> = seqs
+        .into_iter()
+        .map(|seq| {
+            BtNode::Seq(
+                seq.into_iter()
+                    .map(|cp| BtNode::Atom(BtAtom::Lit(cp, case)))
+                    .collect(),
+            )
+        })
+        .collect();
+    if cl.expr.is_some() || !cl.ranges.is_empty() || !cl.props.is_empty() {
+        let mut single = cl.clone();
+        single.seqs.clear();
+        single.raw_seqs.clear();
+        alts.push(BtNode::Atom(BtAtom::Class(single, case)));
+    }
+    Some(match alts.len() {
+        0 => BtNode::Empty,
+        1 => alts.pop().unwrap_or(BtNode::Empty),
+        _ => BtNode::Alt(alts),
+    })
+}
+
 fn bt_emit(node: &BtNode, out: &mut Vec<BtInst>, base: usize, next_scratch: &mut usize) {
     match node {
         BtNode::Empty => {}
+        BtNode::Atom(BtAtom::Class(cl, case)) if !cl.seqs.is_empty() || !cl.raw_seqs.is_empty() => {
+            if let Some(alt) = bt_class_alternation(cl, *case) {
+                bt_emit(&alt, out, base, next_scratch);
+            }
+        }
         BtNode::Atom(a) => out.push(BtInst::Char(a.clone())),
         BtNode::Assert(a) => out.push(BtInst::Assert(*a)),
         BtNode::Look { prog, kind } => out.push(BtInst::Look {
@@ -3588,6 +4381,11 @@ fn bt_emit(node: &BtNode, out: &mut Vec<BtInst>, base: usize, next_scratch: &mut
 fn bt_emit_rev(node: &BtNode, out: &mut Vec<BtInst>, base: usize, next_scratch: &mut usize) {
     match node {
         BtNode::Empty => {}
+        BtNode::Atom(BtAtom::Class(cl, case)) if !cl.seqs.is_empty() || !cl.raw_seqs.is_empty() => {
+            if let Some(alt) = bt_class_alternation(cl, *case) {
+                bt_emit_rev(&alt, out, base, next_scratch);
+            }
+        }
         BtNode::Atom(a) => out.push(BtInst::CharRev(a.clone())),
         BtNode::Assert(a) => out.push(BtInst::Assert(*a)),
         BtNode::Look { prog, kind } => out.push(BtInst::Look {
@@ -3653,21 +4451,27 @@ fn bt_compile_main(node: &BtNode, base: usize, next_scratch: &mut usize) -> Vec<
 // ---------- matcher ----------
 
 fn bt_atom_end(atom: &BtAtom, syms: &[u32], pos: usize) -> Option<usize> {
+    if let BtAtom::Class(cl, case) = atom {
+        return bt_class_atom_end(cl, *case, syms, pos, false);
+    }
     let c = *syms.get(pos)?;
     let ok = match atom {
         BtAtom::Lit(x, case) => bt_lit_eq(c, *x, *case),
-        BtAtom::Class(cl, case) => cl.matches(c, *case),
+        BtAtom::Class(_, _) => unreachable!(),
         BtAtom::Dot(dot_all) => *dot_all || !is_line_terminator_cp(c),
     };
     if ok { Some(pos + 1) } else { None }
 }
 
 fn bt_atom_end_rev(atom: &BtAtom, syms: &[u32], pos: usize) -> Option<usize> {
+    if let BtAtom::Class(cl, case) = atom {
+        return bt_class_atom_end(cl, *case, syms, pos, true);
+    }
     let prev = pos.checked_sub(1)?;
     let c = *syms.get(prev)?;
     let ok = match atom {
         BtAtom::Lit(x, case) => bt_lit_eq(c, *x, *case),
-        BtAtom::Class(cl, case) => cl.matches(c, *case),
+        BtAtom::Class(_, _) => unreachable!(),
         BtAtom::Dot(dot_all) => *dot_all || !is_line_terminator_cp(c),
     };
     if ok { Some(prev) } else { None }
