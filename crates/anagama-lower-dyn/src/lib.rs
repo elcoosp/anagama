@@ -1045,6 +1045,9 @@ impl Lower {
                     || n == "Uint32Array"
                     || n == "Float32Array"
                     || n == "Float64Array"
+                    || n == "BigInt64Array"
+                    || n == "BigUint64Array"
+                    || n == "DataView"
                     || n == "escape"
                     || n == "unescape"
                     || n == "setTimeout"
@@ -1135,6 +1138,9 @@ impl Lower {
                             "Uint32Array" => 72,
                             "Float32Array" => 73,
                             "Float64Array" => 74,
+                            "BigInt64Array" => 77,
+                            "BigUint64Array" => 78,
+                            "DataView" => 79,
                             "escape" => 75,
                             "unescape" => 76,
                             "WeakRef" => 46,
@@ -1348,6 +1354,9 @@ impl Lower {
                         | "Uint32Array"
                         | "Float32Array"
                         | "Float64Array"
+                        | "BigInt64Array"
+                        | "BigUint64Array"
+                        | "DataView"
                         | "escape"
                         | "unescape"
                         | "setTimeout"
@@ -2351,6 +2360,9 @@ impl Lower {
                             | "Uint32Array"
                             | "Float32Array"
                             | "Float64Array"
+                            | "BigInt64Array"
+                            | "BigUint64Array"
+                            | "DataView"
                             | "escape"
                             | "unescape"
                             | "Buffer"
@@ -3468,6 +3480,9 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
             "Uint32Array",
             "Float32Array",
             "Float64Array",
+            "BigInt64Array",
+            "BigUint64Array",
+            "DataView",
             "escape",
             "unescape",
             "setTimeout",
@@ -4580,6 +4595,8 @@ enum TaKind {
     Uint32,
     Float32,
     Float64,
+    BigInt64,
+    BigUint64,
 }
 
 impl TaKind {
@@ -4594,6 +4611,8 @@ impl TaKind {
             TaKind::Uint32 => "Uint32Array",
             TaKind::Float32 => "Float32Array",
             TaKind::Float64 => "Float64Array",
+            TaKind::BigInt64 => "BigInt64Array",
+            TaKind::BigUint64 => "BigUint64Array",
         }
     }
 
@@ -4608,6 +4627,8 @@ impl TaKind {
             TaKind::Uint32 => "[object Uint32Array]",
             TaKind::Float32 => "[object Float32Array]",
             TaKind::Float64 => "[object Float64Array]",
+            TaKind::BigInt64 => "[object BigInt64Array]",
+            TaKind::BigUint64 => "[object BigUint64Array]",
         }
     }
 
@@ -4616,7 +4637,7 @@ impl TaKind {
             TaKind::Int8 | TaKind::Uint8 | TaKind::Uint8Clamped => 1,
             TaKind::Int16 | TaKind::Uint16 => 2,
             TaKind::Int32 | TaKind::Uint32 | TaKind::Float32 => 4,
-            TaKind::Float64 => 8,
+            TaKind::Float64 | TaKind::BigInt64 | TaKind::BigUint64 => 8,
         }
     }
 
@@ -4631,6 +4652,8 @@ impl TaKind {
             TaKind::Float32 => 0xFFFF_FD16,
             TaKind::Float64 => 0xFFFF_FD17,
             TaKind::Uint8 => 0xFFFF_FFA9,
+            TaKind::BigInt64 => 0xFFFF_FD1A,
+            TaKind::BigUint64 => 0xFFFF_FD1B,
         }
     }
 
@@ -4645,6 +4668,8 @@ impl TaKind {
             0xFFFF_FD15 => Some(TaKind::Uint32),
             0xFFFF_FD16 => Some(TaKind::Float32),
             0xFFFF_FD17 => Some(TaKind::Float64),
+            0xFFFF_FD1A => Some(TaKind::BigInt64),
+            0xFFFF_FD1B => Some(TaKind::BigUint64),
             _ => None,
         }
     }
@@ -4660,7 +4685,21 @@ impl TaKind {
             "Uint32Array" => Some(TaKind::Uint32),
             "Float32Array" => Some(TaKind::Float32),
             "Float64Array" => Some(TaKind::Float64),
+            "BigInt64Array" => Some(TaKind::BigInt64),
+            "BigUint64Array" => Some(TaKind::BigUint64),
             _ => None,
+        }
+    }
+
+    fn is_bigint(self) -> bool {
+        matches!(self, TaKind::BigInt64 | TaKind::BigUint64)
+    }
+
+    fn zero_value(self) -> Value {
+        if self.is_bigint() {
+            Value::BigInt(Rc::new(anagama_interp::BigIntVal::zero()))
+        } else {
+            Value::Num(0.0)
         }
     }
 
@@ -4711,12 +4750,131 @@ impl TaKind {
             TaKind::Uint32 => to_uint(32),
             TaKind::Float32 => (n as f32) as f64,
             TaKind::Float64 => n,
+            TaKind::BigInt64 | TaKind::BigUint64 => n,
         }
     }
 
-    fn convert(self, v: &Value) -> Value {
-        Value::Num(self.conv_num(to_number_js(v)))
+    /// Element conversion: numbers for numeric kinds, wrapped BigInts
+    /// for BigInt64Array/BigUint64Array. Mixing a Number into a BigInt
+    /// kind (or vice versa) is a TypeError, as in ToBigInt/ToNumber.
+    fn try_convert(self, v: &Value) -> Result<Value, String> {
+        if self.is_bigint() {
+            let b = to_bigint_js(v)?;
+            let w = match self {
+                TaKind::BigInt64 => b.as_int_n(64),
+                _ => b.as_uint_n(64),
+            }
+            .unwrap_or_else(anagama_interp::BigIntVal::zero);
+            return Ok(Value::BigInt(Rc::new(w)));
+        }
+        if matches!(v, Value::BigInt(_)) {
+            return Err("Cannot convert a BigInt value to a number".to_string());
+        }
+        Ok(Value::Num(self.conv_num(to_number_js(v))))
     }
+
+    /// Sort comparator (comparefn undefined): numeric ordering, or
+    /// BigInt ordering for BigInt64Array/BigUint64Array. NaN compares
+    /// equal so it keeps its relative position.
+    fn compare_elems(self, a: &Value, b: &Value) -> f64 {
+        if self.is_bigint() {
+            let (Value::BigInt(x), Value::BigInt(y)) = (a, b) else {
+                return 0.0;
+            };
+            return match x.cmp(y) {
+                std::cmp::Ordering::Less => -1.0,
+                std::cmp::Ordering::Equal => 0.0,
+                std::cmp::Ordering::Greater => 1.0,
+            };
+        }
+        let x = to_number_js(a);
+        let y = to_number_js(b);
+        if x.is_nan() || y.is_nan() {
+            0.0
+        } else if x < y {
+            -1.0
+        } else if x > y {
+            1.0
+        } else {
+            0.0
+        }
+    }
+
+    fn decode_one(self, c: &[u8]) -> Value {
+        match self {
+            TaKind::Int8 => Value::Num((c[0] as i8) as f64),
+            TaKind::Uint8 | TaKind::Uint8Clamped => Value::Num(c[0] as f64),
+            TaKind::Int16 => Value::Num(i16::from_le_bytes([c[0], c[1]]) as f64),
+            TaKind::Uint16 => Value::Num(u16::from_le_bytes([c[0], c[1]]) as f64),
+            TaKind::Int32 => Value::Num(i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64),
+            TaKind::Uint32 => Value::Num(u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64),
+            TaKind::Float32 => Value::Num(f32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64),
+            TaKind::Float64 => Value::Num(f64::from_le_bytes([
+                c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7],
+            ])),
+            TaKind::BigInt64 => Value::BigInt(Rc::new(anagama_interp::BigIntVal::from_i64(
+                i64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]),
+            ))),
+            TaKind::BigUint64 => Value::BigInt(Rc::new(anagama_interp::BigIntVal::from_u64(
+                u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]),
+            ))),
+        }
+    }
+
+    fn decode_buffer(self, bytes: &[Value], off: usize, len: usize) -> Vec<Value> {
+        let raw: Vec<u8> = bytes.iter().map(to_uint8).collect();
+        let sz = self.bytes();
+        let mut out = Vec::with_capacity(len);
+        for i in 0..len {
+            let p = off + i * sz;
+            if p + sz > raw.len() {
+                out.push(self.decode_one(&vec![0u8; sz]));
+                continue;
+            }
+            out.push(self.decode_one(&raw[p..p + sz]));
+        }
+        out
+    }
+}
+
+/// ToBigInt for typed-array element conversion.
+fn to_bigint_js(v: &Value) -> Result<anagama_interp::BigIntVal, String> {
+    match v {
+        Value::BigInt(b) => Ok((**b).clone()),
+        Value::Bool(b) => Ok(anagama_interp::BigIntVal::from_i64(if *b { 1 } else { 0 })),
+        Value::Str(s) => anagama_interp::BigIntVal::parse(s)
+            .ok_or_else(|| format!("Cannot convert {s} to a BigInt")),
+        Value::Cell(c) => to_bigint_js(&c.borrow().clone()),
+        Value::Num(n) => Err(format!("Cannot convert {n} to a BigInt")),
+        Value::Null => Err("Cannot convert null to a BigInt".to_string()),
+        Value::Void | Value::Tdz | Value::Hole => {
+            Err("Cannot convert undefined to a BigInt".to_string())
+        }
+        other => Err(format!("Cannot convert {} to a BigInt", other.kind_name())),
+    }
+}
+
+/// Live element snapshot for a buffer-backed non-u8 typed array;
+/// reads through the shared ArrayBuffer so views created over the
+/// same buffer stay coherent.
+fn ta_live_elems(v: &Value) -> Option<Vec<Value>> {
+    let Value::Arr(a) = v else { return None };
+    let b = a.borrow();
+    let kind = match b.prop("__anagama_ta_kind") {
+        Some(Value::Str(s)) => TaKind::from_name(&s)?,
+        _ => return None,
+    };
+    let buf = b.prop("__anagama_ta_buffer")?;
+    let off = match b.prop("__anagama_ta_byteOffset") {
+        Some(Value::Num(n)) => n.max(0.0) as usize,
+        _ => 0,
+    };
+    let len = b.elems.len();
+    let Value::Arr(bu) = buf else {
+        return None;
+    };
+    let bytes = bu.borrow().elems.clone();
+    Some(kind.decode_buffer(&bytes, off, len))
 }
 
 fn ta_encode_bytes(kind: TaKind, elems: &[Value]) -> Vec<u8> {
@@ -4732,6 +4890,16 @@ fn ta_encode_bytes(kind: TaKind, elems: &[Value]) -> Vec<u8> {
             TaKind::Uint32 => out.extend_from_slice(&(n as u32).to_le_bytes()),
             TaKind::Float32 => out.extend_from_slice(&(n as f32).to_le_bytes()),
             TaKind::Float64 => out.extend_from_slice(&n.to_le_bytes()),
+            TaKind::BigInt64 | TaKind::BigUint64 => {
+                let b = match v {
+                    Value::BigInt(b) => (**b).clone(),
+                    other => {
+                        to_bigint_js(other).unwrap_or_else(|_| anagama_interp::BigIntVal::zero())
+                    }
+                };
+                let w = b.as_uint_n(64).and_then(|x| x.to_u64()).unwrap_or(0);
+                out.extend_from_slice(&w.to_le_bytes());
+            }
         }
     }
     out
@@ -6668,6 +6836,9 @@ fn live_elems(v: &Value) -> Vec<Value> {
             _ => Vec::new(),
         };
     }
+    if let Some(elems) = ta_live_elems(v) {
+        return elems;
+    }
     match v {
         Value::Arr(a) => a.borrow().elems.clone(),
         _ => Vec::new(),
@@ -7762,6 +7933,22 @@ fn arr_method_value(
             a.borrow_mut().elems.reverse();
             Ok(Value::Arr(a.clone()))
         }
+        "toString" | "toLocaleString" => {
+            let sep = match args.first() {
+                Some(Value::Str(s)) => s.clone(),
+                None | Some(Value::Void) => ",".to_string(),
+                Some(other) => other.to_display(),
+            };
+            let elems = live_elems(&Value::Arr(a.clone()));
+            let parts: Vec<String> = elems
+                .iter()
+                .map(|v| match v {
+                    Value::Null | Value::Void | Value::Hole => String::new(),
+                    other => other.to_display(),
+                })
+                .collect();
+            Ok(Value::Str(parts.join(&sep)))
+        }
         other => Err(format!("D0 unsupported array method {other}").into()),
     }
 }
@@ -8656,6 +8843,7 @@ fn dyn_eq(a: &Value, b: &Value) -> bool {
         ) => Rc::ptr_eq(h1, h2) && r1 == r2,
         (Value::Fn(a), Value::Fn(b)) => Rc::ptr_eq(a, b),
         (Value::Cell(a), Value::Cell(b)) => Rc::ptr_eq(a, b),
+        (Value::BigInt(x), Value::BigInt(y)) => x == y,
         _ => false,
     }
 }
@@ -11029,15 +11217,13 @@ impl<'m> DynVm<'m> {
         }
         match v {
             // Batch PAF: iteration materializes holes to undefined.
-            Value::Arr(a) => Ok(a
-                .borrow()
-                .elems
-                .iter()
+            Value::Arr(_) => Ok(live_elems(v)
+                .into_iter()
                 .map(|v| {
                     if matches!(v, Value::Hole) {
                         Value::Void
                     } else {
-                        v.clone()
+                        v
                     }
                 })
                 .collect()),
@@ -11435,10 +11621,17 @@ impl<'m> DynVm<'m> {
             && kind != TaKind::Uint8
         {
             if let Some(i) = anagama_interp::array_index_of(idx) {
-                if let Value::Arr(a) = arr {
-                    let mut b = a.borrow_mut();
-                    if i < b.elems.len() {
-                        b.elems[i] = kind.convert(&val);
+                let len = match arr {
+                    Value::Arr(a) => a.borrow().elems.len(),
+                    _ => 0,
+                };
+                if i < len {
+                    let converted = self.ta_convert(kind, &val)?;
+                    if !self.ta_write_elem(arr, i, &converted)
+                        && let Value::Arr(a) = arr
+                        && let Some(slot) = a.borrow_mut().elems.get_mut(i)
+                    {
+                        *slot = converted;
                     }
                 }
                 return Ok(());
@@ -12083,6 +12276,9 @@ impl<'m> DynVm<'m> {
     /// with the array as receiver instead of leaking the raw pair.
     /// Holes normalize to undefined; plain data elements pass through.
     fn arr_elem_read(&mut self, arr: &Value, i: usize) -> Result<Value, DynFlow> {
+        if Self::ta_view_parts(arr).is_some() {
+            return Ok(self.ta_read_elem(arr, i).unwrap_or(Value::Void));
+        }
         let raw = match arr {
             Value::Arr(a) => a.borrow().elems.get(i).cloned().unwrap_or(Value::Hole),
             _ => Value::Hole,
@@ -14473,6 +14669,7 @@ impl<'m> DynVm<'m> {
                         let is_promise_wrapper = names.iter().any(|n| n == "__promise_id");
                         let is_text_encoder = names.iter().any(|n| n == "__anagama_textencoder");
                         let is_text_decoder = names.iter().any(|n| n == "__anagama_textdecoder");
+                        let is_dataview = names.iter().any(|n| n == "__anagama_dataview");
                         let is_str_wrapper = cn >= 1
                             && core_is(cn - 1, "length")
                             && (0..cn - 1).all(|j| names[core[j]] == j.to_string())
@@ -14526,6 +14723,8 @@ impl<'m> DynVm<'m> {
                             "[object TextEncoder]"
                         } else if is_text_decoder {
                             "[object TextDecoder]"
+                        } else if is_dataview {
+                            "[object DataView]"
                         } else if is_error {
                             "[object Error]"
                         } else {
@@ -18407,7 +18606,8 @@ impl<'m> DynVm<'m> {
                 let recv_prefixed = |fv: &Value| -> bool {
                     matches!(fv, Value::Fn(cl) if (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
                         || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
-                            || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func) || (0xFFFF_FD20..=0xFFFF_FD33).contains(&cl.func)
+                            || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func) || (0xFFFF_FD20..=0xFFFF_FD38).contains(&cl.func)
+                            || (0xFFFF_FD60..=0xFFFF_FD75).contains(&cl.func)
                             || (0xFFFF_FE98..=0xFFFF_FE9B).contains(&cl.func)
                             || (0xFFFF_FEC1..=0xFFFF_FEC4).contains(&cl.func)
                             || (0xFFFF_FEA6..=0xFFFF_FEA9).contains(&cl.func)
@@ -18477,7 +18677,8 @@ impl<'m> DynVm<'m> {
                 let recv_prefixed = |fv: &Value| -> bool {
                     matches!(fv, Value::Fn(cl) if (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
                         || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
-                            || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func) || (0xFFFF_FD20..=0xFFFF_FD33).contains(&cl.func)
+                            || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func) || (0xFFFF_FD20..=0xFFFF_FD38).contains(&cl.func)
+                            || (0xFFFF_FD60..=0xFFFF_FD75).contains(&cl.func)
                             || (0xFFFF_FE98..=0xFFFF_FE9B).contains(&cl.func)
                             || (0xFFFF_FEC1..=0xFFFF_FEC4).contains(&cl.func)
                             || (0xFFFF_FEA6..=0xFFFF_FEA9).contains(&cl.func)
@@ -19326,7 +19527,26 @@ impl<'m> DynVm<'m> {
                     ))],
                 )));
             }
-            0xFFFF_FD20..=0xFFFF_FD33 => return self.ta_method(code, argv),
+            0xFFFF_FD1A | 0xFFFF_FD1B => {
+                let kind = TaKind::from_ctor_code(code).unwrap_or(TaKind::BigInt64);
+                return Err(DynFlow::Throw(self.make_error(
+                    0xFFFF_FF91,
+                    &[Value::Str(format!(
+                        "Constructor {} requires 'new'",
+                        kind.name()
+                    ))],
+                )));
+            }
+            0xFFFF_FD20..=0xFFFF_FD38 => return self.ta_method(code, argv),
+            0xFFFF_FD58 => {
+                return Err(DynFlow::Throw(self.make_error(
+                    0xFFFF_FF91,
+                    &[Value::Str(
+                        "Constructor DataView requires 'new'".to_string(),
+                    )],
+                )));
+            }
+            0xFFFF_FD60..=0xFFFF_FD75 => return self.dataview_method(code, argv),
             0xFFFF_FD01 => {
                 // Proxy is not callable without `new` (spec); its
                 // `.revocable` static is a recorded subset gap.
@@ -19499,6 +19719,11 @@ impl<'m> DynVm<'m> {
             ("keys", 0xFFFF_FE4F),
             ("values", 0xFFFF_FE50),
             ("entries", 0xFFFF_FE51),
+            ("sort", 0xFFFF_FD34),
+            ("toSorted", 0xFFFF_FD35),
+            ("toReversed", 0xFFFF_FD36),
+            ("toSpliced", 0xFFFF_FD37),
+            ("with", 0xFFFF_FD38),
         ] {
             let f = self.sentinel_cached(code);
             let _ = self.dyn_field_set(&m, name, f);
@@ -19551,6 +19776,8 @@ impl<'m> DynVm<'m> {
             TaKind::Float32 => 0xFFFF_FC16,
             TaKind::Float64 => 0xFFFF_FC17,
             TaKind::Uint8 => 0xFFFF_FC18,
+            TaKind::BigInt64 => 0xFFFF_FC19,
+            TaKind::BigUint64 => 0xFFFF_FC1A,
         };
         if let Some(v) = self.closure_cache0.get(&key) {
             return v.clone();
@@ -19568,57 +19795,175 @@ impl<'m> DynVm<'m> {
         m
     }
 
+    fn ta_convert(&mut self, kind: TaKind, v: &Value) -> Result<Value, DynFlow> {
+        kind.try_convert(v)
+            .map_err(|m| self.throw_class_str(&format!("TypeError: {m}")))
+    }
+
     /// Construct a typed-array instance from raw source values.
-    fn make_typed_array(&mut self, kind: TaKind, elems: Vec<Value>) -> Value {
+    fn make_typed_array(&mut self, kind: TaKind, elems: Vec<Value>) -> Result<Value, DynFlow> {
         if kind == TaKind::Uint8 {
             let bytes: Vec<u8> = elems.iter().map(to_uint8).collect();
             let v = self.make_uint8(&bytes);
             let proto = self.uint8_proto();
             self.set_proto_link(&v, proto);
-            return v;
+            return Ok(v);
         }
-        let converted: Vec<Value> = elems.iter().map(|v| kind.convert(v)).collect();
+        let mut converted: Vec<Value> = Vec::with_capacity(elems.len());
+        for v in &elems {
+            converted.push(self.ta_convert(kind, v)?);
+        }
         let mut av = anagama_interp::ArrVal::new(converted);
         av.set_prop("__anagama_ta_kind", Value::Str(kind.name().to_string()));
         let v = Value::Arr(Rc::new(RefCell::new(av)));
         let proto = self.ta_proto(kind);
         self.set_proto_link(&v, proto);
-        v
+        Ok(v)
     }
 
     fn ta_decode_buffer(kind: TaKind, bytes: &[Value], off: usize, len: usize) -> Vec<Value> {
-        let raw: Vec<u8> = bytes.iter().map(to_uint8).collect();
-        let mut out = Vec::with_capacity(len);
-        let sz = kind.bytes();
-        for i in 0..len {
-            let p = off + i * sz;
-            if p + sz > raw.len() {
-                out.push(Value::Num(0.0));
-                continue;
-            }
-            let c = &raw[p..p + sz];
-            let n = match kind {
-                TaKind::Int8 => (c[0] as i8) as f64,
-                TaKind::Uint8 | TaKind::Uint8Clamped => c[0] as f64,
-                TaKind::Int16 => i16::from_le_bytes([c[0], c[1]]) as f64,
-                TaKind::Uint16 => u16::from_le_bytes([c[0], c[1]]) as f64,
-                TaKind::Int32 => i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64,
-                TaKind::Uint32 => u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64,
-                TaKind::Float32 => f32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64,
-                TaKind::Float64 => {
-                    f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])
-                }
-            };
-            out.push(Value::Num(n));
+        kind.decode_buffer(bytes, off, len)
+    }
+
+    /// Backing ArrayBuffer + byte offset + element count for a
+    /// non-Uint8 typed-array view. Uint8Array keeps its own byte-view
+    /// mechanism (`byte_view_window`).
+    fn ta_view_parts(v: &Value) -> Option<(Value, usize, usize, TaKind)> {
+        let kind = Self::ta_kind_of(v)?;
+        if kind == TaKind::Uint8 {
+            return None;
         }
-        out
+        let Value::Arr(a) = v else { return None };
+        let b = a.borrow();
+        let buf = b.prop("__anagama_ta_buffer")?;
+        let off = match b.prop("__anagama_ta_byteOffset") {
+            Some(Value::Num(n)) => n.max(0.0) as usize,
+            _ => 0,
+        };
+        Some((buf, off, b.elems.len(), kind))
+    }
+
+    fn ta_refresh_from_buffer(&self, v: &Value) {
+        let Some((buf, off, len, kind)) = Self::ta_view_parts(v) else {
+            return;
+        };
+        let Value::Arr(bu) = buf else { return };
+        let bytes = bu.borrow().elems.clone();
+        let decoded = kind.decode_buffer(&bytes, off, len);
+        if let Value::Arr(a) = v {
+            a.borrow_mut().elems = decoded;
+        }
+    }
+
+    /// Write the whole view snapshot back into its backing buffer.
+    fn ta_flush_to_buffer(&self, v: &Value) {
+        let Some((buf, off, len, kind)) = Self::ta_view_parts(v) else {
+            return;
+        };
+        let Value::Arr(a) = v else { return };
+        let elems = a.borrow().elems.clone();
+        let bytes = ta_encode_bytes(kind, &elems);
+        if let Value::Arr(bu) = buf {
+            let mut b = bu.borrow_mut();
+            for i in 0..len * kind.bytes() {
+                if let Some(byte) = bytes.get(i)
+                    && let Some(slot) = b.elems.get_mut(off + i)
+                {
+                    *slot = Value::Num(*byte as f64);
+                }
+            }
+        }
+    }
+
+    /// Single-element read through a shared backing buffer (O(1)).
+    fn ta_read_elem(&self, v: &Value, i: usize) -> Option<Value> {
+        let (buf, off, len, kind) = Self::ta_view_parts(v)?;
+        if i >= len {
+            return None;
+        }
+        let sz = kind.bytes();
+        let p = off + i * sz;
+        let Value::Arr(bu) = buf else { return None };
+        let b = bu.borrow();
+        let mut c = [0u8; 8];
+        for (j, slot) in c.iter_mut().enumerate().take(sz) {
+            *slot = match b.elems.get(p + j) {
+                Some(v) => to_uint8(v),
+                None => 0,
+            };
+        }
+        Some(kind.decode_one(&c[..sz]))
+    }
+
+    /// Single-element write: update the view snapshot and the shared
+    /// backing buffer bytes (little-endian).
+    fn ta_write_elem(&self, v: &Value, i: usize, elem: &Value) -> bool {
+        let Some((buf, off, len, kind)) = Self::ta_view_parts(v) else {
+            return false;
+        };
+        if i >= len {
+            return false;
+        }
+        let sz = kind.bytes();
+        let bytes = ta_encode_bytes(kind, std::slice::from_ref(elem));
+        if let Value::Arr(bu) = buf {
+            let mut b = bu.borrow_mut();
+            for (j, byte) in bytes.iter().enumerate().take(sz) {
+                if let Some(slot) = b.elems.get_mut(off + i * sz + j) {
+                    *slot = Value::Num(*byte as f64);
+                }
+            }
+        }
+        if let Value::Arr(a) = v {
+            let mut b = a.borrow_mut();
+            if let Some(slot) = b.elems.get_mut(i) {
+                *slot = elem.clone();
+            }
+        }
+        true
+    }
+
+    /// Lazily create the backing ArrayBuffer for a directly-constructed
+    /// typed array, returning the existing one when already attached.
+    fn ta_ensure_buffer(&mut self, v: &Value) -> Option<Value> {
+        let kind = Self::ta_kind_of(v)?;
+        if kind == TaKind::Uint8 {
+            return None;
+        }
+        let Value::Arr(a) = v else { return None };
+        if let Some(buf) = a.borrow().prop("__anagama_ta_buffer") {
+            return Some(buf);
+        }
+        let elems = a.borrow().elems.clone();
+        let bytes = ta_encode_bytes(kind, &elems);
+        let len = bytes.len();
+        let mut av =
+            anagama_interp::ArrVal::new(bytes.into_iter().map(|b| Value::Num(b as f64)).collect());
+        av.set_prop("__anagama_arraybuffer", Value::Bool(true));
+        av.set_prop("byteLength", Value::Num(len as f64));
+        let holder = Value::Arr(Rc::new(RefCell::new(av)));
+        let ab_ctor = self.arraybuffer_ctor();
+        if let Value::Fn(ab_cl) = &ab_ctor {
+            let proto = self.ensure_proto(ab_cl);
+            self.set_proto_link(&holder, proto);
+        }
+        if let Value::Arr(a) = v {
+            let mut b = a.borrow_mut();
+            b.set_prop("__anagama_ta_buffer", holder.clone());
+            b.set_prop("__anagama_ta_byteOffset", Value::Num(0.0));
+        }
+        Some(holder)
     }
 
     /// Source values for a typed-array constructor or `.set`.
     fn ta_source_elems(&mut self, src: &Value) -> Result<Vec<Value>, DynFlow> {
         if let Some(ak) = Self::ta_kind_of(src)
-            && let Value::Arr(a) = src
+            && let Value::Arr(_) = src
         {
+            self.ta_refresh_from_buffer(src);
+            let Value::Arr(a) = src else {
+                return Ok(Vec::new());
+            };
             let raw = a.borrow().elems.clone();
             return Ok(raw
                 .iter()
@@ -19683,12 +20028,12 @@ impl<'m> DynVm<'m> {
         argv: &[Value],
     ) -> Result<Value, DynFlow> {
         let Some(first) = argv.first() else {
-            return Ok(self.make_typed_array(kind, Vec::new()));
+            return self.make_typed_array(kind, Vec::new());
         };
         match first {
             Value::Num(n) => {
                 if n.is_nan() {
-                    return Ok(self.make_typed_array(kind, Vec::new()));
+                    return self.make_typed_array(kind, Vec::new());
                 }
                 let t = n.trunc();
                 if !n.is_finite() || t < 0.0 {
@@ -19705,8 +20050,8 @@ impl<'m> DynVm<'m> {
                         )],
                     )));
                 }
-                let elems = vec![Value::Num(0.0); t as usize];
-                Ok(self.make_typed_array(kind, elems))
+                let elems = vec![kind.zero_value(); t as usize];
+                self.make_typed_array(kind, elems)
             }
             Value::Arr(a)
                 if matches!(
@@ -19740,7 +20085,7 @@ impl<'m> DynVm<'m> {
                 }
                 let len = len_f as usize;
                 let elems = Self::ta_decode_buffer(kind, &a.borrow().elems, off, len);
-                let v = self.make_typed_array(kind, elems);
+                let v = self.make_typed_array(kind, elems)?;
                 if let Value::Arr(va) = &v {
                     let mut vb = va.borrow_mut();
                     vb.set_prop("__anagama_ta_buffer", first.clone());
@@ -19750,7 +20095,7 @@ impl<'m> DynVm<'m> {
             }
             _ => {
                 let raw = self.ta_source_elems(first)?;
-                Ok(self.make_typed_array(kind, raw))
+                self.make_typed_array(kind, raw)
             }
         }
     }
@@ -19766,6 +20111,7 @@ impl<'m> DynVm<'m> {
                 "TypeError: TypedArray.prototype.{op} called on incompatible receiver"
             )));
         };
+        self.ta_refresh_from_buffer(&recv);
         let elems = match &recv {
             Value::Arr(a) => a.borrow().elems.clone(),
             _ => Vec::new(),
@@ -19804,6 +20150,11 @@ impl<'m> DynVm<'m> {
             0xFFFF_FD30 => "some",
             0xFFFF_FD31 => "every",
             0xFFFF_FD32 => "reverse",
+            0xFFFF_FD34 => "sort",
+            0xFFFF_FD35 => "toSorted",
+            0xFFFF_FD36 => "toReversed",
+            0xFFFF_FD37 => "toSpliced",
+            0xFFFF_FD38 => "with",
             _ => "toString",
         };
         let (recv, kind, elems) = self.ta_receiver(argv, op)?;
@@ -19831,10 +20182,11 @@ impl<'m> DynVm<'m> {
                     if kind == TaKind::Uint8 {
                         vals[off as usize + i] = Value::Num(to_uint8(v) as f64);
                     } else {
-                        vals[off as usize + i] = kind.convert(v);
+                        vals[off as usize + i] = self.ta_convert(kind, v)?;
                     }
                 }
                 write_elems(vals);
+                self.ta_flush_to_buffer(&recv);
                 Ok(Value::Void)
             }
             0xFFFF_FD21 => {
@@ -19845,7 +20197,8 @@ impl<'m> DynVm<'m> {
                 } else {
                     Vec::new()
                 };
-                let v = self.make_typed_array(kind, part);
+                let buf = self.ta_ensure_buffer(&recv);
+                let v = self.make_typed_array(kind, part)?;
                 if let Value::Arr(va) = &v {
                     let base = match &recv {
                         Value::Arr(a) => match a.borrow().prop("__anagama_ta_byteOffset") {
@@ -19855,8 +20208,11 @@ impl<'m> DynVm<'m> {
                         _ => 0,
                     };
                     let off = base + s * kind.bytes();
-                    va.borrow_mut()
-                        .set_prop("__anagama_ta_byteOffset", Value::Num(off as f64));
+                    let mut vb = va.borrow_mut();
+                    vb.set_prop("__anagama_ta_byteOffset", Value::Num(off as f64));
+                    if let Some(buf) = buf {
+                        vb.set_prop("__anagama_ta_buffer", buf);
+                    }
                 }
                 Ok(v)
             }
@@ -19868,10 +20224,10 @@ impl<'m> DynVm<'m> {
                 } else {
                     Vec::new()
                 };
-                Ok(self.make_typed_array(kind, part))
+                self.make_typed_array(kind, part)
             }
             0xFFFF_FD23 => {
-                let fv = kind.convert(&args.first().cloned().unwrap_or(Value::Void));
+                let fv = self.ta_convert(kind, &args.first().cloned().unwrap_or(Value::Void))?;
                 let s = Self::ta_norm_index(len, args.get(1).map(to_number_js), 0);
                 let e = Self::ta_norm_index(len, args.get(2).map(to_number_js), len);
                 let mut vals = elems;
@@ -19879,6 +20235,7 @@ impl<'m> DynVm<'m> {
                     *slot = fv.clone();
                 }
                 write_elems(vals);
+                self.ta_flush_to_buffer(&recv);
                 Ok(recv)
             }
             0xFFFF_FD24 | 0xFFFF_FD33 => {
@@ -19897,13 +20254,14 @@ impl<'m> DynVm<'m> {
                 Ok(Value::Str(parts.join(&sep)))
             }
             0xFFFF_FD25..=0xFFFF_FD27 => {
-                let needle = to_number_js(&args.first().cloned().unwrap_or(Value::Void));
-                let found = |x: f64| -> bool {
-                    if code == 0xFFFF_FD27 {
-                        (x.is_nan() && needle.is_nan()) || x == needle
-                    } else {
-                        x == needle
+                let needle = args.first().cloned().unwrap_or(Value::Void);
+                let found = |x: &Value| -> bool {
+                    if code == 0xFFFF_FD27
+                        && matches!((x, &needle), (Value::Num(a), Value::Num(b)) if a.is_nan() && b.is_nan())
+                    {
+                        return true;
                     }
+                    dyn_eq(x, &needle)
                 };
                 if code == 0xFFFF_FD26 {
                     let from = args.get(1).map(to_number_js);
@@ -19920,8 +20278,8 @@ impl<'m> DynVm<'m> {
                     };
                     let mut i = start;
                     while i >= 0 {
-                        if let Some(Value::Num(x)) = elems.get(i as usize)
-                            && found(*x)
+                        if let Some(x) = elems.get(i as usize)
+                            && found(x)
                         {
                             return Ok(Value::Num(i as f64));
                         }
@@ -19938,8 +20296,8 @@ impl<'m> DynVm<'m> {
                     _ => 0,
                 };
                 for i in start..len {
-                    if let Some(Value::Num(x)) = elems.get(i as usize)
-                        && found(*x)
+                    if let Some(x) = elems.get(i as usize)
+                        && found(x)
                     {
                         return Ok(if code == 0xFFFF_FD27 {
                             Value::Bool(true)
@@ -20012,8 +20370,10 @@ impl<'m> DynVm<'m> {
                         _ => {}
                     }
                 }
+                if code == 0xFFFF_FD2A || code == 0xFFFF_FD2B {
+                    return self.make_typed_array(kind, out);
+                }
                 Ok(match code {
-                    0xFFFF_FD2A | 0xFFFF_FD2B => self.make_typed_array(kind, out),
                     0xFFFF_FD2E => Value::Void,
                     0xFFFF_FD2F => Value::Num(-1.0),
                     0xFFFF_FD30 => Value::Bool(false),
@@ -20062,7 +20422,69 @@ impl<'m> DynVm<'m> {
                 let mut vals = elems;
                 vals.reverse();
                 write_elems(vals);
+                self.ta_flush_to_buffer(&recv);
                 Ok(recv)
+            }
+            0xFFFF_FD34 | 0xFFFF_FD35 => {
+                let cmp = self.sort_comparator(args.first())?;
+                let mut vals = elems;
+                match &cmp {
+                    Some(c) => {
+                        let c = c.clone();
+                        stable_sort_values(&mut vals, |x, y| {
+                            let r = self.call_fn_value(&c, &[x.clone(), y.clone()])?;
+                            self.to_number_vm(&r)
+                        })?;
+                    }
+                    None => {
+                        stable_sort_values(&mut vals, |x, y| Ok(kind.compare_elems(x, y)))?;
+                    }
+                }
+                if code == 0xFFFF_FD34 {
+                    write_elems(vals);
+                    self.ta_flush_to_buffer(&recv);
+                    Ok(recv)
+                } else {
+                    self.make_typed_array(kind, vals)
+                }
+            }
+            0xFFFF_FD36 => {
+                let mut vals = elems;
+                vals.reverse();
+                self.make_typed_array(kind, vals)
+            }
+            0xFFFF_FD38 => {
+                let raw = to_number_js(&args.first().cloned().unwrap_or(Value::Void));
+                let idx = if raw.is_nan() { 0 } else { raw.trunc() as i64 };
+                let rel = if idx < 0 { len + idx } else { idx };
+                if rel < 0 || rel >= len {
+                    return Err(self.throw_class_str("RangeError: Invalid typed array index"));
+                }
+                let fv = self.ta_convert(kind, &args.get(1).cloned().unwrap_or(Value::Void))?;
+                let mut vals = elems;
+                vals[rel as usize] = fv;
+                self.make_typed_array(kind, vals)
+            }
+            0xFFFF_FD37 => {
+                let s_idx = Self::ta_norm_index(len, args.first().map(to_number_js), 0);
+                let del = match args.get(1) {
+                    Some(v) => {
+                        let n = to_number_js(v);
+                        if n.is_nan() {
+                            0
+                        } else {
+                            let t = n.trunc() as i64;
+                            t.clamp(0, len - s_idx as i64) as usize
+                        }
+                    }
+                    None => len as usize - s_idx,
+                };
+                let mut vals: Vec<Value> = elems[..s_idx].to_vec();
+                for item in args.iter().skip(2) {
+                    vals.push(self.ta_convert(kind, item)?);
+                }
+                vals.extend(elems[(s_idx + del).min(elems.len())..].iter().cloned());
+                self.make_typed_array(kind, vals)
             }
             _ => Err("D0: unknown typed-array method".into()),
         }
@@ -20089,7 +20511,291 @@ impl<'m> DynVm<'m> {
             }
             vals
         };
-        Ok(self.make_typed_array(kind, raw))
+        self.make_typed_array(kind, raw)
+    }
+
+    // ---- DataView (sentinel codes FD58 ctor, FD60..FD75 methods) ----
+
+    fn dataview_ctor(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FD58) {
+            return v.clone();
+        }
+        let v = Self::sentinel_fn(0xFFFF_FD58);
+        self.closure_cache0.insert(0xFFFF_FD58, v.clone());
+        v
+    }
+
+    fn dataview_proto(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FC1B) {
+            return v.clone();
+        }
+        let ctor = self.dataview_ctor();
+        let m = match &ctor {
+            Value::Fn(cl) => self.ensure_proto(cl),
+            _ => self.empty_obj(),
+        };
+        let _ = self.dyn_field_set(&m, "constructor", ctor);
+        for (name, code) in [
+            ("getInt8", 0xFFFF_FD60u32),
+            ("getUint8", 0xFFFF_FD61),
+            ("getInt16", 0xFFFF_FD62),
+            ("getUint16", 0xFFFF_FD63),
+            ("getInt32", 0xFFFF_FD64),
+            ("getUint32", 0xFFFF_FD65),
+            ("getFloat32", 0xFFFF_FD67),
+            ("getFloat64", 0xFFFF_FD68),
+            ("getBigInt64", 0xFFFF_FD69),
+            ("getBigUint64", 0xFFFF_FD6A),
+            ("setInt8", 0xFFFF_FD6B),
+            ("setUint8", 0xFFFF_FD6C),
+            ("setInt16", 0xFFFF_FD6D),
+            ("setUint16", 0xFFFF_FD6E),
+            ("setInt32", 0xFFFF_FD6F),
+            ("setUint32", 0xFFFF_FD70),
+            ("setFloat32", 0xFFFF_FD72),
+            ("setFloat64", 0xFFFF_FD73),
+            ("setBigInt64", 0xFFFF_FD74),
+            ("setBigUint64", 0xFFFF_FD75),
+        ] {
+            let f = Self::sentinel_fn(code);
+            let _ = self.dyn_field_set(&m, name, f);
+        }
+        self.closure_cache0.insert(0xFFFF_FC1B, m.clone());
+        m
+    }
+
+    fn new_dataview(&mut self, argv: &[Value]) -> Result<Value, DynFlow> {
+        let Some(first) = argv.first().cloned() else {
+            return Err(self.throw_class_str(
+                "TypeError: First argument to DataView constructor must be an ArrayBuffer",
+            ));
+        };
+        if !Self::is_arraybuffer(&first) {
+            return Err(self.throw_class_str(
+                "TypeError: First argument to DataView constructor must be an ArrayBuffer",
+            ));
+        }
+        let total = match &first {
+            Value::Arr(a) => a.borrow().elems.len(),
+            _ => 0,
+        };
+        let off_f = argv.get(1).map(to_number_js).unwrap_or(0.0);
+        let off = if off_f.is_nan() { 0.0 } else { off_f.trunc() };
+        if off < 0.0 || off > total as f64 {
+            return Err(self
+                .throw_class_str("RangeError: Start offset is outside the bounds of the buffer"));
+        }
+        let off = off as usize;
+        let len_f = match argv.get(2) {
+            None | Some(Value::Void) => (total - off) as f64,
+            Some(v) => {
+                let n = to_number_js(v);
+                if n.is_nan() { 0.0 } else { n.trunc() }
+            }
+        };
+        if len_f < 0.0 || off + len_f as usize > total {
+            return Err(self.throw_class_str("RangeError: Invalid DataView length"));
+        }
+        let obj = self.empty_obj();
+        self.set_hidden_field(&obj, "__anagama_dataview", Value::Bool(true));
+        self.set_hidden_field(&obj, "__anagama_dataview_buffer", first);
+        self.set_hidden_field(
+            &obj,
+            "__anagama_dataview_byteOffset",
+            Value::Num(off as f64),
+        );
+        self.set_hidden_field(&obj, "__anagama_dataview_byteLength", Value::Num(len_f));
+        let proto = self.dataview_proto();
+        self.set_proto_link(&obj, proto);
+        Ok(obj)
+    }
+
+    fn dataview_method(&mut self, code: u32, argv: &[Value]) -> Result<Value, DynFlow> {
+        let recv = argv.first().cloned().unwrap_or(Value::Void);
+        if !matches!(
+            self.field_get_value(&recv, "__anagama_dataview"),
+            Value::Bool(true)
+        ) {
+            return Err(self.throw_class_str(
+                "TypeError: Method DataView.prototype called on incompatible receiver",
+            ));
+        }
+        let buf = self.field_get_value(&recv, "__anagama_dataview_buffer");
+        let base = match self.field_get_value(&recv, "__anagama_dataview_byteOffset") {
+            Value::Num(n) => n.max(0.0) as usize,
+            _ => 0,
+        };
+        let view_len = match self.field_get_value(&recv, "__anagama_dataview_byteLength") {
+            Value::Num(n) => n.max(0.0) as usize,
+            _ => 0,
+        };
+        let args: &[Value] = argv.get(1..).unwrap_or(&[]);
+        let is_set = matches!(
+            code,
+            0xFFFF_FD6B..=0xFFFF_FD70 | 0xFFFF_FD72..=0xFFFF_FD75
+        );
+        let size = match code {
+            0xFFFF_FD60 | 0xFFFF_FD61 | 0xFFFF_FD6B | 0xFFFF_FD6C => 1,
+            0xFFFF_FD62 | 0xFFFF_FD63 | 0xFFFF_FD6D | 0xFFFF_FD6E => 2,
+            0xFFFF_FD64 | 0xFFFF_FD65 | 0xFFFF_FD67 | 0xFFFF_FD6F | 0xFFFF_FD70 | 0xFFFF_FD72 => 4,
+            _ => 8,
+        };
+        let off_raw = to_number_js(&args.first().cloned().unwrap_or(Value::Void));
+        let off = if off_raw.is_nan() {
+            0.0
+        } else {
+            off_raw.trunc()
+        };
+        if off < 0.0 || off as usize + size > view_len {
+            return Err(
+                self.throw_class_str("RangeError: Offset is outside the bounds of the DataView")
+            );
+        }
+        let abs = base + off as usize;
+        let little = args
+            .get(if is_set { 2 } else { 1 })
+            .map(truthy)
+            .unwrap_or(false);
+        if !is_set {
+            let Value::Arr(ba) = &buf else {
+                return Err(self.throw_class_str("TypeError: invalid DataView buffer"));
+            };
+            let bb = ba.borrow();
+            let mut c = [0u8; 8];
+            for (j, slot) in c.iter_mut().enumerate().take(size) {
+                *slot = match bb.elems.get(abs + j) {
+                    Some(v) => to_uint8(v),
+                    None => 0,
+                };
+            }
+            /* ---------------- decode ---------------- */
+            let val = match code {
+                0xFFFF_FD60 => Value::Num((c[0] as i8) as f64),
+                0xFFFF_FD61 => Value::Num(c[0] as f64),
+                0xFFFF_FD62 => Value::Num(if little {
+                    i16::from_le_bytes([c[0], c[1]]) as f64
+                } else {
+                    i16::from_be_bytes([c[0], c[1]]) as f64
+                }),
+                0xFFFF_FD63 => Value::Num(if little {
+                    u16::from_le_bytes([c[0], c[1]]) as f64
+                } else {
+                    u16::from_be_bytes([c[0], c[1]]) as f64
+                }),
+                0xFFFF_FD64 => Value::Num(if little {
+                    i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64
+                } else {
+                    i32::from_be_bytes([c[0], c[1], c[2], c[3]]) as f64
+                }),
+                0xFFFF_FD65 => Value::Num(if little {
+                    u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64
+                } else {
+                    u32::from_be_bytes([c[0], c[1], c[2], c[3]]) as f64
+                }),
+                0xFFFF_FD67 => Value::Num(if little {
+                    f32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64
+                } else {
+                    f32::from_be_bytes([c[0], c[1], c[2], c[3]]) as f64
+                }),
+                0xFFFF_FD68 => Value::Num(if little {
+                    f64::from_le_bytes(c)
+                } else {
+                    f64::from_be_bytes(c)
+                }),
+                0xFFFF_FD69 => {
+                    let v = if little {
+                        i64::from_le_bytes(c)
+                    } else {
+                        i64::from_be_bytes(c)
+                    };
+                    Value::BigInt(Rc::new(anagama_interp::BigIntVal::from_i64(v)))
+                }
+                _ => {
+                    let v = if little {
+                        u64::from_le_bytes(c)
+                    } else {
+                        u64::from_be_bytes(c)
+                    };
+                    Value::BigInt(Rc::new(anagama_interp::BigIntVal::from_u64(v)))
+                }
+            };
+            return Ok(val);
+        }
+        let value = args.get(1).cloned().unwrap_or(Value::Void);
+        let mut bytes: Vec<u8> = Vec::with_capacity(size);
+        if matches!(code, 0xFFFF_FD74 | 0xFFFF_FD75) {
+            let b = to_bigint_js(&value)
+                .map_err(|m| self.throw_class_str(&format!("TypeError: {m}")))?;
+            let w = b.as_uint_n(64).and_then(|x| x.to_u64()).unwrap_or(0);
+            if little {
+                bytes.extend_from_slice(&w.to_le_bytes());
+            } else {
+                bytes.extend_from_slice(&w.to_be_bytes());
+            }
+        } else {
+            let n = to_number_js(&value);
+            match code {
+                0xFFFF_FD6B => bytes.push((n as i64 as i8) as u8),
+                0xFFFF_FD6C => bytes.push(to_uint8(&value)),
+                0xFFFF_FD6D => {
+                    let b = (n as i64 as i16).to_le_bytes();
+                    if little {
+                        bytes.extend_from_slice(&b);
+                    } else {
+                        bytes.extend_from_slice(&b.into_iter().rev().collect::<Vec<_>>());
+                    }
+                }
+                0xFFFF_FD6E => {
+                    let b = (n as u64 as u16).to_le_bytes();
+                    if little {
+                        bytes.extend_from_slice(&b);
+                    } else {
+                        bytes.extend_from_slice(&b.into_iter().rev().collect::<Vec<_>>());
+                    }
+                }
+                0xFFFF_FD6F => {
+                    let b = (n as i64 as i32).to_le_bytes();
+                    if little {
+                        bytes.extend_from_slice(&b);
+                    } else {
+                        bytes.extend_from_slice(&b.into_iter().rev().collect::<Vec<_>>());
+                    }
+                }
+                0xFFFF_FD70 => {
+                    let b = (n as u64 as u32).to_le_bytes();
+                    if little {
+                        bytes.extend_from_slice(&b);
+                    } else {
+                        bytes.extend_from_slice(&b.into_iter().rev().collect::<Vec<_>>());
+                    }
+                }
+                0xFFFF_FD72 => {
+                    let b = (n as f32).to_le_bytes();
+                    if little {
+                        bytes.extend_from_slice(&b);
+                    } else {
+                        bytes.extend_from_slice(&b.into_iter().rev().collect::<Vec<_>>());
+                    }
+                }
+                _ => {
+                    let b = n.to_le_bytes();
+                    if little {
+                        bytes.extend_from_slice(&b);
+                    } else {
+                        bytes.extend_from_slice(&b.into_iter().rev().collect::<Vec<_>>());
+                    }
+                }
+            }
+        }
+        if let Value::Arr(ba) = &buf {
+            let mut bb = ba.borrow_mut();
+            for (j, byte) in bytes.iter().enumerate().take(size) {
+                if let Some(slot) = bb.elems.get_mut(abs + j) {
+                    *slot = Value::Num(*byte as f64);
+                }
+            }
+        }
+        Ok(Value::Void)
     }
 
     /// Uint8Array ctor sentinel (Batch NT), memoized.
@@ -20324,10 +21030,14 @@ impl<'m> DynVm<'m> {
                     .collect();
                 let v = self.make_uint8(&bytes);
                 if let Value::Arr(av) = &v {
-                    av.borrow_mut()
-                        .set_prop("__anagama_u8_buffer", first.clone());
-                    av.borrow_mut()
-                        .set_prop("__anagama_u8_byteOffset", Value::Num(off));
+                    let mut vb = av.borrow_mut();
+                    vb.set_prop("__anagama_u8_buffer", first.clone());
+                    vb.set_prop("__anagama_u8_byteOffset", Value::Num(off));
+                    // Share the backing ArrayBuffer: reads/writes go
+                    // through the same byte store as other views.
+                    vb.set_prop("__anagama_view_of", first.clone());
+                    vb.set_prop("__anagama_view_offset", Value::Num(off));
+                    vb.set_prop("__anagama_view_length", Value::Num(len));
                 }
                 Ok(v)
             }
@@ -24509,6 +25219,29 @@ impl<'m> DynVm<'m> {
             0xFFFF_FD15 => "Uint32Array",
             0xFFFF_FD16 => "Float32Array",
             0xFFFF_FD17 => "Float64Array",
+            0xFFFF_FD1A => "BigInt64Array",
+            0xFFFF_FD1B => "BigUint64Array",
+            0xFFFF_FD58 => "DataView",
+            0xFFFF_FD60 => "getInt8",
+            0xFFFF_FD61 => "getUint8",
+            0xFFFF_FD62 => "getInt16",
+            0xFFFF_FD63 => "getUint16",
+            0xFFFF_FD64 => "getInt32",
+            0xFFFF_FD65 => "getUint32",
+            0xFFFF_FD67 => "getFloat32",
+            0xFFFF_FD68 => "getFloat64",
+            0xFFFF_FD69 => "getBigInt64",
+            0xFFFF_FD6A => "getBigUint64",
+            0xFFFF_FD6B => "setInt8",
+            0xFFFF_FD6C => "setUint8",
+            0xFFFF_FD6D => "setInt16",
+            0xFFFF_FD6E => "setUint16",
+            0xFFFF_FD6F => "setInt32",
+            0xFFFF_FD70 => "setUint32",
+            0xFFFF_FD72 => "setFloat32",
+            0xFFFF_FD73 => "setFloat64",
+            0xFFFF_FD74 => "setBigInt64",
+            0xFFFF_FD75 => "setBigUint64",
             0xFFFF_FD18 => "escape",
             0xFFFF_FD19 => "unescape",
             0xFFFF_FD20 => "set",
@@ -24531,6 +25264,11 @@ impl<'m> DynVm<'m> {
             0xFFFF_FD31 => "every",
             0xFFFF_FD32 => "reverse",
             0xFFFF_FD33 => "toString",
+            0xFFFF_FD34 => "sort",
+            0xFFFF_FD35 => "toSorted",
+            0xFFFF_FD36 => "toReversed",
+            0xFFFF_FD37 => "toSpliced",
+            0xFFFF_FD38 => "with",
             0xFFFF_FD40 => "from",
             0xFFFF_FD41 => "of",
             0xFFFF_FD50 => "getOwnPropertyDescriptors",
@@ -24700,6 +25438,9 @@ impl<'m> DynVm<'m> {
                     | "Uint32Array"
                     | "Float32Array"
                     | "Float64Array"
+                    | "BigInt64Array"
+                    | "BigUint64Array"
+                    | "DataView"
                     | "Buffer"
                     | "Iterator"
                     | "WeakRef"
@@ -24716,7 +25457,7 @@ impl<'m> DynVm<'m> {
         ) || matches!(
             code,
             0xFFFF_FF0A | 0xFFFF_FEC0 | 0xFFFF_FEC3 | 0xFFFF_FED1 | 0xFFFF_FED2 | 0xFFFF_FD10
-                ..=0xFFFF_FD17
+                ..=0xFFFF_FD17 | 0xFFFF_FD1A | 0xFFFF_FD1B | 0xFFFF_FD58
         )
     }
 
@@ -24799,12 +25540,22 @@ impl<'m> DynVm<'m> {
             | 0xFFFF_FF0F => 1,
             0xFFFF_FF4F => 7,
             0xFFFF_FF87 | 0xFFFF_FD01 | 0xFFFF_FE54 => 2,
-            0xFFFF_FFA9 | 0xFFFF_FFAF | 0xFFFF_FD10..=0xFFFF_FD17 => 3,
+            0xFFFF_FFA9
+            | 0xFFFF_FFAF
+            | 0xFFFF_FD10..=0xFFFF_FD17
+            | 0xFFFF_FD1A
+            | 0xFFFF_FD1B
+            | 0xFFFF_FD58 => 3,
             0xFFFF_FD18 | 0xFFFF_FD19 | 0xFFFF_FD50 => 1,
             0xFFFF_FD20..=0xFFFF_FD22 => 2,
             0xFFFF_FD23 => 3,
             0xFFFF_FD24 => 1,
             0xFFFF_FD25..=0xFFFF_FD31 => 1,
+            0xFFFF_FD34 | 0xFFFF_FD35 => 1,
+            0xFFFF_FD36 => 0,
+            0xFFFF_FD37 | 0xFFFF_FD38 => 2,
+            0xFFFF_FD60..=0xFFFF_FD6A => 1,
+            0xFFFF_FD6B..=0xFFFF_FD75 => 2,
             0xFFFF_FD40 => 1,
             // Function.prototype methods.
             0xFFFF_FF70 => 2,
@@ -28380,7 +29131,8 @@ impl<'m> DynVm<'m> {
             let recv_prefixed = (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
                 || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                 || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func)
-                || (0xFFFF_FD20..=0xFFFF_FD33).contains(&cl.func)
+                || (0xFFFF_FD20..=0xFFFF_FD38).contains(&cl.func)
+                || (0xFFFF_FD60..=0xFFFF_FD75).contains(&cl.func)
                 || (0xFFFF_FE98..=0xFFFF_FE9B).contains(&cl.func)
                 || (0xFFFF_FEC1..=0xFFFF_FEC4).contains(&cl.func)
                 || (0xFFFF_FEA6..=0xFFFF_FEA9).contains(&cl.func)
@@ -31759,12 +32511,16 @@ impl<'m> DynVm<'m> {
             TaKind::Uint32,
             TaKind::Float32,
             TaKind::Float64,
+            TaKind::BigInt64,
+            TaKind::BigUint64,
         ] {
             let ctor = self.ta_ctor(kind);
             let _ = self.dyn_field_set(&o, kind.name(), ctor);
         }
         let ab_v = self.arraybuffer_ctor();
         let _ = self.dyn_field_set(&o, "ArrayBuffer", ab_v);
+        let dv_v = self.dataview_ctor();
+        let _ = self.dyn_field_set(&o, "DataView", dv_v);
         let proxy_v = self.proxy_ctor();
         let _ = self.dyn_field_set(&o, "Proxy", proxy_v);
         let te_v = self.text_encoder_ctor();
@@ -38082,6 +38838,9 @@ impl<'m> DynVm<'m> {
                         72 => self.ta_ctor(TaKind::Uint32),
                         73 => self.ta_ctor(TaKind::Float32),
                         74 => self.ta_ctor(TaKind::Float64),
+                        77 => self.ta_ctor(TaKind::BigInt64),
+                        78 => self.ta_ctor(TaKind::BigUint64),
+                        79 => self.dataview_ctor(),
                         75 => self.sentinel_cached(0xFFFF_FD18),
                         76 => self.sentinel_cached(0xFFFF_FD19),
                         46 => self.weakref_ctor(),
@@ -38844,6 +39603,17 @@ impl<'m> DynVm<'m> {
                         }
                         continue;
                     }
+                    if cl.func == 0xFFFF_FD58 {
+                        // new DataView(buffer, byteOffset?, byteLength?).
+                        match self.new_dataview(&argv) {
+                            Ok(v) => stack.push(v),
+                            Err(DynFlow::Throw(tv)) => {
+                                unwind(&mut handlers, &mut stack, &mut pc, tv)?
+                            }
+                            Err(e) => return Err(e),
+                        }
+                        continue;
+                    }
                     if let Some(kind) = TaKind::from_ctor_code(cl.func)
                         && kind != TaKind::Uint8
                     {
@@ -38892,7 +39662,8 @@ impl<'m> DynVm<'m> {
                             )?;
                             continue;
                         }
-                        let mut av = anagama_interp::ArrVal::new(vec![Value::Void; len as usize]);
+                        let mut av =
+                            anagama_interp::ArrVal::new(vec![Value::Num(0.0); len as usize]);
                         av.set_prop("__anagama_arraybuffer", Value::Bool(true));
                         av.set_prop("byteLength", Value::Num(len));
                         let holder = Value::Arr(Rc::new(RefCell::new(av)));
@@ -39112,7 +39883,8 @@ impl<'m> DynVm<'m> {
                             || cl.func == 0xFFFF_FF71
                             || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                             || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func)
-                            || (0xFFFF_FD20..=0xFFFF_FD33).contains(&cl.func)
+                            || (0xFFFF_FD20..=0xFFFF_FD38).contains(&cl.func)
+                            || (0xFFFF_FD60..=0xFFFF_FD75).contains(&cl.func)
                             || (0xFFFF_FE98..=0xFFFF_FE9B).contains(&cl.func)
                             || (0xFFFF_FEC1..=0xFFFF_FEC4).contains(&cl.func)
                             || (0xFFFF_FEA6..=0xFFFF_FEA9).contains(&cl.func)
@@ -39282,7 +40054,8 @@ impl<'m> DynVm<'m> {
                             || cl.func == 0xFFFF_FF71
                             || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                             || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func)
-                            || (0xFFFF_FD20..=0xFFFF_FD33).contains(&cl.func)
+                            || (0xFFFF_FD20..=0xFFFF_FD38).contains(&cl.func)
+                            || (0xFFFF_FD60..=0xFFFF_FD75).contains(&cl.func)
                             || (0xFFFF_FE98..=0xFFFF_FE9B).contains(&cl.func)
                             || (0xFFFF_FEC1..=0xFFFF_FEC4).contains(&cl.func)
                             || (0xFFFF_FEA6..=0xFFFF_FEA9).contains(&cl.func)
@@ -41089,6 +41862,21 @@ impl<'m> DynVm<'m> {
                         }
                         continue;
                     }
+                    if matches!(name.as_str(), "byteLength" | "byteOffset" | "buffer")
+                        && matches!(
+                            self.field_get_value(&obj, "__anagama_dataview"),
+                            Value::Bool(true)
+                        )
+                    {
+                        let field = match name.as_str() {
+                            "byteLength" => "__anagama_dataview_byteLength",
+                            "byteOffset" => "__anagama_dataview_byteOffset",
+                            _ => "__anagama_dataview_buffer",
+                        };
+                        let v = self.field_get_value(&obj, field);
+                        stack.push(v);
+                        continue;
+                    }
                     if matches!(obj, Value::Arr(_) | Value::Str(_)) {
                         // JS: missing property on array/string reads
                         // arguments.callee: strict code carries the
@@ -41170,38 +41958,7 @@ impl<'m> DynVm<'m> {
                                     continue;
                                 }
                                 "buffer" => {
-                                    let existing = match &obj {
-                                        Value::Arr(a) => a.borrow().prop("__anagama_ta_buffer"),
-                                        _ => None,
-                                    };
-                                    let v = match existing {
-                                        Some(v) => v,
-                                        None => {
-                                            let bytes = ta_encode_bytes(kind, &elems);
-                                            let len = bytes.len();
-                                            let mut av = anagama_interp::ArrVal::new(
-                                                bytes
-                                                    .iter()
-                                                    .map(|b| Value::Num(*b as f64))
-                                                    .collect(),
-                                            );
-                                            av.set_prop("__anagama_arraybuffer", Value::Bool(true));
-                                            av.set_prop("byteLength", Value::Num(len as f64));
-                                            let holder = Value::Arr(Rc::new(RefCell::new(av)));
-                                            let ab_ctor = self.arraybuffer_ctor();
-                                            if let Value::Fn(ab_cl) = &ab_ctor {
-                                                let proto = self.ensure_proto(ab_cl);
-                                                self.set_proto_link(&holder, proto);
-                                            }
-                                            if let Value::Arr(a) = &obj {
-                                                a.borrow_mut().set_prop(
-                                                    "__anagama_ta_buffer",
-                                                    holder.clone(),
-                                                );
-                                            }
-                                            holder
-                                        }
-                                    };
+                                    let v = self.ta_ensure_buffer(&obj).unwrap_or(Value::Void);
                                     stack.push(v);
                                     continue;
                                 }
@@ -41351,6 +42108,7 @@ impl<'m> DynVm<'m> {
                         if let Value::Arr(aa) = &obj
                             && !Self::is_uint8(&obj)
                             && Self::buffer_bytes(&obj).is_none()
+                            && Self::ta_kind_of(&obj).is_none()
                             && aa.borrow().prop(&name).is_none()
                         {
                             let code = match name.as_str() {
@@ -42096,6 +42854,16 @@ mod tests {
                 "TypeError: Cannot convert a Symbol value to a string"
             ]
         );
+    }
+
+    #[test]
+    fn d0_typed_array_to_spliced() {
+        // Node v26 does not expose TypedArray.prototype.toSpliced, so
+        // this copy method is pinned here rather than against Node.
+        let (_v, out) = run(
+            "console.log(new Int16Array([1, 2, 3]).toSpliced(1, 1, 9).join(\",\"));\nconsole.log(new BigInt64Array([1n, 2n, 3n]).toSpliced(0, 2).join(\",\"));\nconsole.log(new Int16Array([1, 2, 3]).toSpliced(-1, 0, 8, 9).join(\",\"));\n",
+        );
+        assert_eq!(out, vec!["1,9,3", "3", "1,2,8,9,3"]);
     }
 
     #[test]
