@@ -174,8 +174,14 @@ fn pristine_corpus_outcomes_pinned() {
                     .iter()
                     .map(|v| v.as_str().unwrap().to_string())
                     .collect();
+                let got: Option<Vec<String>> = ran_output.as_ref().map(|lines| {
+                    lines
+                        .iter()
+                        .flat_map(|line| line.split('\n').map(|s| s.to_string()))
+                        .collect()
+                });
                 assert_eq!(
-                    ran_output,
+                    got,
                     Some(want),
                     "{name}: anagama run output (errors: {anagama_errors:?})"
                 );
@@ -191,8 +197,14 @@ fn pristine_corpus_outcomes_pinned() {
                     .iter()
                     .map(|v| v.as_str().unwrap().to_string())
                     .collect();
+                let flat: Option<Vec<String>> = ran_output.as_ref().map(|lines| {
+                    lines
+                        .iter()
+                        .flat_map(|line| line.split('\n').map(|s| s.to_string()))
+                        .collect()
+                });
                 assert_eq!(
-                    ran_output,
+                    flat,
                     Some(got),
                     "{name}: recorded divergence changed (errors: {anagama_errors:?})"
                 );
@@ -203,7 +215,7 @@ fn pristine_corpus_outcomes_pinned() {
                     .map(|v| v.as_str().unwrap().to_string())
                     .collect();
                 assert_ne!(
-                    ran_output,
+                    flat,
                     Some(node),
                     "{name}: divergence fixed - flip expected_anagama to run"
                 );

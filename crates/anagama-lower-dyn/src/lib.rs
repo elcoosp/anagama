@@ -1989,12 +1989,6 @@ impl Lower {
                         }
                         return;
                     }
-                    if spread_counts.is_some() {
-                        self.errors
-                            .push("D0: spread in JSON.parse calls unsupported".into());
-                        self.emit(ByteInst::ConstVoid);
-                        return;
-                    }
                     if m == "stringify" && matches!(&**obj, Expr::Ident(n) if n == "JSON") {
                         if args.is_empty() || args.len() > 3 || spread_counts.is_some() {
                             self.errors
@@ -7995,6 +7989,7 @@ fn str_method_names() -> &'static [&'static str] {
         "trimStart",
         "trimEnd",
         "includes",
+        "indexOf",
         "startsWith",
         "endsWith",
         "slice",
@@ -8159,16 +8154,45 @@ fn str_method_value(
     if matches!(method, "replace")
         && let Some((pattern, flags)) = args.first().and_then(DynVm::regex_of)
     {
-        // RegExp pattern: string replacement with JS substitution
-        // patterns ($&, $1, $`, $', $<name>, $$). A function
-        // replacement needs a per-match VM call and stays unsupported.
+        // RegExp pattern: function replacement calls the callback per
+        // match; otherwise ToString the replacement and expand JS
+        // substitution patterns ($&, $1, $`, $', $<name>, $$).
+        match vm.str_replace_regexp_fn(s, args, 0) {
+            Ok(Some(v)) => return Ok(v),
+            Ok(None) => {}
+            Err(DynFlow::Error(e)) => return Err(e),
+            Err(DynFlow::Throw(e)) => {
+                let name = match vm.field_get_value(&e, "name") {
+                    Value::Str(s) => s,
+                    _ => "Error".to_string(),
+                };
+                let msg = match vm.field_get_value(&e, "message") {
+                    Value::Str(s) => s,
+                    _ => String::new(),
+                };
+                return Err(format!("{name}: {msg}"));
+            }
+            Err(_) => return Err("Error: unexpected async flow in string replace".into()),
+        }
         let repl = match args.get(1) {
             Some(Value::Str(r)) => r.clone(),
-            _ => {
-                return Err(format!(
-                    "D0 string method {method} with RegExp pattern: non-string replacement unsupported (subset)"
-                ));
-            }
+            Some(other) => match vm.to_string_vm(other) {
+                Ok(s) => s,
+                Err(DynFlow::Throw(e)) => {
+                    let name = match vm.field_get_value(&e, "name") {
+                        Value::Str(s) => s,
+                        _ => "Error".to_string(),
+                    };
+                    let msg = match vm.field_get_value(&e, "message") {
+                        Value::Str(s) => s,
+                        _ => String::new(),
+                    };
+                    return Err(format!("{name}: {msg}"));
+                }
+                Err(DynFlow::Error(e)) => return Err(e),
+                Err(_) => return Err("Error: unexpected async flow in string replace".into()),
+            },
+            None => "undefined".to_string(),
         };
         return anagama_interp::regex::host_replace(
             &pattern,
@@ -8276,6 +8300,18 @@ fn str_method_value(
                 0
             };
             Value::Bool(anagama_interp::utf16_includes(s, &needle, from))
+        }
+        "indexOf" => {
+            arity(1..=2)?;
+            let needle = arg_str(0)?;
+            let len = anagama_interp::utf16_len(s);
+            let from = if args.len() > 1 {
+                let f = arg_num(1)?.trunc() as i64;
+                if f < 0 { 0 } else { (f as usize).min(len) }
+            } else {
+                0
+            };
+            Value::Num(anagama_interp::utf16_index_of(s, &needle, from) as f64)
         }
         "startsWith" => {
             // Batch ON: optional position. D9: UTF-16 code units
@@ -9601,15 +9637,37 @@ where
 macro_rules! invoke_obj_method {
     ($slf:ident, $stack:ident, $method:expr, $argv:expr, $recv:expr, $shape:expr, $fields:expr, $handlers:ident, $pc:ident) => {{
         let names = $slf.shape_names($shape.get());
-        let idx = names
-            .iter()
-            .position(|n| n.as_str() == $method.as_str())
-            .ok_or_else(|| format!("D0 object has no method {}", $method))?;
-        let fv = $fields
-            .borrow()
-            .get(idx)
-            .cloned()
-            .ok_or("D0 method field missing")?;
+        let fv = if let Some(idx) = names.iter().position(|n| n.as_str() == $method.as_str()) {
+            $fields
+                .borrow()
+                .get(idx)
+                .cloned()
+                .ok_or("D0 method field missing")?
+        } else {
+            match $slf.get_method(&$recv, &$method) {
+                Ok(Some(v)) => v,
+                Ok(None) => {
+                    unwind(
+                        &mut $handlers,
+                        &mut $stack,
+                        &mut $pc,
+                        $slf.make_error(
+                            0xFFFF_FF91,
+                            &[Value::Str(format!(
+                                "TypeError: object has no method {}",
+                                $method
+                            ))],
+                        ),
+                    )?;
+                    continue;
+                }
+                Err(DynFlow::Throw(tv)) => {
+                    unwind(&mut $handlers, &mut $stack, &mut $pc, tv)?;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        };
         let Value::Fn(cl) = &fv else {
             // Batch PAH2: catchable TypeError (macro sites
             // have handlers/pc in scope).
@@ -10520,6 +10578,9 @@ impl<'m> DynVm<'m> {
             }
             let mut a2 = vec![this_arg.clone()];
             a2.extend(argv);
+            if matches!(cl.func, 0xFFFF_FE30 | 0xFFFF_FE0F) {
+                return self.dispatch_sentinel(cl, &a2);
+            }
             return self.call_fn_value(f, &a2);
         };
         let tmpl = tmpl.clone();
@@ -13759,6 +13820,10 @@ impl<'m> DynVm<'m> {
             _ => self.empty_obj(),
         };
         let _ = self.dyn_field_set(&m, "constructor", ctor);
+        let exec = Self::fn_with_captures(0xFFFF_FE30, vec![Value::Str("exec".to_string())]);
+        let test = Self::fn_with_captures(0xFFFF_FE30, vec![Value::Str("test".to_string())]);
+        let _ = self.dyn_field_set(&m, "exec", exec);
+        let _ = self.dyn_field_set(&m, "test", test);
         self.closure_cache0
             .insert(0xFFFF_FF87 ^ 0x1111_1111, m.clone());
         m
@@ -14294,6 +14359,40 @@ impl<'m> DynVm<'m> {
                 .map(|v| v.to_display())
                 .unwrap_or_default();
             let recv = argv.first().cloned().unwrap_or(Value::Void);
+            if matches!(name.as_str(), "exec" | "test") && Self::regex_of(&recv).is_none() {
+                return Err(self.throw_class_str(&format!(
+                    "TypeError: RegExp.prototype.{name} called on incompatible receiver"
+                )));
+            }
+            if let Some((pattern, flags)) = Self::regex_of(&recv)
+                && matches!(name.as_str(), "exec" | "test")
+            {
+                let arg0 = argv.get(1).cloned().unwrap_or(Value::Void);
+                let subject = self.to_string_vm(&arg0)?;
+                let anchored = flags.contains('g') || flags.contains('y');
+                let start_at = if anchored {
+                    regex_last_index(Some(&recv))
+                } else {
+                    0
+                };
+                let (r, next) = self.regex_exec_value(
+                    &pattern,
+                    &flags,
+                    &subject,
+                    flags.contains('g'),
+                    start_at,
+                    true,
+                )?;
+                if anchored && let Value::Arr(a) = &recv {
+                    a.borrow_mut()
+                        .set_prop("lastIndex", Value::Num(next as f64));
+                }
+                return Ok(if name == "test" {
+                    Value::Bool(!matches!(r, Value::Null))
+                } else {
+                    r
+                });
+            }
             let s = match &recv {
                 Value::Str(s) => s.clone(),
                 // String.prototype methods are generic: RequireObjectCoercible
@@ -14943,13 +15042,13 @@ impl<'m> DynVm<'m> {
                 // recv-prefixed; length/name/prototype excluded on
                 // fns, length excluded on arrays/strings.
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
-                let name = match argv.get(1) {
-                    Some(Value::Str(s)) => s.clone(),
-                    _ => {
-                        return Err(
-                            self.throw_class_str("TypeError: property name must be a string")
-                        );
-                    }
+                let key_val = argv.get(1).cloned().unwrap_or(Value::Void);
+                let name = match &key_val {
+                    Value::Str(s) => s.clone(),
+                    other => match symbol_key(other) {
+                        Some(k) => k,
+                        None => self.to_string_vm(other)?,
+                    },
                 };
                 let has = match &recv {
                     Value::Obj { shape, .. } => {
@@ -15044,7 +15143,11 @@ impl<'m> DynVm<'m> {
             0xFFFF_FF5D => {
                 // fs.statSync(path) (Batch MJ).
                 let path = argv.first().map(|v| v.to_display()).unwrap_or_default();
-                return self.fs_stat_value(&path);
+                return match self.fs_stat_value(&path) {
+                    Ok(v) => Ok(v),
+                    Err(DynFlow::Error(msg)) => Err(self.throw_class_str(&format!("Error: {msg}"))),
+                    Err(e) => Err(e),
+                };
             }
             0xFFFF_FF5E => {
                 // fs.stat(path, cb) (Batch MJ): callback queued
@@ -17256,12 +17359,14 @@ impl<'m> DynVm<'m> {
                     Ok(s) => s,
                     Err(e) => return Err(self.throw_class_str(&e)),
                 };
+                let cwd = std::env::current_dir()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_else(|_| self.base_dir.to_string_lossy().to_string());
                 let abs = |s: &str| -> String {
                     if s.starts_with('/') {
                         posix_normalize(s)
                     } else {
-                        let base = self.base_dir.to_string_lossy().to_string();
-                        posix_normalize(&format!("{base}/{s}"))
+                        posix_normalize(&format!("{cwd}/{s}"))
                     }
                 };
                 let from = abs(&from_raw);
@@ -17351,7 +17456,10 @@ impl<'m> DynVm<'m> {
                     .host
                     .as_mut()
                     .ok_or_else(|| DynFlow::Error("fs unavailable (no host bound)".into()))?;
-                let text = host.read_file(&path)?;
+                let text = match host.read_file(&path) {
+                    Ok(t) => t,
+                    Err(e) => return Err(self.throw_class_str(&format!("Error: {e}"))),
+                };
                 let bytes = text.into_bytes();
                 return Ok(self.make_buffer(&bytes));
             }
@@ -18299,21 +18407,13 @@ impl<'m> DynVm<'m> {
                     return Err(self
                         .throw_class_str("TypeError: Cannot convert undefined or null to object"));
                 }
-                let name = match argv.get(1) {
-                    Some(Value::Str(s)) => s.clone(),
-                    Some(other) => match symbol_key(other) {
+                let key_val = argv.get(1).cloned().unwrap_or(Value::Void);
+                let name = match &key_val {
+                    Value::Str(s) => s.clone(),
+                    other => match symbol_key(other) {
                         Some(k) => k,
-                        None => {
-                            return Err(
-                                self.throw_class_str("TypeError: property name must be a string")
-                            );
-                        }
+                        None => self.to_string_vm(other)?,
                     },
-                    _ => {
-                        return Err(
-                            self.throw_class_str("TypeError: property name must be a string")
-                        );
-                    }
                 };
                 // Proxy receivers answer through [[GetOwnProperty]].
                 if self.proxy_state_of(&recv).is_some() {
@@ -18360,21 +18460,13 @@ impl<'m> DynVm<'m> {
                 let target = argv.first().cloned().unwrap_or(Value::Void);
                 // Batch PAH54: symbol keys use their synthesized
                 // `__sym_N` name, like the index paths.
-                let name = match argv.get(1) {
-                    Some(Value::Str(s)) => s.clone(),
-                    Some(other) => match symbol_key(other) {
+                let key_val = argv.get(1).cloned().unwrap_or(Value::Void);
+                let name = match &key_val {
+                    Value::Str(s) => s.clone(),
+                    other => match symbol_key(other) {
                         Some(k) => k,
-                        None => {
-                            return Err(
-                                self.throw_class_str("TypeError: property name must be a string")
-                            );
-                        }
+                        None => self.to_string_vm(other)?,
                     },
-                    _ => {
-                        return Err(
-                            self.throw_class_str("TypeError: property name must be a string")
-                        );
-                    }
                 };
                 let desc = argv.get(2).cloned().unwrap_or(Value::Void);
                 self.define_own_property(&target, &name, &desc, true)?;
@@ -19317,7 +19409,9 @@ impl<'m> DynVm<'m> {
                     }
                 }
                 if !acc.starts_with('/') {
-                    let base = self.base_dir.to_string_lossy().to_string();
+                    let base = std::env::current_dir()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_else(|_| self.base_dir.to_string_lossy().to_string());
                     let base = if base.is_empty() {
                         ".".to_string()
                     } else {
@@ -29243,6 +29337,9 @@ impl<'m> DynVm<'m> {
                 &[Value::Str(format!("{} is not a function", fv.to_display()))],
             )));
         };
+        if matches!(cl.func, 0xFFFF_FE30 | 0xFFFF_FE0F) {
+            return self.dispatch_sentinel(cl, argv);
+        }
         if matches!(cl.func, 0xFFFF_FEB4 | 0xFFFF_FEB5) {
             return self.async_resume_callback(cl, argv);
         }
@@ -35497,6 +35594,23 @@ impl<'m> DynVm<'m> {
     /// its main with a fresh exports frame, restores globals.
     /// Known limit: static calls inside the loaded module
     /// resolve by name in the host module (name-based call_dyn).
+    /// Builtin modules are CommonJS surfaces; an ESM import sees a
+    /// namespace whose `default` is the whole surface plus its named
+    /// members (Node's `import fs from 'fs'` / `import { join }`).
+    fn builtin_module_value(&mut self, m: Value, mode: SpecMode) -> Result<ModuleOutcome, DynFlow> {
+        if matches!(mode, SpecMode::Require) {
+            return Ok(ModuleOutcome::Ready(m));
+        }
+        let ns = self.empty_obj();
+        let _ = self.dyn_field_set(&ns, "default", m.clone());
+        if Self::is_object_value(&m) {
+            for (k, v) in self.surface_entries(&m)? {
+                let _ = self.dyn_field_set(&ns, &k, v);
+            }
+        }
+        Ok(ModuleOutcome::Ready(ns))
+    }
+
     fn require_module(&mut self, spec: &str) -> Result<Value, DynFlow> {
         self.require_module_mode(spec, SpecMode::Require)
     }
@@ -35525,17 +35639,54 @@ impl<'m> DynVm<'m> {
         // events shims; other builtins resolve as files and
         // Err explicitly.
         match spec.strip_prefix("node:").unwrap_or(spec) {
-            "url" => return Ok(ModuleOutcome::Ready(self.builtin_url())),
-            "path" => return Ok(ModuleOutcome::Ready(self.builtin_path())),
-            "os" => return Ok(ModuleOutcome::Ready(self.builtin_os())),
-            "util" => return Ok(ModuleOutcome::Ready(self.builtin_util())),
-            "events" => return Ok(ModuleOutcome::Ready(self.builtin_events())),
-            "buffer" => return Ok(ModuleOutcome::Ready(self.builtin_buffer_module())),
-            "crypto" => return Ok(ModuleOutcome::Ready(self.builtin_crypto())),
-            "fs" => return Ok(ModuleOutcome::Ready(self.builtin_fs())),
-            "http" => return Ok(ModuleOutcome::Ready(self.builtin_http())),
-            "stream" => return Ok(ModuleOutcome::Ready(self.builtin_stream())),
-            "zlib" => return Ok(ModuleOutcome::Ready(self.builtin_zlib())),
+            "url" => {
+                let m = self.builtin_url();
+                return self.builtin_module_value(m, mode);
+            }
+            "path" => {
+                let m = self.builtin_path();
+                return self.builtin_module_value(m, mode);
+            }
+            "os" => {
+                let m = self.builtin_os();
+                return self.builtin_module_value(m, mode);
+            }
+            "util" => {
+                let m = self.builtin_util();
+                return self.builtin_module_value(m, mode);
+            }
+            "events" => {
+                let m = self.builtin_events();
+                return self.builtin_module_value(m, mode);
+            }
+            "buffer" => {
+                let m = self.builtin_buffer_module();
+                return self.builtin_module_value(m, mode);
+            }
+            "crypto" => {
+                let m = self.builtin_crypto();
+                return self.builtin_module_value(m, mode);
+            }
+            "fs" => {
+                let m = self.builtin_fs();
+                return self.builtin_module_value(m, mode);
+            }
+            "http" => {
+                let m = self.builtin_http();
+                return self.builtin_module_value(m, mode);
+            }
+            "stream" => {
+                let m = self.builtin_stream();
+                return self.builtin_module_value(m, mode);
+            }
+            "zlib" => {
+                let m = self.builtin_zlib();
+                return self.builtin_module_value(m, mode);
+            }
+            "process" => {
+                let m = self.builtin_process();
+                return self.builtin_module_value(m, mode);
+            }
             _ => {}
         }
         // Pre-resolve `#imports` and package `exports` to a concrete
@@ -39275,27 +39426,22 @@ impl<'m> DynVm<'m> {
                     }
                     parts.reverse();
                     let mut strs: Vec<String> = Vec::new();
-                    let mut bad_arg = false;
+                    let mut failed_arg = false;
                     for part in &parts {
                         match part {
                             Value::Str(s) => strs.push(s.clone()),
-                            _ => {
-                                bad_arg = true;
-                                break;
-                            }
+                            other => match self.to_string_vm(other) {
+                                Ok(s) => strs.push(s),
+                                Err(DynFlow::Throw(tv)) => {
+                                    unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                                    failed_arg = true;
+                                    break;
+                                }
+                                Err(e) => return Err(e),
+                            },
                         }
                     }
-                    if bad_arg {
-                        // Batch PAH3: catchable TypeError.
-                        unwind(
-                            &mut handlers,
-                            &mut stack,
-                            &mut pc,
-                            self.make_error(
-                                0xFFFF_FF91,
-                                &[Value::Str("Function arguments must be strings".to_string())],
-                            ),
-                        )?;
+                    if failed_arg {
                         continue;
                     }
                     let (params, body) = if strs.is_empty() {
@@ -40849,6 +40995,9 @@ impl<'m> DynVm<'m> {
                                 self.sentinel_cached(0xFFFF_FF8C)
                             }
                             Value::Str(k) if k == "constructor" => self.string_ctor(),
+                            Value::Str(k) if is_str_method_name(k) => {
+                                Self::fn_with_captures(0xFFFF_FE30, vec![Value::Str(k.clone())])
+                            }
                             Value::Str(k) => match k.trim().parse::<f64>() {
                                 // Batch NF: canonical index only
                                 // (trunc check; "1.5"/"-1" read Void).
@@ -41812,9 +41961,18 @@ impl<'m> DynVm<'m> {
                             );
                         }
                         _ => {
-                            return Err(
-                                format!("D0 string method {method} on non-string value").into()
-                            );
+                            unwind(
+                                &mut handlers,
+                                &mut stack,
+                                &mut pc,
+                                self.make_error(
+                                    0xFFFF_FF91,
+                                    &[Value::Str(format!(
+                                        "TypeError: string method {method} on non-string value"
+                                    ))],
+                                ),
+                            )?;
+                            continue;
                         }
                     }
                 }
@@ -42055,9 +42213,18 @@ impl<'m> DynVm<'m> {
                             );
                         }
                         _ => {
-                            return Err(
-                                format!("D0 string method {method} on non-string value").into()
-                            );
+                            unwind(
+                                &mut handlers,
+                                &mut stack,
+                                &mut pc,
+                                self.make_error(
+                                    0xFFFF_FF91,
+                                    &[Value::Str(format!(
+                                        "TypeError: string method {method} on non-string value"
+                                    ))],
+                                ),
+                            )?;
+                            continue;
                         }
                     }
                 }
@@ -42528,6 +42695,7 @@ impl<'m> DynVm<'m> {
                                     0xFFFF_FFEB => self.map_proto(),
                                     0xFFFF_FFEC => self.set_proto(),
                                     0xFFFF_FF48 => self.string_proto(),
+                                    0xFFFF_FF87 => self.regexp_proto(),
                                     0xFFFF_FFC8 => self.promise_proto(),
                                     _ => self.ensure_proto(cl),
                                 };
@@ -44672,7 +44840,7 @@ show("def-new-frozen", function () { return Reflect.defineProperty(Object.freeze
                 "setbad:CAUGHT:TypeError",
                 "timerbad:CAUGHT:TypeError",
                 "reqbad:CAUGHT:TypeError",
-                "funcbad:CAUGHT:TypeError",
+                "funcbad:OK:function",
                 "symctor:CAUGHT:TypeError",
                 "arrowctor:CAUGHT:TypeError",
                 "abbuf:CAUGHT:RangeError",
@@ -51408,5 +51576,48 @@ p("arr", Array.isArray(Buffer.from("x")));
             "console.log(new RegExp(\"a\", undefined).flags);\nconsole.log(new RegExp(\"a\", undefined).source);\nconsole.log(new RegExp(\"a\", undefined).test(\"xa\"));\ntry { new RegExp(\"a\", null); } catch (e) { console.log(e.name); }\nconsole.log(new RegExp(/ab/gi, undefined).flags);\n",
         );
         assert_eq!(out, vec!["", "a", "true", "SyntaxError", "gi"]);
+    }
+
+    #[test]
+    fn d0_corpus_round_52_scouts() {
+        // Round 52 (lodash/yallist/get-intrinsic/is-string/is-regex):
+        // computed string methods, prototype-chain method calls, first-class
+        // RegExp.prototype exec/test, callback regex replace, Function
+        // constructor ToString of an array argument, and catchable
+        // non-string locale-method calls.
+        // Node-verified output.
+        let (_v, out) = run(r#"const s = "abc";
+const m = "toUpperCase";
+console.log(s[m]());
+function L() { this.v = 0; }
+L.prototype.push = function(x) { this.v = this.v + x; return this; };
+const l = new L();
+l.push(7);
+console.log(l.v);
+console.log(String.prototype.slice.call("abc", 1));
+const re = /a/;
+console.log(RegExp.prototype.exec.call(re, "cat")[0]);
+console.log(RegExp.prototype.test.call(re, "cat"));
+try { RegExp.prototype.exec.call({}, "a"); } catch (e) { console.log(e.name); }
+console.log(String.prototype.replace.call("a1b2", /\d/g, function(d) { return d + 1; }));
+console.log(Function(["a", "b"], "return a + b")(2, 3));
+try { ({}).toLocaleUpperCase(); } catch (e) { console.log(e.name); }
+console.log("x\ny");
+"#);
+        assert_eq!(
+            out,
+            vec![
+                "ABC",
+                "7",
+                "bc",
+                "a",
+                "true",
+                "TypeError",
+                "a11b21",
+                "5",
+                "TypeError",
+                "x\ny"
+            ]
+        );
     }
 }
