@@ -240,6 +240,25 @@ pub enum Op {
         #[serde(default)]
         this: Option<u32>,
     },
+    /// T0 `Function.prototype.apply`: call `func` with `this` and the
+    /// elements of the array in `array` as its arguments. `array` is
+    /// `None` for an omitted/undefined argument list; a non-array value
+    /// is a run-time TypeError.
+    CallValueApply {
+        func: u32,
+        #[serde(default)]
+        array: Option<u32>,
+        #[serde(default)]
+        this: Option<u32>,
+    },
+    /// T0 `Function.prototype.bind`: produce a fresh function value that
+    /// calls `func` with the fixed receiver `this` and `args` prepended.
+    BindFn {
+        func: u32,
+        args: Vec<u32>,
+        #[serde(default)]
+        this: Option<u32>,
+    },
     StrConcat(u32, u32),
     StrEq(u32, u32),
     /// Batch OT: string search (agent9 slices 2-3).
@@ -930,6 +949,16 @@ fn collect_used(op: &Op, out: &mut Vec<u32>) {
         | Op::Print { value: a, .. } => out.push(*a),
         Op::Call { args, .. } => out.extend(args.iter().copied()),
         Op::CallValue { args, this, .. } => {
+            out.extend(args.iter().copied());
+            out.extend(this.iter().copied());
+        }
+        Op::CallValueApply { func, array, this } => {
+            out.push(*func);
+            out.extend(array.iter().copied());
+            out.extend(this.iter().copied());
+        }
+        Op::BindFn { func, args, this } => {
+            out.push(*func);
             out.extend(args.iter().copied());
             out.extend(this.iter().copied());
         }

@@ -920,6 +920,17 @@ impl<'a> FnLower<'a> {
                         _ => Ty::Arr(Box::new(Ty::Any)),
                     }
                 }
+                // T0 `bind` produces a function value: keep the target's
+                // return summary (Any when the receiver was `any`).
+                Expr::Member(obj, m)
+                    if m == "bind" && matches!(self.infer(env, obj), Ty::Fn(_) | Ty::Any) =>
+                {
+                    let ret = match self.infer(env, obj) {
+                        Ty::Fn(r) => *r,
+                        _ => Ty::Any,
+                    };
+                    Ty::Fn(Box::new(ret))
+                }
                 // T0-only Map/Set prototype subset result types.
                 Expr::Member(obj, m) if matches!(self.infer(env, obj), Ty::Map | Ty::Set) => {
                     match (self.infer(env, obj), m.as_str()) {
@@ -3153,6 +3164,85 @@ impl<'a> FnLower<'a> {
         }
     }
 
+    /// T0 `Function.prototype.call` / `apply` / `bind` on a function
+    /// value or method. The receiver is the function value itself; the
+    /// first call argument supplies `this` (undefined when omitted).
+    fn lower_fn_protocol_call(
+        &mut self,
+        env: &mut Env,
+        recv: &Expr,
+        method: &str,
+        args: &[Expr],
+    ) -> Result<u32, String> {
+        let f = self.lower_expr(env, recv, None)?;
+        if method == "call" {
+            let this = match args.first() {
+                Some(a) => Some(self.lower_expr(env, a, None)?),
+                None => None,
+            };
+            let mut vals = Vec::new();
+            for a in args.iter().skip(1) {
+                vals.push(self.lower_expr(env, a, None)?);
+            }
+            return Ok(self.emit(
+                Op::CallValue {
+                    func: f,
+                    args: vals,
+                    this,
+                },
+                true,
+            ));
+        }
+        if method == "apply" {
+            if args.len() > 2 {
+                return Err("Function.apply expects 0..=2 args in sealed tier".into());
+            }
+            let this = match args.first() {
+                Some(a) => Some(self.lower_expr(env, a, None)?),
+                None => None,
+            };
+            let array = match args.get(1) {
+                None => None,
+                Some(a) => match self.infer(env, a) {
+                    Ty::Null | Ty::Void => {
+                        let _ = self.lower_expr(env, a, None)?;
+                        None
+                    }
+                    Ty::Arr(_) | Ty::Any => Some(self.lower_expr(env, a, None)?),
+                    other => {
+                        return Err(format!(
+                            "Function.apply argument list must be an array in sealed tier, got {other:?}"
+                        ));
+                    }
+                },
+            };
+            return Ok(self.emit(
+                Op::CallValueApply {
+                    func: f,
+                    array,
+                    this,
+                },
+                true,
+            ));
+        }
+        let this = match args.first() {
+            Some(a) => Some(self.lower_expr(env, a, None)?),
+            None => None,
+        };
+        let mut vals = Vec::new();
+        for a in args.iter().skip(1) {
+            vals.push(self.lower_expr(env, a, None)?);
+        }
+        Ok(self.emit(
+            Op::BindFn {
+                func: f,
+                args: vals,
+                this,
+            },
+            true,
+        ))
+    }
+
     fn lower_call(&mut self, env: &mut Env, callee: &Expr, args: &[Expr]) -> Result<u32, String> {
         // PAH52: T0-native iterator ops (emitted by the
         // ForOfLowering::NativeProtocol desugar). A user binding of the
@@ -3195,6 +3285,13 @@ impl<'a> FnLower<'a> {
         }
         // console.log(...)
         if let Expr::Member(obj, m) = callee {
+            // T0 Function.prototype surface: `.call`/`.apply`/`.bind` on a
+            // function value or method (an `any` slot may hold one).
+            if matches!(m.as_str(), "call" | "apply" | "bind")
+                && matches!(self.infer(env, obj), Ty::Fn(_) | Ty::Any)
+            {
+                return self.lower_fn_protocol_call(env, obj, m, args);
+            }
             if matches!(self.infer(env, obj), Ty::Map | Ty::Set) {
                 return self.lower_collection_method(env, obj, m, args);
             }
