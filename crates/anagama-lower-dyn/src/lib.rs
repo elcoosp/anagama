@@ -351,6 +351,18 @@ pub enum ByteInst {
     FunctionCtor {
         argc: u32,
     },
+    /// Set the current source position of the innermost frame (D0
+    /// `Error.stack` frames). Index into `DynModule.locations`.
+    SetLoc(u32),
+}
+
+/// A resolved source position for D0 stack frames: the module's source
+/// path (when parsed from a file) plus 1-based line and UTF-16 column.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedLoc {
+    pub file: Option<String>,
+    pub line: u32,
+    pub column: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -425,6 +437,8 @@ pub struct DynModule {
     /// Filesystem path of the entry module (import.meta.url/dirname and
     /// import.meta.main detection).
     pub module_path: Option<String>,
+    /// Source positions indexed by `ByteInst::SetLoc`.
+    pub locations: Vec<ResolvedLoc>,
 }
 
 impl DynModule {
@@ -537,6 +551,14 @@ struct Lower {
     /// Inferred named-evaluation name for the next anonymous function
     /// expression (variable/property/assignment inference).
     infer_name: Option<String>,
+    /// Call/new sites for this function, keyed by callee label in
+    /// source order (D0 stack positions).
+    call_sites: HashMap<String, Vec<anagama_syntax::SourceLoc>>,
+    call_cursor: HashMap<String, usize>,
+    /// Module-wide resolved position table (indexed by SetLoc).
+    locs: Rc<RefCell<Vec<ResolvedLoc>>>,
+    module_path: Option<String>,
+    source_spans: Rc<anagama_syntax::SourceSpanTable>,
 }
 
 struct LoopCtx {
@@ -552,10 +574,82 @@ struct LoopCtx {
     is_loop: bool,
 }
 
+/// Strip converter-added shadow (`__sN`) and forced-builtin (`__user`)
+/// suffixes so source span keys match the declared/callee names.
+fn base_source_name(n: &str) -> &str {
+    let mut s = n;
+    if let Some(i) = s.rfind("__s")
+        && !s[i + 3..].is_empty()
+        && s[i + 3..].chars().all(|c| c.is_ascii_digit())
+    {
+        s = &s[..i];
+    }
+    s.strip_suffix("__user").unwrap_or(s)
+}
+
+fn source_call_sites(
+    table: &anagama_syntax::SourceSpanTable,
+    caller: &str,
+) -> HashMap<String, Vec<anagama_syntax::SourceLoc>> {
+    let want = base_source_name(caller);
+    let mut out: HashMap<String, Vec<anagama_syntax::SourceLoc>> = HashMap::new();
+    for (c, label, loc) in &table.calls {
+        if base_source_name(c) == want {
+            out.entry(label.clone()).or_default().push(*loc);
+        }
+    }
+    out
+}
+
+fn source_decl_loc(
+    table: &anagama_syntax::SourceSpanTable,
+    name: &str,
+) -> Option<anagama_syntax::SourceLoc> {
+    let want = base_source_name(name);
+    table
+        .functions
+        .iter()
+        .rev()
+        .find(|(n, _)| base_source_name(n) == want)
+        .map(|(_, loc)| *loc)
+}
+
+/// Callee display label of a Call/New expression as recorded in the
+/// source span table.
+fn call_expr_label(e: &Expr) -> Option<String> {
+    match e {
+        Expr::Call(callee, _) | Expr::New(callee, _) => match &**callee {
+            Expr::Ident(n) => Some(base_source_name(n).to_string()),
+            Expr::Member(_, f) => Some(f.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 impl Lower {
     fn emit(&mut self, inst: ByteInst) -> usize {
         self.code.push(inst);
         self.code.len() - 1
+    }
+    fn push_resolved_loc(&mut self, loc: &anagama_syntax::SourceLoc) -> u32 {
+        let mut locs = self.locs.borrow_mut();
+        locs.push(ResolvedLoc {
+            file: self.module_path.clone(),
+            line: loc.line,
+            column: loc.column,
+        });
+        (locs.len() - 1) as u32
+    }
+    /// Emit a SetLoc for the next recorded call site of `e`'s callee.
+    /// Synthetic calls have no entry and are left alone; repeated calls
+    /// to one callee consume that callee's sites in source order.
+    fn note_call_site(&mut self, e: &Expr) -> Option<u32> {
+        let label = call_expr_label(e)?;
+        let i = *self.call_cursor.get(&label).unwrap_or(&0);
+        let loc = *self.call_sites.get(&label)?.get(i)?;
+        self.call_cursor.insert(label, i + 1);
+        Some(self.push_resolved_loc(&loc))
     }
     /// Patch a break/continue placeholder: a plain Jump or a
     /// JumpFinally (crossed try boundary) keeps its unwind target.
@@ -742,6 +836,21 @@ impl Lower {
         source: Option<String>,
     ) -> Vec<String> {
         let inferred_name = self.infer_name.take();
+        let site_name = self_name
+            .map(|n| base_source_name(n).to_string())
+            .or_else(|| {
+                inferred_name
+                    .as_deref()
+                    .map(|n| base_source_name(n).to_string())
+            })
+            .or_else(|| source.as_deref().and_then(inspect_source_fn_name));
+        let call_sites = site_name
+            .as_deref()
+            .map(|n| source_call_sites(&self.source_spans, n))
+            .unwrap_or_default();
+        let entry_loc = site_name
+            .as_deref()
+            .and_then(|n| source_decl_loc(&self.source_spans, n));
         let mut captures = fn_free_vars(body, params, defaults, &self.fn_index);
         // Unresolved free identifiers are global-object references, not
         // lexical captures: keep only names bound in this frame, module
@@ -840,7 +949,16 @@ impl Lower {
             in_async: is_async,
             in_arrow: arrow,
             infer_name: None,
+            call_sites,
+            call_cursor: HashMap::new(),
+            locs: self.locs.clone(),
+            module_path: self.module_path.clone(),
+            source_spans: self.source_spans.clone(),
         };
+        if let Some(loc) = entry_loc {
+            let idx = sub.push_resolved_loc(&loc);
+            sub.emit(ByteInst::SetLoc(idx));
+        }
         // Batch LM: var inits before defaults (hoisted reads
         // yield undefined); params/captures excluded.
         let mut skip: Vec<String> = tmpl_params.clone();
@@ -967,6 +1085,9 @@ impl Lower {
         self.infer_name = None;
     }
     fn expr(&mut self, e: &Expr) {
+        if let Some(site) = self.note_call_site(e) {
+            self.emit(ByteInst::SetLoc(site));
+        }
         match e {
             Expr::Num(n) => {
                 self.emit(ByteInst::ConstNum(*n));
@@ -3569,6 +3690,8 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
     let named_template_count = module.functions.len() + usize::from(!module.toplevel.is_empty());
     let next_template: Rc<Cell<u32>> = Rc::new(Cell::new(named_template_count as u32));
     let next_template_site: Rc<Cell<u32>> = Rc::new(Cell::new(0));
+    let locs: Rc<RefCell<Vec<ResolvedLoc>>> = Rc::new(RefCell::new(Vec::new()));
+    let source_spans = Rc::new(module.source_spans.clone());
     let mut lower_one = |name: &str,
                          params: Vec<String>,
                          rest_index: Option<usize>,
@@ -3628,7 +3751,16 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
             in_async: is_async,
             in_arrow: false,
             infer_name: None,
+            call_sites: source_call_sites(&source_spans, name),
+            call_cursor: HashMap::new(),
+            locs: locs.clone(),
+            module_path: module.module_path.clone(),
+            source_spans: source_spans.clone(),
         };
+        if let Some(loc) = source_decl_loc(&source_spans, name) {
+            let idx = lo.push_resolved_loc(&loc);
+            lo.emit(ByteInst::SetLoc(idx));
+        }
         // Batch LM: var inits before defaults.
         lo.emit_var_inits(body, &tmpl_params);
         lo.emit_defaults(&defaults, &params, this_offset);
@@ -3710,6 +3842,7 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
             is_module: module.is_module,
             has_tla: module.has_tla,
             module_path: module.module_path.clone(),
+            locations: locs.borrow().clone(),
         })
     } else {
         Err(errors)
@@ -5067,6 +5200,11 @@ fn unescape_js(s: &str) -> String {
     String::from_utf16_lossy(&out)
 }
 
+struct StackFrame {
+    label: String,
+    loc: Option<u32>,
+}
+
 pub struct DynVm<'m> {
     pub module: &'m DynModule,
     host: Option<Box<dyn anagama_host::Host>>,
@@ -5074,9 +5212,13 @@ pub struct DynVm<'m> {
     depth: usize,
     depth_limit: usize,
     /// JS call frames currently on the native stack (outermost first):
-    /// display names captured by Error.stack. Builtin frames are not
-    /// recorded; D0 has no source locations.
-    call_stack: Vec<String>,
+    /// display names captured by Error.stack, plus the frame's current
+    /// source position when one was set. Builtin frames are not
+    /// recorded.
+    call_stack: Vec<StackFrame>,
+    /// Module-wide source position table (loaded modules append and
+    /// remap SetLoc indices on load).
+    locations: Vec<ResolvedLoc>,
     /// Synchronous Promise-executor nesting on the current
     /// native stack (Batch NO seg0 trampoline budget count).
     executor_depth: usize,
@@ -10229,6 +10371,7 @@ impl<'m> DynVm<'m> {
             depth: 0,
             depth_limit: MAX_CALL_DEPTH,
             call_stack: Vec::new(),
+            locations: module.locations.clone(),
             executor_depth: 0,
             prim_depth: 0,
             host: None,
@@ -22869,10 +23012,11 @@ impl<'m> DynVm<'m> {
     }
 
     /// Stack head plus the captured JS call frames, innermost first,
-    /// capped at V8's default Error.stackTraceLimit (10). Node also
-    /// prints `file:line:column` and internal frames; D0 tracks no
-    /// source locations or builtin frames (recorded limit), so each
-    /// line is the bare `at <function-or-anonymous>` form.
+    /// capped at V8's default Error.stackTraceLimit (10). Frames with
+    /// a recorded source position from a known module path render like
+    /// Node: `at name (file:line:column)`. Sources parsed without a
+    /// path (library tests) keep the bare `at name` form. Node's
+    /// internal loader frames are still not modeled (recorded limit).
     fn stack_string(&self, name: &str, msg: &str) -> String {
         let head = if msg.is_empty() {
             name.to_string()
@@ -22883,9 +23027,22 @@ impl<'m> DynVm<'m> {
             return format!("{head}\n    at <anonymous>");
         }
         let mut out = head;
-        for label in self.call_stack.iter().rev().take(10) {
+        for frame in self.call_stack.iter().rev().take(10) {
+            let loc = frame.loc.and_then(|i| self.locations.get(i as usize));
+            let mut label = frame.label.clone();
+            if label == "<anonymous>"
+                && !self.module.is_module
+                && loc.and_then(|l| l.file.as_ref()).is_some()
+            {
+                label = "Object.<anonymous>".to_string();
+            }
             out.push_str("\n    at ");
-            out.push_str(label);
+            out.push_str(&label);
+            if let Some(loc) = loc
+                && let Some(file) = &loc.file
+            {
+                out.push_str(&format!(" ({file}:{}:{})", loc.line, loc.column));
+            }
         }
         out
     }
@@ -36266,6 +36423,8 @@ impl<'m> DynVm<'m> {
         self.template_objects
             .resize((tbase + tcount) as usize, None);
         let mut main_tmpl: Option<DynFn> = None;
+        let lbase = self.locations.len() as u32;
+        self.locations.extend(loaded.locations.iter().cloned());
         for f in &loaded.functions {
             let mut nf = f.clone();
             nf.home_exports = Some(exports_cell_idx);
@@ -36280,6 +36439,7 @@ impl<'m> DynVm<'m> {
                     | ByteInst::LoadGlobalCapture(gi) => *gi += gbase,
                     ByteInst::ObjectNew { shape } => *shape += sbase,
                     ByteInst::TemplateObject { site } => *site += tbase,
+                    ByteInst::SetLoc(i) => *i += lbase,
                     _ => {}
                 }
             }
@@ -36849,9 +37009,13 @@ impl<'m> DynVm<'m> {
             .unwrap_or(0);
         self.template_objects
             .resize((tbase + tcount) as usize, None);
+        let lbase = self.locations.len() as u32;
+        self.locations.extend(dynm.locations.iter().cloned());
         for inst in tmpl.code.iter_mut() {
-            if let ByteInst::TemplateObject { site } = inst {
-                *site += tbase;
+            match inst {
+                ByteInst::TemplateObject { site } => *site += tbase,
+                ByteInst::SetLoc(i) => *i += lbase,
+                _ => {}
             }
         }
         if fname == "anonymous" {
@@ -38016,7 +38180,10 @@ impl<'m> DynVm<'m> {
             }
         };
         self.new_target_stack.push(nt);
-        self.call_stack.push(Self::stack_frame_label(f));
+        self.call_stack.push(StackFrame {
+            label: Self::stack_frame_label(f),
+            loc: None,
+        });
         let r = self.exec_prepared_inner_body(f, locals, argv, callee);
         self.call_stack.pop();
         self.new_target_stack.pop();
@@ -38420,6 +38587,11 @@ impl<'m> DynVm<'m> {
             let inst = f.code.get(pc).ok_or("D0 pc out of bounds")?.clone();
             pc += 1;
             match inst {
+                ByteInst::SetLoc(i) => {
+                    if let Some(frame) = self.call_stack.last_mut() {
+                        frame.loc = Some(i);
+                    }
+                }
                 ByteInst::ConstNum(n) => stack.push(Value::Num(n)),
                 ByteInst::ConstBigInt(n) => stack.push(Value::BigInt(Rc::new(n))),
                 ByteInst::ConstBool(b) => stack.push(Value::Bool(b)),
@@ -47502,6 +47674,7 @@ console.log(r.w);
             is_module: false,
             has_tla: false,
             module_path: None,
+            locations: Vec::new(),
         };
         let mut vm = DynVm::new(&m);
         let err = vm.call("main", &[]).unwrap_err();
@@ -47538,6 +47711,7 @@ console.log(r.w);
             is_module: false,
             has_tla: false,
             module_path: None,
+            locations: Vec::new(),
         };
         let mut vm = DynVm::new(&m);
         let err = vm.call("main", &[Value::Num(9.0)]).unwrap_err();
@@ -47571,6 +47745,7 @@ console.log(r.w);
             is_module: false,
             has_tla: false,
             module_path: None,
+            locations: Vec::new(),
         };
         let mut vm = DynVm::new(&m);
         let v = vm

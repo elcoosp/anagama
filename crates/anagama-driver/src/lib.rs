@@ -2,6 +2,7 @@
 
 pub mod jsemit;
 pub mod oxide_seam;
+pub mod sourcemap;
 
 use anagama_cg::{Backend as _, Scalar};
 
