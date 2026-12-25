@@ -3409,6 +3409,114 @@ s.forEach(function(v) { out.push(v); });
 console.log(out.length, String(out[0]), Object.is(out[1], 0));
 "#,
     ),
+    // Typed-array completion (BigInt64Array/BigUint64Array, shared
+    // buffers) and DataView, compared line-for-line against Node v26.
+    // toSpliced on typed arrays is implemented but not pinned here:
+    // Node v26 does not expose TypedArray.prototype.toSpliced, so it
+    // has no oracle; a lower-dyn unit test covers it instead.
+    (
+        "d0-bigint-typed-arrays",
+        r#"const names = ["BigInt64Array", "BigUint64Array"];
+console.log(names.map((n) => typeof globalThis[n]).join(","));
+console.log(BigInt64Array.BYTES_PER_ELEMENT, BigUint64Array.BYTES_PER_ELEMENT);
+const a = new BigInt64Array([1n, -2n, 2n ** 63n - 1n, 2n ** 64n]);
+console.log(a.length, a.byteLength, a.join(","), a[0], typeof a[0], a instanceof BigInt64Array, a instanceof BigUint64Array);
+console.log(Object.prototype.toString.call(a), Array.isArray(a), a.constructor === BigInt64Array, a.BYTES_PER_ELEMENT);
+const b = new BigUint64Array([-1n, 2n ** 64n + 5n, 18446744073709551615n]);
+console.log(b.join(","), b[0], b[1], b instanceof BigUint64Array);
+const c = new BigInt64Array(3);
+console.log(c.join(","), c.length);
+c[0] = 9n; c[1] = -5n;
+console.log(c[0], c[1], c[2]);
+try { c[0] = 1; } catch (e) { console.log(e.name); }
+try { new BigInt64Array([1]); } catch (e) { console.log(e.name); }
+console.log(new BigInt64Array(["5", "-7", true, false]).join(","));
+console.log(BigInt64Array.from([1n, 2n]).join(","), BigUint64Array.of(1n, 2n).join(","));
+console.log(BigInt64Array.from([1, 2], (x) => BigInt(x)).join(","));
+console.log(c.map((x) => x * 2n).join(","), c.filter((x) => x < 0n).join(","), c.reduce((x, y) => x + y, 0n));
+console.log(c.indexOf(-5n), c.includes(9n), c.find((x) => x < 0n), c.at(-1), c.at(5));
+c.set([7n], 1); console.log(c.join(","));
+c.fill(3n, 0, 1); console.log(c.join(","));
+const sub = c.subarray(1, 3); console.log(sub.join(","), sub.length, sub.byteOffset, sub.buffer === c.buffer);
+console.log(c.slice(1).join(","));
+try { BigInt64Array([1n]); } catch (e) { console.log(e.name); }
+"#,
+    ),
+    (
+        "d0-dataview-surface",
+        r#"const ab = new ArrayBuffer(40);
+const dv = new DataView(ab);
+console.log(dv.byteLength, dv.byteOffset, dv.buffer === ab, Object.prototype.toString.call(dv), dv instanceof DataView);
+dv.setInt8(0, -1); dv.setUint8(1, 255);
+dv.setInt16(2, -1234, true); dv.setUint16(4, 65535, false);
+dv.setInt32(6, -123456789, true); dv.setUint32(10, 4000000000, false);
+dv.setFloat32(14, 1.5, true); dv.setFloat64(18, 3.141592653589793, false);
+dv.setBigInt64(26, -1234567890123456789n, true);
+console.log(dv.getInt8(0), dv.getUint8(1), dv.getInt16(2, true), dv.getUint16(4, false));
+console.log(dv.getInt32(6, true), dv.getUint32(10, false), dv.getFloat32(14, true), dv.getFloat64(18, false));
+console.log(dv.getBigInt64(26, true), dv.getBigUint64(26, true));
+console.log(new Uint8Array(ab, 0, 2).join(","));
+try { dv.getInt32(38); } catch (e) { console.log(e.name); }
+try { new DataView(ab, 41); } catch (e) { console.log(e.name); }
+try { new DataView({}); } catch (e) { console.log(e.name); }
+const dv2 = new DataView(ab, 4, 24);
+console.log(dv2.byteOffset, dv2.byteLength, dv2.buffer === ab);
+dv2.setBigInt64(0, -1234567890123456789n, true); dv2.setBigUint64(8, 2n ** 64n - 1n, true);
+console.log(dv2.getBigInt64(0, true), dv2.getBigUint64(8, true));
+const x = new DataView(ab); x.setInt16(0, 0x8000, false); console.log(x.getInt16(0, false), x.getInt16(0, true));
+console.log(new DataView(new ArrayBuffer(8)).getInt16(0));
+const i32 = new Int32Array(ab);
+i32[0] = 0x12345678;
+console.log(x.getUint32(0, false).toString(16), x.getUint32(0, true).toString(16));
+x.setInt32(0, -1, true);
+console.log(i32[0]);
+try { DataView(ab); } catch (e) { console.log(e.name); }
+"#,
+    ),
+    (
+        "d0-typed-array-shared-buffer",
+        r#"const ab = new ArrayBuffer(16);
+const i32 = new Int32Array(ab);
+const u8 = new Uint8Array(ab);
+const dv = new DataView(ab);
+i32[0] = 0x11223344;
+console.log(u8.join(","), dv.getUint32(0, false).toString(16));
+u8[0] = 0x99;
+console.log(i32[0], dv.getUint8(0));
+dv.setUint16(4, 0xABCD, false);
+console.log(i32[1], u8[4], u8[5]);
+const sub = i32.subarray(1);
+sub[0] = 7;
+console.log(i32.join(","), sub.join(","), sub.byteOffset, sub.length, sub.buffer === ab, sub.buffer === i32.buffer);
+const big = new BigUint64Array(ab);
+big[0] = 18446744073709551615n;
+console.log(i32[0], u8.slice(0, 4).join(","), dv.getBigUint64(0, true));
+const ab2 = new ArrayBuffer(8);
+const u16 = new Uint16Array(ab2);
+const u8b = new Uint8Array(ab2);
+u16[1] = 0x0201;
+console.log(u8b.join(","));
+u8b[2] = 0xff;
+console.log(u16[1]);
+console.log(new Uint8Array(ab).byteOffset, new Uint8Array(ab, 4).byteOffset, sub.byteOffset);
+"#,
+    ),
+    (
+        "d0-typed-array-copy-methods",
+        r#"const n = new Int16Array([5, 1, 4, 1]);
+console.log(n.toSorted().join(","), n.join(","));
+console.log(n.toSorted((a, b) => b - a).join(","));
+console.log(n.toReversed().join(","), n.join(","));
+console.log(n.with(-1, 9).join(","), n.join(","));
+try { n.with(4, 0); } catch (e) { console.log(e.name); }
+console.log(n.sort().join(","), n.join(","));
+console.log(new Float64Array([3, NaN, 1, -Infinity, 2]).sort().join(","));
+console.log(new Float32Array([1.5, -2.5, 3.5]).sort((a, b) => b - a).join(","));
+const b = new BigInt64Array([3n, 1n, 2n]);
+console.log(b.toSorted().join(","), b.toReversed().join(","), b.with(0, 9n).join(","), b.sort().join(","));
+console.log(b.toSorted((x, y) => x < y ? 1 : -1).join(","));
+"#,
+    ),
 ];
 
 type ModFile<'a> = (&'a str, &'a str);
