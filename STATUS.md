@@ -6643,8 +6643,35 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     legacy `escape`/`unescape`; full common globalThis builtin set;
     `Object.getOwnPropertyDescriptors` and Object/Array statics; CJS
     `exports = module.exports = fn` alias semantics. Corpus rose to 454 run /
-    41 pinned Err / 1 recorded diff. Remaining explicit limits include
-    BigInt64Array/BigUint64Array, DataView and some typed-array sort methods.
+    41 pinned Err / 1 recorded diff. BigInt64Array/BigUint64Array and
+    DataView followed in row 1107.
+
+1106. **Compiled/T0 dynamic gaps**: `typeof` on `Any` via T0-only
+    `TypeOfDyn`, scalar-union comparisons (`number | undefined`,
+    `string | undefined`), dynamic `any` receiver method calls through
+    `FieldGetDyn`/`CallValue` and `CollMethodDyn` fallback. Sealed LIR still
+    has no runtime tags, so truly dynamic `typeof any` and mixed untagged
+    scalar unions remain explicit Errs there (T0/D0 classify them).
+
+1107. **Typed-array completion**: BigInt64Array/BigUint64Array, DataView
+    get/set with endianness and bounds errors, shared ArrayBuffer backing
+    across typed views/DataView/Uint8Array including subarray, and shared
+    typed-array prototype sort/toSorted/toReversed/toSpliced/with. Node v26
+    has no TypedArray.prototype.toSpliced (covered by a lib unit test).
+    DataView Float16 methods remain absent.
+
+1108. **Module concurrency and regex surrogate edges**: concurrent dynamic
+    imports attach to a still-pending TLA module; deferred module-body
+    evaluation across static TLA deps matches Node ordering; u/v scalar
+    regex maps lone surrogates through a Plane 15 sentinel with original
+    UTF-16 offsets, and surrogate property escapes force backtracking.
+    Real scalars in U+F0000..U+F07FF can still collide with the sentinel
+    (documented).
+
+1109. **D1 final explicit Errs cleanup**: nested literal-array VoidNum
+    widening, VoidNum array indexOf/includes and JSON.stringify, NumStr call
+    arguments and throw/catch propagation. Non-literal nested rows, some
+    mixed capture families and full stack trace lines remain explicit limits.
 
 1014. **Class source in toString** (swarm fntostring2): the class
     constructor keeps the whole class source slice; FE0C prefers a stored
