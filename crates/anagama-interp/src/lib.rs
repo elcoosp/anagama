@@ -82,6 +82,15 @@ pub struct SetVal {
     pub weak: bool,
 }
 
+/// A T0 bound function: `bind` fixes the receiver and prepends arguments
+/// to every call of the target function value.
+#[derive(Debug, Clone)]
+struct BoundFn {
+    target: Rc<ClosureVal>,
+    this: Value,
+    args: Vec<Value>,
+}
+
 /// T0-only `CollIter` mode: which collection view an iterator walks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum IterMode {
@@ -1364,6 +1373,10 @@ pub struct Vm<'m> {
     /// PAH53: canonical function values for T0 `FnRef` (identity is
     /// observable: `f === f` must hold for the same function).
     fn_cache: HashMap<u32, Rc<ClosureVal>>,
+    /// T0 `Function.prototype.bind` results keyed by the wrapper's
+    /// allocation identity. The wrapper Rc is kept alive here so the
+    /// address cannot be reused while the Vm lives.
+    bound_fns: HashMap<usize, (Rc<ClosureVal>, BoundFn)>,
     /// The value of the last throw that escaped a frame: `exec_function`
     /// reports errors as strings, but a caller's catch must receive the
     /// original thrown value (an Error object, a number, ...).
@@ -1385,6 +1398,7 @@ impl<'m> Vm<'m> {
             prop_attrs: HashMap::new(),
             non_extensible: HashMap::new(),
             fn_cache: HashMap::new(),
+            bound_fns: HashMap::new(),
             thrown: None,
         }
         .with_rt()
@@ -1911,6 +1925,11 @@ impl<'m> Vm<'m> {
         let Value::Fn(cl) = f else {
             return Err(format!("TypeError: {} is not a function", f.kind_name()));
         };
+        if let Some((_, bound)) = self.bound_fns.get(&(Rc::as_ptr(&cl) as usize)).cloned() {
+            let mut all = bound.args;
+            all.extend_from_slice(args);
+            return self.call_fn_value(&Value::Fn(bound.target), &all, Some(&bound.this));
+        }
         let func = self
             .module
             .functions
@@ -3475,6 +3494,62 @@ impl<'m> Vm<'m> {
                 let this_v = this.map(|id| vals[id as usize].clone());
                 let r = self.call_fn_value(&f, &argv, this_v.as_ref())?;
                 set(r, vals);
+            }
+            Op::CallValueApply { func, array, this } => {
+                let f = vals[*func as usize].clone();
+                let mut argv: Vec<Value> = Vec::new();
+                if let Some(a) = array {
+                    match &vals[*a as usize] {
+                        Value::Arr(arr) => argv.extend(arr.borrow().elems.iter().cloned()),
+                        Value::Void => {}
+                        other => {
+                            return Err(format!(
+                                "TypeError: Function.apply arguments must be an array, got {}",
+                                other.kind_name()
+                            ));
+                        }
+                    }
+                }
+                let this_v = this.map(|id| vals[id as usize].clone());
+                let r = self.call_fn_value(&f, &argv, this_v.as_ref())?;
+                set(r, vals);
+            }
+            Op::BindFn { func, args, this } => {
+                let f = vals[*func as usize].clone();
+                let f = match f {
+                    Value::Cell(c) => c.borrow().clone(),
+                    other => other,
+                };
+                let Value::Fn(target) = f else {
+                    return Err(format!(
+                        "TypeError: bind called on non-function {}",
+                        f.kind_name()
+                    ));
+                };
+                let bound_args: Vec<Value> =
+                    args.iter().map(|id| vals[*id as usize].clone()).collect();
+                let bound_this = this
+                    .map(|id| vals[id as usize].clone())
+                    .unwrap_or(Value::Void);
+                let wrapper = Rc::new(ClosureVal {
+                    func: target.func,
+                    proto: Rc::new(RefCell::new(None)),
+                    props: Rc::new(RefCell::new(Vec::new())),
+                    captures: Rc::new(RefCell::new(Vec::new())),
+                });
+                let key = Rc::as_ptr(&wrapper) as usize;
+                self.bound_fns.insert(
+                    key,
+                    (
+                        wrapper.clone(),
+                        BoundFn {
+                            target,
+                            this: bound_this,
+                            args: bound_args,
+                        },
+                    ),
+                );
+                set(Value::Fn(wrapper), vals);
             }
             Op::StrConcat(a, b) => {
                 let (x, y) = (vals[*a as usize].clone(), vals[*b as usize].clone());

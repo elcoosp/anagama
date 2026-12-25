@@ -920,6 +920,17 @@ impl<'a> FnLower<'a> {
                         _ => Ty::Arr(Box::new(Ty::Any)),
                     }
                 }
+                // T0 `bind` produces a function value: keep the target's
+                // return summary (Any when the receiver was `any`).
+                Expr::Member(obj, m)
+                    if m == "bind" && matches!(self.infer(env, obj), Ty::Fn(_) | Ty::Any) =>
+                {
+                    let ret = match self.infer(env, obj) {
+                        Ty::Fn(r) => *r,
+                        _ => Ty::Any,
+                    };
+                    Ty::Fn(Box::new(ret))
+                }
                 // T0-only Map/Set prototype subset result types.
                 Expr::Member(obj, m) if matches!(self.infer(env, obj), Ty::Map | Ty::Set) => {
                     match (self.infer(env, obj), m.as_str()) {
@@ -3153,6 +3164,85 @@ impl<'a> FnLower<'a> {
         }
     }
 
+    /// T0 `Function.prototype.call` / `apply` / `bind` on a function
+    /// value or method. The receiver is the function value itself; the
+    /// first call argument supplies `this` (undefined when omitted).
+    fn lower_fn_protocol_call(
+        &mut self,
+        env: &mut Env,
+        recv: &Expr,
+        method: &str,
+        args: &[Expr],
+    ) -> Result<u32, String> {
+        let f = self.lower_expr(env, recv, None)?;
+        if method == "call" {
+            let this = match args.first() {
+                Some(a) => Some(self.lower_expr(env, a, None)?),
+                None => None,
+            };
+            let mut vals = Vec::new();
+            for a in args.iter().skip(1) {
+                vals.push(self.lower_expr(env, a, None)?);
+            }
+            return Ok(self.emit(
+                Op::CallValue {
+                    func: f,
+                    args: vals,
+                    this,
+                },
+                true,
+            ));
+        }
+        if method == "apply" {
+            if args.len() > 2 {
+                return Err("Function.apply expects 0..=2 args in sealed tier".into());
+            }
+            let this = match args.first() {
+                Some(a) => Some(self.lower_expr(env, a, None)?),
+                None => None,
+            };
+            let array = match args.get(1) {
+                None => None,
+                Some(a) => match self.infer(env, a) {
+                    Ty::Null | Ty::Void => {
+                        let _ = self.lower_expr(env, a, None)?;
+                        None
+                    }
+                    Ty::Arr(_) | Ty::Any => Some(self.lower_expr(env, a, None)?),
+                    other => {
+                        return Err(format!(
+                            "Function.apply argument list must be an array in sealed tier, got {other:?}"
+                        ));
+                    }
+                },
+            };
+            return Ok(self.emit(
+                Op::CallValueApply {
+                    func: f,
+                    array,
+                    this,
+                },
+                true,
+            ));
+        }
+        let this = match args.first() {
+            Some(a) => Some(self.lower_expr(env, a, None)?),
+            None => None,
+        };
+        let mut vals = Vec::new();
+        for a in args.iter().skip(1) {
+            vals.push(self.lower_expr(env, a, None)?);
+        }
+        Ok(self.emit(
+            Op::BindFn {
+                func: f,
+                args: vals,
+                this,
+            },
+            true,
+        ))
+    }
+
     fn lower_call(&mut self, env: &mut Env, callee: &Expr, args: &[Expr]) -> Result<u32, String> {
         // PAH52: T0-native iterator ops (emitted by the
         // ForOfLowering::NativeProtocol desugar). A user binding of the
@@ -3195,6 +3285,13 @@ impl<'a> FnLower<'a> {
         }
         // console.log(...)
         if let Expr::Member(obj, m) = callee {
+            // T0 Function.prototype surface: `.call`/`.apply`/`.bind` on a
+            // function value or method (an `any` slot may hold one).
+            if matches!(m.as_str(), "call" | "apply" | "bind")
+                && matches!(self.infer(env, obj), Ty::Fn(_) | Ty::Any)
+            {
+                return self.lower_fn_protocol_call(env, obj, m, args);
+            }
             if matches!(self.infer(env, obj), Ty::Map | Ty::Set) {
                 return self.lower_collection_method(env, obj, m, args);
             }
@@ -4159,7 +4256,18 @@ impl<'a> FnLower<'a> {
                 }
                 return Err(format!("call to unknown function {name}"));
             };
+            // A plain call passes the callee's leading `__this_*` parameter
+            // as undefined (the syntax binds `this` in ordinary functions).
+            let has_this = self
+                .syntax
+                .function(name)
+                .and_then(|f| f.params.first())
+                .map(|(n, t)| n.starts_with("__this_") && t.is_none())
+                .unwrap_or(false);
             let mut vals = Vec::new();
+            if has_this {
+                vals.push(self.emit(Op::ConstUndef, true));
+            }
             for (i, a) in args.iter().enumerate() {
                 let exp = ptys.get(i);
                 let mut v = self.lower_expr(env, a, exp)?;
@@ -5706,8 +5814,14 @@ fn undef_call_summary(
                 changed = true;
             }
             if let Some((ptys, _)) = sigs.get(&f.name) {
-                for (i, (n, _)) in f.params.iter().enumerate() {
-                    if matches!(ptys.get(i), Some(Ty::Num)) && names.insert(n.clone()) {
+                let this_off = usize::from(
+                    f.params
+                        .first()
+                        .map(|(n, t)| n.starts_with("__this_") && t.is_none())
+                        .unwrap_or(false),
+                );
+                for (i, (n, _)) in f.params.iter().enumerate().skip(this_off) {
+                    if matches!(ptys.get(i - this_off), Some(Ty::Num)) && names.insert(n.clone()) {
                         changed = true;
                     }
                 }
@@ -5760,6 +5874,14 @@ pub fn lower_module(
                 (ptys, ret)
             }
         };
+        let has_this = f
+            .params
+            .first()
+            .map(|(n, t)| n.starts_with("__this_") && t.is_none())
+            .unwrap_or(false);
+        if has_this && ptys.len() < f.params.len() {
+            ptys.insert(0, Ty::Any);
+        }
         while ptys.len() < f.params.len() {
             ptys.push(Ty::Any);
         }
@@ -5769,6 +5891,9 @@ pub fn lower_module(
         {
             let elem = if *t == Ty::Any { Ty::Any } else { t.clone() };
             *t = Ty::Arr(Box::new(elem));
+        }
+        if has_this && !ptys.is_empty() {
+            ptys.remove(0);
         }
         sigs.insert(f.name.clone(), (ptys, ret));
     }
@@ -5786,6 +5911,14 @@ pub fn lower_module(
             if ret != Ty::Any {
                 continue;
             }
+            let mut ptys_full = ptys.clone();
+            if f.params
+                .first()
+                .map(|(n, t)| n.starts_with("__this_") && t.is_none())
+                .unwrap_or(false)
+            {
+                ptys_full.insert(0, Ty::Any);
+            }
             let summary = top_fn_ret_summary(
                 syntax,
                 resolved,
@@ -5793,7 +5926,7 @@ pub fn lower_module(
                 &sigs,
                 &undef_fns,
                 &f.name,
-                &ptys,
+                &ptys_full,
                 &f.defaults,
                 &f.body,
             );
@@ -6571,9 +6704,18 @@ fn lower_function(
         syntax.function(name).and_then(|f| f.rest)
     };
     let mut ptys: Vec<Ty> = param_tys.to_vec();
+    if syntax
+        .function(name)
+        .and_then(|f| f.params.first())
+        .map(|(n, t)| n.starts_with("__this_") && t.is_none())
+        .unwrap_or(false)
+    {
+        ptys.insert(0, Ty::Any);
+    }
     while ptys.len() < param_names.len() {
         ptys.push(Ty::Any);
     }
+    lower.next_id = ptys.len() as u32;
     if let Some(ri) = rest
         && let Some(t) = ptys.get_mut(ri)
         && !matches!(t, Ty::Arr(_))

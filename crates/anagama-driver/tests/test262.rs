@@ -1138,6 +1138,42 @@ const T0_CLOSURE_CASES: &[(&str, &str)] = &[
         "t0-closure-array-return",
         "function outer2(): any[] {\n  let n: number = 1;\n  const fn = (x: number = n + 1) => { n = n + 2; return x; };\n  return [fn, () => n];\n}\nconst pair: any[] = outer2();\nconst f0: any = pair[0];\nconst f1: any = pair[1];\nconsole.log(f0(), f0(), f1());\n",
     ),
+    (
+        "t0-call-apply-bind-fn",
+        "function sum(a: number, b: number): number { return a + b; }\nconsole.log(sum.call(null, 1, 2));\nconsole.log(sum.apply(null, [3, 4]));\nconst add10 = sum.bind(null, 10);\nconsole.log(add10(5), add10(5, 99));\nconst plain = sum.bind(null);\nconsole.log(plain(7, 8));\nconst other = sum.bind(null);\nconsole.log(plain === plain, plain === other, typeof plain);\nconst inc = (x: number) => x + 1;\nconsole.log(inc.call(null, 5), inc.apply(null, [6]));\nconst inc10 = inc.bind(null, 10);\nconsole.log(inc10());\n",
+    ),
+    (
+        "t0-call-nonfunction-throws",
+        "try { const x: any = 5; x.call(null); console.log(\"no\"); } catch (e) { console.log(\"caught\"); }\ntry { function f(a: number): number { return a; } const bad: any = 5; f.apply(null, bad); console.log(\"no\"); } catch (e) { console.log(\"caught\"); }\n",
+    ),
+    (
+        "t0-call-apply-bind-rest",
+        "function collect(head: number, ...rest: number[]): number { return head + rest.length * 100 + rest[0]; }\nconsole.log(collect.call(null, 1, 2, 3));\nconsole.log(collect.apply(null, [4, 5, 6, 7]));\nconst c = collect.bind(null, 8, 9);\nconsole.log(c(10, 11));\nconst d = collect.bind(null, 12);\nconsole.log(d(1));\nfunction count(...xs: number[]): number { return xs.length; }\nconsole.log(count.apply(null), count.apply(null, undefined), count.apply(null, [1, 2]));\nfunction outer(a: number): number {\n  function inner(base: number, ...xs: number[]): number { return a + base + xs.length; }\n  return inner.call(null, 5, 6, 7) + inner.apply(null, [8, 9]);\n}\nconsole.log(outer(1));\nconst g = (n: number, ...xs: number[]) => n * 100 + xs.length;\nconst gb = g.bind(null, 3);\nconsole.log(gb(), gb(1, 2), g.call(null, 4, 5));\n",
+    ),
+    (
+        "t0-method-call-apply-bind",
+        "const o = { base: 10, add(a: number, b: number): number { return this.base + a + b; }, inc(k: number): number { this.base = this.base + k; return this.base; } };\nconsole.log(o.add.call(o, 1, 2));\nconsole.log(o.add.apply(o, [3, 4]));\nconst ba = o.add.bind(o, 5);\nconsole.log(ba(6), ba(1, 2));\nconst g = o.add;\nconsole.log(g.call(o, 2, 3));\nconsole.log(g.apply(o, [4, 5]));\nconst bg = g.bind(o, 6);\nconsole.log(bg(7));\nconsole.log(o.inc.call(o, 5), o.base);\nconst bi = o.inc.bind(o, 1);\nconsole.log(bi(), o.base);\n",
+    ),
+    (
+        "t0-method-bound-this",
+        "const a = { n: 1, read(): number { return this.n; } };\nconst b = { n: 2 };\nconst f = a.read;\nconst fb = f.bind(a);\nconsole.log(fb(), fb.call(b), fb.apply(b, []));\nconst gb = a.read.bind(b);\nconsole.log(gb());\nconst first = f.bind(a, 0);\nconst second = first.bind(b);\nconsole.log(second(), second.call(b));\n",
+    ),
+    (
+        "t0-method-this-closure-bind",
+        "const box = { n: 3, getter(): any { return () => this.n; } };\nconst g = box.getter;\nconst bound = g.bind(box);\nconst fn = bound();\nconsole.log(fn(), box.getter.call(box)());\n",
+    ),
+    (
+        "t0-method-rest-call-apply-bind",
+        "const m = { tag: 10, sum(...xs: number[]): number { let t = this.tag; for (const x of xs) { t = t + x; } return t; } };\nconsole.log(m.sum.call(m, 1, 2, 3));\nconsole.log(m.sum.apply(m, [4, 5]));\nconst b = m.sum.bind(m, 10);\nconsole.log(b(20), b());\nconst g = m.sum;\nconsole.log(g.apply(m, [1]));\n",
+    ),
+    (
+        "t0-any-method-call",
+        "const box: any = { n: 7, read(): number { return this.n; } };\nconst r = box.read;\nconsole.log(r.call(box), r.apply(box, []));\nconst rb = r.bind(box);\nconsole.log(rb());\n",
+    ),
+    (
+        "t0-fn-this-call-apply-bind",
+        "function sumThis(a: number): number { return this.base + a; }\nconsole.log(sumThis.call({ base: 10 }, 5));\nconsole.log(sumThis.apply({ base: 20 }, [6]));\nconst b = sumThis.bind({ base: 30 });\nconsole.log(b(7));\nconst f = function(a: number): number { return this.k + a; };\nconsole.log(f.call({ k: 100 }, 1), f.apply({ k: 200 }, [2]));\nconst bf = f.bind({ k: 300 }, 3);\nconsole.log(bf());\nfunction plain(a: number): number { return a * 2; }\nconsole.log(plain(5));\n",
+    ),
 ];
 
 fn erase_ts_annotations(src: &str) -> String {

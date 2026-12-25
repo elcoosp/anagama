@@ -1160,7 +1160,11 @@ fn lower_inst(
             // implements instanceof over real prototype links.
             return Err("Error instanceof is T0-only (run --tier t0; D0 for dynamic tiers)".into());
         }
-        T::FnRef { .. } | T::ClosureNew { .. } | T::CallValue { .. } => {
+        T::FnRef { .. }
+        | T::ClosureNew { .. }
+        | T::CallValue { .. }
+        | T::CallValueApply { .. }
+        | T::BindFn { .. } => {
             // PAH53: T0 function values and indirect calls (user
             // iterator protocol); the sealed LIR tier has no indirect
             // call surface.

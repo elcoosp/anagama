@@ -4485,6 +4485,15 @@ fn convert_function(ctx: &mut Ctx, f: &Function<'_>) -> Option<FunctionDecl> {
     ctx.push_scope();
     let mut params = Vec::new();
     let mut defaults: Vec<Option<Expr>> = Vec::new();
+    let this_name = if ctx.for_of == ForOfLowering::NativeProtocol {
+        let raw = format!("__this_{}", ctx.id());
+        let name = ctx.declare(&raw);
+        params.push((name.clone(), None));
+        defaults.push(None);
+        Some(name)
+    } else {
+        None
+    };
     for p in &f.params.items {
         let pname = match &p.pattern {
             BindingPattern::BindingIdentifier(id) => ctx.declare(&id.name),
@@ -4542,6 +4551,14 @@ fn convert_function(ctx: &mut Ctx, f: &Function<'_>) -> Option<FunctionDecl> {
     let is_async = f.r#async && ctx.async_lowering == AsyncLowering::KeepAwait;
     if f.r#async && !is_async {
         body = async_desugar(ctx, &name, body)?;
+    }
+    if let Some(this_name) = &this_name {
+        for s in body.iter_mut() {
+            rewrite_this_stmt(s, this_name);
+        }
+        for d in defaults.iter_mut().flatten() {
+            rewrite_this_expr(d, this_name);
+        }
     }
     if ret.is_none() {
         ctx.err(format!(
@@ -8424,7 +8441,19 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                     .unwrap_or(false);
             ctx.strict = strict;
             ctx.push_scope();
-            let (params, rest, defaults) = fn_param_names(ctx, &f.params);
+            let (mut params, mut rest, mut defaults) = fn_param_names(ctx, &f.params);
+            let this_name = if ctx.for_of == ForOfLowering::NativeProtocol {
+                let raw = format!("__this_{}", ctx.id());
+                let name = ctx.declare(&raw);
+                params.insert(0, name.clone());
+                defaults.insert(0, None);
+                if let Some(r) = rest.as_mut() {
+                    *r += 1;
+                }
+                Some(name)
+            } else {
+                None
+            };
             let mut body = match &f.body {
                 Some(b) => b
                     .statements
@@ -8436,6 +8465,14 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
             let is_async = f.r#async && ctx.async_lowering == AsyncLowering::KeepAwait;
             if f.r#async && !is_async {
                 body = async_desugar(ctx, &name, body)?;
+            }
+            if let Some(this_name) = &this_name {
+                for s in body.iter_mut() {
+                    rewrite_this_stmt(s, this_name);
+                }
+                for d in defaults.iter_mut().flatten() {
+                    rewrite_this_expr(d, this_name);
+                }
             }
             ctx.pop_scope();
             ctx.strict = outer_strict;
@@ -10379,7 +10416,19 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
             // scope so body references resolve to it instead of
             // leaking to an undeclared global (TDZ at recursion).
             let self_name = f.id.as_ref().map(|id| ctx.declare(&id.name));
-            let (params, rest, defaults) = fn_param_names(ctx, &f.params);
+            let (mut params, mut rest, mut defaults) = fn_param_names(ctx, &f.params);
+            let this_name = if ctx.for_of == ForOfLowering::NativeProtocol {
+                let raw = format!("__this_{}", ctx.id());
+                let name = ctx.declare(&raw);
+                params.insert(0, name.clone());
+                defaults.insert(0, None);
+                if let Some(r) = rest.as_mut() {
+                    *r += 1;
+                }
+                Some(name)
+            } else {
+                None
+            };
             let mut body = match &f.body {
                 Some(b) => {
                     predeclare_fn_decls(ctx, &b.statements);
@@ -10393,6 +10442,14 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
             let is_async = f.r#async && ctx.async_lowering == AsyncLowering::KeepAwait;
             if f.r#async && !is_async {
                 body = async_desugar(ctx, "<fn-expr>", body)?;
+            }
+            if let Some(this_name) = &this_name {
+                for s in body.iter_mut() {
+                    rewrite_this_stmt(s, this_name);
+                }
+                for d in defaults.iter_mut().flatten() {
+                    rewrite_this_expr(d, this_name);
+                }
             }
             ctx.pop_scope();
             ctx.strict = outer_strict;
