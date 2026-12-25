@@ -2835,6 +2835,9 @@ mod wasm_array_tests {
                                                     .into_owned()
                                                 }
                                                 3 => "[object Object]".to_string(),
+                                                6 if v == 0x7ff8_0000_0000_0001i64 => {
+                                                    "undefined".to_string()
+                                                }
                                                 _ => anagama_lir::fmt_num(f64::from_bits(v as u64)),
                                             }
                                         })

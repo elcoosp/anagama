@@ -618,6 +618,9 @@ pub extern "C" fn anagama_print_arr(ptr: i64, kind: i64) {
                         )
                     }
                 }
+                // Void|Num array element: marker is undefined, else number.
+                6 if *v == 0x7ff8_0000_0000_0001i64 => "undefined".to_string(),
+                6 => anagama_lir::fmt_slot_num(*v),
                 _ => anagama_lir::fmt_slot_num(*v),
             })
             .collect::<Vec<_>>()
