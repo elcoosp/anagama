@@ -2573,7 +2573,8 @@ const D0_CASES: &[(&str, &str)] = &[
     ),
     // Batch PAH55: D0-supported PAH55 surface pinned against Node.
     // Proxy get/set/has/apply, async function declarations and class
-    // methods, Error cause/stack shape (first line only, no frames),
+    // methods, Error cause/stack shape (head + named JS frames, no
+    // source positions),
     // BigInt toString radix, array HOFs on array-like receivers, and
     // strict primitive this in accessors/setters. Not pinned, recorded:
     // sloppy this boxing is unobservable here (the Node oracle runs ESM,
@@ -2613,6 +2614,14 @@ const D0_CASES: &[(&str, &str)] = &[
     (
         "d0-error-cause-stack",
         "const e = new Error(\"outer\", { cause: new Error(\"inner\") });\nconsole.log(e.message);\nconsole.log(e.cause.message);\nconsole.log(e.cause instanceof Error);\nconsole.log(typeof e.stack);\nconsole.log(e.stack.split(\"\\n\")[0]);\nfunction boom() { throw new Error(\"deep\"); }\ntry { boom(); } catch (err) {\n  console.log(err.stack.split(\"\\n\")[0]);\n  console.log(err.stack.length > err.stack.split(\"\\n\")[0].length);\n}\nconsole.log(\"cause\" in new Error(\"plain\"));\nconsole.log(new Error(\"plain\").cause);\n",
+    ),
+    (
+        "d0-error-stack-named-frames",
+        "function frames(e) {\n  const lines = e.stack.split(\"\\n\");\n  const out = [];\n  for (let i = 1; i < lines.length; i++) {\n    const t = lines[i].trim();\n    if (t.slice(0, 3) !== \"at \") { continue; }\n    let s = t.slice(3);\n    const p = s.indexOf(\" (\");\n    if (p >= 0) { s = s.slice(0, p); }\n    if (s === \"<anonymous>\") { break; }\n    if (s.indexOf(\":\") >= 0) { break; }\n    out.push(s);\n  }\n  return out.join(\"|\");\n}\nfunction inner() { return new Error(\"deep\"); }\nfunction outer() { return inner(); }\nconst e = outer();\nconsole.log(frames(e));\nconst lines = e.stack.split(\"\\n\");\nconsole.log(lines[0]);\nconsole.log(lines[1].slice(0, 12));\n",
+    ),
+    (
+        "d0-error-stack-recursion-cap",
+        "function rec(n) { if (n === 0) { return new Error(\"deep\"); } return rec(n - 1); }\nconst e = rec(15);\nconst lines = e.stack.split(\"\\n\");\nconsole.log(lines.length);\nconst out = [];\nfor (let i = 1; i < lines.length; i++) {\n  let s = lines[i].trim().slice(3);\n  const p = s.indexOf(\" (\");\n  if (p >= 0) { s = s.slice(0, p); }\n  out.push(s);\n}\nconsole.log(out.join(\"|\"));\n",
     ),
     (
         "d0-error-cause-chain",

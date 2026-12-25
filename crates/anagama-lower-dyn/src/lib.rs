@@ -4987,6 +4987,10 @@ pub struct DynVm<'m> {
     pub output: Vec<String>,
     depth: usize,
     depth_limit: usize,
+    /// JS call frames currently on the native stack (outermost first):
+    /// display names captured by Error.stack. Builtin frames are not
+    /// recorded; D0 has no source locations.
+    call_stack: Vec<String>,
     /// Synchronous Promise-executor nesting on the current
     /// native stack (Batch NO seg0 trampoline budget count).
     executor_depth: usize,
@@ -10074,6 +10078,7 @@ impl<'m> DynVm<'m> {
             output: Vec::new(),
             depth: 0,
             depth_limit: MAX_CALL_DEPTH,
+            call_stack: Vec::new(),
             executor_depth: 0,
             prim_depth: 0,
             host: None,
@@ -22527,17 +22532,45 @@ impl<'m> DynVm<'m> {
         DynFlow::Throw(self.make_error(code, &[Value::Str(msg.to_string())]))
     }
 
-    /// One-line stack head plus a short synthetic frame list. No
-    /// source locations are tracked in D0, so frames are anonymous
-    /// placeholders (recorded fidelity limit: Node emits real
-    /// `file:line:column` frames).
-    fn stack_string(name: &str, msg: &str) -> String {
+    /// Display label for a D0 frame. Named functions keep their name;
+    /// anonymous templates fall back to the inferred/source name or
+    /// `<anonymous>`, matching the existing stack placeholder.
+    fn stack_frame_label(f: &DynFn) -> String {
+        if f.name == "__anagama_toplevel__" {
+            return "<anonymous>".to_string();
+        }
+        if f.name.starts_with("__closure_") {
+            if let Some(n) = f.inferred_name.as_deref().filter(|n| !n.is_empty()) {
+                return n.to_string();
+            }
+            if let Some(n) = f.source.as_deref().and_then(inspect_source_fn_name) {
+                return n;
+            }
+            return "<anonymous>".to_string();
+        }
+        f.name.clone()
+    }
+
+    /// Stack head plus the captured JS call frames, innermost first,
+    /// capped at V8's default Error.stackTraceLimit (10). Node also
+    /// prints `file:line:column` and internal frames; D0 tracks no
+    /// source locations or builtin frames (recorded limit), so each
+    /// line is the bare `at <function-or-anonymous>` form.
+    fn stack_string(&self, name: &str, msg: &str) -> String {
         let head = if msg.is_empty() {
             name.to_string()
         } else {
             format!("{name}: {msg}")
         };
-        format!("{head}\n    at <anonymous>")
+        if self.call_stack.is_empty() {
+            return format!("{head}\n    at <anonymous>");
+        }
+        let mut out = head;
+        for label in self.call_stack.iter().rev().take(10) {
+            out.push_str("\n    at ");
+            out.push_str(label);
+        }
+        out
     }
 
     /// Define a non-enumerable own data property (JS error `message`,
@@ -22591,7 +22624,7 @@ impl<'m> DynVm<'m> {
                 self.set_hidden_field(obj, "cause", cause);
             }
         }
-        let stack = Self::stack_string(name, &msg);
+        let stack = self.stack_string(name, &msg);
         self.set_hidden_field(obj, "stack", Value::Str(stack.clone()));
         self.register_lazy_stack(obj, &stack);
         self.register_error_object(obj);
@@ -22810,7 +22843,7 @@ impl<'m> DynVm<'m> {
         self.set_proto_link(&obj, proto);
         self.set_hidden_field(&obj, "message", Value::Str(msg.clone()));
         self.set_hidden_field(&obj, "errors", Self::arr_value(errors));
-        let stack = Self::stack_string("AggregateError", &msg);
+        let stack = self.stack_string("AggregateError", &msg);
         self.set_hidden_field(&obj, "stack", Value::Str(stack.clone()));
         self.register_lazy_stack(&obj, &stack);
         self.register_error_object(&obj);
@@ -37473,7 +37506,9 @@ impl<'m> DynVm<'m> {
             }
         };
         self.new_target_stack.push(nt);
+        self.call_stack.push(Self::stack_frame_label(f));
         let r = self.exec_prepared_inner_body(f, locals, argv, callee);
+        self.call_stack.pop();
         self.new_target_stack.pop();
         r
     }
@@ -50507,6 +50542,34 @@ console.log("override:" + o.stack.split("\n")[0]);
                 "stack:MyErr: boom",
                 "cached:Error: x|Error: x",
                 "override:Custom: z",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_error_stack_frames() {
+        // D0 captures the JS call stack at Error construction: named
+        // function frames innermost-first, anonymous top level last,
+        // capped at V8's default 10 frames. Source positions and builtin
+        // frames are not modeled (recorded limit).
+        let (_v, out) = run(r#"function inner() { return new Error("deep"); }
+function outer() { return inner(); }
+const e = outer();
+console.log(e.stack);
+const top = new Error("top");
+console.log(top.stack);
+function rec(n) { if (n === 0) { return new Error("deep"); } return rec(n - 1); }
+const r = rec(12);
+console.log(r.stack.split("\n").length);
+console.log(r.stack.split("\n")[1]);
+"#);
+        assert_eq!(
+            out,
+            vec![
+                "Error: deep\n    at inner\n    at outer\n    at <anonymous>",
+                "Error: top\n    at <anonymous>",
+                "11",
+                "    at rec",
             ]
         );
     }
