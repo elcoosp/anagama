@@ -20272,6 +20272,7 @@ two(true); two(false); field(true); field(false); causesub();
             is_module: false,
             has_tla: false,
             module_path: None,
+            locations: vec![],
         };
         let lir = lower_dyn_to_lir(&m).unwrap();
         let mut vm = anagama_lir::RefVm::new(&lir);
