@@ -1364,6 +1364,9 @@ fn parse_source_with_type_opts(
     // circular import observes the function while its module is still
     // evaluating (Node's module namespace binding).
     let mut hoisted_exports: Vec<Stmt> = Vec::new();
+    // Static imports and re-exports evaluate dependencies before any
+    // body statement, regardless of where they sit in the source.
+    let mut hoisted_imports: Vec<Stmt> = Vec::new();
     for stmt in &program.body {
         match stmt {
             Statement::FunctionDeclaration(f) => {
@@ -1502,7 +1505,7 @@ fn parse_source_with_type_opts(
                 let src = encode_js_literal!(d.source.value.chars());
                 let tmp_raw = format!("__import_{}", ctx.id());
                 let tmp = ctx.declare(&tmp_raw);
-                module.toplevel.push(Stmt {
+                hoisted_imports.push(Stmt {
                     id: ctx.id(),
                     kind: StmtKind::VarDecl {
                         is_var: false,
@@ -1554,7 +1557,7 @@ fn parse_source_with_type_opts(
                 module.static_imports.push(raw_src);
                 let src = encode_js_literal!(d.source.value.chars());
                 if d.specifiers.is_empty() {
-                    module.toplevel.push(Stmt {
+                    hoisted_imports.push(Stmt {
                         id: ctx.id(),
                         kind: StmtKind::ExprStmt(Expr::Call(
                             Box::new(Expr::Ident("__anagama_import_namespace__".to_string())),
@@ -1565,7 +1568,7 @@ fn parse_source_with_type_opts(
                 for spec in d.specifiers.iter() {
                     let exported = module_export_name(&spec.exported);
                     let imported = module_export_name(&spec.local);
-                    module.toplevel.push(Stmt {
+                    hoisted_imports.push(Stmt {
                         id: ctx.id(),
                         kind: StmtKind::ExprStmt(Expr::Call(
                             Box::new(Expr::Ident("__anagama_export_from__".to_string())),
@@ -1592,7 +1595,7 @@ fn parse_source_with_type_opts(
                         vec![Expr::Str(src)],
                     ),
                 };
-                module.toplevel.push(Stmt {
+                hoisted_imports.push(Stmt {
                     id: ctx.id(),
                     kind: StmtKind::ExprStmt(call),
                 });
@@ -1654,7 +1657,8 @@ fn parse_source_with_type_opts(
             }
         }
     }
-    if !hoisted_exports.is_empty() {
+    if !hoisted_imports.is_empty() || !hoisted_exports.is_empty() {
+        hoisted_exports.extend(hoisted_imports);
         hoisted_exports.extend(std::mem::take(&mut module.toplevel));
         module.toplevel = hoisted_exports;
     }

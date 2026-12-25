@@ -35382,6 +35382,7 @@ impl<'m> DynVm<'m> {
         let named = spec.named;
         if has_default && !spec.default_named {
             let _ = self.dyn_field_set(ns, "default", surface);
+            self.install_module_tag(ns);
             return Ok(());
         }
         let mut keys: Vec<String> = named.iter().map(|(e, _)| e.clone()).collect();
@@ -35413,7 +35414,28 @@ impl<'m> DynVm<'m> {
             };
             self.install_getter(ns, &k, getter);
         }
+        self.install_module_tag(ns);
         Ok(())
+    }
+
+    /// Non-enumerable `Symbol.toStringTag: "Module"` on a module
+    /// namespace (Node's `[object Module]` tag).
+    fn install_module_tag(&mut self, ns: &Value) {
+        let ctor = self.symbol_ctor();
+        let sym = self.field_get_value(&ctor, "toStringTag");
+        let Some(key) = symbol_key(&sym) else {
+            return;
+        };
+        let _ = self.dyn_field_set(ns, &key, Value::Str("Module".to_string()));
+        self.set_prop_attrs(
+            ns,
+            &key,
+            PropAttrs {
+                writable: false,
+                enumerable: false,
+                configurable: false,
+            },
+        );
     }
 
     /// ESM namespace view returned by `require()` of an ESM module
@@ -35441,6 +35463,10 @@ impl<'m> DynVm<'m> {
                 self.install_getter(&view, &k, getter);
             }
         }
+        self.install_module_tag(&view);
+        let marker = self.null_proto();
+        self.set_proto_link(&view, marker);
+        self.prevent_extensions(&view);
         Ok(view)
     }
 
@@ -35475,6 +35501,10 @@ impl<'m> DynVm<'m> {
             };
             let _ = self.dyn_field_set(&ns, &k, v);
         }
+        self.install_module_tag(&ns);
+        let marker = self.null_proto();
+        self.set_proto_link(&ns, marker);
+        self.prevent_extensions(&ns);
         Ok(ns)
     }
 
@@ -35495,6 +35525,8 @@ impl<'m> DynVm<'m> {
                 Some(ns) => ns.clone(),
                 None => {
                     let ns = self.empty_obj();
+                    let marker = self.null_proto();
+                    self.set_proto_link(&ns, marker);
                     let spec = EsmNsSpec {
                         named: &pm.named,
                         globals: &pm.globals,
@@ -35716,6 +35748,13 @@ impl<'m> DynVm<'m> {
                         }
                     }
                     return Ok(ModuleOutcome::Pending(key));
+                }
+                if mode == SpecMode::Require && pm.is_module {
+                    // Node v26: require() of an ESM module that is still
+                    // evaluating in the same synchronous cycle throws
+                    // ERR_REQUIRE_CYCLE_MODULE instead of exposing a
+                    // partial namespace.
+                    return Err(self.require_esm_cycle_error(&key));
                 }
                 let v = self.pending_module_value(&key, pm, mode)?;
                 return Ok(ModuleOutcome::Ready(v));
@@ -36163,6 +36202,8 @@ impl<'m> DynVm<'m> {
             .unwrap_or(Value::Void);
         if p.is_module {
             let ns = p.namespace.unwrap_or_else(|| self.empty_obj());
+            let marker = self.null_proto();
+            self.set_proto_link(&ns, marker);
             let spec = EsmNsSpec {
                 named: &p.named,
                 globals: &p.globals,
@@ -36171,6 +36212,7 @@ impl<'m> DynVm<'m> {
                 default_named: p.default_named,
             };
             self.fill_esm_namespace(&ns, exports, &spec)?;
+            self.prevent_extensions(&ns);
             let has_default = self.esm_namespace_has_default(&ns)?;
             let req_view = self.require_esm_view(ns.clone(), has_default)?;
             self.require_cache.insert(resolved.to_string(), req_view);
@@ -36488,6 +36530,18 @@ impl<'m> DynVm<'m> {
         self.drain_jobs(&keep).map_err(|f| self.fmt_flow(f))?;
         // An entry module promise (top-level await) that ends rejected is
         // Node's unhandled rejection: surface the error, never swallow it.
+        let entry_pending = self
+            .promise_key(&v)
+            .and_then(|k| self.promises.get(&k).map(|st| (k, st.status)));
+        if let Some((k, 0)) = entry_pending
+            && self.module.has_tla
+        {
+            // Node exits with code 13 when the entry top-level await never
+            // settles; an explicit Err keeps the trap from looking green.
+            return Err(format!(
+                "D0: top-level await in entry module did not settle (promise {k})"
+            ));
+        }
         let rejected = self
             .promise_key(&v)
             .and_then(|k| self.promises.get(&k))
@@ -36607,6 +36661,29 @@ impl<'m> DynVm<'m> {
         }
         let base = std::path::Path::new(base_path);
         let base_dir = base.parent().unwrap_or_else(|| std::path::Path::new("/"));
+        if spec.starts_with('#') {
+            let mut spec_owned = spec.to_string();
+            for _ in 0..8 {
+                self.dir_stack.push(base_dir.to_path_buf());
+                let r = self.resolve_imports_target(&spec_owned, SpecMode::Import);
+                self.dir_stack.pop();
+                match r? {
+                    Some(ImportsTarget::Path(p)) => {
+                        let norm = normalize_lexical_path(&p);
+                        let real = self.host_realpath(&norm.to_string_lossy());
+                        return Ok(Value::Str(path_to_file_url(&real)));
+                    }
+                    Some(ImportsTarget::Bare(b)) => {
+                        if !b.starts_with('#') {
+                            return self.import_meta_resolve(base_path, &b);
+                        }
+                        spec_owned = b;
+                    }
+                    None => break,
+                }
+            }
+            return Err(self.module_not_found(spec, base_path));
+        }
         if spec.starts_with("./") || spec.starts_with("../") || spec.starts_with('/') {
             let joined = if spec.starts_with('/') {
                 std::path::PathBuf::from(spec)
@@ -36677,6 +36754,19 @@ impl<'m> DynVm<'m> {
         let msg = format!("Cannot find package '{spec}' imported from {base_path}");
         let e = self.make_error(0xFFFF_FF90, &[Value::Str(msg)]);
         let _ = self.dyn_field_set(&e, "code", Value::Str("ERR_MODULE_NOT_FOUND".to_string()));
+        DynFlow::Throw(e)
+    }
+
+    /// Node's ERR_REQUIRE_CYCLE_MODULE throw for require() of an ESM
+    /// module that is still evaluating in the same cycle.
+    fn require_esm_cycle_error(&mut self, resolved: &str) -> DynFlow {
+        let msg = format!("Cannot require() ES Module {resolved} in a cycle.");
+        let e = self.make_error(0xFFFF_FF90, &[Value::Str(msg)]);
+        let _ = self.dyn_field_set(
+            &e,
+            "code",
+            Value::Str("ERR_REQUIRE_CYCLE_MODULE".to_string()),
+        );
         DynFlow::Throw(e)
     }
 
@@ -46822,6 +46912,96 @@ console.log(r.w);
             .with_base_dir(std::path::PathBuf::from("/modtest"));
         let err = vm.call("main", &[]).unwrap_err();
         assert!(err.contains("did not settle"), "{err}");
+    }
+
+    #[test]
+    fn d0_tla_never_settling_entry_is_explicit_err() {
+        // Node exits with code 13 when the entry module's top-level await
+        // never settles; D0 surfaces an explicit Err instead of hanging.
+        let out = anagama_syntax::parse_source_with_path_keep_await(
+            "console.log('start');\nawait new Promise(() => {});\nconsole.log('end');\n",
+            std::path::Path::new("/modtest/main.mjs"),
+        );
+        let hard: Vec<_> = out
+            .errors
+            .iter()
+            .filter(|e| !e.contains("ADR-30"))
+            .collect();
+        assert!(hard.is_empty(), "parse: {:?}", hard);
+        let m = lower_dyn(&out.module).unwrap();
+        let mut vm = DynVm::new(&m);
+        let err = vm.call("main", &[]).unwrap_err();
+        assert!(err.contains("did not settle"), "{err}");
+        assert_eq!(vm.output, vec!["start"]);
+    }
+
+    #[test]
+    fn d0_tla_never_settling_dynamic_import_in_entry_is_explicit_err() {
+        let out = anagama_syntax::parse_source_with_path_keep_await(
+            "await import('./dep.mjs');\n",
+            std::path::Path::new("/modtest/main.mjs"),
+        );
+        let hard: Vec<_> = out
+            .errors
+            .iter()
+            .filter(|e| !e.contains("ADR-30"))
+            .collect();
+        assert!(hard.is_empty(), "parse: {:?}", hard);
+        let m = lower_dyn(&out.module).unwrap();
+        let host = anagama_host::SimHost::new(0)
+            .with_file("/modtest/dep.mjs", "await new Promise(() => {});\n");
+        let mut vm = DynVm::new(&m)
+            .with_host(Box::new(host))
+            .with_base_dir(std::path::PathBuf::from("/modtest"));
+        let err = vm.call("main", &[]).unwrap_err();
+        assert!(err.contains("did not settle"), "{err}");
+    }
+
+    #[test]
+    fn d0_import_meta_resolve_imports_map() {
+        let out = anagama_syntax::parse_source_with_path_keep_await(
+            "const t = (s) => { try { console.log(s, import.meta.resolve(s)); } catch (e) { console.log(s, 'ERR', e.code); } };\nt('#dep'); t('#lib/x'); t('#bare'); t('#nope');\nt('pext/sub'); t('pexp/missing'); t('pexp/nope');\n",
+            std::path::Path::new("/modtest/main.mjs"),
+        );
+        let hard: Vec<_> = out
+            .errors
+            .iter()
+            .filter(|e| !e.contains("ADR-30"))
+            .collect();
+        assert!(hard.is_empty(), "parse: {:?}", hard);
+        let m = lower_dyn(&out.module).unwrap();
+        let host = anagama_host::SimHost::new(0)
+            .with_file(
+                "/modtest/package.json",
+                r##"{"name":"mroot","type":"module","imports":{"#dep":"./dep.mjs","#lib/*":"./lib/*.mjs","#bare":"pext"}}"##,
+            )
+            .with_file("/modtest/dep.mjs", "export const a = 1;\n")
+            .with_file("/modtest/lib/x.mjs", "export const b = 2;\n")
+            .with_file(
+                "/modtest/node_modules/pext/package.json",
+                r#"{"name":"pext","main":"main.js"}"#,
+            )
+            .with_file("/modtest/node_modules/pext/main.js", "module.exports = 3;\n")
+            .with_file(
+                "/modtest/node_modules/pexp/package.json",
+                r#"{"name":"pexp","exports":{"./missing":"./missing.mjs"}}"#,
+            );
+        let mut vm = DynVm::new(&m)
+            .with_host(Box::new(host))
+            .with_base_dir(std::path::PathBuf::from("/modtest"));
+        vm.call("main", &[]).unwrap();
+        assert_eq!(
+            vm.output,
+            vec![
+                "#dep file:///modtest/dep.mjs",
+                "#lib/x file:///modtest/lib/x.mjs",
+                "#bare file:///modtest/node_modules/pext/main.js",
+                "#nope ERR ERR_PACKAGE_IMPORT_NOT_DEFINED",
+                "pext/sub file:///modtest/node_modules/pext/sub",
+                "pexp/missing file:///modtest/node_modules/pexp/missing.mjs",
+                "pexp/nope ERR ERR_PACKAGE_PATH_NOT_EXPORTED",
+            ]
+        );
     }
 
     #[test]

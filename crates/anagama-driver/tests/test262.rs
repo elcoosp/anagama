@@ -3996,6 +3996,124 @@ fn d0_module_interop_vs_node() {
                 ("node_modules/pexp/lib/sub.mjs", "export const a = 2;\n"),
             ],
         ),
+        (
+            "import-meta-resolve-imports",
+            "main.mjs",
+            &[
+                (
+                    "main.mjs",
+                    "console.log(import.meta.resolve('#dep').endsWith('/dep.mjs'));\nconsole.log(import.meta.resolve('#lib/x').endsWith('/lib/x.mjs'));\nconsole.log(import.meta.resolve('#bare').endsWith('/node_modules/pext/main.js'));\nconsole.log(import.meta.resolve('pext/sub').endsWith('/node_modules/pext/sub'));\nconsole.log(import.meta.resolve('pexp/missing').endsWith('/node_modules/pexp/missing.mjs'));\ntry { import.meta.resolve('#nope'); } catch (e) { console.log(e.code); }\ntry { import.meta.resolve('pexp/nope'); } catch (e) { console.log(e.code); }\n",
+                ),
+                (
+                    "package.json",
+                    "{\"name\":\"mroot\",\"type\":\"module\",\"imports\":{\"#dep\":\"./dep.mjs\",\"#lib/*\":\"./lib/*.mjs\",\"#bare\":\"pext\"}}\n",
+                ),
+                ("dep.mjs", "export const a = 1;\n"),
+                ("lib/x.mjs", "export const b = 2;\n"),
+                (
+                    "node_modules/pext/package.json",
+                    "{\"name\":\"pext\",\"main\":\"main.js\"}\n",
+                ),
+                ("node_modules/pext/main.js", "module.exports = 3;\n"),
+                ("node_modules/pext/sub.js", "module.exports = 4;\n"),
+                (
+                    "node_modules/pexp/package.json",
+                    "{\"name\":\"pexp\",\"exports\":{\"./missing\":\"./missing.mjs\"}}\n",
+                ),
+            ],
+        ),
+        (
+            "import-hoist-order",
+            "main.mjs",
+            &[
+                (
+                    "main.mjs",
+                    "import './a.mjs';\nconsole.log('body1');\nimport './b.mjs';\nconsole.log('body2');\n",
+                ),
+                (
+                    "a.mjs",
+                    "console.log('a');\nimport './c.mjs';\nconsole.log('a-end');\n",
+                ),
+                ("b.mjs", "console.log('b');\n"),
+                ("c.mjs", "console.log('c');\n"),
+            ],
+        ),
+        (
+            "async-cycle-deferred-static",
+            "main.mjs",
+            &[
+                (
+                    "main.mjs",
+                    "console.log('start');\nimport('./a.mjs').then((m) => console.log('then', m.a));\n",
+                ),
+                (
+                    "a.mjs",
+                    "import { b } from './b.mjs';\nconsole.log('a-body', b);\nexport const a = 'a';\n",
+                ),
+                (
+                    "b.mjs",
+                    "export const b = await Promise.resolve('b');\nconsole.log('b-body');\n",
+                ),
+            ],
+        ),
+        (
+            "async-cycle-tdz",
+            "main.mjs",
+            &[
+                (
+                    "main.mjs",
+                    "console.log('start');\nimport('./a.mjs').then((m) => console.log('then', m.a));\n",
+                ),
+                (
+                    "a.mjs",
+                    "import { b } from './b.mjs';\nexport const a = await Promise.resolve('a');\nconsole.log('a-body', b);\nexport const aa = 1;\n",
+                ),
+                (
+                    "b.mjs",
+                    "import { a } from './a.mjs';\nexport const b = await Promise.resolve('b');\nconsole.log('b-body', (() => { try { return a; } catch (e) { return e.name; } })());\n",
+                ),
+            ],
+        ),
+        (
+            "require-esm-type-module",
+            "main.cjs",
+            &[
+                (
+                    "main.cjs",
+                    "const m = require('./pkg/main.js');\nconsole.log(Object.keys(m).join(','), m.default, m.x);\nconsole.log(Object.getPrototypeOf(m) === null, Object.isExtensible(m), Object.prototype.toString.call(m));\nconsole.log(require('./pkg/main.js') === m);\nconst r = require('./pkg/nodef.js');\nconsole.log(Object.keys(r).join(','), Object.getPrototypeOf(r) === null, Object.isExtensible(r));\n",
+                ),
+                ("pkg/package.json", "{\"type\":\"module\"}\n"),
+                ("pkg/main.js", "export default 7;\nexport const x = 8;\n"),
+                ("pkg/nodef.js", "export const y = 9;\n"),
+            ],
+        ),
+        (
+            "require-esm-cycle",
+            "main.cjs",
+            &[
+                (
+                    "main.cjs",
+                    "try { require('./a.mjs'); } catch (e) { console.log(e.code); }\nconsole.log('after');\n",
+                ),
+                (
+                    "a.mjs",
+                    "import b from './b.cjs';\nexport const x = 'x' + b.y;\n",
+                ),
+                ("b.cjs", "const a = require('./a.mjs');\nexports.y = 'y';\n"),
+            ],
+        ),
+        (
+            "module-namespace-shape",
+            "main.mjs",
+            &[
+                (
+                    "main.mjs",
+                    "import * as e from './e.mjs';\nconst c = await import('./c.cjs');\nconsole.log(Object.prototype.toString.call(e), Object.prototype.toString.call(c));\nconsole.log(Object.getPrototypeOf(e) === null, Object.isExtensible(e));\nconsole.log(Object.getPrototypeOf(c) === null, Object.isExtensible(c));\nconsole.log(Object.keys(e).join(','), Object.keys(c).join(','));\n",
+                ),
+                ("e.mjs", "export const x = 1;\n"),
+                ("c.cjs", "module.exports = { a: 2 };\n"),
+            ],
+        ),
     ];
     let dir = std::env::temp_dir().join(format!("anagama-d0-mod-{}", std::process::id()));
     for (name, entry, files) in cases {
@@ -4080,6 +4198,43 @@ fn d0_entry_tla_rejection_vs_node() {
     let node_out = String::from_utf8_lossy(&run.stdout).trim().to_string();
     let node_err = String::from_utf8_lossy(&run.stderr);
     assert!(node_err.contains("Error: boom"), "node stderr: {node_err}");
+    assert_eq!(d0_out, node_out);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn d0_entry_tla_never_settles_vs_node() {
+    // Node exits with code 13 and prints the pre-await output when the
+    // entry top-level await never settles; D0 raises an explicit Err
+    // and keeps the same stdout.
+    let Some(node_bin) = node_bin() else {
+        eprintln!("node unavailable: entry TLA never-settles comparison skipped");
+        return;
+    };
+    let src = "console.log('start');\nawait new Promise(() => {});\nconsole.log('end');\n";
+    let outcome =
+        anagama_syntax::parse_source_with_path_keep_await(src, std::path::Path::new("main.mjs"));
+    let hard: Vec<_> = outcome
+        .errors
+        .iter()
+        .filter(|e| !e.contains("ADR-30"))
+        .collect();
+    assert!(hard.is_empty(), "parse {hard:?}");
+    let m = anagama_lower_dyn::lower_dyn(&outcome.module).unwrap();
+    let mut vm = anagama_lower_dyn::DynVm::new(&m);
+    let err = vm
+        .call("main", &[])
+        .expect_err("never-settling entry TLA must surface");
+    assert!(err.contains("did not settle"), "{err}");
+    let d0_out = vm.output.join("\n");
+
+    let dir = std::env::temp_dir().join(format!("anagama-d0-tla-never-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("main.mjs");
+    std::fs::write(&f, src).unwrap();
+    let run = Command::new(&node_bin).arg(&f).output().unwrap();
+    assert_eq!(run.status.code(), Some(13), "node unsettled TLA exit");
+    let node_out = String::from_utf8_lossy(&run.stdout).trim().to_string();
     assert_eq!(d0_out, node_out);
     let _ = std::fs::remove_dir_all(&dir);
 }
