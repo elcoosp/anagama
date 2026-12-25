@@ -6673,6 +6673,52 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     arguments and throw/catch propagation. Non-literal nested rows, some
     mixed capture families and full stack trace lines remain explicit limits.
 
+1110. **D0 Error stack frames**: Error/AggregateError capture live JS call
+    frames; `.stack` has the Node head line followed by up to ten
+    innermost-first `    at <name>` lines. D1/T0 remain first-line only and
+    file:line:column spans are not emitted.
+
+1111. **RegExp sentinel collision and unicode edges**: lone-surrogate
+    subjects route to cached backtracking with raw UTF-16 symbols (real
+    U+F0000..U+F07FF no longer collide); surrogate property classification
+    (`Any`, `Assigned`, `gc=Other`, `Unknown` scripts) matches Node; invalid
+    u/v identity escapes and stacked quantifiers are rejected. v-flag string
+    class set operations remain explicit Errs.
+
+1112. **D1 structure errors**: non-literal nested row widening (local row
+    origins), sequential try/catch leader merge fix, NumStr object fields,
+    ArrIdx cause kinds, and further capture family widenings. Module-global
+    nested stores, call-result/param rows, NumStr JSON and ObjNull fields
+    remain explicit limits.
+
+1113. **Module async cycles and import.meta edges**: static imports and
+    re-exports hoist ahead of body statements; never-settling entry TLA
+    raises explicit Err; `import.meta.resolve` handles `#imports`;
+    module namespaces are null-prototype non-extensible objects with
+    non-enumerable `Symbol.toStringTag: "Module"`; `require()` of an ESM
+    module still in a cycle throws `ERR_REQUIRE_CYCLE_MODULE`.
+
+1114. **Sealed LIR dynamic Any**: NaN-boxed dynamic values for `Any` and
+    mixed scalar unions, `BoxDyn`/`EqDyn`/`SameValueDyn`/`DynIndex` TIR ops,
+    RefVm/Cranelift/patch host support, dynamic `typeof`, cross-kind
+    equality, `Object.is`, dynamic method dispatch and `any[index]` reads.
+    Function values remain T0-only.
+
+1115. **DataView Float16 and typed-array conversions**: IEEE
+    getFloat16/setFloat16, BigInt/number mixed conversion throws across
+    DataView/Uint8Array/typed-array operations, findLast/findLastIndex,
+    live keys/values/entries iterators and shared prototype dispatch for
+    typed-array fast paths. toLocaleString remains a toString alias.
+    Row 1106's sealed-LIR `typeof any` and mixed-union limits are superseded
+    here.
+
+1116. **Corpus round 52**: 496 libs -> 472 run / 21 pinned Err / 3 recorded
+    diff. Eighteen libs flipped to run after D0 fixes for bound first-class
+    String/RegExp methods, callback regex replace, RegExp exec/test receiver
+    errors, prototype-chain method calls, computed method reads, String
+    indexOf/Function ToString coercions, ESM builtin wrapping, catchable
+    sync-filesystem errors and cwd-relative path resolution.
+
 1014. **Class source in toString** (swarm fntostring2): the class
     constructor keeps the whole class source slice; FE0C prefers a stored
     source over the `class Name {}` brand (brand still drives the guard

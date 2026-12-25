@@ -7,8 +7,8 @@ follow-up defect-fix swarm, and the limits-resolution wave on
 ## 1. Where the project stands
 
 The tree is green. The blocking gate (fmt, clippy `-D warnings`, `cargo check`,
-workspace lib tests 606, docs zero-width check) passes, and the driver
-integration suites pass (test262 33, differential 32, corpus 496).
+workspace lib tests 615, docs zero-width check) passes, and the driver
+integration suites pass (test262 34, differential 34, corpus 496).
 
 PAH61 ran a parallel wave: RegExp look-around/backreferences, D1 Error
 `.cause`, a closure-capture shadowing fix, corpus round 50, test262
@@ -34,6 +34,12 @@ TypedArray sort/copy methods, compiled `typeof Any`/scalar-union equality
 with dynamic `any` method calls, concurrent dynamic-import/TLA ordering,
 u/v lone-surrogate regex preservation, D1 nested VoidNum arrays and NumStr
 throws (STATUS rows 1106-1109). Workspace lib tests 606; differential 32.
+A further seven-agent swarm added D0 Error stack frames, collision-free
+RegExp surrogate/unicode parity, D1 row/field/try/catch structure support,
+`import.meta`/async-cycle edges, sealed LIR NaN-boxed dynamic Any values,
+DataView Float16 and typed-array conversion checks, and Corpus round 52 at
+472 run / 21 Err / 3 diff (STATUS rows 1110-1116). Workspace lib tests 615;
+test262 34; differential 34.
 
 ## 1b. Follow-up defect-fix swarm (2026-12-24)
 
@@ -155,9 +161,10 @@ These are deliberate, documented gaps, not regressions:
 
 - **String representation**: lone surrogate halves survive via a
   collision-free internal escape encoding, including literals, JSON, string
-  methods, regex, iteration and encoders. The u/v scalar-regex path maps lone
-  surrogates through a Plane 15 sentinel with original UTF-16 offsets; real
-  scalars in U+F0000..U+F07FF can still collide with that sentinel.
+  methods, regex, iteration and encoders. RegExp subjects containing lone
+  surrogates route through cached raw UTF-16 backtracking (no Plane 15
+  sentinel collision); v-flag string class set operations remain explicit
+  Errs.
 - **RegExp engine**: look-around and backreferences run on a bounded
   backtracking matcher (can be exponential; the D0 step limit is the bound);
   v-flag set notation (nested classes, `&&`, `--`, property escapes) works on
@@ -176,17 +183,18 @@ These are deliberate, documented gaps, not regressions:
   return types are supported; genuinely dynamic `any` function values still
   Err where a concrete type is required.
 - **D1**: mutable/live captures, union capture kinds, VoidNum array leaves
-  (including nested literal rows, indexOf/includes and JSON), NumStr closure
-  returns/arguments/throws, function identity and `.cause` beyond straight-line
-  locals are supported; remaining explicit Errs include non-literal nested
-  rows and incompatible mixed capture families. `.stack` is the Node first
-  line only (no trace lines).
+  (including nested literal and local-row widening, indexOf/includes and
+  JSON), NumStr closure returns/arguments/throws and object fields, function
+  identity and `.cause` beyond straight-line locals are supported; remaining
+  explicit Errs include module-global nested stores, call-result/param rows,
+  NumStr JSON and incompatible mixed capture families. `.stack` is the Node
+  first line only in D1/T0; D0 includes up to ten `at <name>` frames without
+  source spans.
 - **Compiled tiers**: `codePointAt` OOB tags propagate through locals/fields/
   elements/returns, direct Num call arguments and `Any`/`Union` F64 slots;
-  `typeof Any` and `number|undefined` / `string|undefined` comparisons work
-  in T0/D0 and for numeric-void slots; truly dynamic `typeof any`, untagged
-  mixed scalar unions and `Object.is` on unions remain explicit Errs on
-  sealed LIR.
+  `Any` and mixed scalar unions use NaN-boxed dynamic values with runtime
+  `typeof`/equality/`Object.is`/indexing and method dispatch across
+  RefVm/Cranelift/patch. Function values remain T0-only.
 - **Class desugar**: `accessor x` auto-accessors (Node 26 rejects the syntax).
 - **Proxy/Function**: trap invariants, revoked positions, lazy array
   iterators, Function/Function.prototype surface, `new Function`/eval global
@@ -203,8 +211,8 @@ These are deliberate, documented gaps, not regressions:
 
 - Claims: 883 (`LEDGER.json`, 0 dupes, PAH61 closeout + async frames)
 - Crates: 25 in the 27 envelope
-- Corpus: 496 libs (454 run, 41 pinned Err, 1 recorded divergent run)
-- test262: 33 driver tests (D0 Node-compared cases + typed skeleton + module interop)
-- workspace lib tests: 606 (residual-limits wave included)
+- Corpus: 496 libs (472 run, 21 pinned Err, 3 recorded divergent runs)
+- test262: 34 driver tests (D0 Node-compared cases + typed skeleton + module interop)
+- workspace lib tests: 615 (seventh swarm included)
 - Gate: fmt, clippy `-D warnings`, `whizzler check --workspace`, workspace lib
-  tests, test262 33, differential 32, corpus 1 all pass on this tree.
+  tests, test262 34, differential 34, corpus 1 all pass on this tree.
