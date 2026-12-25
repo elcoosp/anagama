@@ -1531,11 +1531,9 @@
         "6",
         "6"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "TypeError: property name must be a string"
-      ],
-      "losses": "PAH61: look-around/backreferences landed; the probe now fails later with the pinned error."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "D0 globals/builtins surface: globalThis.Map/Set/Symbol and the forced builtin-name closure-template index fix let the native cache path run; output matches Node."
     },
     {
       "name": "lodash.capitalize",
@@ -1589,11 +1587,9 @@
         "false",
         "false"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "TypeError: undefined is not a constructor"
-      ],
-      "losses": "PAH61: look-around/backreferences landed; the probe now fails later with the pinned error."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "D0 globals/builtins surface: Map/Set on globalThis unlock the probe; output matches Node."
     },
     {
       "name": "lodash.isset",
@@ -1609,11 +1605,9 @@
         "false",
         "false"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "TypeError: undefined is not a constructor"
-      ],
-      "losses": "PAH61: look-around/backreferences landed; the probe now fails later with the pinned error."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "D0 globals/builtins surface: Map/Set on globalThis unlock the probe; output matches Node."
     },
     {
       "name": "lodash.ismatch",
@@ -3528,7 +3522,7 @@
       ],
       "expected_anagama": "err",
       "expected_err_substrings": [
-        "TypeError: property name must be a string"
+        "D0 object has no method push"
       ],
       "losses": "PAH61: look-around/backreferences landed; the probe now fails later with the pinned error."
     },
@@ -4318,11 +4312,9 @@
         "NaN",
         "42"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "is not a function"
-      ],
-      "losses": "Err: D0 call of non-function value at load/call (scouted round 9)."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "D0 globals/builtins surface: improved behavior now matches Node."
     },
     {
       "name": "lodash.castarray",
@@ -4868,32 +4860,10 @@
         "type:function",
         "prop-isBoolean-eq:true"
       ],
-      "expected_anagama": "diff",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
-      "expected_anagama_output": [
-        "true:true",
-        "false:true",
-        "missing:false",
-        "noarg:false",
-        "num1:false",
-        "num0:false",
-        "str-true:false",
-        "emptystr:false",
-        "null:false",
-        "arr:false",
-        "obj:false",
-        "func:false",
-        "wrap-true:true",
-        "wrap-false:true",
-        "objwrap-true:true",
-        "wrap-number:false",
-        "wrap-string:false",
-        "symbol-prim:false",
-        "symbol-obj:false",
-        "type:function",
-        "prop-isBoolean-eq:false"
-      ],
-      "losses": "D0 runs now; exports = module.exports reassignment leaves the old exports alias, so prop-isBoolean-eq differs from Node."
+      
+      "losses": "D0 globals/builtins surface: CJS exports = module.exports reassignment now updates the alias, so output matches Node."
     },
     {
       "name": "is-symbol",
@@ -8318,11 +8288,9 @@
         "3",
         "book"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "ReferenceError: Uint32Array is not defined"
-      ],
-      "losses": "D0 resolves Uint32Array as a global reference; the typed-array constructor is not exposed yet."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "D0 globals/builtins surface: improved behavior now matches Node."
     },
     {
       "name": "kleur",
@@ -8484,11 +8452,9 @@
         "\"x\"",
         "\"y\""
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "TypeError: undefined is not a function"
-      ],
-      "losses": "exports = module.exports = trim runs, but the old exports alias keeps the property; trim.left is undefined in the probe."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "D0 globals/builtins surface: improved behavior now matches Node."
     },
     {
       "name": "is-utf8",
@@ -9126,11 +9092,9 @@
         "bade63863c61ed0b3165806ecd6acefc",
         "00110af8b4393ef3f72c50be5b332bec"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "ReferenceError: unescape is not defined"
-      ],
-      "losses": "Module init reaches the global unescape() call; legacy escape/unescape globals are not exposed yet."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "D0 globals/builtins surface: improved behavior now matches Node."
     },
     {
       "name": "deep-freeze",

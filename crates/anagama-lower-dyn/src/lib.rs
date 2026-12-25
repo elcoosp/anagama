@@ -310,6 +310,10 @@ pub enum ByteInst {
     LoadModuleExports,
     /// Pop value into current `module.exports` top (Batch FR).
     StoreExports,
+    /// Pop value into the current module's `exports` binding
+    /// (the local alias, which `module.exports = ...` leaves
+    /// pointing at the original object until reassigned).
+    StoreExportsAlias,
     /// `import`-mode namespace load for static ESM imports.
     ImportNamespace,
     /// Pop a module path string, push its per-module `import.meta` object.
@@ -1033,6 +1037,16 @@ impl Lower {
                     || n == "crypto"
                     || n == "structuredClone"
                     || n == "Uint8Array"
+                    || n == "Int8Array"
+                    || n == "Uint8ClampedArray"
+                    || n == "Int16Array"
+                    || n == "Uint16Array"
+                    || n == "Int32Array"
+                    || n == "Uint32Array"
+                    || n == "Float32Array"
+                    || n == "Float64Array"
+                    || n == "escape"
+                    || n == "unescape"
                     || n == "setTimeout"
                     || n == "setImmediate"
                     || n == "clearImmediate"
@@ -1113,6 +1127,16 @@ impl Lower {
                             "crypto" => 43,
                             "structuredClone" => 44,
                             "Uint8Array" => 45,
+                            "Int8Array" => 67,
+                            "Uint8ClampedArray" => 68,
+                            "Int16Array" => 69,
+                            "Uint16Array" => 70,
+                            "Int32Array" => 71,
+                            "Uint32Array" => 72,
+                            "Float32Array" => 73,
+                            "Float64Array" => 74,
+                            "escape" => 75,
+                            "unescape" => 76,
                             "WeakRef" => 46,
                             "Iterator" => 51,
                             "FinalizationRegistry" => 47,
@@ -1259,6 +1283,18 @@ impl Lower {
                 self.emit(ByteInst::BitNot);
             }
             Expr::Typeof(inner) => {
+                // `typeof exports` follows the CJS local alias, which can
+                // be reassigned to any value.
+                if let Expr::Ident(n) = &**inner
+                    && n == "exports"
+                    && self.global_slot("exports").is_none()
+                    && !self.locals.iter().any(|x| x == n)
+                    && !self.fn_index.contains_key("exports")
+                {
+                    self.emit(ByteInst::LoadExports);
+                    self.emit(ByteInst::Typeof);
+                    return;
+                }
                 // typeof on a bare pseudo-global/builtin name is
                 // static: the converter keeps the load for names it
                 // considers defined (require, module, Math, ...),
@@ -1304,6 +1340,16 @@ impl Lower {
                         | "queueMicrotask"
                         | "structuredClone"
                         | "Uint8Array"
+                        | "Int8Array"
+                        | "Uint8ClampedArray"
+                        | "Int16Array"
+                        | "Uint16Array"
+                        | "Int32Array"
+                        | "Uint32Array"
+                        | "Float32Array"
+                        | "Float64Array"
+                        | "escape"
+                        | "unescape"
                         | "setTimeout"
                         | "setImmediate"
                         | "clearImmediate"
@@ -1522,7 +1568,14 @@ impl Lower {
             Expr::AssignVal(target, value) => match &**target {
                 Expr::Ident(n) => {
                     self.expr_named(value, Some(n));
-                    if let Some(gi) = self.global_slot(n) {
+                    if n == "exports"
+                        && self.global_slot("exports").is_none()
+                        && !self.locals.iter().any(|x| x == n)
+                        && !self.fn_index.contains_key("exports")
+                    {
+                        self.emit(ByteInst::Dup);
+                        self.emit(ByteInst::StoreExportsAlias);
+                    } else if let Some(gi) = self.global_slot(n) {
                         self.emit(ByteInst::Dup);
                         self.emit(ByteInst::StoreGlobal(gi));
                     } else if self.is_unresolved_global(n) {
@@ -2290,6 +2343,16 @@ impl Lower {
                             | "crypto"
                             | "structuredClone"
                             | "Uint8Array"
+                            | "Int8Array"
+                            | "Uint8ClampedArray"
+                            | "Int16Array"
+                            | "Uint16Array"
+                            | "Int32Array"
+                            | "Uint32Array"
+                            | "Float32Array"
+                            | "Float64Array"
+                            | "escape"
+                            | "unescape"
                             | "Buffer"
                             | "__anagama_iter_array__"
                             | "setTimeout"
@@ -2974,7 +3037,13 @@ impl Lower {
             StmtKind::Assign { target, value } => match target {
                 Expr::Ident(n) => {
                     self.expr_named(value, Some(n));
-                    if let Some(gi) = self.global_slot(n) {
+                    if n == "exports"
+                        && self.global_slot("exports").is_none()
+                        && !self.locals.iter().any(|x| x == n)
+                        && !self.fn_index.contains_key("exports")
+                    {
+                        self.emit(ByteInst::StoreExportsAlias);
+                    } else if let Some(gi) = self.global_slot(n) {
                         self.emit(ByteInst::StoreGlobal(gi));
                     } else if self.is_unresolved_global(n) {
                         self.emit(ByteInst::GlobalSet(n.clone()));
@@ -3391,6 +3460,16 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
             "crypto",
             "structuredClone",
             "Uint8Array",
+            "Int8Array",
+            "Uint8ClampedArray",
+            "Int16Array",
+            "Uint16Array",
+            "Int32Array",
+            "Uint32Array",
+            "Float32Array",
+            "Float64Array",
+            "escape",
+            "unescape",
             "setTimeout",
             "setImmediate",
             "clearImmediate",
@@ -3475,7 +3554,11 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
     let mut all_shape_kinds: std::collections::HashMap<u32, Vec<crate::d1::Kind>> =
         std::collections::HashMap::new();
     let templates: Rc<RefCell<Vec<(u32, DynFn)>>> = Rc::new(RefCell::new(Vec::new()));
-    let next_template: Rc<Cell<u32>> = Rc::new(Cell::new(fn_index.len() as u32));
+    // Closure templates follow the named functions plus the synthetic
+    // toplevel template; fn_index can carry extra alias keys (forced
+    // builtin-name renames), so count actual templates, not index keys.
+    let named_template_count = module.functions.len() + usize::from(!module.toplevel.is_empty());
+    let next_template: Rc<Cell<u32>> = Rc::new(Cell::new(named_template_count as u32));
     let next_template_site: Rc<Cell<u32>> = Rc::new(Cell::new(0));
     let mut lower_one = |name: &str,
                          params: Vec<String>,
@@ -4480,6 +4563,242 @@ fn path_to_file_url(path: &str) -> String {
         }
     }
     out
+}
+
+/// Numeric typed-array element kinds supported by D0. Instances are
+/// Arr values tagged `__anagama_ta_kind`; elements are stored in
+/// their converted element domain so ordinary indexing/iteration
+/// yields Node-compatible numbers.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TaKind {
+    Int8,
+    Uint8,
+    Uint8Clamped,
+    Int16,
+    Uint16,
+    Int32,
+    Uint32,
+    Float32,
+    Float64,
+}
+
+impl TaKind {
+    fn name(self) -> &'static str {
+        match self {
+            TaKind::Int8 => "Int8Array",
+            TaKind::Uint8 => "Uint8Array",
+            TaKind::Uint8Clamped => "Uint8ClampedArray",
+            TaKind::Int16 => "Int16Array",
+            TaKind::Uint16 => "Uint16Array",
+            TaKind::Int32 => "Int32Array",
+            TaKind::Uint32 => "Uint32Array",
+            TaKind::Float32 => "Float32Array",
+            TaKind::Float64 => "Float64Array",
+        }
+    }
+
+    fn object_tag(self) -> &'static str {
+        match self {
+            TaKind::Int8 => "[object Int8Array]",
+            TaKind::Uint8 => "[object Uint8Array]",
+            TaKind::Uint8Clamped => "[object Uint8ClampedArray]",
+            TaKind::Int16 => "[object Int16Array]",
+            TaKind::Uint16 => "[object Uint16Array]",
+            TaKind::Int32 => "[object Int32Array]",
+            TaKind::Uint32 => "[object Uint32Array]",
+            TaKind::Float32 => "[object Float32Array]",
+            TaKind::Float64 => "[object Float64Array]",
+        }
+    }
+
+    fn bytes(self) -> usize {
+        match self {
+            TaKind::Int8 | TaKind::Uint8 | TaKind::Uint8Clamped => 1,
+            TaKind::Int16 | TaKind::Uint16 => 2,
+            TaKind::Int32 | TaKind::Uint32 | TaKind::Float32 => 4,
+            TaKind::Float64 => 8,
+        }
+    }
+
+    fn ctor_code(self) -> u32 {
+        match self {
+            TaKind::Int8 => 0xFFFF_FD10,
+            TaKind::Uint8Clamped => 0xFFFF_FD11,
+            TaKind::Int16 => 0xFFFF_FD12,
+            TaKind::Uint16 => 0xFFFF_FD13,
+            TaKind::Int32 => 0xFFFF_FD14,
+            TaKind::Uint32 => 0xFFFF_FD15,
+            TaKind::Float32 => 0xFFFF_FD16,
+            TaKind::Float64 => 0xFFFF_FD17,
+            TaKind::Uint8 => 0xFFFF_FFA9,
+        }
+    }
+
+    fn from_ctor_code(code: u32) -> Option<TaKind> {
+        match code {
+            0xFFFF_FFA9 => Some(TaKind::Uint8),
+            0xFFFF_FD10 => Some(TaKind::Int8),
+            0xFFFF_FD11 => Some(TaKind::Uint8Clamped),
+            0xFFFF_FD12 => Some(TaKind::Int16),
+            0xFFFF_FD13 => Some(TaKind::Uint16),
+            0xFFFF_FD14 => Some(TaKind::Int32),
+            0xFFFF_FD15 => Some(TaKind::Uint32),
+            0xFFFF_FD16 => Some(TaKind::Float32),
+            0xFFFF_FD17 => Some(TaKind::Float64),
+            _ => None,
+        }
+    }
+
+    fn from_name(name: &str) -> Option<TaKind> {
+        match name {
+            "Int8Array" => Some(TaKind::Int8),
+            "Uint8Array" => Some(TaKind::Uint8),
+            "Uint8ClampedArray" => Some(TaKind::Uint8Clamped),
+            "Int16Array" => Some(TaKind::Int16),
+            "Uint16Array" => Some(TaKind::Uint16),
+            "Int32Array" => Some(TaKind::Int32),
+            "Uint32Array" => Some(TaKind::Uint32),
+            "Float32Array" => Some(TaKind::Float32),
+            "Float64Array" => Some(TaKind::Float64),
+            _ => None,
+        }
+    }
+
+    fn conv_num(self, n: f64) -> f64 {
+        let to_int = |bits: u32| -> f64 {
+            if !n.is_finite() || n == 0.0 {
+                return 0.0;
+            }
+            let m = 2f64.powi(bits as i32);
+            let mut r = n.trunc() % m;
+            if r < 0.0 {
+                r += m;
+            }
+            if r >= m / 2.0 { r - m } else { r }
+        };
+        let to_uint = |bits: u32| -> f64 {
+            if !n.is_finite() || n == 0.0 {
+                return 0.0;
+            }
+            let m = 2f64.powi(bits as i32);
+            let mut r = n.trunc() % m;
+            if r < 0.0 {
+                r += m;
+            }
+            r
+        };
+        match self {
+            TaKind::Int8 => to_int(8),
+            TaKind::Uint8 => to_uint(8),
+            TaKind::Uint8Clamped => {
+                if n.is_nan() || n <= 0.0 {
+                    0.0
+                } else if n >= 255.0 {
+                    255.0
+                } else {
+                    let r = n.floor();
+                    let frac = n - r;
+                    if frac > 0.5 || (frac == 0.5 && r % 2.0 != 0.0) {
+                        r + 1.0
+                    } else {
+                        r
+                    }
+                }
+            }
+            TaKind::Int16 => to_int(16),
+            TaKind::Uint16 => to_uint(16),
+            TaKind::Int32 => to_int(32),
+            TaKind::Uint32 => to_uint(32),
+            TaKind::Float32 => (n as f32) as f64,
+            TaKind::Float64 => n,
+        }
+    }
+
+    fn convert(self, v: &Value) -> Value {
+        Value::Num(self.conv_num(to_number_js(v)))
+    }
+}
+
+fn ta_encode_bytes(kind: TaKind, elems: &[Value]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(elems.len() * kind.bytes());
+    for v in elems {
+        let n = to_number_js(v);
+        match kind {
+            TaKind::Int8 => out.push((n as i64 as i8) as u8),
+            TaKind::Uint8 | TaKind::Uint8Clamped => out.push(to_uint8(v)),
+            TaKind::Int16 => out.extend_from_slice(&(n as i16).to_le_bytes()),
+            TaKind::Uint16 => out.extend_from_slice(&(n as u16).to_le_bytes()),
+            TaKind::Int32 => out.extend_from_slice(&(n as i32).to_le_bytes()),
+            TaKind::Uint32 => out.extend_from_slice(&(n as u32).to_le_bytes()),
+            TaKind::Float32 => out.extend_from_slice(&(n as f32).to_le_bytes()),
+            TaKind::Float64 => out.extend_from_slice(&n.to_le_bytes()),
+        }
+    }
+    out
+}
+
+fn hex_unit(u: u16) -> Option<u16> {
+    match u {
+        0x30..=0x39 => Some(u - 0x30),
+        0x41..=0x46 => Some(u - 0x41 + 10),
+        0x61..=0x66 => Some(u - 0x61 + 10),
+        _ => None,
+    }
+}
+
+/// Annex B `escape`: UTF-16 code units outside the unescaped set
+/// become %XX (below 256) or %uXXXX.
+fn escape_js(s: &str) -> String {
+    let mut out = String::new();
+    for u in s.encode_utf16() {
+        let keep = (0x30..=0x39).contains(&u)
+            || (0x41..=0x5A).contains(&u)
+            || (0x61..=0x7A).contains(&u)
+            || matches!(u as u8, b'@' | b'*' | b'_' | b'+' | b'-' | b'.' | b'/') && u < 128;
+        if keep {
+            out.push(u as u8 as char);
+        } else if u < 256 {
+            out.push_str(&format!("%{u:02X}"));
+        } else {
+            out.push_str(&format!("%u{u:04X}"));
+        }
+    }
+    out
+}
+
+/// Annex B `unescape`: decodes %XX and %uXXXX sequences; malformed
+/// sequences pass through unchanged.
+fn unescape_js(s: &str) -> String {
+    let units: Vec<u16> = s.encode_utf16().collect();
+    let mut out: Vec<u16> = Vec::with_capacity(units.len());
+    let mut i = 0;
+    while i < units.len() {
+        if units[i] == b'%' as u16 {
+            if i + 5 < units.len()
+                && units[i + 1] == b'u' as u16
+                && let (Some(a), Some(b), Some(c), Some(d)) = (
+                    hex_unit(units[i + 2]),
+                    hex_unit(units[i + 3]),
+                    hex_unit(units[i + 4]),
+                    hex_unit(units[i + 5]),
+                )
+            {
+                out.push((a << 12) | (b << 8) | (c << 4) | d);
+                i += 6;
+                continue;
+            }
+            if i + 2 < units.len()
+                && let (Some(h), Some(l)) = (hex_unit(units[i + 1]), hex_unit(units[i + 2]))
+            {
+                out.push((h << 4) | l);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(units[i]);
+        i += 1;
+    }
+    String::from_utf16_lossy(&out)
 }
 
 pub struct DynVm<'m> {
@@ -8035,13 +8354,19 @@ fn same_value(a: &Value, b: &Value) -> bool {
 
 /// SameValueZero (Map/Set keys): NaN equals NaN, +0 equals -0.
 fn same_value_zero(a: &Value, b: &Value) -> bool {
-    if let (Value::Num(x), Value::Num(y)) = (a, b)
+    let norm = |v: &Value| match v {
+        Value::Hole | Value::Tdz => Value::Void,
+        other => other.clone(),
+    };
+    let a = norm(a);
+    let b = norm(b);
+    if let (Value::Num(x), Value::Num(y)) = (&a, &b)
         && x.is_nan()
         && y.is_nan()
     {
         return true;
     }
-    dyn_eq(a, b)
+    dyn_eq(&a, &b)
 }
 
 std::thread_local! {
@@ -8060,6 +8385,7 @@ std::thread_local! {
 fn normalize_map_key(v: Value) -> Value {
     match v {
         Value::Num(n) => Value::Num(if n == 0.0 { 0.0 } else { n }),
+        Value::Hole | Value::Tdz => Value::Void,
         other => other,
     }
 }
@@ -9010,7 +9336,7 @@ macro_rules! invoke_obj_method {
             )?;
             continue;
         };
-        if cl.func >= 0xFFFF_FE00 {
+        if cl.func >= 0xFFFF_FD00 {
             // Batch NR: sentinel JS-throws unwind to
             // handlers like user-function throws.
             match $slf.dispatch_sentinel(cl, &$argv) {
@@ -9998,7 +10324,11 @@ impl<'m> DynVm<'m> {
             Value::Arr(_) if symbol_desc(v).is_some() => None,
             // JS: RegExp has no enumerable own properties -> "{}".
             Value::Arr(_) if Self::regex_of(v).is_some() => Some("{}".to_string()),
-            Value::Arr(_) if Self::is_uint8(v) || Self::buffer_bytes(v).is_some() => {
+            Value::Arr(_)
+                if Self::is_uint8(v)
+                    || Self::ta_kind_of(v).is_some()
+                    || Self::buffer_bytes(v).is_some() =>
+            {
                 // Batch NT: Uint8Array serializes as an object
                 // with numeric keys; Buffer as {type,data}.
                 // PAH48: views read the live backing window.
@@ -10963,7 +11293,7 @@ impl<'m> DynVm<'m> {
             for (name, val) in &fields {
                 if name == "constructor"
                     || name.starts_with("__anagama_")
-                    || matches!(val, Value::Fn(cl) if cl.func >= 0xFFFF_FE00)
+                    || matches!(val, Value::Fn(cl) if cl.func >= 0xFFFF_FD00)
                 {
                     continue;
                 }
@@ -11019,6 +11349,33 @@ impl<'m> DynVm<'m> {
             if let Some(i) = anagama_interp::array_index_of(idx) {
                 if i < len {
                     Self::byte_window_write(arr, i, &[to_uint8(&val)]);
+                }
+                return Ok(());
+            }
+            if matches!(idx, Value::Str(s) if s == "length") {
+                return Ok(());
+            }
+            let numeric_noncanonical = match idx {
+                Value::Num(_) => true,
+                Value::Str(s) => s.trim().parse::<f64>().is_ok(),
+                _ => false,
+            };
+            if numeric_noncanonical {
+                return Ok(());
+            }
+        }
+        // Numeric typed arrays beyond Uint8Array: index stores
+        // convert to the element domain; out-of-range/non-canonical
+        // numeric keys and "length" writes are ignored.
+        if let Some(kind) = Self::ta_kind_of(arr)
+            && kind != TaKind::Uint8
+        {
+            if let Some(i) = anagama_interp::array_index_of(idx) {
+                if let Value::Arr(a) = arr {
+                    let mut b = a.borrow_mut();
+                    if i < b.elems.len() {
+                        b.elems[i] = kind.convert(&val);
+                    }
                 }
                 return Ok(());
             }
@@ -13372,6 +13729,18 @@ impl<'m> DynVm<'m> {
         cl: &anagama_interp::ClosureVal,
         argv: &[Value],
     ) -> Result<Value, DynFlow> {
+        if matches!(cl.func, 0xFFFF_FD40 | 0xFFFF_FD41) {
+            // TypedArray.from / TypedArray.of: the kind rides in
+            // capture[0] so one sentinel code serves every constructor.
+            let kind = cl
+                .captures
+                .borrow()
+                .first()
+                .map(|v| v.to_display())
+                .and_then(|s| TaKind::from_name(&s))
+                .unwrap_or(TaKind::Int8);
+            return self.ta_static(kind, argv, cl.func == 0xFFFF_FD41);
+        }
         if cl.func == 0xFFFF_FED9 {
             let base = cl
                 .captures
@@ -13685,7 +14054,8 @@ impl<'m> DynVm<'m> {
                     && names[..names.len() - 1]
                         .iter()
                         .enumerate()
-                        .all(|(i, n)| n == &i.to_string());
+                        .all(|(i, n)| n == &i.to_string())
+                    && self.proto_chain_has_ctor(target, 0xFFFF_FF48);
                 // Batch NK: integer-like keys enumerate
                 // first in ascending numeric order.
                 for i in ordered_field_indices(&names) {
@@ -14052,6 +14422,10 @@ impl<'m> DynVm<'m> {
                     }
                     Value::Arr(a) => {
                         let b = a.borrow();
+                        let ta_tag = match b.prop("__anagama_ta_kind") {
+                            Some(Value::Str(s)) => TaKind::from_name(&s).map(|k| k.object_tag()),
+                            _ => None,
+                        };
                         let suppress =
                             matches!(b.prop("__anagama_symbol"), Some(Value::Bool(true)))
                                 || matches!(b.prop("__anagama_buffer"), Some(Value::Bool(true)))
@@ -14059,11 +14433,14 @@ impl<'m> DynVm<'m> {
                                     b.prop("__anagama_uint8array"),
                                     Some(Value::Bool(true))
                                 )
+                                || ta_tag.is_some()
                                 || matches!(
                                     b.prop("__anagama_arraybuffer"),
                                     Some(Value::Bool(true))
                                 );
-                        let tag = if matches!(b.prop("__anagama_buffer"), Some(Value::Bool(true)))
+                        let tag = if let Some(t) = ta_tag {
+                            t
+                        } else if matches!(b.prop("__anagama_buffer"), Some(Value::Bool(true)))
                             || matches!(b.prop("__anagama_uint8array"), Some(Value::Bool(true)))
                         {
                             "[object Uint8Array]"
@@ -16645,6 +17022,42 @@ impl<'m> DynVm<'m> {
                 }
                 return Ok(self.make_regex_value(&pattern, &flags));
             }
+            0xFFFF_FD50 => {
+                // Object.getOwnPropertyDescriptors(target): own string
+                // and symbol keys mapped to their descriptor objects.
+                let target = argv.first().cloned().unwrap_or(Value::Void);
+                if matches!(target, Value::Null | Value::Void) {
+                    return Err(self
+                        .throw_class_str("TypeError: Cannot convert undefined or null to object"));
+                }
+                let out = self.empty_obj();
+                if Self::is_object_value(&target) || matches!(target, Value::Str(_)) {
+                    let keys: Vec<Value> = if let Some(st) = self.proxy_state_of(&target) {
+                        self.proxy_own_keys_raw(&st)?
+                    } else {
+                        let mut ks: Vec<Value> = self
+                            .own_string_names(&target)
+                            .into_iter()
+                            .map(Value::Str)
+                            .collect();
+                        if let Ok(Value::Arr(sa)) =
+                            self.builtin_dispatch(0xFFFF_FE0B, std::slice::from_ref(&target))
+                        {
+                            ks.extend(sa.borrow().elems.iter().cloned());
+                        }
+                        ks
+                    };
+                    for k in keys {
+                        let desc = self.own_desc_value(&target, &k)?;
+                        if matches!(desc, Value::Void) {
+                            continue;
+                        }
+                        let name = self.property_key_name(&k)?;
+                        let _ = self.dyn_field_set(&out, &name, desc);
+                    }
+                }
+                return Ok(out);
+            }
             0xFFFF_FF88 => {
                 // Object.getOwnPropertyNames subset (own-key
                 // enumeration shared with the PAH46 integrity ops).
@@ -17874,7 +18287,7 @@ impl<'m> DynVm<'m> {
                 let recv_prefixed = |fv: &Value| -> bool {
                     matches!(fv, Value::Fn(cl) if (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
                         || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
-                            || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func)
+                            || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func) || (0xFFFF_FD20..=0xFFFF_FD33).contains(&cl.func)
                             || (0xFFFF_FE98..=0xFFFF_FE9B).contains(&cl.func)
                             || (0xFFFF_FEC1..=0xFFFF_FEC4).contains(&cl.func)
                             || (0xFFFF_FEA6..=0xFFFF_FEA9).contains(&cl.func)
@@ -17944,7 +18357,7 @@ impl<'m> DynVm<'m> {
                 let recv_prefixed = |fv: &Value| -> bool {
                     matches!(fv, Value::Fn(cl) if (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
                         || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
-                            || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func)
+                            || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func) || (0xFFFF_FD20..=0xFFFF_FD33).contains(&cl.func)
                             || (0xFFFF_FE98..=0xFFFF_FE9B).contains(&cl.func)
                             || (0xFFFF_FEC1..=0xFFFF_FEC4).contains(&cl.func)
                             || (0xFFFF_FEA6..=0xFFFF_FEA9).contains(&cl.func)
@@ -18782,6 +19195,18 @@ impl<'m> DynVm<'m> {
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
                 return self.text_decode(&recv, argv);
             }
+            0xFFFF_FD10..=0xFFFF_FD17 => {
+                // Typed-array constructors require `new`.
+                let kind = TaKind::from_ctor_code(code).unwrap_or(TaKind::Int8);
+                return Err(DynFlow::Throw(self.make_error(
+                    0xFFFF_FF91,
+                    &[Value::Str(format!(
+                        "Constructor {} requires 'new'",
+                        kind.name()
+                    ))],
+                )));
+            }
+            0xFFFF_FD20..=0xFFFF_FD33 => return self.ta_method(code, argv),
             0xFFFF_FD01 => {
                 // Proxy is not callable without `new` (spec); its
                 // `.revocable` static is a recorded subset gap.
@@ -18902,6 +19327,651 @@ impl<'m> DynVm<'m> {
         m
     }
 
+    /// Typed-array element kind of a value (non-Uint8 tagged arrays
+    /// carry `__anagama_ta_kind`; Uint8Array uses its own tag).
+    fn ta_kind_of(v: &Value) -> Option<TaKind> {
+        let Value::Arr(a) = v else {
+            return None;
+        };
+        let b = a.borrow();
+        if let Some(Value::Str(s)) = b.prop("__anagama_ta_kind") {
+            return TaKind::from_name(&s);
+        }
+        if matches!(b.prop("__anagama_uint8array"), Some(Value::Bool(true))) {
+            return Some(TaKind::Uint8);
+        }
+        if matches!(b.prop("__anagama_buffer"), Some(Value::Bool(true))) {
+            return Some(TaKind::Uint8);
+        }
+        None
+    }
+
+    /// Shared %TypedArray%.prototype: methods that operate on any
+    /// numeric typed-array receiver (u8 keeps its richer own proto).
+    fn ta_shared_proto(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FC00) {
+            return v.clone();
+        }
+        let m = self.empty_obj();
+        for (name, code) in [
+            ("set", 0xFFFF_FD20u32),
+            ("subarray", 0xFFFF_FD21),
+            ("slice", 0xFFFF_FD22),
+            ("fill", 0xFFFF_FD23),
+            ("join", 0xFFFF_FD24),
+            ("indexOf", 0xFFFF_FD25),
+            ("lastIndexOf", 0xFFFF_FD26),
+            ("includes", 0xFFFF_FD27),
+            ("at", 0xFFFF_FD28),
+            ("forEach", 0xFFFF_FD29),
+            ("map", 0xFFFF_FD2A),
+            ("filter", 0xFFFF_FD2B),
+            ("reduce", 0xFFFF_FD2C),
+            ("reduceRight", 0xFFFF_FD2D),
+            ("find", 0xFFFF_FD2E),
+            ("findIndex", 0xFFFF_FD2F),
+            ("some", 0xFFFF_FD30),
+            ("every", 0xFFFF_FD31),
+            ("reverse", 0xFFFF_FD32),
+            ("toString", 0xFFFF_FD33),
+            ("toLocaleString", 0xFFFF_FD33),
+            ("copyWithin", 0xFFFF_FE4E),
+            ("keys", 0xFFFF_FE4F),
+            ("values", 0xFFFF_FE50),
+            ("entries", 0xFFFF_FE51),
+        ] {
+            let f = self.sentinel_cached(code);
+            let _ = self.dyn_field_set(&m, name, f);
+        }
+        if let Some(sk) = symbol_key(&self.iterator_symbol()) {
+            let vs = self.sentinel_cached(0xFFFF_FE50);
+            let _ = self.dyn_field_set(&m, &sk, vs);
+        }
+        self.closure_cache0.insert(0xFFFF_FC00, m.clone());
+        m
+    }
+
+    /// Typed-array constructor sentinel for a numeric kind.
+    fn ta_ctor(&mut self, kind: TaKind) -> Value {
+        if kind == TaKind::Uint8 {
+            return self.uint8_ctor();
+        }
+        let code = kind.ctor_code();
+        if let Some(v) = self.closure_cache0.get(&code) {
+            return v.clone();
+        }
+        let v = Self::sentinel_fn(code);
+        let _ = self.dyn_field_set(&v, "BYTES_PER_ELEMENT", Value::Num(kind.bytes() as f64));
+        let _ = self.dyn_field_set(
+            &v,
+            "from",
+            Self::fn_with_captures(0xFFFF_FD40, vec![Value::Str(kind.name().to_string())]),
+        );
+        let _ = self.dyn_field_set(
+            &v,
+            "of",
+            Self::fn_with_captures(0xFFFF_FD41, vec![Value::Str(kind.name().to_string())]),
+        );
+        self.closure_cache0.insert(code, v.clone());
+        v
+    }
+
+    /// Per-kind typed-array prototype (linked to the shared proto).
+    fn ta_proto(&mut self, kind: TaKind) -> Value {
+        if kind == TaKind::Uint8 {
+            return self.uint8_proto();
+        }
+        let key = match kind {
+            TaKind::Int8 => 0xFFFF_FC10,
+            TaKind::Uint8Clamped => 0xFFFF_FC11,
+            TaKind::Int16 => 0xFFFF_FC12,
+            TaKind::Uint16 => 0xFFFF_FC13,
+            TaKind::Int32 => 0xFFFF_FC14,
+            TaKind::Uint32 => 0xFFFF_FC15,
+            TaKind::Float32 => 0xFFFF_FC16,
+            TaKind::Float64 => 0xFFFF_FC17,
+            TaKind::Uint8 => 0xFFFF_FC18,
+        };
+        if let Some(v) = self.closure_cache0.get(&key) {
+            return v.clone();
+        }
+        let ctor = self.ta_ctor(kind);
+        let m = match &ctor {
+            Value::Fn(cl) => self.ensure_proto(cl),
+            _ => self.empty_obj(),
+        };
+        let _ = self.dyn_field_set(&m, "constructor", ctor);
+        let _ = self.dyn_field_set(&m, "BYTES_PER_ELEMENT", Value::Num(kind.bytes() as f64));
+        let shared = self.ta_shared_proto();
+        self.set_proto_link(&m, shared);
+        self.closure_cache0.insert(key, m.clone());
+        m
+    }
+
+    /// Construct a typed-array instance from raw source values.
+    fn make_typed_array(&mut self, kind: TaKind, elems: Vec<Value>) -> Value {
+        if kind == TaKind::Uint8 {
+            let bytes: Vec<u8> = elems.iter().map(to_uint8).collect();
+            let v = self.make_uint8(&bytes);
+            let proto = self.uint8_proto();
+            self.set_proto_link(&v, proto);
+            return v;
+        }
+        let converted: Vec<Value> = elems.iter().map(|v| kind.convert(v)).collect();
+        let mut av = anagama_interp::ArrVal::new(converted);
+        av.set_prop("__anagama_ta_kind", Value::Str(kind.name().to_string()));
+        let v = Value::Arr(Rc::new(RefCell::new(av)));
+        let proto = self.ta_proto(kind);
+        self.set_proto_link(&v, proto);
+        v
+    }
+
+    fn ta_decode_buffer(kind: TaKind, bytes: &[Value], off: usize, len: usize) -> Vec<Value> {
+        let raw: Vec<u8> = bytes.iter().map(to_uint8).collect();
+        let mut out = Vec::with_capacity(len);
+        let sz = kind.bytes();
+        for i in 0..len {
+            let p = off + i * sz;
+            if p + sz > raw.len() {
+                out.push(Value::Num(0.0));
+                continue;
+            }
+            let c = &raw[p..p + sz];
+            let n = match kind {
+                TaKind::Int8 => (c[0] as i8) as f64,
+                TaKind::Uint8 | TaKind::Uint8Clamped => c[0] as f64,
+                TaKind::Int16 => i16::from_le_bytes([c[0], c[1]]) as f64,
+                TaKind::Uint16 => u16::from_le_bytes([c[0], c[1]]) as f64,
+                TaKind::Int32 => i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64,
+                TaKind::Uint32 => u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64,
+                TaKind::Float32 => f32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64,
+                TaKind::Float64 => {
+                    f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])
+                }
+            };
+            out.push(Value::Num(n));
+        }
+        out
+    }
+
+    /// Source values for a typed-array constructor or `.set`.
+    fn ta_source_elems(&mut self, src: &Value) -> Result<Vec<Value>, DynFlow> {
+        if let Some(ak) = Self::ta_kind_of(src)
+            && let Value::Arr(a) = src
+        {
+            let raw = a.borrow().elems.clone();
+            return Ok(raw
+                .iter()
+                .map(|v| match v {
+                    Value::Num(n) => Value::Num(ak.conv_num(*n)),
+                    other => other.clone(),
+                })
+                .collect());
+        }
+        if Self::byte_bytes(src).is_some() {
+            return Ok(Self::byte_bytes(src)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|b| Value::Num(b as f64))
+                .collect());
+        }
+        if let Value::Arr(a) = src {
+            if matches!(
+                a.borrow().prop("__anagama_arraybuffer"),
+                Some(Value::Bool(true))
+            ) {
+                return Ok(a
+                    .borrow()
+                    .elems
+                    .iter()
+                    .map(|v| Value::Num(to_number_js(v)))
+                    .collect());
+            }
+            return Ok(a
+                .borrow()
+                .elems
+                .iter()
+                .map(|v| match v {
+                    Value::Hole => Value::Void,
+                    other => other.clone(),
+                })
+                .collect());
+        }
+        if let Ok(elems) = self.iterable_elems(src) {
+            return Ok(elems);
+        }
+        let len_f = to_number_js(&self.field_get_value(src, "length"));
+        let len = if len_f.is_nan() || len_f <= 0.0 {
+            0
+        } else {
+            len_f.trunc() as usize
+        };
+        if len > 16_000_000 {
+            return Err(self.throw_class_str("RangeError: Invalid typed array length"));
+        }
+        let mut out = Vec::with_capacity(len);
+        for i in 0..len {
+            out.push(self.field_get_value(src, &i.to_string()));
+        }
+        Ok(out)
+    }
+
+    /// `new Int16Array(...)` construction forms.
+    fn typed_array_ctor_dispatch(
+        &mut self,
+        kind: TaKind,
+        argv: &[Value],
+    ) -> Result<Value, DynFlow> {
+        let Some(first) = argv.first() else {
+            return Ok(self.make_typed_array(kind, Vec::new()));
+        };
+        match first {
+            Value::Num(n) => {
+                if n.is_nan() {
+                    return Ok(self.make_typed_array(kind, Vec::new()));
+                }
+                let t = n.trunc();
+                if !n.is_finite() || t < 0.0 {
+                    return Err(DynFlow::Throw(self.make_error(
+                        0xFFFF_FF92,
+                        &[Value::Str("Invalid typed array length".to_string())],
+                    )));
+                }
+                if t > 16_000_000.0 {
+                    return Err(DynFlow::Throw(self.make_error(
+                        0xFFFF_FF92,
+                        &[Value::Str(
+                            "Invalid typed array length (subset cap)".to_string(),
+                        )],
+                    )));
+                }
+                let elems = vec![Value::Num(0.0); t as usize];
+                Ok(self.make_typed_array(kind, elems))
+            }
+            Value::Arr(a)
+                if matches!(
+                    a.borrow().prop("__anagama_arraybuffer"),
+                    Some(Value::Bool(true))
+                ) =>
+            {
+                let total = a.borrow().elems.len();
+                let off_f = argv.get(1).map(to_number_js).unwrap_or(0.0);
+                let off = if off_f.is_nan() { 0.0 } else { off_f.trunc() };
+                if off < 0.0 || off > total as f64 || !(off as usize).is_multiple_of(kind.bytes()) {
+                    return Err(DynFlow::Throw(self.make_error(
+                        0xFFFF_FF92,
+                        &[Value::Str("Invalid typed array offset".to_string())],
+                    )));
+                }
+                let off = off as usize;
+                let rem = total - off;
+                let len_f = match argv.get(2) {
+                    None => (rem / kind.bytes()) as f64,
+                    Some(v) => {
+                        let x = to_number_js(v);
+                        if x.is_nan() { 0.0 } else { x.trunc() }
+                    }
+                };
+                if len_f < 0.0 || (len_f as usize) * kind.bytes() > rem {
+                    return Err(DynFlow::Throw(self.make_error(
+                        0xFFFF_FF92,
+                        &[Value::Str("Invalid typed array length".to_string())],
+                    )));
+                }
+                let len = len_f as usize;
+                let elems = Self::ta_decode_buffer(kind, &a.borrow().elems, off, len);
+                let v = self.make_typed_array(kind, elems);
+                if let Value::Arr(va) = &v {
+                    let mut vb = va.borrow_mut();
+                    vb.set_prop("__anagama_ta_buffer", first.clone());
+                    vb.set_prop("__anagama_ta_byteOffset", Value::Num(off as f64));
+                }
+                Ok(v)
+            }
+            _ => {
+                let raw = self.ta_source_elems(first)?;
+                Ok(self.make_typed_array(kind, raw))
+            }
+        }
+    }
+
+    fn ta_receiver(
+        &mut self,
+        argv: &[Value],
+        op: &str,
+    ) -> Result<(Value, TaKind, Vec<Value>), DynFlow> {
+        let recv = argv.first().cloned().unwrap_or(Value::Void);
+        let Some(kind) = Self::ta_kind_of(&recv) else {
+            return Err(self.throw_class_str(&format!(
+                "TypeError: TypedArray.prototype.{op} called on incompatible receiver"
+            )));
+        };
+        let elems = match &recv {
+            Value::Arr(a) => a.borrow().elems.clone(),
+            _ => Vec::new(),
+        };
+        Ok((recv, kind, elems))
+    }
+
+    fn ta_norm_index(len: i64, v: Option<f64>, dflt: i64) -> usize {
+        let n = match v {
+            Some(x) if !x.is_nan() => x.trunc() as i64,
+            _ => dflt,
+        };
+        let n = if n < 0 { (len + n).max(0) } else { n.min(len) };
+        n as usize
+    }
+
+    fn ta_method(&mut self, code: u32, argv: &[Value]) -> Result<Value, DynFlow> {
+        let args: &[Value] = argv.get(1..).unwrap_or(&[]);
+        let op = match code {
+            0xFFFF_FD20 => "set",
+            0xFFFF_FD21 => "subarray",
+            0xFFFF_FD22 => "slice",
+            0xFFFF_FD23 => "fill",
+            0xFFFF_FD24 => "join",
+            0xFFFF_FD25 => "indexOf",
+            0xFFFF_FD26 => "lastIndexOf",
+            0xFFFF_FD27 => "includes",
+            0xFFFF_FD28 => "at",
+            0xFFFF_FD29 => "forEach",
+            0xFFFF_FD2A => "map",
+            0xFFFF_FD2B => "filter",
+            0xFFFF_FD2C => "reduce",
+            0xFFFF_FD2D => "reduceRight",
+            0xFFFF_FD2E => "find",
+            0xFFFF_FD2F => "findIndex",
+            0xFFFF_FD30 => "some",
+            0xFFFF_FD31 => "every",
+            0xFFFF_FD32 => "reverse",
+            _ => "toString",
+        };
+        let (recv, kind, elems) = self.ta_receiver(argv, op)?;
+        let len = elems.len() as i64;
+        let write_elems = |vals: Vec<Value>| {
+            if let Value::Arr(a) = &recv {
+                a.borrow_mut().elems = vals;
+            }
+        };
+        match code {
+            0xFFFF_FD20 => {
+                let src_raw = args.first().cloned().unwrap_or(Value::Void);
+                let raw = self.ta_source_elems(&src_raw)?;
+                let off_f = args.get(1).map(to_number_js).unwrap_or(0.0);
+                let off = if off_f.is_nan() {
+                    0
+                } else {
+                    off_f.trunc() as i64
+                };
+                if off < 0 || off + raw.len() as i64 > len {
+                    return Err(self.throw_class_str("RangeError: offset is out of bounds"));
+                }
+                let mut vals = elems;
+                for (i, v) in raw.iter().enumerate() {
+                    if kind == TaKind::Uint8 {
+                        vals[off as usize + i] = Value::Num(to_uint8(v) as f64);
+                    } else {
+                        vals[off as usize + i] = kind.convert(v);
+                    }
+                }
+                write_elems(vals);
+                Ok(Value::Void)
+            }
+            0xFFFF_FD21 => {
+                let s = Self::ta_norm_index(len, args.first().map(to_number_js), 0);
+                let e = Self::ta_norm_index(len, args.get(1).map(to_number_js), len);
+                let part = if s <= e {
+                    elems[s..e].to_vec()
+                } else {
+                    Vec::new()
+                };
+                let v = self.make_typed_array(kind, part);
+                if let Value::Arr(va) = &v {
+                    let base = match &recv {
+                        Value::Arr(a) => match a.borrow().prop("__anagama_ta_byteOffset") {
+                            Some(Value::Num(n)) => n as usize,
+                            _ => 0,
+                        },
+                        _ => 0,
+                    };
+                    let off = base + s * kind.bytes();
+                    va.borrow_mut()
+                        .set_prop("__anagama_ta_byteOffset", Value::Num(off as f64));
+                }
+                Ok(v)
+            }
+            0xFFFF_FD22 => {
+                let s = Self::ta_norm_index(len, args.first().map(to_number_js), 0);
+                let e = Self::ta_norm_index(len, args.get(1).map(to_number_js), len);
+                let part = if s <= e {
+                    elems[s..e].to_vec()
+                } else {
+                    Vec::new()
+                };
+                Ok(self.make_typed_array(kind, part))
+            }
+            0xFFFF_FD23 => {
+                let fv = kind.convert(&args.first().cloned().unwrap_or(Value::Void));
+                let s = Self::ta_norm_index(len, args.get(1).map(to_number_js), 0);
+                let e = Self::ta_norm_index(len, args.get(2).map(to_number_js), len);
+                let mut vals = elems;
+                for slot in &mut vals[s..e] {
+                    *slot = fv.clone();
+                }
+                write_elems(vals);
+                Ok(recv)
+            }
+            0xFFFF_FD24 | 0xFFFF_FD33 => {
+                let sep = match args.first() {
+                    Some(Value::Str(s)) => s.clone(),
+                    _ => ",".to_string(),
+                };
+                let parts: Vec<String> = elems
+                    .iter()
+                    .map(|v| match v {
+                        Value::Null | Value::Void => String::new(),
+                        Value::Num(n) => anagama_interp::js_num_to_string(*n),
+                        other => other.to_display(),
+                    })
+                    .collect();
+                Ok(Value::Str(parts.join(&sep)))
+            }
+            0xFFFF_FD25..=0xFFFF_FD27 => {
+                let needle = to_number_js(&args.first().cloned().unwrap_or(Value::Void));
+                let found = |x: f64| -> bool {
+                    if code == 0xFFFF_FD27 {
+                        (x.is_nan() && needle.is_nan()) || x == needle
+                    } else {
+                        x == needle
+                    }
+                };
+                if code == 0xFFFF_FD26 {
+                    let from = args.get(1).map(to_number_js);
+                    let start = match from {
+                        Some(n) if !n.is_nan() => {
+                            let t = n.trunc() as i64;
+                            if t < 0 {
+                                (len + t).max(0)
+                            } else {
+                                t.min(len - 1)
+                            }
+                        }
+                        _ => len - 1,
+                    };
+                    let mut i = start;
+                    while i >= 0 {
+                        if let Some(Value::Num(x)) = elems.get(i as usize)
+                            && found(*x)
+                        {
+                            return Ok(Value::Num(i as f64));
+                        }
+                        i -= 1;
+                    }
+                    return Ok(Value::Num(-1.0));
+                }
+                let from = args.get(1).map(to_number_js);
+                let start = match from {
+                    Some(n) if !n.is_nan() => {
+                        let t = n.trunc() as i64;
+                        if t < 0 { (len + t).max(0) } else { t.min(len) }
+                    }
+                    _ => 0,
+                };
+                for i in start..len {
+                    if let Some(Value::Num(x)) = elems.get(i as usize)
+                        && found(*x)
+                    {
+                        return Ok(if code == 0xFFFF_FD27 {
+                            Value::Bool(true)
+                        } else {
+                            Value::Num(i as f64)
+                        });
+                    }
+                }
+                Ok(if code == 0xFFFF_FD27 {
+                    Value::Bool(false)
+                } else {
+                    Value::Num(-1.0)
+                })
+            }
+            0xFFFF_FD28 => {
+                let n = to_number_js(&args.first().cloned().unwrap_or(Value::Void));
+                let idx = if n.is_nan() {
+                    0
+                } else {
+                    let t = n.trunc() as i64;
+                    let r = if t < 0 { len + t } else { t };
+                    if r < 0 || r >= len {
+                        return Ok(Value::Void);
+                    }
+                    r as usize
+                };
+                Ok(elems.get(idx).cloned().unwrap_or(Value::Void))
+            }
+            0xFFFF_FD29 | 0xFFFF_FD2A | 0xFFFF_FD2B | 0xFFFF_FD2E | 0xFFFF_FD2F | 0xFFFF_FD30
+            | 0xFFFF_FD31 => {
+                let Some(cb) = args.first().cloned() else {
+                    return Err(self.throw_class_str(&format!(
+                        "TypeError: undefined is not a function ({op})"
+                    )));
+                };
+                if !matches!(cb, Value::Fn(_)) && self.proxy_state_of(&cb).is_none() {
+                    return Err(self.throw_class_str(&format!(
+                        "TypeError: callback is not a function ({op})"
+                    )));
+                }
+                let this_arg = args.get(1).cloned().unwrap_or(Value::Void);
+                let mut out: Vec<Value> = Vec::new();
+                for (i, ev) in elems.iter().enumerate() {
+                    let rv = self.call_fn_value_this(
+                        &cb,
+                        &this_arg,
+                        &[ev.clone(), Value::Num(i as f64), recv.clone()],
+                    )?;
+                    match code {
+                        0xFFFF_FD29 => {}
+                        0xFFFF_FD2A => out.push(rv),
+                        0xFFFF_FD2B => {
+                            if truthy(&rv) {
+                                out.push(ev.clone());
+                            }
+                        }
+                        0xFFFF_FD2E => {
+                            if truthy(&rv) {
+                                return Ok(ev.clone());
+                            }
+                        }
+                        0xFFFF_FD2F => {
+                            if truthy(&rv) {
+                                return Ok(Value::Num(i as f64));
+                            }
+                        }
+                        0xFFFF_FD30 if truthy(&rv) => return Ok(Value::Bool(true)),
+                        0xFFFF_FD31 if !truthy(&rv) => return Ok(Value::Bool(false)),
+                        0xFFFF_FD30 | 0xFFFF_FD31 => {}
+                        _ => {}
+                    }
+                }
+                Ok(match code {
+                    0xFFFF_FD2A | 0xFFFF_FD2B => self.make_typed_array(kind, out),
+                    0xFFFF_FD2E => Value::Void,
+                    0xFFFF_FD2F => Value::Num(-1.0),
+                    0xFFFF_FD30 => Value::Bool(false),
+                    0xFFFF_FD31 => Value::Bool(true),
+                    _ => Value::Void,
+                })
+            }
+            0xFFFF_FD2C | 0xFFFF_FD2D => {
+                let Some(cb) = args.first().cloned() else {
+                    return Err(
+                        self.throw_class_str("TypeError: undefined is not a function (reduce)")
+                    );
+                };
+                let initial = args.get(1).cloned();
+                let mut indices: Vec<usize> = (0..elems.len()).collect();
+                if code == 0xFFFF_FD2D {
+                    indices.reverse();
+                }
+                let mut iter = indices.into_iter();
+                let mut acc = match initial {
+                    Some(v) => v,
+                    None => match iter.next() {
+                        Some(i) => elems[i].clone(),
+                        None => {
+                            return Err(self.throw_class_str(
+                                "TypeError: Reduce of empty array with no initial value",
+                            ));
+                        }
+                    },
+                };
+                for i in iter {
+                    acc = self.call_fn_value_this(
+                        &cb,
+                        &Value::Void,
+                        &[
+                            acc.clone(),
+                            elems[i].clone(),
+                            Value::Num(i as f64),
+                            recv.clone(),
+                        ],
+                    )?;
+                }
+                Ok(acc)
+            }
+            0xFFFF_FD32 => {
+                let mut vals = elems;
+                vals.reverse();
+                write_elems(vals);
+                Ok(recv)
+            }
+            _ => Err("D0: unknown typed-array method".into()),
+        }
+    }
+
+    fn ta_static(&mut self, kind: TaKind, argv: &[Value], is_of: bool) -> Result<Value, DynFlow> {
+        let raw = if is_of {
+            argv.to_vec()
+        } else {
+            let src = argv.first().cloned().unwrap_or(Value::Void);
+            let mut vals = self.ta_source_elems(&src)?;
+            if let Some(cb) = argv.get(1).cloned()
+                && matches!(cb, Value::Fn(_))
+            {
+                let mut mapped = Vec::with_capacity(vals.len());
+                for (i, v) in vals.into_iter().enumerate() {
+                    mapped.push(self.call_fn_value_this(
+                        &cb,
+                        &Value::Void,
+                        &[v, Value::Num(i as f64)],
+                    )?);
+                }
+                vals = mapped;
+            }
+            vals
+        };
+        Ok(self.make_typed_array(kind, raw))
+    }
+
     /// Uint8Array ctor sentinel (Batch NT), memoized.
     fn uint8_ctor(&mut self) -> Value {
         if let Some(v) = self.closure_cache0.get(&0xFFFF_FFA9) {
@@ -18951,6 +20021,8 @@ impl<'m> DynVm<'m> {
                 Self::fn_with_captures(0xFFFF_FFDF, vec![Value::Str(name.to_string())]),
             );
         }
+        let shared = self.ta_shared_proto();
+        self.set_proto_link(&m, shared);
         self.closure_cache0.insert(0xFFFF_FFDE, m.clone());
         m
     }
@@ -23309,6 +24381,39 @@ impl<'m> DynVm<'m> {
             0xFFFF_FFA2 => "equals",
             0xFFFF_FFA5 => "groupBy",
             0xFFFF_FFA9 => "Uint8Array",
+            0xFFFF_FD10 => "Int8Array",
+            0xFFFF_FD11 => "Uint8ClampedArray",
+            0xFFFF_FD12 => "Int16Array",
+            0xFFFF_FD13 => "Uint16Array",
+            0xFFFF_FD14 => "Int32Array",
+            0xFFFF_FD15 => "Uint32Array",
+            0xFFFF_FD16 => "Float32Array",
+            0xFFFF_FD17 => "Float64Array",
+            0xFFFF_FD18 => "escape",
+            0xFFFF_FD19 => "unescape",
+            0xFFFF_FD20 => "set",
+            0xFFFF_FD21 => "subarray",
+            0xFFFF_FD22 => "slice",
+            0xFFFF_FD23 => "fill",
+            0xFFFF_FD24 => "join",
+            0xFFFF_FD25 => "indexOf",
+            0xFFFF_FD26 => "lastIndexOf",
+            0xFFFF_FD27 => "includes",
+            0xFFFF_FD28 => "at",
+            0xFFFF_FD29 => "forEach",
+            0xFFFF_FD2A => "map",
+            0xFFFF_FD2B => "filter",
+            0xFFFF_FD2C => "reduce",
+            0xFFFF_FD2D => "reduceRight",
+            0xFFFF_FD2E => "find",
+            0xFFFF_FD2F => "findIndex",
+            0xFFFF_FD30 => "some",
+            0xFFFF_FD31 => "every",
+            0xFFFF_FD32 => "reverse",
+            0xFFFF_FD33 => "toString",
+            0xFFFF_FD40 => "from",
+            0xFFFF_FD41 => "of",
+            0xFFFF_FD50 => "getOwnPropertyDescriptors",
             0xFFFF_FFAA => "set",
             0xFFFF_FFAB => "subarray",
             0xFFFF_FFAC => "slice",
@@ -23467,6 +24572,14 @@ impl<'m> DynVm<'m> {
                     | "Promise"
                     | "ArrayBuffer"
                     | "Uint8Array"
+                    | "Int8Array"
+                    | "Uint8ClampedArray"
+                    | "Int16Array"
+                    | "Uint16Array"
+                    | "Int32Array"
+                    | "Uint32Array"
+                    | "Float32Array"
+                    | "Float64Array"
                     | "Buffer"
                     | "Iterator"
                     | "WeakRef"
@@ -23482,7 +24595,8 @@ impl<'m> DynVm<'m> {
             )
         ) || matches!(
             code,
-            0xFFFF_FF0A | 0xFFFF_FEC0 | 0xFFFF_FEC3 | 0xFFFF_FED1 | 0xFFFF_FED2
+            0xFFFF_FF0A | 0xFFFF_FEC0 | 0xFFFF_FEC3 | 0xFFFF_FED1 | 0xFFFF_FED2 | 0xFFFF_FD10
+                ..=0xFFFF_FD17
         )
     }
 
@@ -23565,7 +24679,13 @@ impl<'m> DynVm<'m> {
             | 0xFFFF_FF0F => 1,
             0xFFFF_FF4F => 7,
             0xFFFF_FF87 | 0xFFFF_FD01 | 0xFFFF_FE54 => 2,
-            0xFFFF_FFA9 | 0xFFFF_FFAF => 3,
+            0xFFFF_FFA9 | 0xFFFF_FFAF | 0xFFFF_FD10..=0xFFFF_FD17 => 3,
+            0xFFFF_FD18 | 0xFFFF_FD19 | 0xFFFF_FD50 => 1,
+            0xFFFF_FD20..=0xFFFF_FD22 => 2,
+            0xFFFF_FD23 => 3,
+            0xFFFF_FD24 => 1,
+            0xFFFF_FD25..=0xFFFF_FD31 => 1,
+            0xFFFF_FD40 => 1,
             // Function.prototype methods.
             0xFFFF_FF70 => 2,
             0xFFFF_FF71 => 1,
@@ -23746,6 +24866,10 @@ impl<'m> DynVm<'m> {
             ])),
         });
         let a = Value::Fn(cl.clone());
+        for (name, code) in [("from", 0xFFFF_FFBBu32), ("fromAsync", 0xFFFF_FE9F)] {
+            let f = self.sentinel_cached(code);
+            let _ = self.dyn_field_set(&a, name, f);
+        }
         let proto = self.ensure_proto(&cl);
         if let Some(sk) = symbol_key(&self.iterator_symbol()) {
             // Array.prototype[@@iterator] === Array.prototype.values.
@@ -24262,6 +25386,8 @@ impl<'m> DynVm<'m> {
             0xFFFF_FF45 => Value::Str(decode_uri_js(&arg_display(argv), true)?),
             0xFFFF_FF46 => Value::Str(encode_uri_js(&arg_display(argv), false)),
             0xFFFF_FF47 => Value::Str(decode_uri_js(&arg_display(argv), false)?),
+            0xFFFF_FD18 => Value::Str(escape_js(&arg_display(argv))),
+            0xFFFF_FD19 => Value::Str(unescape_js(&arg_display(argv))),
             // Batch OP: String() with no args is "" (spec);
             // String(undefined) is "undefined".
             0xFFFF_FF48 => Value::Str(if argv.is_empty() {
@@ -24410,12 +25536,16 @@ impl<'m> DynVm<'m> {
         if let Some(marker) = ctx.enter(id) {
             return marker;
         }
-        let (is_u8, is_buf, is_regex, elems, props) = {
+        let (is_u8, is_buf, is_regex, ta_tag, elems, props) = {
             let b = a.borrow();
             (
                 matches!(b.prop("__anagama_uint8array"), Some(Value::Bool(true))),
                 matches!(b.prop("__anagama_buffer"), Some(Value::Bool(true))),
                 matches!(b.prop("__anagama_regex"), Some(Value::Bool(true))),
+                match b.prop("__anagama_ta_kind") {
+                    Some(Value::Str(s)) => Some(s.clone()),
+                    _ => None,
+                },
                 b.elems.clone(),
                 b.props.clone(),
             )
@@ -24442,6 +25572,22 @@ impl<'m> DynVm<'m> {
             }
         } else if is_buf {
             Self::inspect_buffer(&elems)
+        } else if let Some(tag) = &ta_tag {
+            if depth > INSPECT_DEPTH {
+                format!("[{tag}]")
+            } else if elems.is_empty() {
+                format!("{tag}(0) []")
+            } else {
+                let saved = ctx.indent;
+                ctx.indent += 2;
+                let parts: Vec<String> = elems
+                    .iter()
+                    .map(|e| self.inspect_value(e, ctx, depth + 1, true))
+                    .collect();
+                ctx.indent = saved;
+                let braces = (format!("{tag}({}) [", elems.len()), "]".to_string());
+                inspect_reduce(ctx, parts, "", (&braces.0, &braces.1), true, None)
+            }
         } else if is_u8 {
             if depth > INSPECT_DEPTH {
                 "[Uint8Array]".to_string()
@@ -25179,6 +26325,34 @@ impl<'m> DynVm<'m> {
         let v = Value::Fn(cl.clone());
         // Route through ensure_proto so its .prototype is the anchor.
         let anchor = self.ensure_proto(&cl);
+        for (name, code) in [
+            ("keys", 0xFFFF_FF80u32),
+            ("values", 0xFFFF_FF81),
+            ("entries", 0xFFFF_FF82),
+            ("assign", 0xFFFF_FF83),
+            ("create", 0xFFFF_FF84),
+            ("is", 0xFFFF_FEF0),
+            ("defineProperty", 0xFFFF_FF85),
+            ("getOwnPropertyNames", 0xFFFF_FF88),
+            ("getOwnPropertySymbols", 0xFFFF_FE0B),
+            ("getOwnPropertyDescriptor", 0xFFFF_FF05),
+            ("getOwnPropertyDescriptors", 0xFFFF_FD50),
+            ("getPrototypeOf", 0xFFFF_FF89),
+            ("setPrototypeOf", 0xFFFF_FF8A),
+            ("hasOwn", 0xFFFF_FFBA),
+            ("fromEntries", 0xFFFF_FFC4),
+            ("groupBy", 0xFFFF_FFA5),
+            ("defineProperties", 0xFFFF_FE04),
+            ("freeze", 0xFFFF_FE05),
+            ("isFrozen", 0xFFFF_FE06),
+            ("seal", 0xFFFF_FE07),
+            ("isSealed", 0xFFFF_FE08),
+            ("preventExtensions", 0xFFFF_FE09),
+            ("isExtensible", 0xFFFF_FE0A),
+        ] {
+            let f = self.sentinel_cached(code);
+            let _ = self.dyn_field_set(&v, name, f);
+        }
         let sv = self.sentinel_cached(0xFFFF_FFC3);
         let _ = self.dyn_field_set(&anchor, "toString", sv);
         let sv = self.sentinel_cached(0xFFFF_FF8C);
@@ -26601,7 +27775,8 @@ impl<'m> DynVm<'m> {
                     "__anagama_symbol",
                 ]
                 .iter()
-                .any(|n| matches!(b.prop(n), Some(Value::Bool(true))));
+                .any(|n| matches!(b.prop(n), Some(Value::Bool(true))))
+                    || b.prop("__anagama_ta_kind").is_some();
                 !tagged && b.prop("callee").is_none()
             }
             _ => false,
@@ -27072,7 +28247,7 @@ impl<'m> DynVm<'m> {
             a2.extend(args);
             return self.builtin_dispatch(0xFFFF_FF4E, &a2);
         }
-        if cl.func >= 0xFFFF_FE00 {
+        if cl.func >= 0xFFFF_FD00 {
             if matches!(cl.func, 0xFFFF_FFC9 | 0xFFFF_FFCA | 0xFFFF_FF08) {
                 return self.call_fn_value(&target, &args);
             }
@@ -27085,6 +28260,7 @@ impl<'m> DynVm<'m> {
             let recv_prefixed = (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
                 || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                 || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func)
+                || (0xFFFF_FD20..=0xFFFF_FD33).contains(&cl.func)
                 || (0xFFFF_FE98..=0xFFFF_FE9B).contains(&cl.func)
                 || (0xFFFF_FEC1..=0xFFFF_FEC4).contains(&cl.func)
                 || (0xFFFF_FEA6..=0xFFFF_FEA9).contains(&cl.func)
@@ -27252,7 +28428,7 @@ impl<'m> DynVm<'m> {
             }
             return Ok(Value::Void);
         }
-        if cl.func >= 0xFFFF_FE00 {
+        if cl.func >= 0xFFFF_FD00 {
             let r = self.builtin_dispatch(cl.func, argv)?;
             return Ok(r);
         }
@@ -30135,7 +31311,7 @@ impl<'m> DynVm<'m> {
 
     fn abort_listener_call(&mut self, f: &Value, event: &Value) -> Result<(), DynFlow> {
         if let Value::Fn(cl) = f
-            && cl.func >= 0xFFFF_FE00
+            && cl.func >= 0xFFFF_FD00
         {
             self.dispatch_sentinel(cl, std::slice::from_ref(event))?;
             return Ok(());
@@ -30389,33 +31565,83 @@ impl<'m> DynVm<'m> {
         let _ = self.dyn_field_set(&o, "Object", obj_ctor);
         let eval_err_v = self.error_ctor(0);
         let _ = self.dyn_field_set(&o, "EvalError", eval_err_v);
+        for (name, idx) in [
+            ("Error", 0u8),
+            ("TypeError", 1),
+            ("RangeError", 2),
+            ("SyntaxError", 3),
+            ("ReferenceError", 4),
+            ("URIError", 5),
+        ] {
+            let ec = self.error_ctor(idx);
+            let _ = self.dyn_field_set(&o, name, ec);
+        }
+        let agg_v = self.aggregate_error_ctor();
+        let _ = self.dyn_field_set(&o, "AggregateError", agg_v);
+        for (name, code) in [
+            ("parseInt", 0xFFFF_FF43u32),
+            ("parseFloat", 0xFFFF_FF42),
+            ("encodeURIComponent", 0xFFFF_FF44),
+            ("decodeURIComponent", 0xFFFF_FF45),
+            ("encodeURI", 0xFFFF_FF46),
+            ("decodeURI", 0xFFFF_FF47),
+            ("escape", 0xFFFF_FD18),
+            ("unescape", 0xFFFF_FD19),
+        ] {
+            let f = self.sentinel_cached(code);
+            let _ = self.dyn_field_set(&o, name, f);
+        }
         let eval_v = self.sentinel_cached(0xFFFF_FEF1);
         let _ = self.dyn_field_set(&o, "eval", eval_v);
         // Batch IR: global isFinite/isNaN bindings (lodash
         // `root.isFinite` detection reads these).
-        let _ = self.dyn_field_set(&o, "isFinite", Self::sentinel_fn(0xFFFF_FF40));
+        let g_is_finite = self.sentinel_cached(0xFFFF_FF40);
+        let _ = self.dyn_field_set(&o, "isFinite", g_is_finite);
         // Batch LL: global Buffer binding (lodash root.Buffer
         // detection in isbuffer-style modules).
         let buf = self.buffer_ctor();
         let _ = self.dyn_field_set(&o, "Buffer", buf);
-        let _ = self.dyn_field_set(&o, "isNaN", Self::sentinel_fn(0xFFFF_FF41));
-        let _ = self.dyn_field_set(&o, "setTimeout", Self::sentinel_fn(0xFFFF_FFB4));
-        let _ = self.dyn_field_set(&o, "setImmediate", Self::sentinel_fn(0xFFFF_FFB8));
-        let _ = self.dyn_field_set(&o, "clearImmediate", Self::sentinel_fn(0xFFFF_FFB9));
-        let _ = self.dyn_field_set(&o, "clearTimeout", Self::sentinel_fn(0xFFFF_FFB5));
-        let _ = self.dyn_field_set(&o, "setInterval", Self::sentinel_fn(0xFFFF_FFB6));
-        let _ = self.dyn_field_set(&o, "clearInterval", Self::sentinel_fn(0xFFFF_FFB7));
+        let g_is_nan = self.sentinel_cached(0xFFFF_FF41);
+        let _ = self.dyn_field_set(&o, "isNaN", g_is_nan);
+        let g_st = self.sentinel_cached(0xFFFF_FFB4);
+        let _ = self.dyn_field_set(&o, "setTimeout", g_st);
+        let g_si = self.sentinel_cached(0xFFFF_FFB8);
+        let _ = self.dyn_field_set(&o, "setImmediate", g_si);
+        let g_ci = self.sentinel_cached(0xFFFF_FFB9);
+        let _ = self.dyn_field_set(&o, "clearImmediate", g_ci);
+        let g_ct = self.sentinel_cached(0xFFFF_FFB5);
+        let _ = self.dyn_field_set(&o, "clearTimeout", g_ct);
+        let g_sint = self.sentinel_cached(0xFFFF_FFB6);
+        let _ = self.dyn_field_set(&o, "setInterval", g_sint);
+        let g_cint = self.sentinel_cached(0xFFFF_FFB7);
+        let _ = self.dyn_field_set(&o, "clearInterval", g_cint);
         let date_ctor_v = self.date_ctor();
         let _ = self.dyn_field_set(&o, "Date", date_ctor_v);
         let promise_ctor_v = self.promise_ctor();
         let _ = self.dyn_field_set(&o, "Promise", promise_ctor_v);
-        let _ = self.dyn_field_set(&o, "queueMicrotask", Self::sentinel_fn(0xFFFF_FFD0));
+        let g_qm = self.sentinel_cached(0xFFFF_FFD0);
+        let _ = self.dyn_field_set(&o, "queueMicrotask", g_qm);
         let crypto_v = self.builtin_crypto();
         let _ = self.dyn_field_set(&o, "crypto", crypto_v);
-        let _ = self.dyn_field_set(&o, "structuredClone", Self::sentinel_fn(0xFFFF_FFA8));
+        let g_sc = self.sentinel_cached(0xFFFF_FFA8);
+        let _ = self.dyn_field_set(&o, "structuredClone", g_sc);
         let u8_ctor_v = self.uint8_ctor();
         let _ = self.dyn_field_set(&o, "Uint8Array", u8_ctor_v);
-        let _ = self.dyn_field_set(&o, "ArrayBuffer", Self::sentinel_fn(0xFFFF_FF0A));
+        for kind in [
+            TaKind::Int8,
+            TaKind::Uint8Clamped,
+            TaKind::Int16,
+            TaKind::Uint16,
+            TaKind::Int32,
+            TaKind::Uint32,
+            TaKind::Float32,
+            TaKind::Float64,
+        ] {
+            let ctor = self.ta_ctor(kind);
+            let _ = self.dyn_field_set(&o, kind.name(), ctor);
+        }
+        let ab_v = self.arraybuffer_ctor();
+        let _ = self.dyn_field_set(&o, "ArrayBuffer", ab_v);
         let proxy_v = self.proxy_ctor();
         let _ = self.dyn_field_set(&o, "Proxy", proxy_v);
         let te_v = self.text_encoder_ctor();
@@ -30438,9 +31664,25 @@ impl<'m> DynVm<'m> {
             ("console", self.builtin_console()),
             ("RegExp", self.regexp_ctor()),
             ("Function", self.function_ctor()),
+            ("Map", self.map_ctor()),
+            ("Set", self.set_ctor()),
+            ("WeakMap", self.weakmap_ctor()),
+            ("WeakSet", self.weakset_ctor()),
+            ("WeakRef", self.weakref_ctor()),
+            ("Iterator", self.iterator_ctor()),
+            ("FinalizationRegistry", self.fr_ctor()),
+            ("Symbol", self.symbol_ctor()),
+            ("BigInt", self.bigint_ctor()),
+            ("Reflect", self.builtin_reflect()),
+            ("process", self.builtin_process()),
+            ("URL", self.url_ctor()),
+            ("URLSearchParams", self.urlsp_ctor()),
         ] {
             let _ = self.dyn_field_set(&o, name, v);
         }
+        let _ = self.dyn_field_set(&o, "NaN", Value::Num(f64::NAN));
+        let _ = self.dyn_field_set(&o, "Infinity", Value::Num(f64::INFINITY));
+        let _ = self.dyn_field_set(&o, "undefined", Value::Void);
         let _ = self.dyn_field_set(&o, "global", o.clone());
         let _ = self.dyn_field_set(&o, "globalThis", o.clone());
         // Web base64 globals (Node exposes these on globalThis too).
@@ -31369,7 +32611,7 @@ impl<'m> DynVm<'m> {
         if let Some(v) = self.closure_cache0.get(&0xFFFF_FF07) {
             return v.clone();
         }
-        let v = Self::sentinel_fn(0xFFFF_FF07);
+        let v = self.empty_obj();
         for (name, code) in [
             ("ownKeys", 0xFFFF_FF04u32),
             ("getOwnPropertyDescriptor", 0xFFFF_FE5B),
@@ -31385,7 +32627,8 @@ impl<'m> DynVm<'m> {
             ("isExtensible", 0xFFFF_FE0D),
             ("preventExtensions", 0xFFFF_FE0E),
         ] {
-            let _ = self.dyn_field_set(&v, name, Self::sentinel_fn(code));
+            let f = self.sentinel_cached(code);
+            let _ = self.dyn_field_set(&v, name, f);
         }
         self.closure_cache0.insert(0xFFFF_FF07, v.clone());
         v
@@ -31823,7 +33066,7 @@ impl<'m> DynVm<'m> {
         let Value::Fn(cl) = f else {
             return Err("D0 accessor is not a function".into());
         };
-        if cl.func >= 0xFFFF_FE00 {
+        if cl.func >= 0xFFFF_FD00 {
             // URL and Object.prototype.__proto__ accessors need the
             // receiver prefix and their captures.
             if matches!(
@@ -36548,10 +37791,22 @@ impl<'m> DynVm<'m> {
                     match idx.and_then(|i| self.exports_cells.get(i)) {
                         Some(cell) => *cell.borrow_mut() = v,
                         None => {
-                            self.exports_cells.push(Rc::new(RefCell::new(v)));
+                            self.exports_cells.push(Rc::new(RefCell::new(v.clone())));
+                            self.exports_alias.push(v);
                             let i = self.exports_cells.len() - 1;
                             self.exports_stack.push(i);
                         }
+                    }
+                }
+                ByteInst::StoreExportsAlias => {
+                    let v = stack.pop().ok_or("D0 stack underflow")?;
+                    let idx = self
+                        .active_exports
+                        .or_else(|| self.exports_stack.last().copied());
+                    if let Some(slot) = idx.and_then(|i| self.exports_alias.get_mut(i)) {
+                        *slot = v;
+                    } else {
+                        self.exports_alias.push(v);
                     }
                 }
                 ByteInst::Require => {
@@ -36672,14 +37927,14 @@ impl<'m> DynVm<'m> {
                     let v = match kind {
                         0 => self.builtin_number(),
                         2 => self.builtin_array(),
-                        3 => Self::sentinel_fn(0xFFFF_FF40),
-                        4 => Self::sentinel_fn(0xFFFF_FF41),
-                        5 => Self::sentinel_fn(0xFFFF_FF42),
-                        6 => Self::sentinel_fn(0xFFFF_FF43),
-                        7 => Self::sentinel_fn(0xFFFF_FF44),
-                        8 => Self::sentinel_fn(0xFFFF_FF45),
-                        9 => Self::sentinel_fn(0xFFFF_FF46),
-                        10 => Self::sentinel_fn(0xFFFF_FF47),
+                        3 => self.sentinel_cached(0xFFFF_FF40),
+                        4 => self.sentinel_cached(0xFFFF_FF41),
+                        5 => self.sentinel_cached(0xFFFF_FF42),
+                        6 => self.sentinel_cached(0xFFFF_FF43),
+                        7 => self.sentinel_cached(0xFFFF_FF44),
+                        8 => self.sentinel_cached(0xFFFF_FF45),
+                        9 => self.sentinel_cached(0xFFFF_FF46),
+                        10 => self.sentinel_cached(0xFFFF_FF47),
                         11 => self.string_ctor(),
                         12 => self.builtin_object(),
                         13..=18 => self.error_ctor(kind - 13),
@@ -36687,19 +37942,29 @@ impl<'m> DynVm<'m> {
                         19 => self.builtin_process(),
                         21 => self.boolean_ctor(),
                         22 => self.promise_ctor(),
-                        23 => Self::sentinel_fn(0xFFFF_FFD0),
-                        36 => Self::sentinel_fn(0xFFFF_FFB4),
-                        40 => Self::sentinel_fn(0xFFFF_FFB8),
-                        41 => Self::sentinel_fn(0xFFFF_FFB9),
-                        42 => Self::sentinel_fn(0xFFFF_FFBF),
+                        23 => self.sentinel_cached(0xFFFF_FFD0),
+                        36 => self.sentinel_cached(0xFFFF_FFB4),
+                        40 => self.sentinel_cached(0xFFFF_FFB8),
+                        41 => self.sentinel_cached(0xFFFF_FFB9),
+                        42 => self.sentinel_cached(0xFFFF_FFBF),
                         43 => self.builtin_crypto(),
-                        44 => Self::sentinel_fn(0xFFFF_FFA8),
+                        44 => self.sentinel_cached(0xFFFF_FFA8),
                         45 => self.uint8_ctor(),
+                        67 => self.ta_ctor(TaKind::Int8),
+                        68 => self.ta_ctor(TaKind::Uint8Clamped),
+                        69 => self.ta_ctor(TaKind::Int16),
+                        70 => self.ta_ctor(TaKind::Uint16),
+                        71 => self.ta_ctor(TaKind::Int32),
+                        72 => self.ta_ctor(TaKind::Uint32),
+                        73 => self.ta_ctor(TaKind::Float32),
+                        74 => self.ta_ctor(TaKind::Float64),
+                        75 => self.sentinel_cached(0xFFFF_FD18),
+                        76 => self.sentinel_cached(0xFFFF_FD19),
                         46 => self.weakref_ctor(),
                         47 => self.fr_ctor(),
-                        37 => Self::sentinel_fn(0xFFFF_FFB5),
-                        38 => Self::sentinel_fn(0xFFFF_FFB6),
-                        39 => Self::sentinel_fn(0xFFFF_FFB7),
+                        37 => self.sentinel_cached(0xFFFF_FFB5),
+                        38 => self.sentinel_cached(0xFFFF_FFB6),
+                        39 => self.sentinel_cached(0xFFFF_FFB7),
                         20 => self.buffer_ctor(),
                         24 => self.regexp_ctor(),
                         25 => self.map_ctor(),
@@ -36710,7 +37975,7 @@ impl<'m> DynVm<'m> {
                         30 => self.date_ctor(),
                         31 => self.builtin_reflect(),
                         32 => self.global_object(),
-                        33 => Self::sentinel_fn(0xFFFF_FF0C),
+                        33 => self.sentinel_cached(0xFFFF_FF0C),
                         34 => self.symbol_ctor(),
                         35 => self.arraybuffer_ctor(),
                         49 => self.bigint_ctor(),
@@ -37455,6 +38720,18 @@ impl<'m> DynVm<'m> {
                         }
                         continue;
                     }
+                    if let Some(kind) = TaKind::from_ctor_code(cl.func)
+                        && kind != TaKind::Uint8
+                    {
+                        match self.typed_array_ctor_dispatch(kind, &argv) {
+                            Ok(v) => stack.push(v),
+                            Err(DynFlow::Throw(tv)) => {
+                                unwind(&mut handlers, &mut stack, &mut pc, tv)?
+                            }
+                            Err(e) => return Err(e),
+                        }
+                        continue;
+                    }
                     if cl.func == 0xFFFF_FEC0 {
                         // new TextEncoder(): constructor args are
                         // ignored (WebIDL takes none).
@@ -37677,7 +38954,7 @@ impl<'m> DynVm<'m> {
                         )?;
                         continue;
                     };
-                    if cl.func >= 0xFFFF_FE00 {
+                    if cl.func >= 0xFFFF_FD00 {
                         // Batch HF: bind invocation (empty
                         // captures, recv = target, argv =
                         // [thisArg, ...preset]) vs bound-fn
@@ -37711,6 +38988,7 @@ impl<'m> DynVm<'m> {
                             || cl.func == 0xFFFF_FF71
                             || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                             || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func)
+                            || (0xFFFF_FD20..=0xFFFF_FD33).contains(&cl.func)
                             || (0xFFFF_FE98..=0xFFFF_FE9B).contains(&cl.func)
                             || (0xFFFF_FEC1..=0xFFFF_FEC4).contains(&cl.func)
                             || (0xFFFF_FEA6..=0xFFFF_FEA9).contains(&cl.func)
@@ -37848,7 +39126,7 @@ impl<'m> DynVm<'m> {
                         )?;
                         continue;
                     };
-                    if cl.func >= 0xFFFF_FE00 {
+                    if cl.func >= 0xFFFF_FD00 {
                         // Batch HF: bind special-case (see
                         // CallValueThis).
                         if cl.func == 0xFFFF_FF4E {
@@ -37880,6 +39158,7 @@ impl<'m> DynVm<'m> {
                             || cl.func == 0xFFFF_FF71
                             || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                             || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func)
+                            || (0xFFFF_FD20..=0xFFFF_FD33).contains(&cl.func)
                             || (0xFFFF_FE98..=0xFFFF_FE9B).contains(&cl.func)
                             || (0xFFFF_FEC1..=0xFFFF_FEC4).contains(&cl.func)
                             || (0xFFFF_FEA6..=0xFFFF_FEA9).contains(&cl.func)
@@ -38023,7 +39302,7 @@ impl<'m> DynVm<'m> {
                         )?;
                         continue;
                     };
-                    if cl.func >= 0xFFFF_FE00 {
+                    if cl.func >= 0xFFFF_FD00 {
                         // Batch NR: sentinel JS-throws unwind.
                         match self.dispatch_sentinel(cl, &argv) {
                             Ok(r) => stack.push(r),
@@ -38124,7 +39403,7 @@ impl<'m> DynVm<'m> {
                         )?;
                         continue;
                     };
-                    if cl.func >= 0xFFFF_FE00 {
+                    if cl.func >= 0xFFFF_FD00 {
                         // Batch NR: sentinel JS-throws unwind.
                         match self.dispatch_sentinel(cl, &argv) {
                             Ok(r) => stack.push(r),
@@ -38607,7 +39886,11 @@ impl<'m> DynVm<'m> {
                             )?;
                             continue;
                         }
-                        return Err("D0 index on non-array".into());
+                        // Primitive receivers box; properties they do
+                        // not define read undefined (e.g. a number
+                        // indexed by Symbol.isConcatSpreadable).
+                        stack.push(Value::Void);
+                        continue;
                     };
                     // Batch PAH46: byte views (subarray/slice) read
                     // through to the backing store.
@@ -39738,6 +41021,89 @@ impl<'m> DynVm<'m> {
                             stack.push(v);
                             continue;
                         }
+                        // Numeric typed arrays (Int8/16/32, Uint16/32,
+                        // Float32/64, Uint8Clamped): own accessors
+                        // for Node's typed-array surface.
+                        if Self::byte_bytes(&obj).is_none()
+                            && let Some(kind) = Self::ta_kind_of(&obj)
+                        {
+                            let elems = match &obj {
+                                Value::Arr(a) => a.borrow().elems.clone(),
+                                _ => Vec::new(),
+                            };
+                            match name.as_str() {
+                                "length" => {
+                                    stack.push(Value::Num(elems.len() as f64));
+                                    continue;
+                                }
+                                "BYTES_PER_ELEMENT" => {
+                                    stack.push(Value::Num(kind.bytes() as f64));
+                                    continue;
+                                }
+                                "byteLength" => {
+                                    stack.push(Value::Num((elems.len() * kind.bytes()) as f64));
+                                    continue;
+                                }
+                                "byteOffset" => {
+                                    let off = match &obj {
+                                        Value::Arr(a) => {
+                                            match a.borrow().prop("__anagama_ta_byteOffset") {
+                                                Some(Value::Num(n)) => n,
+                                                _ => 0.0,
+                                            }
+                                        }
+                                        _ => 0.0,
+                                    };
+                                    stack.push(Value::Num(off));
+                                    continue;
+                                }
+                                "buffer" => {
+                                    let existing = match &obj {
+                                        Value::Arr(a) => a.borrow().prop("__anagama_ta_buffer"),
+                                        _ => None,
+                                    };
+                                    let v = match existing {
+                                        Some(v) => v,
+                                        None => {
+                                            let bytes = ta_encode_bytes(kind, &elems);
+                                            let len = bytes.len();
+                                            let mut av = anagama_interp::ArrVal::new(
+                                                bytes
+                                                    .iter()
+                                                    .map(|b| Value::Num(*b as f64))
+                                                    .collect(),
+                                            );
+                                            av.set_prop("__anagama_arraybuffer", Value::Bool(true));
+                                            av.set_prop("byteLength", Value::Num(len as f64));
+                                            let holder = Value::Arr(Rc::new(RefCell::new(av)));
+                                            let ab_ctor = self.arraybuffer_ctor();
+                                            if let Value::Fn(ab_cl) = &ab_ctor {
+                                                let proto = self.ensure_proto(ab_cl);
+                                                self.set_proto_link(&holder, proto);
+                                            }
+                                            if let Value::Arr(a) = &obj {
+                                                a.borrow_mut().set_prop(
+                                                    "__anagama_ta_buffer",
+                                                    holder.clone(),
+                                                );
+                                            }
+                                            holder
+                                        }
+                                    };
+                                    stack.push(v);
+                                    continue;
+                                }
+                                "constructor" => {
+                                    let c = match kind {
+                                        TaKind::Uint8 => self.uint8_ctor(),
+                                        k => self.ta_ctor(k),
+                                    };
+                                    stack.push(c);
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                        }
                         // Batch NT: byteLength/byteOffset/buffer
                         // accessors on byte-tagged arrays.
                         if Self::byte_bytes(&obj).is_some() {
@@ -40102,6 +41468,7 @@ impl<'m> DynVm<'m> {
                                     | "getOwnPropertyNames"
                                     | "getOwnPropertySymbols"
                                     | "getOwnPropertyDescriptor"
+                                    | "getOwnPropertyDescriptors"
                                     | "getPrototypeOf"
                                     | "setPrototypeOf"
                                     | "hasOwn"
@@ -40126,6 +41493,7 @@ impl<'m> DynVm<'m> {
                                 "getOwnPropertyNames" => 0xFFFF_FF88,
                                 "getOwnPropertySymbols" => 0xFFFF_FE0B,
                                 "getOwnPropertyDescriptor" => 0xFFFF_FF05,
+                                "getOwnPropertyDescriptors" => 0xFFFF_FD50,
                                 "getPrototypeOf" => 0xFFFF_FF89,
                                 "setPrototypeOf" => 0xFFFF_FF8A,
                                 "hasOwn" => 0xFFFF_FFBA,
@@ -40162,11 +41530,11 @@ impl<'m> DynVm<'m> {
                             continue;
                         }
                         if name == "from" && cl.func == 0xFFFF_FF11 {
-                            stack.push(Self::sentinel_fn(0xFFFF_FFBB));
+                            stack.push(self.sentinel_cached(0xFFFF_FFBB));
                             continue;
                         }
                         if name == "fromAsync" && cl.func == 0xFFFF_FF11 {
-                            stack.push(Self::sentinel_fn(0xFFFF_FE9F));
+                            stack.push(self.sentinel_cached(0xFFFF_FE9F));
                             continue;
                         }
                         if name == "hasOwnProperty" {

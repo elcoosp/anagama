@@ -652,6 +652,16 @@ impl Ctx {
             || name == "crypto"
             || name == "structuredClone"
             || name == "Uint8Array"
+            || name == "Int8Array"
+            || name == "Uint8ClampedArray"
+            || name == "Int16Array"
+            || name == "Uint16Array"
+            || name == "Int32Array"
+            || name == "Uint32Array"
+            || name == "Float32Array"
+            || name == "Float64Array"
+            || name == "escape"
+            || name == "unescape"
             || name == "setTimeout"
             || name == "setImmediate"
             || name == "clearImmediate"
@@ -9708,7 +9718,6 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                         "process",
                         "Buffer",
                         "module",
-                        "exports",
                         "require",
                         "global",
                         "globalThis",
@@ -9738,6 +9747,16 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                         "crypto",
                         "structuredClone",
                         "Uint8Array",
+                        "Int8Array",
+                        "Uint8ClampedArray",
+                        "Int16Array",
+                        "Uint16Array",
+                        "Int32Array",
+                        "Uint32Array",
+                        "Float32Array",
+                        "Float64Array",
+                        "escape",
+                        "unescape",
                         "EventTarget",
                         "Event",
                         "NaN",
@@ -9754,8 +9773,8 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                         // load). Declared names keep runtime TDZ
                         // semantics.
                         let known = match raw {
-                            "module" | "exports" | "Math" | "JSON" | "console" | "process"
-                            | "global" | "globalThis" | "crypto" | "Reflect" => Some("object"),
+                            "module" | "Math" | "JSON" | "console" | "process" | "global"
+                            | "globalThis" | "crypto" | "Reflect" => Some("object"),
                             "NaN" | "Infinity" => Some("number"),
                             // direct-call only, but typeof eval is
                             // "function" in JS (feature detection).

@@ -3200,6 +3200,101 @@ console.log(JSON.stringify(concat.call([1], [2], 3)));
 console.log(JSON.stringify([1, 2, 3, 4].flat()));
 "#,
     ),
+    (
+        "d0-typed-array-surface",
+        r#"const names = ["Int8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array", "Uint32Array", "Float32Array", "Float64Array"];
+console.log(names.map((n) => typeof globalThis[n]).join(","));
+console.log(Int8Array.BYTES_PER_ELEMENT, Uint16Array.BYTES_PER_ELEMENT, Int32Array.BYTES_PER_ELEMENT, Float32Array.BYTES_PER_ELEMENT, Float64Array.BYTES_PER_ELEMENT, Uint8ClampedArray.BYTES_PER_ELEMENT);
+const i8 = new Int8Array([-1, 127, 128, 256, -129, 3.9]);
+console.log(i8.length, i8.byteLength, i8.BYTES_PER_ELEMENT, i8.join(","), i8 instanceof Int8Array, Object.prototype.toString.call(i8), Array.isArray(i8));
+i8[0] = 300; i8[1] = -200; console.log(i8[0], i8[1]);
+const u16 = new Uint16Array([1, 65536, -1, 3.7]);
+console.log(u16.length, u16.byteLength, u16.join(","), u16[1], u16[2]);
+const i32 = new Int32Array([2147483647, 2147483648, -2147483649, 1.5]);
+console.log(i32.join(","), i32.byteLength);
+const f32 = new Float32Array([1.1, -0, 3.14159265358979, NaN, Infinity]);
+console.log(f32[0], f32[1], f32[2], Number.isNaN(f32[3]), f32[4]);
+const f64 = new Float64Array([1.1, 3.14159265358979, 1e300]);
+console.log(f64[0], f64[1], f64[2]);
+const c = new Uint8ClampedArray([-1, 0.5, 1.5, 2.5, 3.5, 255.6, 300, NaN]);
+console.log(c.join(","));
+const from = Uint16Array.from([1, 2, 65537], (x) => x + 1);
+console.log(from.join(","), from instanceof Uint16Array);
+const of = Int16Array.of(1, -2, 40000);
+console.log(of.join(","));
+const s = new Int32Array([5, 6, 7, 8]);
+console.log(s.subarray(1, 3).join(","), s.slice(1, 3).join(","), s.at(-1), s.indexOf(7), s.lastIndexOf(6), s.includes(8), s.includes(9));
+s.set([9, 10], 1); console.log(s.join(","));
+s.fill(4, 2); console.log(s.join(","));
+const m = new Int16Array([1, 2, 3]);
+console.log(m.map((x) => x * 2).join(","), m.filter((x) => x > 1).join(","), m.reduce((a, b) => a + b), m.reduceRight((a, b) => a - b));
+console.log(m.find((x) => x > 1), m.findIndex((x) => x > 1), m.some((x) => x === 3), m.every((x) => x > 0));
+let sum = 0; m.forEach((x) => { sum += x; }); console.log(sum);
+const ab = new ArrayBuffer(8);
+const view = new Uint16Array(ab, 2, 2);
+console.log(view.length, view.byteLength, view.byteOffset, view.buffer === ab, view.join(","));
+console.log(new Uint8Array(new Int8Array([-1, 2])).join(","));
+console.log([...new Uint16Array([4, 5])].join(","));
+console.log(new Uint16Array(3).join(","));
+console.log(String(new Int8Array([1, 2])), JSON.stringify(new Int8Array([1, 2])));
+console.log(Object.getPrototypeOf(Int8Array.prototype) === Object.getPrototypeOf(Uint16Array.prototype));
+try { new Int8Array(-1); } catch (e) { console.log(e.name); }
+try { Int8Array([1]); } catch (e) { console.log(e.name); }
+"#,
+    ),
+    (
+        "d0-escape-unescape-globals",
+        r#"console.log(escape("abc 123 é"), escape("a+b=c&d"), escape("😀"));
+console.log(unescape("a%20b%u00e9%2B%uD83D%uDE00"), unescape("%zz%2"), unescape("%41%42"));
+console.log(escape.length, unescape.length);
+console.log(JSON.stringify(escape("")), JSON.stringify(unescape("")));
+"#,
+    ),
+    (
+        "d0-globalthis-builtins-audit",
+        r#"const names = ["escape","unescape","Map","Set","Symbol","WeakMap","WeakSet","Promise","Object","Array","JSON","Math","Date","RegExp","Error","TypeError","RangeError","SyntaxError","ReferenceError","URIError","AggregateError","Number","String","Boolean","BigInt","Reflect","Proxy","parseInt","parseFloat","isNaN","isFinite","encodeURI","decodeURI","encodeURIComponent","decodeURIComponent","eval","Function","Uint8Array","Int8Array","Uint8ClampedArray","Int16Array","Uint16Array","Int32Array","Uint32Array","Float32Array","Float64Array","Buffer","process","console","globalThis","global","queueMicrotask","structuredClone","setTimeout","clearTimeout","crypto","atob","btoa","TextEncoder","TextDecoder","URL","URLSearchParams","AbortController","AbortSignal","EventTarget","Event","Iterator","WeakRef","FinalizationRegistry"];
+console.log(names.map((n) => n + ":" + typeof globalThis[n]).join(" "));
+console.log(globalThis.Map === Map, globalThis.Set === Set, globalThis.Symbol === Symbol, globalThis.Error === Error, globalThis.Int8Array === Int8Array, globalThis.escape === escape, globalThis.parseInt === parseInt, globalThis.parseFloat === parseFloat, globalThis.Reflect === Reflect, globalThis.BigInt === BigInt);
+console.log(typeof globalThis.Reflect, globalThis.Reflect.get({ a: 1 }, "a"));
+console.log(globalThis.Error === Error, new globalThis.TypeError("x") instanceof TypeError);
+"#,
+    ),
+    (
+        "d0-object-getownpropertydescriptors",
+        r#"const o = { a: 1, get b() { return 2; } };
+const s = Symbol("s");
+o[s] = 3;
+Object.defineProperty(o, "hidden", { value: 4, enumerable: false });
+const d = Object.getOwnPropertyDescriptors(o);
+console.log(Object.keys(d).join(","));
+console.log(d.a.value, d.a.writable, d.a.enumerable, d.a.configurable);
+console.log(typeof d.b.get, d.b.enumerable);
+console.log(d.hidden.value, d.hidden.enumerable);
+console.log(Object.getOwnPropertySymbols(d).length, d[s].value);
+const arr = Object.getOwnPropertyDescriptors([10, 20]);
+console.log(Object.keys(arr).join(","), arr.length.value, arr.length.enumerable);
+"#,
+    ),
+    (
+        "d0-array-prototype-aliases",
+        r#"console.log(Array.prototype[Symbol.iterator] === Array.prototype.values);
+console.log([].values === Array.prototype.values, [].map === Array.prototype.map, [].toReversed === Array.prototype.toReversed);
+const from = Array.from; console.log(typeof from, from("abc").join(","), Array.from === Array.from);
+const m = [1, 2, 3].map((x) => x * 2); console.log(m.join(","));
+console.log(typeof Array.prototype.keys, typeof Array.prototype.entries, typeof Array.prototype.at, typeof Array.prototype.with);
+"#,
+    ),
+    (
+        "d0-builtin-named-fn-closures-and-set-undefined",
+        r#"function Number(x) { return function(y) { return x + y; }; }
+var add = Number(1);
+console.log(add(2));
+var s = new Set([, -0]);
+var out = [];
+s.forEach(function(v) { out.push(v); });
+console.log(out.length, String(out[0]), Object.is(out[1], 0));
+"#,
+    ),
 ];
 
 type ModFile<'a> = (&'a str, &'a str);
@@ -3228,6 +3323,20 @@ fn d0_module_interop_vs_node() {
                 (
                     "a.cjs",
                     "exports.x = 1;\nmodule.exports = { y: 2 };\nexports.z = 3;\n",
+                ),
+            ],
+        ),
+        (
+            "exports-chained-alias",
+            "main.cjs",
+            &[
+                (
+                    "main.cjs",
+                    "const f = require('./a.cjs');\nconsole.log(typeof f, f(41), f.tag);\n",
+                ),
+                (
+                    "a.cjs",
+                    "exports = module.exports = function(x) { return x + 1; };\nmodule.exports.tag = 'T';\nconsole.log('alias', module.exports === exports, typeof exports, exports.tag);\n",
                 ),
             ],
         ),
