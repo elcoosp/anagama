@@ -916,6 +916,9 @@ fn d1_executes_on_wasm() {
                                             .into_owned()
                                         }
                                         3 => "[object Object]".to_string(),
+                                        6 if v == 0x7ff8_0000_0000_0001i64 => {
+                                            "undefined".to_string()
+                                        }
                                         _ => anagama_lir::fmt_num(f64::from_bits(v as u64)),
                                     }
                                 })
@@ -1697,6 +1700,63 @@ fn d1_closure_captures_tiers_match_node() {
         !String::from_utf8_lossy(&out.stderr).is_empty(),
         "mixed callee kinds must Err"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn d1_unions_leaf_and_closure_identity_match_node() {
+    // Remaining D1 limits: NumStr union returns (closures and plain
+    // functions), VoidNum stores into existing Num arrays, ArrIdx
+    // captures with non-Num element kinds, mixed capture families, and
+    // per-evaluation zero-capture closure identity.
+    let bin = env!("CARGO_BIN_EXE_anagama");
+    let dir = std::env::temp_dir().join(format!("anagama-d1-unions-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sources = [
+        "function f() { let x = 1; const g = () => x; console.log(g()); x = \"s\"; console.log(g()); console.log(typeof g()); }\nf();\n",
+        "function pick(c) { if (c) return 1; return \"s\"; }\nconsole.log(pick(true)); console.log(pick(false)); console.log(typeof pick(false));\n",
+        "function f() { const a = [1, 2]; a[0] = \"a\".codePointAt(9); console.log(a[0]); console.log(typeof a[0]); console.log(a[0] === undefined); console.log(a[1]); console.log(Object.is(a[0], NaN)); console.log(a.join(\",\")); }\nf();\n",
+        "const t = [5];\nt[0] = \"a\".codePointAt(9);\nconsole.log(t[0]);\nconsole.log(t[0] === undefined);\n",
+        "function f() { const a = [\"x\", \"y\"]; const v = a[0]; const g = () => { console.log(v); console.log(typeof v); }; g(); }\nf();\n",
+        "function f() { const a = [{x: 41}]; const v = a[0]; const g = () => { console.log(v.x + 1); }; g(); }\nf();\n",
+        "function f() { const a = [\"a\".codePointAt(9), 7]; const v = a[0]; const g = () => { console.log(v); console.log(typeof v); }; g(); }\nf();\n",
+        "function f(c) { let x = c ? 1 : true; const g = () => { console.log(x); }; g(); }\nf(true); f(false);\n",
+        "function f(c) { const s = \"ab\"; let x = c ? s[0] : s; const g = () => { console.log(x); console.log(typeof x); }; g(); }\nf(true); f(false);\n",
+        "function mk() { return () => 1; }\nfunction mkDecl() { function inner() { return 2; } return inner; }\nfunction f() { const a = mk(); const b = mk(); console.log(a === b); console.log(a === a); const d1 = mkDecl(); const d2 = mkDecl(); console.log(d1 === d2); console.log(d1 === d1); const g = () => 1; const h = () => 1; console.log(g === g); console.log(g === h); }\nf();\n",
+    ];
+    let run_tier = |file: &std::path::Path, tier: &str| {
+        let out = Command::new(bin)
+            .args(["run", file.to_str().unwrap(), "--tier", tier])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "--tier {tier} {}: {}",
+            file.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    for (i, src) in sources.iter().enumerate() {
+        let file = dir.join(format!("u{i}.js"));
+        std::fs::write(&file, src).unwrap();
+        let d1 = run_tier(&file, "d1");
+        let d0 = run_tier(&file, "d0");
+        assert_eq!(d1, d0, "union case {i}: d1 vs d0");
+        if let Some(node) = node_path() {
+            let out = Command::new(node).arg(&file).output().unwrap();
+            assert!(
+                out.status.success(),
+                "node union case {i}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                d1,
+                String::from_utf8_lossy(&out.stdout),
+                "union case {i}: d1 vs node"
+            );
+        }
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
