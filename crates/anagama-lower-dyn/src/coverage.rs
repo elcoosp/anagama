@@ -187,6 +187,7 @@ fn pct(hit: usize, total: usize) -> String {
 
 pub fn op_name(inst: &ByteInst) -> &'static str {
     match inst {
+        ByteInst::SetLoc(_) => "SetLoc",
         ByteInst::ConstNum(_) => "ConstNum",
         ByteInst::ConstBigInt(_) => "ConstBigInt",
         ByteInst::ConstBool(_) => "ConstBool",
