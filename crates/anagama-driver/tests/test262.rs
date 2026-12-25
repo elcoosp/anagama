@@ -2374,6 +2374,63 @@ for (const [name, p, f, s] of synRows) console.log("syn." + name + ":" + testRe(
 "#,
     ),
     (
+        // v-flag set operations over string classes (\q and properties
+        // of strings) and their empty-string edge: union/intersection/
+        // subtraction, longest match and backtracking. Node-compared.
+        "d0-regexp-v-string-set-ops",
+        r#"function t(p, f, xs) { const re = new RegExp("^(?:" + p + ")$", f); return xs.map(s => re.test(s) ? 1 : 0).join(""); }
+console.log(t("[\\q{a|ab}]", "v", ["a", "ab", "b"]));
+console.log(t("[[\\q{a|ab}]--[a]]", "v", ["a", "ab", "b"]));
+console.log(t("[[\\q{a|ab}]&&[a]]", "v", ["a", "ab", "b"]));
+console.log(t("[[\\q{a|ab}]&&[\\q{ab|b}]]", "v", ["a", "ab", "b"]));
+console.log(t("[[\\q{a|ab}]--[\\q{a}]]", "v", ["a", "ab", "b"]));
+console.log(t("[[ab]--[\\q{a}]]", "v", ["a", "ab", "b"]));
+console.log(t("[[\\q{a|ab}]--[\\p{ASCII}]]", "v", ["a", "ab"]));
+console.log(t("[[\\q{a|ab}]&&[\\p{ASCII}]]", "v", ["a", "ab"]));
+console.log(t("[[\\q{|a}]--[\\q{}]]", "v", ["", "a"]));
+console.log(t("[[\\q{|a}]&&[\\q{}]]", "v", ["", "a"]));
+console.log(t("[[\\q{a|ab|abc}]--[\\q{ab}]--[a]]", "v", ["a", "ab", "abc"]));
+console.log(t("[[[\\q{ab}]--[\\q{bc}]]]", "v", ["ab", "bc"]));
+console.log(t("[[\\p{Basic_Emoji}]&&[\\q{😀|a}]]", "v", ["😀", "a", "😁"]));
+console.log(t("[[\\p{Basic_Emoji}]--[\\q{😀}]]", "v", ["😀", "😁", "a"]));
+console.log(t("[[\\p{RGI_Emoji}]--[\\p{Basic_Emoji}]]", "v", ["😀", "👨‍👩‍👧‍👦", "a"]));
+console.log("ab".match(/[\q{a|ab}]/v)[0]);
+console.log("xy!".replace(/[\q{xy}](?=.)/gv, "-"));
+console.log("ab cd x".replace(/[\q{ab|cd}]/gv, "-"));
+"#,
+    ),
+    (
+        // v-mode class syntax: reserved double punctuators, unescaped
+        // syntax characters, set-operation operand grammar, and \q
+        // escape restrictions. Node-compared.
+        "d0-regexp-v-syntax-audit",
+        r#"function err(p, f) { try { new RegExp(p, f); return false; } catch (e) { return e.name === "SyntaxError"; } }
+console.log([err("[!!]", "v"), err("[..]", "v"), err("[$$]", "v"), err("[**]", "v"), err("[^^]", "v")].map(String).join(""));
+console.log([err("[(]", "v"), err("[{]", "v"), err("[/]", "v"), err("[|]", "v"), err("[!]", "v")].map(String).join(""));
+console.log([err("[a-\\q{z}]", "v"), err("[\\q{a}-z]", "v"), err("[\\q{a-b}]", "v"), err("[[\\q{a}]--[a]b]", "v"), err("[[a]--[b]&&[c]]", "v")].map(String).join(""));
+console.log([err("[[a-z]--[a-c]&&[a-z]]", "v"), err("[[a-z]--[aeiou]bc]", "v"), err("[&&]", "v")].map(String).join(""));
+console.log("a".replace(/[a--b]/v, "-"), "ab".replace(/[\q{ab}--c]/v, "-"), "b".replace(/[[a]--[b]--[c]]/v, "-"));
+console.log(new RegExp("^[\\q{\\u0061}]$", "v").test("a"), new RegExp("^[\\q{\\x61}]$", "v").test("a"), new RegExp("^[\\q{\\cA}]$", "v").test("\u0001"), new RegExp("^[\\q{\\0}]$", "v").test("\u0000"));
+console.log([err("[\\q{\\d}]", "v"), err("[\\q{\\_}]", "v"), err("[\\q{\\\"}]", "v")].map(String).join(""));
+console.log("&".match(/[\&\&]/v)[0], new RegExp("^[\\|]$", "v").test("|"));
+"#,
+    ),
+    (
+        // Parser audit: legacy non-u quantified lookahead, escaped group
+        // names in declarations and \k backreferences, huge quantifier
+        // bounds, backtracking repeat bound, and Basic_Emoji chunked
+        // single-code-point entries. Node-compared.
+        "d0-regexp-audit-parser-edges",
+        r#"console.log(/(?=a)?a/.test("a"), /(?!b)+a/.test("a"), /((?=a)?a)/.test("a"));
+console.log(new RegExp("(?<a\\u0062>c)\\k<ab>").exec("cc")[0], new RegExp("(?<ab>c)\\k<a\\u0062>").exec("cc")[0]);
+console.log(new RegExp("(?<a\\u0062>c)").exec("c").groups.ab, new RegExp("(?<\\u{61}b>c)\\k<ab>", "u").exec("cc")[0]);
+console.log(/a{999999999999999999999}/.test("a"), /a{1,999999999999999999999}/.test("a"));
+console.log(/a{1001}(?=b)/.test("a".repeat(1001) + "b"), /a{0,1001}(?=b)/.test("a".repeat(1001) + "b"));
+console.log(/^\p{Basic_Emoji}$/v.test("😁"), /^\p{Basic_Emoji}$/v.test("😀"));
+console.log(/^(?:\p{Basic_Emoji})$/v.test("©️"), /^(?:\p{RGI_Emoji})$/v.test("👨‍👩‍👧‍👦"));
+"#,
+    ),
+    (
         "d0-weakref-fr-live",
         // Batch OS: live-entry WeakRef/FinalizationRegistry
         // surface (deterministic in both engines). Death-timing
