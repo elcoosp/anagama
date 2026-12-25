@@ -3142,6 +3142,64 @@ console.log(String(s));
 console.log(Object.getPrototypeOf(b) === Symbol.prototype);
 "#,
     ),
+    (
+        "d0-eval-unresolved-reference-error",
+        r#"console.log(eval("1+2"));
+let x = 10;
+console.log(eval("x+5"));
+try { eval("missingEvalName"); } catch (e) { console.log(e.name + ":" + (e instanceof ReferenceError)); }
+console.log(eval("typeof missingEvalTypeof"));
+console.log(eval("typeof x"));
+"#,
+    ),
+    (
+        "d0-globalthis-unqualified-bridge",
+        r#"globalThis.foo = 41;
+console.log(foo + 1);
+console.log(new Function("return foo + 1")());
+foo = 43;
+console.log(globalThis.foo);
+const setBar = new Function("bar = 7; return bar");
+console.log(setBar(), globalThis.bar);
+console.log(new Function("return typeof missingGlobalName")());
+console.log(new Function("return globalThis.Math.max(2, 5)")());
+console.log(globalThis.Object === Object, globalThis.Array === Array, typeof globalThis.JSON);
+try { new Function("return missingFnGlobal")(); } catch (e) { console.log(e.name); }
+"#,
+    ),
+    (
+        "d0-inferred-function-names",
+        r#"const a = function() {};
+const b = () => {};
+let c; c = function() {};
+let d; d = () => {};
+const o = { e: function(){}, f: () => {}, g() {} };
+o.h = function() {};
+o["i j"] = () => {};
+const arr = [function(){}, () => {}];
+console.log(a.name, b.name, c.name, d.name);
+console.log(o.e.name, o.f.name, o.g.name, o.h.name, o["i j"].name);
+console.log(JSON.stringify(arr.map(function(f) { return f.name; })));
+console.log(a.name === "a", b.name === "b");
+"#,
+    ),
+    (
+        "d0-builtin-first-class-sentinels",
+        r#"console.log(typeof Object.is, typeof Array.prototype.push, typeof Array.prototype.concat, typeof Array.prototype.join, typeof Array.prototype.pop, typeof Array.prototype.flat);
+console.log(typeof Object.entries, typeof Object.fromEntries, typeof Array.prototype.map, typeof Array.prototype.slice);
+console.log(Object.is === Object.is, Array.prototype.push === [].push, Array.prototype.concat === [].concat, Array.prototype.join === [].join);
+console.log(Object.is.name, Array.prototype.push.name, Array.prototype.concat.name);
+console.log(Object.is.length, Array.prototype.push.length, Array.prototype.concat.length, Array.prototype.join.length);
+const is = Object.is;
+console.log(is(NaN, NaN), is(0, -0), is(1, 1));
+const push = Array.prototype.push;
+const target = [1];
+console.log(push.call(target, 2, 3), JSON.stringify(target));
+const concat = Array.prototype.concat;
+console.log(JSON.stringify(concat.call([1], [2], 3)));
+console.log(JSON.stringify([1, 2, 3, 4].flat()));
+"#,
+    ),
 ];
 
 type ModFile<'a> = (&'a str, &'a str);

@@ -9691,6 +9691,7 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                         "String",
                         "Object",
                         "Error",
+                        "EvalError",
                         "AggregateError",
                         "TypeError",
                         "RangeError",
@@ -9745,18 +9746,23 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                         // previously folded to "undefined" or a TDZ
                         // load). Declared names keep runtime TDZ
                         // semantics.
-                        let s = match raw {
+                        let known = match raw {
                             "module" | "exports" | "Math" | "JSON" | "console" | "process"
-                            | "global" | "globalThis" | "crypto" | "Reflect" => "object",
-                            "NaN" | "Infinity" => "number",
+                            | "global" | "globalThis" | "crypto" | "Reflect" => Some("object"),
+                            "NaN" | "Infinity" => Some("number"),
                             // direct-call only, but typeof eval is
                             // "function" in JS (feature detection).
-                            "eval" => "function",
-                            "undefined" => "undefined",
-                            n if builtins.contains(&n) => "function",
-                            _ => "undefined",
+                            "eval" => Some("function"),
+                            "undefined" => Some("undefined"),
+                            n if builtins.contains(&n) => Some("function"),
+                            _ => None,
                         };
-                        return Some(Expr::Str(s.to_string()));
+                        if let Some(s) = known {
+                            return Some(Expr::Str(s.to_string()));
+                        }
+                        // Unknown identifiers keep a dynamic typeof so
+                        // global-object properties (globalThis.foo) and
+                        // direct eval callers resolve at runtime.
                     }
                 }
                 Some(Expr::Typeof(Box::new(convert_expr(ctx, &u.argument)?)))

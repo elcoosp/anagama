@@ -4389,11 +4389,9 @@
         "undefined",
         "[1]"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "Cannot read properties of undefined"
-      ],
-      "losses": "Load/call-time Err: TypeError Cannot read properties of undefined (reading 'call') (catchable class since Batch PAH2)."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "D0 Array.prototype.reverse now exposed as a first-class sentinel; probe matches Node."
     },
     {
       "name": "lodash.pullat",
@@ -4870,11 +4868,32 @@
         "type:function",
         "prop-isBoolean-eq:true"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "cannot assign before initialization"
+      "expected_anagama": "diff",
+      "expected_err_substrings": [],
+      "expected_anagama_output": [
+        "true:true",
+        "false:true",
+        "missing:false",
+        "noarg:false",
+        "num1:false",
+        "num0:false",
+        "str-true:false",
+        "emptystr:false",
+        "null:false",
+        "arr:false",
+        "obj:false",
+        "func:false",
+        "wrap-true:true",
+        "wrap-false:true",
+        "objwrap-true:true",
+        "wrap-number:false",
+        "wrap-string:false",
+        "symbol-prim:false",
+        "symbol-obj:false",
+        "type:function",
+        "prop-isBoolean-eq:false"
       ],
-      "losses": "Load-time Err: TDZ write inside the UMD entry lede (scouted round 17)."
+      "losses": "D0 runs now; exports = module.exports reassignment leaves the old exports alias, so prop-isBoolean-eq differs from Node."
     },
     {
       "name": "is-symbol",
@@ -5633,11 +5652,9 @@
         "emptyObj:{}",
         "fnType:\"function\""
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "cannot assign before initialization"
-      ],
-      "losses": "Load-time Err: TDZ write in the UMD entry lede (scouted round 26)."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "D0 globalThis/UMD resolution now runs; probe matches Node."
     },
     {
       "name": "is-negative-zero",
@@ -7980,11 +7997,14 @@
         "  \"a\": 1",
         "}"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "assignment to undeclared name exports"
+      "expected_anagama": "diff",
+      "expected_err_substrings": [],
+      "expected_anagama_output": [
+        "{\"a\":1,\"b\":[2,3],\"self\":\"[Circular ~]\"}",
+        "{\"z\":5}",
+        "{\n  \"a\": 1\n}"
       ],
-      "losses": "Entry assigns to the CommonJS `exports` binding; D0 rejects assignment to an undeclared name under strict mode. Node treats `exports` as a module-wrapper parameter."
+      "losses": "D0 exports assignment now runs; multi-line console.log payload stays one output entry (Node splits lines)."
     },
     {
       "name": "tiny-invariant",
@@ -8300,9 +8320,9 @@
       ],
       "expected_anagama": "err",
       "expected_err_substrings": [
-        "cannot access before initialization (local TDZ)"
+        "ReferenceError: Uint32Array is not defined"
       ],
-      "losses": "D0 TDZ error during module init (exports.distance = exports.closest = void 0 before assignment)."
+      "losses": "D0 resolves Uint32Array as a global reference; the typed-array constructor is not exposed yet."
     },
     {
       "name": "kleur",
@@ -8466,9 +8486,9 @@
       ],
       "expected_anagama": "err",
       "expected_err_substrings": [
-        "assignment to undeclared name exports (strict)"
+        "TypeError: undefined is not a function"
       ],
-      "losses": "Entry assigns exports = module.exports = trim at top level; D0 rejects the undeclared exports assignment (strict). Loss: CommonJS exports reassignment pattern."
+      "losses": "exports = module.exports = trim runs, but the old exports alias keeps the property; trim.left is undefined in the probe."
     },
     {
       "name": "is-utf8",
@@ -8484,11 +8504,9 @@
         "true",
         "false"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "assignment to undeclared name exports (strict)"
-      ],
-      "losses": "Entry starts with exports = module.exports = function; D0 rejects the undeclared exports assignment (strict). Loss: CommonJS exports reassignment pattern."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "D0 globalThis store now runs the exports reassignment; probe matches Node."
     },
     {
       "name": "lowercase-keys",
@@ -8554,11 +8572,9 @@
         "[2,4,6]",
         "[1,1,2,2]"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "Cannot read properties of undefined (reading 'apply')"
-      ],
-      "losses": "First probe call runs ([2,4,6]); the second Errs when the mapper returns an array and res.push.apply(res, x) reads push as undefined. Loss: Function.prototype.apply on array methods."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Array.prototype.push sentinel now exposes push.apply; probe matches Node."
     },
     {
       "name": "ansi-colors",
@@ -8676,9 +8692,9 @@
       ],
       "expected_anagama": "err",
       "expected_err_substrings": [
-        "D0: assignment to undeclared name exports (strict)"
+        "D0: spread in JSON.parse calls unsupported"
       ],
-      "losses": "D0 lowers internal/re.js with a CommonJS `exports` assignment in strict mode that has no declared binding."
+      "losses": "D0 now resolves the exports assignment; lower then hits spread in a JSON.parse call in internal/debug.js."
     },
     {
       "name": "js-tokens",
@@ -8955,11 +8971,9 @@
       "expected_node_output": [
         "function"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "D0: assignment to undeclared name exports (strict)"
-      ],
-      "losses": "D0 rejects through's strict-mode `exports = module.exports = through` assignment."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "D0 resolves the exports assignment through the global object; probe matches Node."
     },
     {
       "name": "html-entities",
@@ -9114,9 +9128,9 @@
       ],
       "expected_anagama": "err",
       "expected_err_substrings": [
-        "ReferenceError: cannot access before initialization (local TDZ)"
+        "ReferenceError: unescape is not defined"
       ],
-      "losses": "Loading the entry hits a local temporal-dead-zone access (a binding is read before its declaration executes) that D0 rejects."
+      "losses": "Module init reaches the global unescape() call; legacy escape/unescape globals are not exposed yet."
     },
     {
       "name": "deep-freeze",
