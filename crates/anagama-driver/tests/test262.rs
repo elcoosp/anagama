@@ -3815,6 +3815,65 @@ console.log(b.toSorted().join(","), b.toReversed().join(","), b.with(0, 9n).join
 console.log(b.toSorted((x, y) => x < y ? 1 : -1).join(","));
 "#,
     ),
+    (
+        "d0-typed-array-tolocalestring",
+        r#"const f = new Float64Array([1000, 2000, 12345.5]);
+console.log(f.toLocaleString("en-US"));
+console.log(new Float64Array([1000, 2000]).toLocaleString("de-DE"));
+console.log(new Float64Array([1000, 2000]).toLocaleString("fr-FR"));
+console.log(new Float64Array([100000, 200000]).toLocaleString("hi-IN"));
+console.log(new Float64Array([1000, 2000]).toLocaleString("en-US", { useGrouping: false }));
+console.log(new Float64Array([0, -0, NaN, Infinity, -Infinity]).toLocaleString("en-US"));
+console.log(new BigInt64Array([1234567n]).toLocaleString("en-US"));
+console.log(new BigInt64Array([-1234567n]).toLocaleString("de-DE"));
+console.log(new Uint8Array([1, 2, 3]).toLocaleString("en-US"));
+console.log("empty:" + new Int16Array([]).toLocaleString("en-US") + "!");
+"#,
+    ),
+    (
+        "d0-typed-array-prototype-shape-node",
+        r#"const taProto = Object.getPrototypeOf(Uint8Array.prototype);
+console.log(Object.getOwnPropertyNames(Uint8Array.prototype).join(","));
+console.log(Object.getOwnPropertyNames(taProto).join(","));
+console.log(Object.getOwnPropertyNames(Float16Array.prototype).join(","));
+console.log(Object.getOwnPropertyNames(DataView.prototype).join(","));
+console.log(typeof Uint8Array.prototype.set, Uint8Array.prototype.hasOwnProperty("set"), taProto.hasOwnProperty("set"));
+console.log(typeof Uint8Array.prototype.toSpliced);
+console.log(Object.getOwnPropertyDescriptor(taProto, "length").get.call(new Uint8Array(3)));
+console.log(Float16Array.BYTES_PER_ELEMENT, new Float16Array([1.5, 1 / 3, 65504, 65520, -0]).join(","));
+console.log(Object.prototype.toString.call(new Float16Array([1])), new Float16Array([1, 2]).buffer.byteLength);
+console.log(new Float16Array([1.5]).toLocaleString("en-US"));
+"#,
+    ),
+    (
+        "d0-typed-array-conversion-edges",
+        r#"const cases = [
+  ["int from Symbol", () => new Int32Array([Symbol("x")])],
+  ["u8 from Symbol", () => new Uint8Array([Symbol("x")])],
+  ["u8 fill Symbol", () => new Uint8Array(2).fill(Symbol())],
+  ["int from boxed BigInt", () => new Int32Array([Object(1n)])],
+  ["bigint from number", () => new BigInt64Array([1])],
+  ["bigint from bad string", () => new BigInt64Array(["x"])],
+  ["bigint from boxed bigint", () => new BigInt64Array([Object(1n)])],
+  ["bigint from boxed num", () => new BigInt64Array([Object(1)])],
+  ["int from valueOf", () => new Int32Array([{ valueOf() { return 5; } }])],
+  ["u8 from valueOf", () => new Uint8Array([{ valueOf() { return 257; } }])],
+  ["dataview setInt8 symbol", () => new DataView(new ArrayBuffer(8)).setInt8(0, Symbol())],
+  ["dataview setInt8 boxed bigint", () => new DataView(new ArrayBuffer(8)).setInt8(0, Object(1n))],
+  ["dataview setBigInt64 boxed bigint", () => new DataView(new ArrayBuffer(8)).setBigInt64(0, Object(1n))],
+  ["dataview setBigInt64 number", () => new DataView(new ArrayBuffer(8)).setBigInt64(0, 1)],
+  ["dataview setBigInt64 bool", () => new DataView(new ArrayBuffer(8)).setBigInt64(0, true)],
+  ["dataview offset symbol", () => new DataView(new ArrayBuffer(8)).getInt8(Symbol())],
+  ["dataview offset boxed bigint", () => new DataView(new ArrayBuffer(8)).getInt8(Object(1n))],
+  ["dataview ctor boxed bigint", () => new DataView(new ArrayBuffer(8), Object(1n))],
+  ["dataview setBigUint64 bad string", () => new DataView(new ArrayBuffer(8)).setBigUint64(0, "x")],
+  ["u8 from string12", () => new Uint8Array(["12"])],
+];
+for (const [name, fn] of cases) {
+  try { fn(); console.log(name, "ok"); } catch (e) { console.log(name, e.name); }
+}
+"#,
+    ),
 ];
 
 type ModFile<'a> = (&'a str, &'a str);
