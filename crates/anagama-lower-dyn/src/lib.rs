@@ -5,6 +5,7 @@
 //! NOT full ES semantics: no prototypes, getters, closures, `this`, or
 //! JSON (explicit errors, never silent wrong answers).
 
+pub mod coverage;
 pub mod d1;
 
 use anagama_interp::Value;
@@ -5268,6 +5269,9 @@ pub struct DynVm<'m> {
     /// out, matching Node's `Error.isError` and the
     /// Object.prototype.toString brand check.
     error_objects: std::collections::HashMap<usize, WeakKey>,
+    /// Opt-in D0 coverage/profiler counters; None keeps the default hot
+    /// path uninstrumented.
+    run_stats: Option<coverage::RunStats>,
 }
 
 /// Date decomposition tuple (Batch JJ): (year, month0, day,
@@ -10310,6 +10314,7 @@ impl<'m> DynVm<'m> {
             next_agen_id: 1,
             active_gen: None,
             gen_resume: None,
+            run_stats: None,
         };
         // Reserve the main module's template-object cache slots
         // (Batch PAH48) before any require/eval can append its own.
@@ -10337,6 +10342,46 @@ impl<'m> DynVm<'m> {
             let _ = vm.ensure_proto(cl);
         }
         vm
+    }
+
+    /// Record executed bytecode entries and function calls for a coverage
+    /// report (see `coverage_report`).
+    pub fn with_coverage(mut self) -> Self {
+        self.run_stats
+            .get_or_insert_with(coverage::RunStats::default)
+            .coverage = Some(coverage::D0Coverage::default());
+        self
+    }
+
+    /// Record opcode and function-call counters for the profile report
+    /// (see `profile_report`).
+    pub fn with_profile(mut self) -> Self {
+        self.run_stats
+            .get_or_insert_with(coverage::RunStats::default)
+            .profile = Some(coverage::D0Profile::default());
+        self
+    }
+
+    /// Rendered D0 coverage report, if `with_coverage` was enabled.
+    pub fn coverage_report(&self) -> Option<String> {
+        let cov = self.run_stats.as_ref()?.coverage.as_ref()?;
+        let defined: Vec<(String, usize)> = self
+            .module
+            .functions
+            .iter()
+            .chain(self.extra_fns.iter())
+            .map(|f| (f.name.clone(), f.code.len()))
+            .collect();
+        Some(cov.render(&defined))
+    }
+
+    /// Rendered D0 profile report, if `with_profile` was enabled.
+    pub fn profile_report(&self) -> Option<String> {
+        self.run_stats
+            .as_ref()?
+            .profile
+            .as_ref()
+            .map(|p| p.render())
     }
 
     /// Override the call-depth bound (default MAX_CALL_DEPTH).
@@ -38030,6 +38075,9 @@ impl<'m> DynVm<'m> {
         argv: &[Value],
         callee: Option<Value>,
     ) -> Result<Value, DynFlow> {
+        if let Some(stats) = &mut self.run_stats {
+            stats.record_entry(&f.name, f.code.len());
+        }
         if locals.len() < f.locals.len() {
             locals.resize(f.locals.len(), Value::Tdz);
         }
@@ -38419,6 +38467,9 @@ impl<'m> DynVm<'m> {
             }
             let inst = f.code.get(pc).ok_or("D0 pc out of bounds")?.clone();
             pc += 1;
+            if let Some(stats) = &mut self.run_stats {
+                stats.record_step(&f.name, pc - 1, &inst);
+            }
             match inst {
                 ByteInst::ConstNum(n) => stack.push(Value::Num(n)),
                 ByteInst::ConstBigInt(n) => stack.push(Value::BigInt(Rc::new(n))),
