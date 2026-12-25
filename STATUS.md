@@ -6562,13 +6562,89 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     errors, hoisted function exports, Node v26 `require(esm)` live namespace
     view with `__esModule`, import-mode static bindings, re-exports
     (`export {..} from`, `export *`, `export * as ns`), and CJS named-export
-    scanning. Top-level await, `import.meta` and `new.target` remain explicit
-    Errs. Multi-file Node comparison test `d0_module_interop_vs_node`.
+    scanning. Top-level await, `import.meta` and `new.target` were later
+    implemented (rows 1097 and 1102). Multi-file Node comparison test
+    `d0_module_interop_vs_node`.
 
 1093. **Whizzler build caching in CI**: `.github/workflows/ci.yml` installs
     whizzler and uses its cached `clippy`/`check`/`test` in the gate (with
     cargo-local fallback semantics; locally whizzler touch-rebuild of the
     driver measured ~7.5x faster than plain cargo).
+
+1094. **D1 closure Phase 3**: captured bindings are heap cells shared by
+    creator and template; mutable/live bindings, hoisted capture before
+    initialization, per-iteration reboxing, `BindCapture`, pair/union capture
+    kinds, function value printing/identity, and Error `.cause` tracking
+    beyond straight-line locals (globals, loops, caught Errors, pair-backed
+    mixed kinds) are supported. VoidNum array leaf, NumStr closure returns
+    and per-evaluation zero-capture closure identity followed.
+
+1095. **T0 oracle gaps**: rest/default parameters in sealed functions,
+    object-method/function `this`, user-defined Map/Set iterators,
+    function-value return-type propagation for concrete consumers, and
+    `.call`/`.apply`/`.bind` for T0 functions and methods (TIR
+    `CallValueApply`/`BindFn`, bound-function values in the interpreter).
+
+1096. **Compiled-tier codePointAt OOB tags**: direct Num call arguments and
+    Any/Union F64 slots now carry the OOB marker; comparisons, String(),
+    templates, truthiness and arithmetic agree with D0/Node.
+
+1097. **D0 top-level await, import.meta, new.target**: ESM modules with TLA
+    evaluate as async frames and are awaited by importers; `import.meta`
+    exposes Node v26 properties (`url`, `dirname`, `filename`, `main`,
+    `resolve`); `new.target` works in functions, arrows, classes, bound
+    constructors and `Reflect.construct`. Further module edge fixes in row
+    1102.
+
+1098. **Lone surrogate strings**: string literals/templates, JSON
+    parse/stringify, UTF-16 string methods, regex subjects and
+    TextEncoder/Buffer paths preserve lone surrogate code units. The later
+    collision-free encoding in row 1105 supersedes the private-use marker
+    representation.
+
+1099. **D0 Proxy/function/JSON leftovers**: lazy proxy array iterators,
+    `new Function` runtime-global scope/TDZ, declared function-expression
+    names in bound descriptors, sentinel arity table, JSON/console as real
+    namespace objects with callable members, and `Object(Symbol())` boxing
+    with JSON `{}` / wrapper surface.
+
+1100. **D0 eval, globalThis, NamedEvaluation and builtin sentinels**: free
+    identifiers resolve through the global object with ReferenceError
+    semantics; `globalThis` stores/reads reach unqualified names and
+    `new Function`; anonymous function/arrow inferred names; common
+    Array/Object statics exposed as first-class callable sentinels.
+
+1101. **Module TLA/dynamic-import edges**: rejected entry-TLA promises surface
+    as driver errors; transitive TLA behind `require()` throws
+    `ERR_REQUIRE_ASYNC_MODULE`; dynamic `import()` queues evaluation as a
+    microtask and tracks TLA settlement; `import.meta.resolve` handles package
+    `exports`/subpaths with explicit missing-package errors.
+
+1102. **RegExp property escapes and remaining holes**: ECMAScript
+    property-alias validation, Unicode 17 script/binary tables, `\p`/`\P`
+    including properties of strings (`RGI_Emoji`, emoji sequences), `\q`
+    string classes in the backtracking engine, `d`-flag `indices` (with named
+    groups), sticky `lastIndex` coercion, spec `source`/`toString` and
+    stricter u/v syntax validation.
+
+1103. **T0 sealed call/apply/bind**: T0 `this` binding for ordinary
+    declarations/expressions/methods, bound-function interpreter values and
+    lowering for `.call`/`.apply`/`.bind` (including rest args and runtime
+    arg-list checks), with Node-compared test262 cases.
+
+1104. **Collision-free lone-surrogate encoding**: replaced private-use
+    0xE000..0xE7FF markers with an escape encoding so real U+E000..U+E7FF
+    scalars coexist with lone surrogate halves across literals, JSON,
+    methods, regex, iteration and encoders. A u/v scalar-regex path still
+    degrades an unpaired surrogate to U+FFFD (recorded gap).
+
+1105. **D0 typed arrays and global surface**: Int8/Uint8Clamped/Int16/Uint16/
+    Int32/Uint32/Float32/Float64 constructors, conversions, views and methods;
+    legacy `escape`/`unescape`; full common globalThis builtin set;
+    `Object.getOwnPropertyDescriptors` and Object/Array statics; CJS
+    `exports = module.exports = fn` alias semantics. Corpus rose to 454 run /
+    41 pinned Err / 1 recorded diff. Remaining explicit limits include
+    BigInt64Array/BigUint64Array, DataView and some typed-array sort methods.
 
 1014. **Class source in toString** (swarm fntostring2): the class
     constructor keeps the whole class source slice; FE0C prefers a stored

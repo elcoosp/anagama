@@ -1,14 +1,14 @@
 # HANDOFF - Anagama
 
-_Last updated 2026-12-24: PAH61 batch (parallel wave), the async
-labeled-jump completion, and the follow-up defect-fix swarm on
+_Last updated 2026-12-25: PAH61 batch, async labeled-jump completion, the
+follow-up defect-fix swarm, and the limits-resolution wave on
 `pah61-async-complete`._
 
 ## 1. Where the project stands
 
 The tree is green. The blocking gate (fmt, clippy `-D warnings`, `cargo check`,
-workspace lib tests 594, docs zero-width check) passes, and the driver
-integration suites pass (test262 32, differential 26, corpus 496).
+workspace lib tests 602, docs zero-width check) passes, and the driver
+integration suites pass (test262 33, differential 29, corpus 496).
 
 PAH61 ran a parallel wave: RegExp look-around/backreferences, D1 Error
 `.cause`, a closure-capture shadowing fix, corpus round 50, test262
@@ -16,6 +16,19 @@ expansion, and T0-oracle groundwork. The async rewrite the wave left parked
 is now completed and superseded: D0 runs async functions as native
 resumable frames (STATUS row 1073, docs/async-frames.md), with `await`
 suspending the frame and `try/finally`/labels/breaks as ordinary bytecode.
+
+## 1c. Limits-resolution wave (2026-12-25)
+
+See STATUS.md rows 1094-1105. Highlights: D1 closure Phase 3 (mutable/live
+captures, union capture kinds, function identity), T0 rest/default params,
+method `this`, Map/Set user iterators and `.call`/`.apply`/`.bind`, compiled
+codePointAt OOB tags through call arguments/Any slots, D0 top-level await,
+`import.meta`, `new.target`, rejected/transitive TLA and dynamic-import
+ordering, collision-free lone-surrogate strings, lazy proxy iterators,
+`new Function`/eval scope, globalThis/builtin surface, typed-array globals,
+RegExp property escapes (including emoji string properties), JSON edge
+parity, and Corpus 454 run / 41 Err / 1 recorded diff. Workspace lib tests
+602; test262 33; differential 29.
 
 ## 1b. Follow-up defect-fix swarm (2026-12-24)
 
@@ -135,9 +148,10 @@ fix rounds, then descope or escalate in STATUS.md; at most 5 blocking checks.
 
 These are deliberate, documented gaps, not regressions:
 
-- **String representation**: `Value::Str` is UTF-8-backed, so lone surrogate
-  halves are unrepresentable (reads yield the whole scalar or `""`; JSON
-  stringify yields U+FFFD where Node keeps the lone half).
+- **String representation**: lone surrogate halves survive via a
+  collision-free internal escape encoding, including literals, JSON, string
+  methods, regex, iteration and encoders. A u/v scalar-regex path still
+  degrades an unpaired surrogate to U+FFFD.
 - **RegExp engine**: look-around and backreferences run on a bounded
   backtracking matcher (can be exponential; the D0 step limit is the bound);
   v-flag set notation (nested classes, `&&`, `--`, property escapes) works on
@@ -150,22 +164,25 @@ These are deliberate, documented gaps, not regressions:
   bound the synchronous prefix is deferred (recorded trade). `for await...of`
   is desugared on D0 (async iterables preferred, steps awaited, iterator
   closed), and async generators run as frames with a request queue.
-- **T0 oracle**: function expressions, arrows and nested function
-  declarations run with boxed live captures (`ClosureNew`); calls through
-  function values have no static return type (uses needing a concrete
-  result, e.g. a bool-valued closure in a ternary condition, stay Err),
-  rest/default parameters in nested functions are rejected, no `this` for
-  ordinary methods, limited `Map`/`Set` construction from user iterators.
-- **D1**: some union positions still explicit Errs (e.g. VoidNum into `Arr{Num}`);
-  `.cause` is tracked for locals in straight-line code only (not globals, loops,
-  mixed kinds on one payload, or caught Errors); no multi-line stack traces.
-- **Compiled tiers**: `codePointAt` OOB tag is carried through locals/fields/
-  elements/returns but not through direct Num call arguments or `Any`/`Union`
-  F64 slots.
+- **T0 oracle**: nested function expressions/arrows/declarations, rest and
+  default parameters, ordinary-method `this`, `.call`/`.apply`/`.bind`,
+  Map/Set construction from user iterators, and propagated function-value
+  return types are supported; genuinely dynamic `any` function values still
+  Err where a concrete type is required.
+- **D1**: mutable/live captures, union capture kinds, VoidNum array leaves,
+  NumStr closure returns, function identity and `.cause` beyond straight-line
+  locals are supported; remaining explicit Errs include nested array widening,
+  VoidNum array search/JSON, NumStr call arguments/throws, and incompatible
+  mixed capture families. No multi-line stack traces.
+- **Compiled tiers**: `codePointAt` OOB tags propagate through locals/fields/
+  elements/returns, direct Num call arguments and `Any`/`Union` F64 slots;
+  `typeof` on `Any` and generic scalar-union equality remain explicit Errs.
 - **Class desugar**: `accessor x` auto-accessors (Node 26 rejects the syntax).
-- **Proxy**: some exotic trap corners (invariant edge cases, revoked proxies
-  in unusual positions) are partial. Function and Function.prototype
-  property surfaces now match Node.
+- **Proxy/Function**: trap invariants, revoked positions, lazy array
+  iterators, Function/Function.prototype surface, `new Function`/eval global
+  scope and inferred names match Node in the covered D0 cases. Typed arrays
+  cover Int8..Float64; BigInt64Array/BigUint64Array and DataView remain
+  absent.
 - **Intl**: not implemented (out of scope by decision).
 - **Corpus pins**: every pinned Err is an honest recorded loss in
   `examples/corpus/manifest.json` with its exact substring; the `diff` state
@@ -176,8 +193,8 @@ These are deliberate, documented gaps, not regressions:
 
 - Claims: 883 (`LEDGER.json`, 0 dupes, PAH61 closeout + async frames)
 - Crates: 25 in the 27 envelope
-- Corpus: 496 libs (441 run, 55 pinned Err, 0 recorded divergent runs)
-- test262: 32 driver tests (D0 Node-compared cases + typed skeleton + module interop)
-- workspace lib tests: 594 (follow-up swarm included)
+- Corpus: 496 libs (454 run, 41 pinned Err, 1 recorded divergent run)
+- test262: 33 driver tests (D0 Node-compared cases + typed skeleton + module interop)
+- workspace lib tests: 602 (limits-resolution wave included)
 - Gate: fmt, clippy `-D warnings`, `whizzler check --workspace`, workspace lib
-  tests, test262 32, differential 26, corpus 1 all pass on this tree.
+  tests, test262 33, differential 29, corpus 1 all pass on this tree.
