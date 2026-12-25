@@ -1170,6 +1170,10 @@ const T0_CLOSURE_CASES: &[(&str, &str)] = &[
         "t0-any-method-call",
         "const box: any = { n: 7, read(): number { return this.n; } };\nconst r = box.read;\nconsole.log(r.call(box), r.apply(box, []));\nconst rb = r.bind(box);\nconsole.log(rb());\n",
     ),
+    (
+        "t0-fn-this-call-apply-bind",
+        "function sumThis(a: number): number { return this.base + a; }\nconsole.log(sumThis.call({ base: 10 }, 5));\nconsole.log(sumThis.apply({ base: 20 }, [6]));\nconst b = sumThis.bind({ base: 30 });\nconsole.log(b(7));\nconst f = function(a: number): number { return this.k + a; };\nconsole.log(f.call({ k: 100 }, 1), f.apply({ k: 200 }, [2]));\nconst bf = f.bind({ k: 300 }, 3);\nconsole.log(bf());\nfunction plain(a: number): number { return a * 2; }\nconsole.log(plain(5));\n",
+    ),
 ];
 
 fn erase_ts_annotations(src: &str) -> String {

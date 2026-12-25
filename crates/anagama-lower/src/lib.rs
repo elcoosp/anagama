@@ -4256,7 +4256,18 @@ impl<'a> FnLower<'a> {
                 }
                 return Err(format!("call to unknown function {name}"));
             };
+            // A plain call passes the callee's leading `__this_*` parameter
+            // as undefined (the syntax binds `this` in ordinary functions).
+            let has_this = self
+                .syntax
+                .function(name)
+                .and_then(|f| f.params.first())
+                .map(|(n, t)| n.starts_with("__this_") && t.is_none())
+                .unwrap_or(false);
             let mut vals = Vec::new();
+            if has_this {
+                vals.push(self.emit(Op::ConstUndef, true));
+            }
             for (i, a) in args.iter().enumerate() {
                 let exp = ptys.get(i);
                 let mut v = self.lower_expr(env, a, exp)?;
@@ -5803,8 +5814,14 @@ fn undef_call_summary(
                 changed = true;
             }
             if let Some((ptys, _)) = sigs.get(&f.name) {
-                for (i, (n, _)) in f.params.iter().enumerate() {
-                    if matches!(ptys.get(i), Some(Ty::Num)) && names.insert(n.clone()) {
+                let this_off = usize::from(
+                    f.params
+                        .first()
+                        .map(|(n, t)| n.starts_with("__this_") && t.is_none())
+                        .unwrap_or(false),
+                );
+                for (i, (n, _)) in f.params.iter().enumerate().skip(this_off) {
+                    if matches!(ptys.get(i - this_off), Some(Ty::Num)) && names.insert(n.clone()) {
                         changed = true;
                     }
                 }
@@ -5857,6 +5874,14 @@ pub fn lower_module(
                 (ptys, ret)
             }
         };
+        let has_this = f
+            .params
+            .first()
+            .map(|(n, t)| n.starts_with("__this_") && t.is_none())
+            .unwrap_or(false);
+        if has_this && ptys.len() < f.params.len() {
+            ptys.insert(0, Ty::Any);
+        }
         while ptys.len() < f.params.len() {
             ptys.push(Ty::Any);
         }
@@ -5866,6 +5891,9 @@ pub fn lower_module(
         {
             let elem = if *t == Ty::Any { Ty::Any } else { t.clone() };
             *t = Ty::Arr(Box::new(elem));
+        }
+        if has_this && !ptys.is_empty() {
+            ptys.remove(0);
         }
         sigs.insert(f.name.clone(), (ptys, ret));
     }
@@ -5883,6 +5911,14 @@ pub fn lower_module(
             if ret != Ty::Any {
                 continue;
             }
+            let mut ptys_full = ptys.clone();
+            if f.params
+                .first()
+                .map(|(n, t)| n.starts_with("__this_") && t.is_none())
+                .unwrap_or(false)
+            {
+                ptys_full.insert(0, Ty::Any);
+            }
             let summary = top_fn_ret_summary(
                 syntax,
                 resolved,
@@ -5890,7 +5926,7 @@ pub fn lower_module(
                 &sigs,
                 &undef_fns,
                 &f.name,
-                &ptys,
+                &ptys_full,
                 &f.defaults,
                 &f.body,
             );
@@ -6668,9 +6704,18 @@ fn lower_function(
         syntax.function(name).and_then(|f| f.rest)
     };
     let mut ptys: Vec<Ty> = param_tys.to_vec();
+    if syntax
+        .function(name)
+        .and_then(|f| f.params.first())
+        .map(|(n, t)| n.starts_with("__this_") && t.is_none())
+        .unwrap_or(false)
+    {
+        ptys.insert(0, Ty::Any);
+    }
     while ptys.len() < param_names.len() {
         ptys.push(Ty::Any);
     }
+    lower.next_id = ptys.len() as u32;
     if let Some(ri) = rest
         && let Some(t) = ptys.get_mut(ri)
         && !matches!(t, Ty::Arr(_))
