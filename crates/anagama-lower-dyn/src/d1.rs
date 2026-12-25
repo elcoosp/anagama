@@ -33,9 +33,10 @@
 //! empty in join), and array search (`indexOf`/`includes`) plus
 //! `JSON.stringify` handle it too (undefined serializes as `null`).
 //! Storing a Void|Num value into an existing Num array re-types its
-//! leaf (local or module global, including alias copies); a nested
-//! literal's rows re-type too, while rows that are not literal arrays
-//! stay an explicit Err.
+//! leaf (local or module global, including alias copies); nested rows
+//! re-type too, including non-literal row locals/globals feeding the
+//! array, while rows from call results or parameters stay an explicit
+//! Err.
 //! Multi-arg prints and string returns remain Errs. Unsupported bytecode
 //! (objects, arrays-as-values, host IO, closures, try) is an explicit Err.
 //!
@@ -129,10 +130,12 @@
 //! are live bindings (including hoisted nested fn declarations that
 //! capture before initialization, per-iteration ReboxLocal/Keep and
 //! BindCapture self/mutual recursion). Capture kinds are inferred from
-//! creation sites and compatible unions widen (Num/Str -> NumStr,
-//! Num/Void -> VoidNum, Obj/Null -> ObjNull, Bool/Num/ArrIdx ->
+//! creation sites and compatible unions widen (Num/Str/IdxStr -> NumStr,
+//! Num/Void -> VoidNum, Obj/Null -> ObjNull, Bool/Num/ArrIdx/Void ->
 //! PhiBool/ArrIdx, Str/IdxStr -> Str; ArrIdx captures carry their
-//! element kind); truly mixed families stay explicit Errs. NumStr
+//! element kind, widening Str/IdxStr and Num/VoidNum); truly mixed
+//! families stay explicit Errs. NumStr object fields travel as a Ptr to
+//! a `[flag, bits]` pair; NumStr
 //! union returns, call arguments and throw/catch cross direct and
 //! indirect call boundaries through the same transfer-slot protocol
 //! as VoidNum. A fresh zero-capture
@@ -404,6 +407,8 @@ struct ErrorCell {
     /// When the cause is itself a tracked Error, its cell (so
     /// `e.cause.message` keeps the inner payload's field knowledge).
     cause_cell: Option<usize>,
+    /// ArrIdx cause element kind (the pair's sub-shape).
+    cause_ek: Option<Kind>,
     /// Cause kinds stored through tracked stores (uniformity check).
     assigned: Vec<Kind>,
     /// Cross-fn module-global cause seed: a call does not drop it.
@@ -439,6 +444,25 @@ enum PhiSlot {
     /// carries the materialized char/string pointer itself, the other
     /// two carry provenance for truthiness recomputation.
     Chars(u32, u32, u32),
+}
+
+/// Array allocation root used by nested-row widening: a local or a
+/// module global.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ArrOrigin {
+    Local(u32),
+    Global(u32),
+}
+
+/// Origin of one row value stored into a nested array.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum RowOrigin {
+    Local(u32),
+    Global(u32),
+    /// Inline `ArrayNew` chain (re-typed by the literal-row pass).
+    Literal,
+    /// Not a re-typeable allocation (call result, param, ...).
+    Unknown,
 }
 
 struct FnLower {
@@ -533,6 +557,13 @@ struct FnLower {
     /// another local) map to the original allocation's slot.
     local_array_root: HashMap<u32, u32>,
     global_array_root: HashMap<u32, u32>,
+    /// Non-literal nested rows: array root -> origins of its row values.
+    array_rows: HashMap<ArrOrigin, Vec<RowOrigin>>,
+    /// SSA array values holding row origins (recorded at ArrayNew) until
+    /// stored into a local/global root.
+    value_rows: HashMap<u32, Vec<RowOrigin>>,
+    /// SSA values created directly by ArrayNew (inline literal rows).
+    fresh_arrays: HashSet<u32>,
     /// Pass-A probe mode (Batch EF): FieldGet/FieldSet on
     /// Num-kind params yield placeholders so callee bodies
     /// lower far enough to collect call sites; results are
@@ -1041,6 +1072,7 @@ impl FnLower {
         self.error_cells.push(ErrorCell {
             cause: Some(Kind::Void),
             cause_cell: None,
+            cause_ek: None,
             assigned: Vec::new(),
             global_seed: false,
         });
@@ -1165,6 +1197,7 @@ impl FnLower {
             if !c.global_seed {
                 c.cause = None;
                 c.cause_cell = None;
+                c.cause_ek = None;
             }
         }
     }
@@ -1192,15 +1225,14 @@ impl FnLower {
         kval: Kind,
         fname: &str,
     ) -> Result<(), String> {
+        let mut cause_ek = None;
         if Self::pair_kind(kval) {
             let (fs, es, ek) = *self
                 .idx_results
                 .get(&val)
                 .ok_or("D1 internal: pair cause without slots")?;
-            if kval == Kind::ArrIdx && ek != Kind::Num {
-                return Err(format!(
-                    "D1 v0: Error cause store ArrIdx elem kind {ek:?} unsupported in {fname}"
-                ));
+            if kval == Kind::ArrIdx {
+                cause_ek = Some(ek);
             }
             let flag = self.load_local_typed(fs, LTy::I64);
             let elem_ty = if kval == Kind::NumStr {
@@ -1263,6 +1295,7 @@ impl FnLower {
             Some(c) => {
                 self.error_cells[c].cause = Some(kval);
                 self.error_cells[c].cause_cell = val_cell;
+                self.error_cells[c].cause_ek = cause_ek;
                 self.error_cells[c].assigned.push(kval);
             }
             None => self.invalidate_error_cells(),
@@ -1296,35 +1329,25 @@ impl FnLower {
             return Ok((self.const_f(0.0), Kind::Void));
         }
         if Self::pair_kind(k) {
-            if k == Kind::ArrIdx {
-                let ek = self.error_cells[cell]
-                    .assigned
-                    .first()
-                    .copied()
-                    .unwrap_or(Kind::ArrIdx);
-                if ek == Kind::ArrIdx {
-                    // element kind is Num for pair-backed causes
-                }
-            }
+            let cause_ek = self.error_cells[cell].cause_ek;
             let i5 = self.const_i(5);
             let flag = self.fresh(op::LOAD_ARR, LTy::I64, ev, i5, 0, 0, 0);
             let i6 = self.const_i(6);
+            let elem_kind = match k {
+                Kind::ObjNull { shape } => Kind::Obj { shape },
+                Kind::ArrIdx => cause_ek.unwrap_or(Kind::Num),
+                _ => Kind::Num,
+            };
             let elem_ty = if k == Kind::NumStr {
                 LTy::I64
             } else {
-                Self::pair_elem_ty(match k {
-                    Kind::ObjNull { shape } => Kind::Obj { shape },
-                    _ => Kind::Num,
-                })
+                Self::pair_elem_ty(elem_kind)
             };
             let elem = self.fresh(op::LOAD_ARR, elem_ty, ev, i6, 0, 0, 0);
             let (fs, es) = self.alloc_tmp_pair()?;
             self.store_local(fs, flag);
             self.store_local(es, elem);
-            let ek = match k {
-                Kind::ObjNull { shape } => Kind::Obj { shape },
-                _ => Kind::Num,
-            };
+            let ek = elem_kind;
             let dummy = self.alloc();
             self.idx_results.insert(dummy, (fs, es, ek));
             return Ok((dummy, k));
@@ -1373,6 +1396,8 @@ impl FnLower {
                 let raw = self.fresh(op::LOAD_SLOT, ty, opts, 0, 0, 0, slot as u32);
                 let val = if fk == Kind::Bool {
                     self.fresh(op::TO_NUM_I, LTy::F64, raw, 0, 0, 0, 0)
+                } else if fk == Kind::NumStr {
+                    self.numstr_field_unpack(raw)?
                 } else {
                     raw
                 };
@@ -1900,6 +1925,11 @@ impl FnLower {
                 let one = self.const_i(1);
                 self.cell_put_pair(cell, one, v, Kind::Num);
             }
+            (Kind::PhiBool, Kind::Void) => {
+                let zero = self.const_i(0);
+                let nan = self.const_f(f64::NAN);
+                self.cell_put_pair(cell, zero, nan, Kind::Num);
+            }
             (Kind::PhiBool | Kind::ArrIdx, Kind::ArrIdx) => {
                 let (fs, es, ek) = *self
                     .idx_results
@@ -2077,6 +2107,8 @@ impl FnLower {
     /// caller may redirect `cur_block` when the throw is conditional
     /// (the RegExp constructor's runtime flag check).
     fn emit_throw(&mut self, v: u32, k: Kind, fname: &str) -> Result<(), String> {
+        let cont_stack = self.stack.clone();
+        let cont_kinds = self.kinds.clone();
         let thrown_cell = if k == Kind::Error {
             self.cell_of(v)
         } else {
@@ -2249,6 +2281,11 @@ impl FnLower {
         // Split: fallthrough insts after Throw (EndTry, Jump) continue in
         // a fresh block - the range loop keeps simulating, and their
         // terminator must not overwrite the catch branch (Batch EW fix).
+        // The dead continuation keeps the pre-dispatch stack height so
+        // its jump does not poison a later leader merge with the pushed
+        // exception value.
+        self.stack = cont_stack;
+        self.kinds = cont_kinds;
         let nb = self.blocks.len();
         self.blocks.push(LBlock {
             param_tys: vec![],
@@ -2285,24 +2322,136 @@ impl FnLower {
             self.idx_global_origin.insert(dummy, gi);
         }
     }
-    /// True when the local receives a nested array literal (the final
-    /// store is preceded by at least two consecutive ArrayNew ops), so
-    /// every row allocation can be re-typed with it.
-    fn local_has_literal_rows(&self, f: &DynFn, li: u32) -> bool {
+    /// True when the local's array value comes directly from an ArrayNew
+    /// (a flat or nested literal allocation the seed pass can re-type).
+    fn local_has_array_literal(&self, f: &DynFn, li: u32) -> bool {
         f.code.iter().enumerate().any(|(pc, inst)| {
             matches!(inst, ByteInst::StoreLocal(i) | ByteInst::StoreLocalDecl(i) if *i == li)
-                && pc >= 2
+                && pc >= 1
                 && matches!(f.code[pc - 1], ByteInst::ArrayNew { .. })
-                && matches!(f.code[pc - 2], ByteInst::ArrayNew { .. })
         })
     }
-    fn global_has_literal_rows(&self, f: &DynFn, gi: u32) -> bool {
+    fn global_has_array_literal(&self, f: &DynFn, gi: u32) -> bool {
         f.code.iter().enumerate().any(|(pc, inst)| {
             matches!(inst, ByteInst::StoreGlobal(i) if *i == gi)
-                && pc >= 2
+                && pc >= 1
                 && matches!(f.code[pc - 1], ByteInst::ArrayNew { .. })
-                && matches!(f.code[pc - 2], ByteInst::ArrayNew { .. })
         })
+    }
+    fn row_origin_of(&self, v: u32, k: Kind) -> RowOrigin {
+        if !matches!(k, Kind::Arr { .. }) {
+            return RowOrigin::Unknown;
+        }
+        if let Some(&li) = self.value_local_origin.get(&v) {
+            return RowOrigin::Local(li);
+        }
+        if let Some(&gi) = self.value_global_origin.get(&v) {
+            return RowOrigin::Global(gi);
+        }
+        if self.fresh_arrays.contains(&v) {
+            return RowOrigin::Literal;
+        }
+        RowOrigin::Unknown
+    }
+    fn value_row_origins(&self, v: u32) -> Option<Vec<RowOrigin>> {
+        if let Some(rows) = self.value_rows.get(&v) {
+            return Some(rows.clone());
+        }
+        if let Some(&li) = self.value_local_origin.get(&v) {
+            return self.array_rows.get(&ArrOrigin::Local(li)).cloned();
+        }
+        if let Some(&gi) = self.value_global_origin.get(&v) {
+            return self.array_rows.get(&ArrOrigin::Global(gi)).cloned();
+        }
+        None
+    }
+    fn record_array_rows(&mut self, origin: ArrOrigin, rows: Vec<RowOrigin>) {
+        if rows.is_empty() {
+            return;
+        }
+        let slot = self.array_rows.entry(origin).or_default();
+        for r in rows {
+            if !slot.contains(&r) {
+                slot.push(r);
+            }
+        }
+    }
+    /// Collect every local/global root that must be re-typed to VoidNum
+    /// so a nested store can widen `origin` (an array of `depth`). Rows
+    /// that are inline literals re-type with the ArrayNew chain; rows
+    /// from call results/params are genuinely unsupported.
+    fn plan_row_widening(
+        &self,
+        f: &DynFn,
+        origin: ArrOrigin,
+        depth: u8,
+        seen: &mut HashSet<ArrOrigin>,
+        plan: &mut Vec<(ArrOrigin, u8)>,
+    ) -> bool {
+        let literal = match origin {
+            ArrOrigin::Local(li) => self.local_has_array_literal(f, li),
+            ArrOrigin::Global(gi) => self.global_has_array_literal(f, gi),
+        };
+        if !literal {
+            return false;
+        }
+        if !seen.insert(origin) {
+            return true;
+        }
+        plan.push((origin, depth));
+        if depth <= 1 {
+            return true;
+        }
+        let Some(rows) = self.array_rows.get(&origin).cloned() else {
+            return false;
+        };
+        if rows.is_empty() {
+            return false;
+        }
+        for r in rows {
+            match r {
+                RowOrigin::Literal => {}
+                RowOrigin::Local(li) => {
+                    if !self.plan_row_widening(f, ArrOrigin::Local(li), depth - 1, seen, plan) {
+                        return false;
+                    }
+                }
+                RowOrigin::Global(gi) => {
+                    if !self.plan_row_widening(f, ArrOrigin::Global(gi), depth - 1, seen, plan) {
+                        return false;
+                    }
+                }
+                RowOrigin::Unknown => return false,
+            }
+        }
+        true
+    }
+    fn apply_row_widening(&mut self, plan: &[(ArrOrigin, u8)]) {
+        for &(origin, depth) in plan {
+            let target = Kind::Arr {
+                depth,
+                leaf: Leaf::VoidNum,
+            };
+            match origin {
+                ArrOrigin::Local(li) => {
+                    self.local_kinds.insert(li, target);
+                    let aliases: Vec<u32> = self
+                        .local_array_root
+                        .iter()
+                        .filter(|(_, r)| **r == li)
+                        .map(|(k, _)| *k)
+                        .collect();
+                    for a in aliases {
+                        self.local_kinds.insert(a, target);
+                    }
+                }
+                ArrOrigin::Global(gi) => {
+                    self.global_leaf_widen.insert(gi, target);
+                }
+            }
+        }
+        self.probe_used = true;
+        self.unknown_loadcell = true;
     }
     fn guarded_arr_elem(&mut self, arr: u32, idx: u32, ty: LTy, dflt: u32) -> Result<u32, String> {
         let tmp = self.alloc_tmp_n(1)?;
@@ -2424,6 +2573,104 @@ impl FnLower {
         Ok((flag, is3, elem_f, guarded))
     }
 
+    /// Pack a Num|Str-family value into a two-slot payload array
+    /// `[flag, bits]` stored in an object field (static shape slots are
+    /// single-typed, so the pair travels through a Ptr).
+    fn numstr_field_pack(&mut self, v: u32, k: Kind) -> Result<u32, String> {
+        let (flag, bits) = match k {
+            Kind::NumStr => {
+                let (fs, es, _) = *self
+                    .idx_results
+                    .get(&v)
+                    .ok_or("D1 internal: NumStr without slots")?;
+                (
+                    self.load_local_typed(fs, LTy::I64),
+                    self.load_local_typed(es, LTy::I64),
+                )
+            }
+            Kind::Num => (self.const_i(1), self.bitcast(v, LTy::I64)?),
+            Kind::Str | Kind::IdxStr => (self.const_i(3), self.bitcast(v, LTy::I64)?),
+            _ => {
+                return Err(format!(
+                    "D1 v0: Num|Str union as object field value kind {k:?} unsupported"
+                ));
+            }
+        };
+        let arr = self.fresh(op::ALLOC_ARR, LTy::Ptr, 0, 0, 0, 0, 2);
+        let i0 = self.const_i(0);
+        self.emit(LInst::new(
+            op::STORE_ARR,
+            LTy::I64,
+            u32::MAX,
+            arr,
+            i0,
+            flag,
+            0,
+            0,
+        ));
+        let i1 = self.const_i(1);
+        self.emit(LInst::new(
+            op::STORE_ARR,
+            LTy::I64,
+            u32::MAX,
+            arr,
+            i1,
+            bits,
+            0,
+            0,
+        ));
+        Ok(arr)
+    }
+    /// Decode an object field's `[flag, bits]` payload back into a
+    /// pair-backed NumStr SSA handle.
+    fn numstr_field_unpack(&mut self, p: u32) -> Result<u32, String> {
+        let i0 = self.const_i(0);
+        let flag = self.fresh(op::LOAD_ARR, LTy::I64, p, i0, 0, 0, 0);
+        let i1 = self.const_i(1);
+        let bits = self.fresh(op::LOAD_ARR, LTy::I64, p, i1, 0, 0, 0);
+        let (fs, es) = self.alloc_tmp_pair()?;
+        self.store_local(fs, flag);
+        self.store_local(es, bits);
+        let d = self.alloc();
+        self.idx_results.insert(d, (fs, es, Kind::Num));
+        Ok(d)
+    }
+    /// Convert a value to the slot representation of an object field
+    /// with kind `fk` (probe passes tolerate exploratory mismatches).
+    fn field_store_value(
+        &mut self,
+        val: u32,
+        kval: Kind,
+        fk: Kind,
+        fname: &str,
+    ) -> Result<u32, String> {
+        if fk == Kind::NumStr {
+            return match kval {
+                Kind::NumStr | Kind::Num | Kind::Str | Kind::IdxStr => {
+                    self.numstr_field_pack(val, kval)
+                }
+                _ if self.probe_obj && !self.pass_a => {
+                    self.probe_used = true;
+                    Ok(self.const_i(0))
+                }
+                _ => Err(format!(
+                    "D1 v0: field store kind mismatch (value {kval:?}, field {fk:?}) unsupported in {fname}"
+                )),
+            };
+        }
+        if kval == fk || (fk == Kind::Str && kval == Kind::IdxStr) {
+            Ok(val)
+        } else if fk == Kind::Num && kval == Kind::ArrIdx {
+            self.materialize_arridx(val, fname)
+        } else if self.probe_obj && !self.pass_a {
+            self.probe_used = true;
+            Ok(val)
+        } else {
+            Err(format!(
+                "D1 v0: field store kind mismatch (value {kval:?}, field {fk:?}) unsupported in {fname}"
+            ))
+        }
+    }
     /// Batch PV2 (slice 2): ToNumber(NumStr) via split-block —
     /// Str leaf PARSE_NUMs the payload (JS ToNumber semantics),
     /// Num leaf loads the F64 payload. Non-destructive (tmp slot).
@@ -3608,10 +3855,31 @@ fn infer_capture_assign(
                         let a = assign_ek[pos].unwrap_or(Kind::Num);
                         let b = site_ek.unwrap_or(Kind::Num);
                         if a != b {
-                            return Err(format!(
-                                "D1 v0: mixed closure capture ArrIdx elem kinds {a:?} vs {b:?} at capture {pos} of {} in {caller}",
-                                m.functions[fi].name
-                            ));
+                            let widened_ek = if matches!(
+                                (a, b),
+                                (Kind::Str, Kind::IdxStr) | (Kind::IdxStr, Kind::Str)
+                            ) {
+                                Some(Kind::Str)
+                            } else if matches!(
+                                (a, b),
+                                (Kind::Num, Kind::VoidNum) | (Kind::VoidNum, Kind::Num)
+                            ) {
+                                Some(Kind::Num)
+                            } else {
+                                None
+                            };
+                            match widened_ek {
+                                Some(ek) => {
+                                    assign_ek[pos] = Some(ek);
+                                    continue;
+                                }
+                                None => {
+                                    return Err(format!(
+                                        "D1 v0: mixed closure capture ArrIdx elem kinds {a:?} vs {b:?} at capture {pos} of {} in {caller}",
+                                        m.functions[fi].name
+                                    ));
+                                }
+                            }
                         }
                     }
                     continue;
@@ -3619,9 +3887,17 @@ fn infer_capture_assign(
                 let prev_ek = assign_ek[pos];
                 let phi_bool =
                     |ek: Kind| (ek == Kind::Num).then_some((Kind::PhiBool, Some(Kind::Num)));
+                let numstr_fam =
+                    |x: Kind| matches!(x, Kind::Num | Kind::Str | Kind::IdxStr | Kind::NumStr);
                 let widened: Option<(Kind, Option<Kind>)> =
                     if let Some(w) = numstr_marker_kind(prev, *k) {
                         Some((w, None))
+                    } else if numstr_fam(prev)
+                        && numstr_fam(*k)
+                        && (matches!(prev, Kind::Num | Kind::NumStr)
+                            || matches!(*k, Kind::Num | Kind::NumStr))
+                    {
+                        Some((Kind::NumStr, None))
                     } else if let Some(w) = objnull_marker_kind(prev, *k) {
                         Some((w, prev_ek))
                     } else if let Some(w) = voidnum_marker_kind(prev, *k) {
@@ -3633,13 +3909,21 @@ fn infer_capture_assign(
                         Some((Kind::Str, None))
                     } else if matches!(
                         (prev, *k),
-                        (Kind::Bool, Kind::Num) | (Kind::Num, Kind::Bool)
+                        (Kind::Bool, Kind::Num)
+                            | (Kind::Num, Kind::Bool)
+                            | (Kind::Bool, Kind::Void)
+                            | (Kind::Void, Kind::Bool)
                     ) {
                         Some((Kind::PhiBool, Some(Kind::Num)))
                     } else if matches!(
                         (prev, *k),
-                        (Kind::PhiBool, Kind::Bool | Kind::Num | Kind::ArrIdx)
-                            | (Kind::Bool | Kind::Num | Kind::ArrIdx, Kind::PhiBool)
+                        (
+                            Kind::PhiBool,
+                            Kind::Bool | Kind::Num | Kind::ArrIdx | Kind::Void
+                        ) | (
+                            Kind::Bool | Kind::Num | Kind::ArrIdx | Kind::Void,
+                            Kind::PhiBool
+                        )
                     ) {
                         let ek = if prev == Kind::ArrIdx {
                             prev_ek.unwrap_or(Kind::Num)
@@ -3657,7 +3941,8 @@ fn infer_capture_assign(
                         matches!(ek, Kind::Num | Kind::VoidNum).then_some((Kind::ArrIdx, Some(ek)))
                     } else if matches!(
                         (prev, *k),
-                        (Kind::ArrIdx, Kind::Bool) | (Kind::Bool, Kind::ArrIdx)
+                        (Kind::ArrIdx, Kind::Bool | Kind::Void)
+                            | (Kind::Bool | Kind::Void, Kind::ArrIdx)
                     ) {
                         let ek = if prev == Kind::ArrIdx {
                             prev_ek.unwrap_or(Kind::Num)
@@ -5027,6 +5312,7 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                             Kind::Fn { .. }
                             | Kind::Str
                             | Kind::IdxStr
+                            | Kind::NumStr
                             | Kind::Arr { .. }
                             | Kind::Obj { .. }
                             | Kind::Regex(_)
@@ -5310,6 +5596,9 @@ fn lower_fn_full(
         global_idx_array_root: HashMap::new(),
         global_leaf_widen: HashMap::new(),
         local_array_root: HashMap::new(),
+        array_rows: HashMap::new(),
+        value_rows: HashMap::new(),
+        fresh_arrays: HashSet::new(),
         global_array_root: HashMap::new(),
         probe_obj: seeds.probe,
         pass_a: seeds.pass_a,
@@ -5371,6 +5660,7 @@ fn lower_fn_full(
         lo.error_cells.push(ErrorCell {
             cause: Some(*ck),
             cause_cell: None,
+            cause_ek: None,
             assigned: vec![*ck],
             global_seed: true,
         });
@@ -5646,6 +5936,10 @@ fn lower_fn_full(
                             lo.local_array_root.insert(*i, root);
                         } else {
                             lo.local_array_root.insert(*i, *i);
+                        }
+                        let root = lo.local_array_root.get(i).copied().unwrap_or(*i);
+                        if let Some(rows) = lo.value_row_origins(v) {
+                            lo.record_array_rows(ArrOrigin::Local(root), rows);
                         }
                     }
                     if k == Kind::ArrIdx {
@@ -8687,6 +8981,11 @@ fn lower_fn_full(
                         elems.push(lo.pop_k()?);
                     }
                     elems.reverse();
+                    let row_origins: Vec<RowOrigin> = elems
+                        .iter()
+                        .filter(|(_, k)| matches!(k, Kind::Arr { .. }))
+                        .map(|(v, k)| lo.row_origin_of(*v, *k))
+                        .collect();
                     // PAH55: a Void|Num element (or any Num/Void sibling)
                     // makes the whole array VoidNum-typed; every slot is
                     // encoded with vn_encode_elem (marker / normalized bits).
@@ -8725,6 +9024,10 @@ fn lower_fn_full(
                                 0,
                                 0,
                             ));
+                        }
+                        lo.fresh_arrays.insert(arr);
+                        if !row_origins.is_empty() {
+                            lo.value_rows.insert(arr, row_origins.clone());
                         }
                         lo.push_k(
                             arr,
@@ -8856,6 +9159,10 @@ fn lower_fn_full(
                                 0,
                             ));
                         }
+                        lo.fresh_arrays.insert(arr);
+                        if !row_origins.is_empty() {
+                            lo.value_rows.insert(arr, row_origins.clone());
+                        }
                         lo.push_k(
                             arr,
                             Kind::Arr {
@@ -8878,6 +9185,10 @@ fn lower_fn_full(
                             0,
                             0,
                         ));
+                    }
+                    lo.fresh_arrays.insert(arr);
+                    if !row_origins.is_empty() {
+                        lo.value_rows.insert(arr, row_origins.clone());
                     }
                     lo.push_k(arr, result_kind);
                 }
@@ -9070,12 +9381,6 @@ fn lower_fn_full(
                     }
                     vals.reverse();
                     let kinds: Vec<Kind> = vals.iter().map(|(_, k)| *k).collect();
-                    if kinds.contains(&Kind::NumStr) {
-                        return Err(format!(
-                            "D1 v0: Num|Str union as object field unsupported in {}",
-                            f.name
-                        ));
-                    }
                     if kinds.iter().any(|k| matches!(k, Kind::ObjNull { .. })) {
                         return Err(format!(
                             "D1 v0: Obj|Null union as object field unsupported in {}",
@@ -9099,8 +9404,11 @@ fn lower_fn_full(
                     for (i, (v, k)) in vals.iter().enumerate() {
                         // Batch OB (agent6 S3): Bool slots are
                         // I64-typed; d1 Bool values are f64 SSA.
+                        // NumStr fields hold a Ptr to a [flag, bits] pair.
                         let sv = if *k == Kind::Bool {
                             lo.fresh(op::TO_INT_F, LTy::I64, *v, 0, 0, 0, 0)
+                        } else if *k == Kind::NumStr {
+                            lo.numstr_field_pack(*v, *k)?
                         } else {
                             *v
                         };
@@ -9199,6 +9507,8 @@ fn lower_fn_full(
                         // I64; d1 Bool values are f64 SSA.
                         let v = if fk == Kind::Bool {
                             lo.fresh(op::TO_NUM_I, LTy::F64, raw, 0, 0, 0, 0)
+                        } else if fk == Kind::NumStr {
+                            lo.numstr_field_unpack(raw)?
                         } else {
                             raw
                         };
@@ -9349,6 +9659,8 @@ fn lower_fn_full(
                     // Batch OB (agent6 S3): Bool slots are I64.
                     let v = if fk == Kind::Bool {
                         lo.fresh(op::TO_NUM_I, LTy::F64, raw, 0, 0, 0, 0)
+                    } else if fk == Kind::NumStr {
+                        lo.numstr_field_unpack(raw)?
                     } else {
                         raw
                     };
@@ -9524,19 +9836,7 @@ fn lower_fn_full(
                             .get(&shape)
                             .and_then(|ks| ks.get(slot))
                             .ok_or("D1 internal: FieldSet without recorded kinds")?;
-                        let val_id = if kval == fk || (fk == Kind::Str && kval == Kind::IdxStr) {
-                            val
-                        } else if fk == Kind::Num && kval == Kind::ArrIdx {
-                            lo.materialize_arridx(val, &f.name)?
-                        } else if lo.probe_obj && !lo.pass_a {
-                            lo.probe_used = true;
-                            val
-                        } else {
-                            return Err(format!(
-                                "D1 v0: field store kind mismatch (value {kval:?}, field {fk:?}) unsupported in {}",
-                                f.name
-                            ));
-                        };
+                        let val_id = lo.field_store_value(val, kval, fk, &f.name)?;
                         let store_id = if fk == Kind::Bool {
                             lo.fresh(op::TO_INT_F, LTy::I64, val_id, 0, 0, 0, 0)
                         } else {
@@ -9585,19 +9885,7 @@ fn lower_fn_full(
                         .get(&shape)
                         .and_then(|ks| ks.get(slot))
                         .ok_or("D1 internal: FieldSet without recorded kinds")?;
-                    let val_id = if kval == fk || (fk == Kind::Str && kval == Kind::IdxStr) {
-                        val
-                    } else if fk == Kind::Num && kval == Kind::ArrIdx {
-                        lo.materialize_arridx(val, &f.name)?
-                    } else if lo.probe_obj && !lo.pass_a {
-                        lo.probe_used = true;
-                        val
-                    } else {
-                        return Err(format!(
-                            "D1 v0: field store kind mismatch (value {kval:?}, field {fk:?}) unsupported in {}",
-                            f.name
-                        ));
-                    };
+                    let val_id = lo.field_store_value(val, kval, fk, &f.name)?;
                     let store_id = if fk == Kind::Bool {
                         lo.fresh(op::TO_INT_F, LTy::I64, val_id, 0, 0, 0, 0)
                     } else {
@@ -10113,7 +10401,10 @@ fn lower_fn_full(
                         .any(|k| matches!(k, Kind::Obj { .. } | Kind::Arr { .. }))
                     {
                         if kinds.iter().any(|k| {
-                            matches!(k, Kind::ArrIdx | Kind::PhiBool | Kind::ObjNull { .. })
+                            matches!(
+                                k,
+                                Kind::ArrIdx | Kind::PhiBool | Kind::ObjNull { .. } | Kind::NumStr
+                            )
                         }) {
                             return Err(format!(
                                 "D1 v0: JSON.stringify nested/void fields unsupported in {}",
@@ -10133,6 +10424,7 @@ fn lower_fn_full(
                                 | Kind::ArrIdx
                                 | Kind::PhiBool
                                 | Kind::Null
+                                | Kind::NumStr
                                 | Kind::ObjNull { .. }
                         )
                     }) {
@@ -10198,46 +10490,32 @@ fn lower_fn_full(
                                     .unwrap_or(false));
                         if inner_elem == Kind::Num && vn_kval {
                             // Nested Num row widened to VoidNum: re-type
-                            // the owning literal local/global and re-run
-                            // so the row allocations encode markers.
-                            let target = Kind::Arr {
-                                depth: row_depth + 1,
-                                leaf: Leaf::VoidNum,
-                            };
-                            let local_root = lo
+                            // the owning array root (and any non-literal
+                            // row roots feeding it) and re-run so every
+                            // allocation encodes the undefined marker.
+                            let origin = lo
                                 .idx_local_origin
                                 .get(&base)
                                 .copied()
-                                .filter(|li| lo.local_has_literal_rows(f, *li));
-                            let global_root = lo
-                                .idx_global_origin
-                                .get(&base)
-                                .copied()
-                                .filter(|gi| lo.global_has_literal_rows(f, *gi));
-                            if let Some(li) = local_root {
-                                lo.local_kinds.insert(li, target);
-                                let aliases: Vec<u32> = lo
-                                    .local_array_root
-                                    .iter()
-                                    .filter(|(_, r)| **r == li)
-                                    .map(|(k, _)| *k)
-                                    .collect();
-                                for a in aliases {
-                                    lo.local_kinds.insert(a, target);
-                                }
-                                lo.probe_used = true;
-                                lo.unknown_loadcell = true;
-                                if keep_old {
-                                    lo.push_k(old_v, kold);
-                                } else if dup_val {
-                                    lo.push_k(val, kval);
-                                }
-                                continue;
-                            }
-                            if let Some(gi) = global_root {
-                                lo.global_leaf_widen.insert(gi, target);
-                                lo.probe_used = true;
-                                lo.unknown_loadcell = true;
+                                .map(ArrOrigin::Local)
+                                .or_else(|| {
+                                    lo.idx_global_origin
+                                        .get(&base)
+                                        .copied()
+                                        .map(ArrOrigin::Global)
+                                });
+                            let mut plan = Vec::new();
+                            let mut seen = HashSet::new();
+                            if let Some(origin) = origin
+                                && lo.plan_row_widening(
+                                    f,
+                                    origin,
+                                    row_depth + 1,
+                                    &mut seen,
+                                    &mut plan,
+                                )
+                            {
+                                lo.apply_row_widening(&plan);
                                 if keep_old {
                                     lo.push_k(old_v, kold);
                                 } else if dup_val {
@@ -10364,6 +10642,21 @@ fn lower_fn_full(
                             f.name
                         ));
                     };
+                    if matches!(kval, Kind::Arr { .. }) {
+                        let origin = lo
+                            .value_local_origin
+                            .get(&base)
+                            .map(|&li| ArrOrigin::Local(li))
+                            .or_else(|| {
+                                lo.value_global_origin
+                                    .get(&base)
+                                    .map(|&gi| ArrOrigin::Global(gi))
+                            });
+                        if let Some(origin) = origin {
+                            let row = lo.row_origin_of(val, kval);
+                            lo.record_array_rows(origin, vec![row]);
+                        }
+                    }
                     if matches!(kidx, Kind::Str | Kind::IdxStr) {
                         return Err(format!(
                             "D1 v0: string-index array store (length/prop) unsupported in {}",
@@ -11629,6 +11922,10 @@ fn lower_fn_full(
                             lo.global_array_root.insert(*i, root);
                         } else {
                             lo.global_array_root.insert(*i, *i);
+                        }
+                        let root = lo.global_array_root.get(i).copied().unwrap_or(*i);
+                        if let Some(rows) = lo.value_row_origins(v) {
+                            lo.record_array_rows(ArrOrigin::Global(root), rows);
                         }
                     }
                     match lo.global_store_kinds.get(i) {
@@ -13665,8 +13962,15 @@ mod tests {
                 lower_dyn_to_lir(&dynm).err()
             );
         }
-        let e = err_of("function f(c) { const q = c ? 1 : 's'; const r = {x: q}; return r.x; }\n");
-        assert!(e.contains("Num|Str union as object field"), "got: {e}");
+        // NumStr object fields travel as a Ptr to a [flag, bits] pair;
+        // the read side reconstructs the pair (was an explicit Err).
+        let src = "function f(c) { const q = c ? 1 : 's'; const r = {x: q}; return r.x; }\nconsole.log(f(true)); console.log(f(false)); console.log(typeof f(false));\n";
+        let out = anagama_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm = anagama_lir::RefVm::new(&lir);
+        vm.call("main", &[]).unwrap();
+        assert_eq!(vm.output, vec!["1", "s", "string"]);
         let e = err_of("function f(c) { const s = 'hi'; const q = c ? 1 : s[0]; return q; }\n");
         assert!(!e.is_empty(), "got: {e}");
         // Batch PV2 slice-2 pins: ArrIdx x NumStr (was a Clif panic),
@@ -14993,7 +15297,26 @@ function f6() {
   console.log(b[1][0]);
   console.log(typeof b[1][0]);
 }
-f1(); f2(); f3(); f4(); f5(); f6();
+function f7() {
+  const b = [1];
+  const a = [b];
+  a[0][0] = "a".codePointAt(9);
+  console.log(a[0][0]);
+  console.log(a[0][0] === undefined);
+  console.log(b[0]);
+}
+function f8() {
+  const b = [1];
+  const c = [9];
+  const a = [b, c];
+  a[1][0] = "a".codePointAt(9);
+  console.log(a[0][0]);
+  console.log(b[0]);
+  console.log(c[0]);
+  console.log(a[1][0]);
+  console.log(a[1][0] === undefined);
+}
+f1(); f2(); f3(); f4(); f5(); f6(); f7(); f8();
 const g = [3];
 g[0] = "a".codePointAt(9);
 console.log(g[0]);
@@ -15004,20 +15327,21 @@ console.log(h[0][0]);
 "#;
         d1_string_backends(
             src,
-            "undefined\nundefined\ntrue\n2\n3\nfalse\n,2\nundefined,2\n97\nNaN\nfalse\ntrue\nundefined\nundefined\ntrue\n2\n98\n3\nundefined\nundefined\nundefined\nundefined\nundefined\n",
+            "undefined\nundefined\ntrue\n2\n3\nfalse\n,2\nundefined,2\n97\nNaN\nfalse\ntrue\nundefined\nundefined\ntrue\n2\n98\n3\nundefined\nundefined\nundefined\ntrue\nundefined\n1\n1\nundefined\nundefined\ntrue\nundefined\nundefined\nundefined\n",
         );
-        // Non-literal rows cannot be re-typed safely, and an unrelated
-        // element kind store keeps its explicit Err.
+        // A row from a call result is not a re-typeable allocation, and
+        // an unrelated element kind store keeps its explicit Err.
         let err_of = |src: &str| -> String {
             let out = anagama_syntax::parse_source(src);
             let dynm = crate::lower_dyn(&out.module).unwrap();
             lower_dyn_to_lir(&dynm).unwrap_err()
         };
         let e = err_of(
-            "function f() { const b = [1]; const a = [b]; a[0][0] = \"a\".codePointAt(9); }\n",
+            "function mk() { return [1]; }\nfunction f() { const a = [mk()]; a[0][0] = \"a\".codePointAt(9); }\n",
         );
         assert!(
-            e.contains("nested array widening of non-literal rows"),
+            e.contains("nested array widening of non-literal rows")
+                || e.contains("nested store into checked-get kind"),
             "got: {e}"
         );
         let e = err_of("function f() { const a = [1]; a[0] = \"s\"; }\n");
@@ -19105,6 +19429,124 @@ console.log(f3(true)); console.log(f3(false));
 f1();
 "#;
         d1_string_backends(src, "1\ns\nstring\n1\ns\n1\ns\nstring\n");
+    }
+
+    #[test]
+    fn d1_two_try_catch_numstr_rows_fields_and_causes() {
+        // Two try/catch blocks with a callee returning NumStr then an
+        // explicit throw (the dead post-throw continuation must not
+        // poison the merge stack), NumStr object fields, and mixed-cause
+        // sub-shapes (Str/Num ArrIdx causes).
+        let src = r#"function g(c) { return c ? 1 : "s"; }
+function two(c) {
+  try { throw g(c); } catch (e) { console.log(e); console.log(typeof e); }
+  try { throw g(!c); } catch (e) { console.log(e); console.log(typeof e); }
+}
+function field(c) {
+  const q = c ? 7 : "x";
+  const r = {x: q};
+  console.log(r.x); console.log(typeof r.x);
+  r.x = c ? 0 : "y";
+  console.log(r.x); console.log(typeof r.x);
+  const e = new Error("m", {cause: q});
+  console.log(e.cause); console.log(typeof e.cause);
+  console.log(q);
+}
+function causesub() {
+  const a = ["u", "v"];
+  const e = new Error("x");
+  e.cause = a[0];
+  console.log(e.cause); console.log(typeof e.cause);
+  const b = [10, 20];
+  const f = new Error("y");
+  f.cause = b[1];
+  console.log(f.cause); console.log(typeof f.cause);
+}
+two(true); two(false); field(true); field(false); causesub();
+"#;
+        d1_string_backends(
+            src,
+            "1\nnumber\ns\nstring\ns\nstring\n1\nnumber\n7\nnumber\n0\nnumber\n7\nnumber\n7\nx\nstring\ny\nstring\nx\nstring\nx\nu\nstring\n20\nnumber\n",
+        );
+        let err_of = |src: &str| -> String {
+            let out = anagama_syntax::parse_source(src);
+            let dynm = crate::lower_dyn(&out.module).unwrap();
+            lower_dyn_to_lir(&dynm).unwrap_err()
+        };
+        let e = err_of(
+            "function f(c) { const q = c ? 1 : 's'; const r = {x: q}; return JSON.stringify(r); }\n",
+        );
+        assert!(e.contains("JSON.stringify nested/void fields"), "got: {e}");
+    }
+
+    #[test]
+    fn d1_bool_void_capture_widens_to_phibool() {
+        // Bool x Void captures have a shared PhiBool representation
+        // (flag 2 = true, 0 = undefined, elem F64).
+        let tmpl = crate::DynFn {
+            name: "tmpl".into(),
+            params: vec![],
+            locals: vec!["x".into()],
+            cell_locals: vec![],
+            rest_index: None,
+            this_offset: 0,
+            non_constructible: true,
+            strict: true,
+            home_exports: None,
+            source: None,
+            generator: false,
+            async_fn: false,
+            runtime_global: false,
+            inferred_name: None,
+            code: vec![crate::ByteInst::ConstNum(1.0), crate::ByteInst::Return],
+        };
+        let main = crate::DynFn {
+            name: "main".into(),
+            params: vec![],
+            locals: vec![],
+            cell_locals: vec![],
+            rest_index: None,
+            this_offset: 0,
+            non_constructible: false,
+            strict: true,
+            home_exports: None,
+            source: None,
+            generator: false,
+            async_fn: false,
+            runtime_global: false,
+            inferred_name: None,
+            code: vec![
+                crate::ByteInst::ConstBool(true),
+                crate::ByteInst::MakeClosure {
+                    func: 1,
+                    ncaptures: 1,
+                },
+                crate::ByteInst::Pop,
+                crate::ByteInst::ConstVoid,
+                crate::ByteInst::MakeClosure {
+                    func: 1,
+                    ncaptures: 1,
+                },
+                crate::ByteInst::Pop,
+                crate::ByteInst::ConstNum(0.0),
+                crate::ByteInst::Return,
+            ],
+        };
+        let m = crate::DynModule {
+            functions: vec![main, tmpl],
+            globals: vec![],
+            globals_var: vec![],
+            shapes: vec![],
+            shape_kinds: Default::default(),
+            has_default_export: false,
+            default_export_named: false,
+            is_module: false,
+            has_tla: false,
+            module_path: None,
+        };
+        let lir = lower_dyn_to_lir(&m).unwrap();
+        let mut vm = anagama_lir::RefVm::new(&lir);
+        vm.call("main", &[]).unwrap();
     }
 
     #[test]

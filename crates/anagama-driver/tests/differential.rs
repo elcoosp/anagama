@@ -1811,6 +1811,58 @@ fn d1_final_limits_match_node() {
 }
 
 #[test]
+fn d1_remaining_structure_errors_match_node() {
+    // D1 remaining structure-error cleanup: non-literal nested row
+    // widening, two try/catch blocks around NumStr-returning callees,
+    // NumStr object fields, and mixed cause sub-shapes.
+    let bin = env!("CARGO_BIN_EXE_anagama");
+    let dir = std::env::temp_dir().join(format!("anagama-d1-struct-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sources = [
+        // Non-literal row locals and shared rows widen to VoidNum.
+        "function f() { const b = [1]; const a = [b]; a[0][0] = \"a\".codePointAt(9); console.log(a[0][0]); console.log(a[0][0] === undefined); console.log(b[0]); }\nfunction g() { const b = [1]; const c = [9]; const a = [b, c]; a[1][0] = \"a\".codePointAt(9); console.log(a[0][0]); console.log(b[0]); console.log(c[0]); console.log(a[1][0] === undefined); }\nf(); g();\n",
+        // Two try/catch blocks with a NumStr-returning callee thrown.
+        "function g(c) { return c ? 1 : \"s\"; }\nfunction f(c) {\n  try { throw g(c); } catch (e) { console.log(e); console.log(typeof e); }\n  try { throw g(!c); } catch (e) { console.log(e); console.log(typeof e); }\n}\nf(true); f(false);\n",
+        // NumStr object fields, get/set, and cause option/cause stores.
+        "function g(c) { const q = c ? 7 : \"x\"; const r = {x: q}; console.log(r.x); console.log(typeof r.x); r.x = c ? 0 : \"y\"; console.log(r.x); console.log(typeof r.x); const e = new Error(\"m\", {cause: q}); console.log(e.cause); console.log(typeof e.cause); return q; }\nfunction h() { const a = [\"u\", \"v\"]; const e = new Error(\"x\"); e.cause = a[0]; console.log(e.cause); console.log(typeof e.cause); const b = [10, 20]; const f = new Error(\"y\"); f.cause = b[1]; console.log(f.cause); console.log(typeof f.cause); }\nconsole.log(g(true)); console.log(g(false)); h();\n",
+    ];
+    let run_tier = |file: &std::path::Path, tier: &str| {
+        let out = Command::new(bin)
+            .args(["run", file.to_str().unwrap(), "--tier", tier])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "--tier {tier} {}: {}",
+            file.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    for (i, src) in sources.iter().enumerate() {
+        let file = dir.join(format!("struct{i}.js"));
+        std::fs::write(&file, src).unwrap();
+        let d1 = run_tier(&file, "d1");
+        let d0 = run_tier(&file, "d0");
+        assert_eq!(d1, d0, "struct case {i}: d1 vs d0");
+        if let Some(node) = node_path() {
+            let out = Command::new(node).arg(&file).output().unwrap();
+            assert!(
+                out.status.success(),
+                "node struct case {i}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                d1,
+                String::from_utf8_lossy(&out.stdout),
+                "struct case {i}: d1 vs node"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn d1_error_cause_globals_loops_caught_match_node() {
     // D1 Error `.cause` beyond straight-line locals: module globals
     // (including across a function boundary), loops, caught Errors, and
