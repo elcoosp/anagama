@@ -3,7 +3,7 @@ use std::process::ExitCode;
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  anagama run <file.ts> [--tier t0|lir|clif|d0|d1|patch|both]\n  anagama build <file.ts> [--out dir] [--native|--wasm]\n  anagama explain <file.ts>"
+        "usage:\n  anagama run <file.ts> [--tier t0|lir|clif|d0|d1|patch|both] [--coverage] [--profile]\n  anagama build <file.ts> [--out dir] [--native|--wasm]\n  anagama explain <file.ts>"
     );
     std::process::exit(2)
 }
@@ -40,7 +40,18 @@ fn real_main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    if cmd == "run" && flag("--tier").as_deref() == Some("d0") {
+    let coverage = args.iter().any(|a| a == "--coverage");
+    let profile = args.iter().any(|a| a == "--profile");
+    let tier_flag = flag("--tier");
+    if cmd == "run" && (coverage || profile) && matches!(tier_flag.as_deref(), Some(t) if t != "d0")
+    {
+        eprintln!("anagama run: --coverage/--profile are D0-only (pass --tier d0)");
+        return ExitCode::from(2);
+    }
+    // Coverage/profile default to the D0 VM when no tier is named.
+    let d0_run = cmd == "run"
+        && (tier_flag.as_deref() == Some("d0") || ((coverage || profile) && tier_flag.is_none()));
+    if d0_run {
         // D0 runs async functions as native frames (await kept).
         let outcome =
             anagama_syntax::parse_source_with_path_keep_await(&source, std::path::Path::new(&file));
@@ -64,14 +75,32 @@ fn real_main() -> ExitCode {
                     .parent()
                     .map(|p| p.to_path_buf())
                     .unwrap_or_else(|| std::path::PathBuf::from("."));
-                let (output, result) = anagama_lower_dyn::on_big_stack(&m, |vm| {
-                    let mut vm = vm
-                        .with_host(Box::new(anagama_host::RealHost::allow_all()))
-                        .with_base_dir(base_dir.clone());
-                    // Value is !Send (Rc interiors): reduce to () here.
-                    let r = vm.call("__anagama_toplevel__", &[]).map(|_| ());
-                    (vm.output.clone(), r)
-                });
+                let (output, result, coverage_report, profile_report) =
+                    anagama_lower_dyn::on_big_stack(&m, |vm| {
+                        let mut vm = vm
+                            .with_host(Box::new(anagama_host::RealHost::allow_all()))
+                            .with_base_dir(base_dir.clone());
+                        if coverage {
+                            vm = vm.with_coverage();
+                        }
+                        if profile {
+                            vm = vm.with_profile();
+                        }
+                        // Value is !Send (Rc interiors): reduce to () here.
+                        let r = vm.call("__anagama_toplevel__", &[]).map(|_| ());
+                        (
+                            vm.output.clone(),
+                            r,
+                            vm.coverage_report(),
+                            vm.profile_report(),
+                        )
+                    });
+                if let Some(report) = coverage_report {
+                    eprint!("{report}");
+                }
+                if let Some(report) = profile_report {
+                    eprint!("{report}");
+                }
                 match result {
                     Ok(_) => {
                         for l in &output {

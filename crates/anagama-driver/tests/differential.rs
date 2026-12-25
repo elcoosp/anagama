@@ -3497,3 +3497,78 @@ console.log(kind(first(arr)));
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn d0_coverage_flag_reports_functions_and_statements() {
+    let bin = env!("CARGO_BIN_EXE_anagama");
+    let dir = std::env::temp_dir().join(format!("anagama-cov-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("cov.ts");
+    std::fs::write(
+        &file,
+        "function used(x: number): number {\n  if (x > 0) { return x; }\n  return 0;\n}\nfunction unused(): number { return 1; }\nconsole.log(used(5));\n",
+    )
+    .unwrap();
+    let plain = Command::new(bin)
+        .args(["run", file.to_str().unwrap(), "--tier", "d0"])
+        .output()
+        .unwrap();
+    assert!(plain.status.success());
+    let out = Command::new(bin)
+        .args(["run", file.to_str().unwrap(), "--coverage"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "coverage run: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&plain.stdout),
+        "coverage must not change program stdout"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("# D0 coverage"), "{stderr}");
+    assert!(stderr.contains("functions: 2/3"), "{stderr}");
+    assert!(stderr.contains("fn used: calls=1"), "{stderr}");
+    assert!(stderr.contains("fn unused: calls=0"), "{stderr}");
+    assert!(stderr.contains("uncovered=["), "{stderr}");
+    let bad = Command::new(bin)
+        .args(["run", file.to_str().unwrap(), "--tier", "t0", "--coverage"])
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("D0-only"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn d0_profile_flag_reports_steps_ops_and_function_counts() {
+    let bin = env!("CARGO_BIN_EXE_anagama");
+    let dir = std::env::temp_dir().join(format!("anagama-prof-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("prof.ts");
+    std::fs::write(
+        &file,
+        "function add(a: number, b: number): number { return a + b; }\nlet s: number = 0;\nfor (let i: number = 0; i < 4; i++) { s = add(s, i); }\nconsole.log(s);\n",
+    )
+    .unwrap();
+    let out = Command::new(bin)
+        .args(["run", file.to_str().unwrap(), "--tier", "d0", "--profile"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "profile run: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "6\n");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("D0 profile: steps="), "{stderr}");
+    assert!(stderr.contains("ops: "), "{stderr}");
+    assert!(stderr.contains("functions: "), "{stderr}");
+    assert!(stderr.contains("add=4"), "{stderr}");
+    assert!(stderr.contains("Call="), "{stderr}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
