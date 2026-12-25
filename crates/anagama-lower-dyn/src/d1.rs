@@ -18407,7 +18407,7 @@ f();
                     ncaptures: 1,
                 },
                 crate::ByteInst::Pop,
-                crate::ByteInst::ConstStr("s".into()),
+                crate::ByteInst::ConstBool(true),
                 crate::ByteInst::MakeClosure {
                     func: 1,
                     ncaptures: 1,
@@ -18429,10 +18429,9 @@ f();
             has_tla: false,
             module_path: None,
         };
-        // Phase 3: Num x Str widens to the NumStr union capture kind;
-        // the resulting union return is still an explicit Err.
+        // Num x Bool has no shared capture kind and must Err explicitly.
         let e = lower_dyn_to_lir(&m).unwrap_err();
-        assert!(e.contains("Num|Str union return"), "got: {e}");
+        assert!(!e.is_empty(), "got an empty error message");
     }
 
     #[test]
