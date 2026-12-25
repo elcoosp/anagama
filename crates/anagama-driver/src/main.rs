@@ -266,6 +266,22 @@ fn real_main() -> ExitCode {
                             anagama_cg_clif::host::anagama_typeof_arridx as *const () as usize,
                         );
                         anagama_cg_patch::register_host(
+                            "anagama_typeof_dyn",
+                            anagama_cg_clif::host::anagama_typeof_dyn as *const () as usize,
+                        );
+                        anagama_cg_patch::register_host(
+                            "anagama_eq_dyn",
+                            anagama_cg_clif::host::anagama_eq_dyn as *const () as usize,
+                        );
+                        anagama_cg_patch::register_host(
+                            "anagama_same_value_dyn",
+                            anagama_cg_clif::host::anagama_same_value_dyn as *const () as usize,
+                        );
+                        anagama_cg_patch::register_host(
+                            "anagama_dyn_index",
+                            anagama_cg_clif::host::anagama_dyn_index as *const () as usize,
+                        );
+                        anagama_cg_patch::register_host(
                             "anagama_guard_check",
                             anagama_cg_clif::host::anagama_guard_check as *const () as usize,
                         );

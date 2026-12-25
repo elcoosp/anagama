@@ -171,6 +171,18 @@ const CASES: &[Case] = &[
         ts: "export type U = number | undefined;\nexport type S = string | undefined;\nexport function calc(): number {\n let u: U = 97;\n let r: number = 0;\n if (u === 97) { r = r + 1; }\n if (u !== 98) { r = r + 10; }\n if (u < 98) { r = r + 100; }\n let d: U = undefined;\n if (d === 97) { r = r + 1000; }\n if (typeof d === \"undefined\") { r = r + 10000; }\n let s: S = \"x\";\n if (s === \"x\") { r = r + 100000; }\n if (s === 97) { r = r + 1000000; }\n if (typeof s === \"string\") { r = r + 10000000; }\n return r;\n}\nconsole.log(calc());\n",
     },
     Case {
+        name: "typeof-any-dynamic-typed",
+        ts: "export function kind(x: any): number { if (typeof x === \"number\") { return 1; } if (typeof x === \"string\") { return 2; } if (typeof x === \"boolean\") { return 4; } if (typeof x === \"object\") { return 8; } if (typeof x === \"undefined\") { return 16; } return 0; }\nexport function calc(): number { let r: number = 0; r = r + kind(1); r = r + kind(\"a\") * 100; r = r + kind(true) * 10000; r = r + kind(null) * 1000000; r = r + kind(undefined) * 100000000; return r; }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "mixed-scalar-union-typed",
+        ts: "export type U = number | string;\nexport function eq(x: U, y: U): number { return x === y ? 1 : 0; }\nexport function same(x: U, y: U): number { return Object.is(x, y) ? 1 : 0; }\nexport function calc(): number { let a: U = 5; let b: U = \"x\"; let n: number | null = null; let r: number = 0; r = r + eq(a, 5) + eq(a, \"x\") * 10 + eq(b, \"x\") * 100 + eq(b, 5) * 1000; r = r + same(a, 5) * 10000 + same(b, \"x\") * 100000 + same(n, null) * 1000000; return r; }\nconsole.log(calc());\n",
+    },
+    Case {
+        name: "any-array-index-typed",
+        ts: "export function first(x: any): number { return x[0]; }\nexport function calc(): number { let a: any = [3, 4, 5]; return first(a) * 10 + first([7, 8]); }\nconsole.log(calc());\n",
+    },
+    Case {
         name: "null-typed",
         ts: "export function calc(): number { const x = null; return x === null ? 1 : 0; }\nconsole.log(calc());\n",
     },
@@ -373,39 +385,38 @@ fn node_bin() -> Option<String> {
 
 #[test]
 fn sealed_union_null_err() {
-    // Null comparison on a union-typed operand is an explicit
-    // sealed Err (no tag discrimination yet) — never a wrong fold.
+    // PAH62: number|null unions now carry a NaN-box tag, so the null
+    // discrimination compiles on the sealed tier.
     unsafe { std::env::set_var("ANAGAMA_NO_TSGO", "1") };
     let r = compile_source(
         "export type U = number | null;\nexport function f(x: U): number { return x === null ? 1 : 0; }\nconsole.log(f(null));\n",
     );
-    assert!(r.is_err(), "sealed union-null comparison must Err");
+    assert!(r.is_ok(), "sealed union-null comparison now compiles");
 }
 
 #[test]
 fn sealed_scalar_union_eq_err() {
-    // Equality on scalar unions has no runtime tag in the sealed
-    // tier: explicit Err instead of a wrong Cmp (Batch CZ).
+    // PAH62: mixed scalar unions use the tagged representation, so
+    // equality compiles and discriminates at run time.
     unsafe { std::env::set_var("ANAGAMA_NO_TSGO", "1") };
     let r = compile_source(
         "export type U = number | string;\nexport function f(x: U): number { return x === 1 ? 1 : 0; }\nconsole.log(f(1));\n",
     );
-    assert!(r.is_err(), "sealed scalar-union equality must Err");
+    assert!(r.is_ok(), "sealed scalar-union equality now compiles");
 }
 
 #[test]
 fn sealed_mixed_union_typeof_err() {
-    // Mixed unions have no static typeof (no runtime tags yet):
-    // explicit sealed Err, never a wrong fold (Batch CV).
+    // PAH62: mixed unions decode the runtime tag for typeof.
     unsafe { std::env::set_var("ANAGAMA_NO_TSGO", "1") };
     let r = compile_source(
         "export type U = number | {x: number};\nexport function f(v: U): number { return typeof v === \"number\" ? 1 : 0; }\nconsole.log(f(1));\n",
     );
-    assert!(r.is_err(), "sealed mixed-union typeof must Err");
+    assert!(r.is_ok(), "sealed mixed-union typeof now compiles");
     let r = compile_source(
         "export type U = string | boolean;\nexport function f(v: U): number { return typeof v === \"string\" ? 1 : 0; }\nconsole.log(f(\"x\"));\n",
     );
-    assert!(r.is_err(), "sealed string|bool union typeof must Err");
+    assert!(r.is_ok(), "sealed string|bool union typeof now compiles");
     let r = compile_source(
         "export function f(): number { return Object.is(1, 1) ? 1 : 0; }\nconsole.log(f());\n",
     );
@@ -811,7 +822,7 @@ fn sealed_binop_and_json_errs() {
     let r = compile_source(
         "export type U = number | string;\nexport function f(x: U): number { return Object.is(x, 1) ? 1 : 0; }\nconsole.log(f(1));\n",
     );
-    assert!(r.is_err(), "Object.is on union operand must Err");
+    assert!(r.is_ok(), "Object.is on union operand now compiles (PAH62)");
     let r = compile_source(
         "export function g(): number { return 1; }\nexport function f(): number { g() = 2; return 0; }\nconsole.log(f());\n",
     );

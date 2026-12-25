@@ -187,6 +187,10 @@ const HOSTS: &[(&str, &[LTy], LTy)] = &[
     ("anagama_rem_f", &[LTy::F64, LTy::F64], LTy::F64),
     ("anagama_pow_f", &[LTy::F64, LTy::F64], LTy::F64),
     ("anagama_typeof_arridx", &[LTy::I64, LTy::I64], LTy::Ptr),
+    ("anagama_typeof_dyn", &[LTy::I64], LTy::Ptr),
+    ("anagama_eq_dyn", &[LTy::I64, LTy::I64], LTy::I64),
+    ("anagama_same_value_dyn", &[LTy::I64, LTy::I64], LTy::I64),
+    ("anagama_dyn_index", &[LTy::I64, LTy::I64], LTy::F64),
     ("anagama_math_abs", &[LTy::F64], LTy::F64),
     ("anagama_now_ms", &[], LTy::I64),
     ("anagama_random_f64", &[], LTy::F64),
@@ -279,6 +283,10 @@ fn host_ptr(name: &str) -> usize {
         "anagama_rem_f" => host::anagama_rem_f as *const () as usize,
         "anagama_pow_f" => host::anagama_pow_f as *const () as usize,
         "anagama_typeof_arridx" => host::anagama_typeof_arridx as *const () as usize,
+        "anagama_typeof_dyn" => host::anagama_typeof_dyn as *const () as usize,
+        "anagama_eq_dyn" => host::anagama_eq_dyn as *const () as usize,
+        "anagama_same_value_dyn" => host::anagama_same_value_dyn as *const () as usize,
+        "anagama_dyn_index" => host::anagama_dyn_index as *const () as usize,
         "anagama_json_decode_into" => host::anagama_json_decode_into as *const () as usize,
         "anagama_math_abs" => host::anagama_math_abs as *const () as usize,
         "anagama_now_ms" => host::anagama_now_ms as *const () as usize,
@@ -573,6 +581,26 @@ fn emit_inst<M: ClifModule>(
             let r = host_call!("anagama_typeof_arridx", &[va.unwrap(), vb.unwrap()]);
             let v = builder.inst_results(r)[0];
             def!(v, i64t);
+        }
+        op::TYPEOF_DYN => {
+            let r = host_call!("anagama_typeof_dyn", &[va.unwrap()]);
+            let v = builder.inst_results(r)[0];
+            def!(v, i64t);
+        }
+        op::EQ_DYN | op::SAME_VALUE_DYN => {
+            let name = if inst.op == op::EQ_DYN {
+                "anagama_eq_dyn"
+            } else {
+                "anagama_same_value_dyn"
+            };
+            let r = host_call!(name, &[va.unwrap(), vb.unwrap()]);
+            let v = builder.inst_results(r)[0];
+            def!(v, i64t);
+        }
+        op::DYN_INDEX => {
+            let r = host_call!("anagama_dyn_index", &[va.unwrap(), vb.unwrap()]);
+            let v = builder.inst_results(r)[0];
+            def!(v, cranelift_codegen::ir::types::F64);
         }
         op::POW_F => {
             let r = host_call!("anagama_pow_f", &[va.unwrap(), vb.unwrap()]);
