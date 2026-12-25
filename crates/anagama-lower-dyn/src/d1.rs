@@ -30,9 +30,12 @@
 //! decode the marker to the same flag 0 as an out-of-range read, which
 //! lets every checked-get consumer stay exact; whole-array print and
 //! join handle the leaf (undefined renders as `undefined` in print and
-//! empty in join). Storing a Void|Num value into an existing Num array
-//! re-types its leaf (local or module global, including alias copies);
-//! array search and JSON.stringify still reject the leaf explicitly.
+//! empty in join), and array search (`indexOf`/`includes`) plus
+//! `JSON.stringify` handle it too (undefined serializes as `null`).
+//! Storing a Void|Num value into an existing Num array re-types its
+//! leaf (local or module global, including alias copies); a nested
+//! literal's rows re-type too, while rows that are not literal arrays
+//! stay an explicit Err.
 //! Multi-arg prints and string returns remain Errs. Unsupported bytecode
 //! (objects, arrays-as-values, host IO, closures, try) is an explicit Err.
 //!
@@ -69,8 +72,11 @@
 //! slots 5/6); `.stack` follows
 //! Node's accessor: the first access formats the then-current name/message
 //! and caches it, later accesses (after `e.name = ...`) return the cached
-//! text, and `e.stack = <string>` overwrites it; only the first line is
-//! modeled (no trace). `instanceof Error` is true for every Error,
+//! text, and `e.stack = <string>` overwrites it. The text is Node's
+//! first line only (`Name: message`, or `Name` when the message is
+//! empty): D1 has no runtime call stack, so Node's `at ...` trace lines
+//! are intentionally not modeled (documented limit). `instanceof Error`
+//! is true for every Error,
 //! `instanceof <class>` compares the class tag, so
 //! `new TypeError("t") instanceof TypeError` and `... instanceof Error`
 //! both hold, and `instanceof Object` is true for every heap value
@@ -81,8 +87,9 @@
 //! (`let C = Error; new C(...)`). Recorded gaps: non-string
 //! `.name`/`.message`/`.stack` stores (the slots reload as Str),
 //! `var`-declared constructor locals (the general union-local gap),
-//! Node's multi-line stack trace, and `console.log(e)` not populating
-//! the stack cache (print uses the first line directly).
+//! the non-first lines of Node's multi-line stack trace (no runtime
+//! call stack in D1; first line matches Node), and `console.log(e)` not
+//! populating the stack cache (print uses the first line directly).
 //!
 //! Recorded gaps: exec splices no capture groups (its `index`/`input`
 //! are elements 1/2, not properties). A no-match exec is JS null; D1's
@@ -126,8 +133,9 @@
 //! Num/Void -> VoidNum, Obj/Null -> ObjNull, Bool/Num/ArrIdx ->
 //! PhiBool/ArrIdx, Str/IdxStr -> Str; ArrIdx captures carry their
 //! element kind); truly mixed families stay explicit Errs. NumStr
-//! union returns cross direct and indirect call boundaries through the
-//! same transfer-slot protocol as VoidNum. A fresh zero-capture
+//! union returns, call arguments and throw/catch cross direct and
+//! indirect call boundaries through the same transfer-slot protocol
+//! as VoidNum. A fresh zero-capture
 //! `MakeClosure` allocates a heap env `[fnptr]`, so function
 //! expressions have per-evaluation object identity like Node, while
 //! `MakeClosureMemo` top-level declarations keep one identity.
@@ -508,6 +516,17 @@ struct FnLower {
     /// ArraySet can widen a Num array leaf to VoidNum and re-run).
     value_local_origin: HashMap<u32, u32>,
     value_global_origin: HashMap<u32, u32>,
+    /// Checked-get results that still refer to a local/global array
+    /// allocation (so a nested store can widen the row leaf).
+    idx_local_origin: HashMap<u32, u32>,
+    idx_global_origin: HashMap<u32, u32>,
+    /// ArrIdx local -> owning array local/global root (temp element
+    /// locals introduced by the converter for nested stores).
+    local_idx_local_root: HashMap<u32, u32>,
+    local_idx_global_root: HashMap<u32, u32>,
+    /// Pair-backed global -> owning array global root (toplevel
+    /// converter temp globals for nested stores).
+    global_idx_array_root: HashMap<u32, u32>,
     /// Global array kind widened to a VoidNum leaf in this pass.
     global_leaf_widen: HashMap<u32, Kind>,
     /// Alias copies of an array local/global (a temp local assigned from
@@ -712,6 +731,12 @@ impl FnLower {
             self.local_idx_pairs.insert(i, (nf, ne, ek));
             let dummy = self.alloc();
             self.idx_results.insert(dummy, (nf, ne, ek));
+            if let Some(&r) = self.local_idx_local_root.get(&i) {
+                self.idx_local_origin.insert(dummy, r);
+            }
+            if let Some(&g) = self.local_idx_global_root.get(&i) {
+                self.idx_global_origin.insert(dummy, g);
+            }
             self.push_k(dummy, k);
             return Ok(());
         }
@@ -2057,9 +2082,6 @@ impl FnLower {
         } else {
             None
         };
-        if k == Kind::NumStr {
-            return Err(format!("D1 v0: Num|Str union throw unsupported in {fname}"));
-        }
         if matches!(k, Kind::Fn { .. }) {
             return Err(format!(
                 "D1 v0: throwing a function value unsupported in {fname}"
@@ -2073,9 +2095,27 @@ impl FnLower {
         self.throw_kinds.push(k);
         let packed_val = (self.globals_id << 16) | 0xFFFE;
         let packed_flag = (self.globals_id << 16) | 0xFFFF;
-        let vty = match k {
-            Kind::Num | Kind::Bool => LTy::F64,
-            _ => LTy::Ptr,
+        // Num|Str union: the payload bits travel in the value cell
+        // (I64, number bits or string pointer) and the tag word
+        // (1=number / 3=string) in the exception flag cell.
+        let (sv, vty, tag_f) = if k == Kind::NumStr {
+            let (fs, es, _) = *self
+                .idx_results
+                .get(&v)
+                .ok_or("D1 internal: Num|Str without slots")?;
+            let flag = self.load_local_typed(fs, LTy::I64);
+            let bits = self.load_local_typed(es, LTy::I64);
+            let tag = self.fresh(op::TO_NUM_I, LTy::F64, flag, 0, 0, 0, 0);
+            (bits, LTy::I64, Some(tag))
+        } else {
+            (
+                v,
+                match k {
+                    Kind::Num | Kind::Bool => LTy::F64,
+                    _ => LTy::Ptr,
+                },
+                None,
+            )
         };
         let dummy = self.ret_dummy();
         if self.probe_obj {
@@ -2098,6 +2138,15 @@ impl FnLower {
                         let n = self.const_str("Error");
                         let msg = self.const_str("");
                         self.new_error_value(n, msg, "Error")
+                    }
+                    Kind::NumStr => {
+                        let (fs, es, _) = *self
+                            .idx_results
+                            .get(&v)
+                            .ok_or("D1 internal: Num|Str without slots")?;
+                        let d = self.alloc();
+                        self.idx_results.insert(d, (fs, es, Kind::Num));
+                        d
                     }
                     _ => self.const_f(0.0),
                 };
@@ -2124,13 +2173,16 @@ impl FnLower {
                 op::STORE_GLOBAL,
                 vty,
                 u32::MAX,
-                v,
+                sv,
                 0,
                 0,
                 0,
                 packed_val,
             ));
-            let one = self.const_f(1.0);
+            let one = match tag_f {
+                Some(t) => t,
+                None => self.const_f(1.0),
+            };
             self.emit(LInst::new(
                 op::STORE_GLOBAL,
                 LTy::F64,
@@ -2149,6 +2201,12 @@ impl FnLower {
                     }
                 }
                 let lv = self.fresh(op::LOAD_GLOBAL, vty, 0, 0, 0, 0, packed_val);
+                let tag = if k == Kind::NumStr {
+                    let tf = self.fresh(op::LOAD_GLOBAL, LTy::F64, 0, 0, 0, 0, packed_flag);
+                    Some(self.fresh(op::TO_INT_F, LTy::I64, tf, 0, 0, 0, 0))
+                } else {
+                    None
+                };
                 let zero_f = self.const_f(0.0);
                 self.emit(LInst::new(
                     op::STORE_GLOBAL,
@@ -2164,7 +2222,16 @@ impl FnLower {
                     self.stack.pop();
                     self.kinds.pop();
                 }
-                self.push_k(lv, k);
+                if let Some(tag) = tag {
+                    let (fs, es) = self.alloc_tmp_pair()?;
+                    self.store_local(fs, tag);
+                    self.store_local(es, lv);
+                    let d = self.alloc();
+                    self.idx_results.insert(d, (fs, es, Kind::Num));
+                    self.push_k(d, k);
+                } else {
+                    self.push_k(lv, k);
+                }
                 self.snapshot(catch_block)?;
                 self.blocks[self.cur_block].term = LTerm::Branch {
                     block: catch_block,
@@ -2198,6 +2265,45 @@ impl FnLower {
     /// `.input` must not deref a missing slot (the LOAD_ARR itself is
     /// guarded, but its Ptr result is null and the consumer would
     /// deref it).
+    /// Propagate a checked-get result's array origin from its base so a
+    /// nested store can widen the row leaf of the owning local/global.
+    fn inherit_idx_origin(&mut self, base: u32, dummy: u32) {
+        let lr = self
+            .value_local_origin
+            .get(&base)
+            .or_else(|| self.idx_local_origin.get(&base))
+            .copied();
+        if let Some(root) = lr {
+            self.idx_local_origin.insert(dummy, root);
+        }
+        let gr = self
+            .value_global_origin
+            .get(&base)
+            .or_else(|| self.idx_global_origin.get(&base))
+            .copied();
+        if let Some(gi) = gr {
+            self.idx_global_origin.insert(dummy, gi);
+        }
+    }
+    /// True when the local receives a nested array literal (the final
+    /// store is preceded by at least two consecutive ArrayNew ops), so
+    /// every row allocation can be re-typed with it.
+    fn local_has_literal_rows(&self, f: &DynFn, li: u32) -> bool {
+        f.code.iter().enumerate().any(|(pc, inst)| {
+            matches!(inst, ByteInst::StoreLocal(i) | ByteInst::StoreLocalDecl(i) if *i == li)
+                && pc >= 2
+                && matches!(f.code[pc - 1], ByteInst::ArrayNew { .. })
+                && matches!(f.code[pc - 2], ByteInst::ArrayNew { .. })
+        })
+    }
+    fn global_has_literal_rows(&self, f: &DynFn, gi: u32) -> bool {
+        f.code.iter().enumerate().any(|(pc, inst)| {
+            matches!(inst, ByteInst::StoreGlobal(i) if *i == gi)
+                && pc >= 2
+                && matches!(f.code[pc - 1], ByteInst::ArrayNew { .. })
+                && matches!(f.code[pc - 2], ByteInst::ArrayNew { .. })
+        })
+    }
     fn guarded_arr_elem(&mut self, arr: u32, idx: u32, ty: LTy, dflt: u32) -> Result<u32, String> {
         let tmp = self.alloc_tmp_n(1)?;
         let len = self.fresh(op::ARR_LEN, LTy::I64, arr, 0, 0, 0, 0);
@@ -3118,11 +3224,47 @@ impl FnLower {
                 let idx = self.transfer_slot(1 + pos)?;
                 self.store_transfer(idx, flag_v);
                 argv.push(elem_v);
+            } else if matches!(ka, Kind::Num | Kind::Str | Kind::IdxStr | Kind::NumStr)
+                && self
+                    .callee_param_kinds
+                    .get(&func)
+                    .and_then(|ks| ks.get(pos))
+                    == Some(&Kind::NumStr)
+            {
+                // Num|Str union argument: tag word in the transfer
+                // slot (1=number / 3=string), payload bits as F64.
+                let (flag_v, payload) = match ka {
+                    Kind::NumStr => {
+                        let (fs, es, _) = *self
+                            .idx_results
+                            .get(&a)
+                            .ok_or("D1 internal: Num|Str without slots")?;
+                        let flag = self.load_local_typed(fs, LTy::I64);
+                        let bits = self.load_local_typed(es, LTy::I64);
+                        (flag, self.bitcast(bits, LTy::F64)?)
+                    }
+                    Kind::Num => (self.const_i(1), a),
+                    _ => {
+                        let bits = self.bitcast(a, LTy::I64)?;
+                        (self.const_i(3), self.bitcast(bits, LTy::F64)?)
+                    }
+                };
+                let idx = self.transfer_slot(1 + pos)?;
+                self.store_transfer(idx, flag_v);
+                argv.push(payload);
             } else if ka == Kind::NumStr {
-                return Err(format!(
-                    "D1 v0: Num|Str union as call argument unsupported in {}",
-                    fname
-                ));
+                if self.probe_obj {
+                    // Pass A: param kinds are still placeholders; the
+                    // strict pass re-lowers with the inferred NumStr
+                    // transfer protocol.
+                    self.probe_used = true;
+                    argv.push(self.const_f(0.0));
+                } else {
+                    return Err(format!(
+                        "D1 v0: Num|Str union as call argument unsupported in {}",
+                        fname
+                    ));
+                }
             } else if matches!(ka, Kind::ObjNull { .. }) {
                 return Err(format!(
                     "D1 v0: Obj|Null union as call argument unsupported in {}",
@@ -3226,9 +3368,16 @@ impl FnLower {
                     .unwrap_or(Kind::Num);
                 let ty = match ek {
                     Kind::Num | Kind::Bool => LTy::F64,
+                    Kind::NumStr => LTy::I64,
                     _ => LTy::Ptr,
                 };
                 let lv = self.fresh(op::LOAD_GLOBAL, ty, 0, 0, 0, 0, packed_val);
+                let tag = if ek == Kind::NumStr {
+                    let tf = self.fresh(op::LOAD_GLOBAL, LTy::F64, 0, 0, 0, 0, packed_flag);
+                    Some(self.fresh(op::TO_INT_F, LTy::I64, tf, 0, 0, 0, 0))
+                } else {
+                    None
+                };
                 let zf = self.const_f(0.0);
                 self.emit(LInst::new(
                     op::STORE_GLOBAL,
@@ -3244,7 +3393,16 @@ impl FnLower {
                     self.stack.pop();
                     self.kinds.pop();
                 }
-                self.push_k(lv, ek);
+                if let Some(tag) = tag {
+                    let (fs, es) = self.alloc_tmp_pair()?;
+                    self.store_local(fs, tag);
+                    self.store_local(es, lv);
+                    let d = self.alloc();
+                    self.idx_results.insert(d, (fs, es, Kind::Num));
+                    self.push_k(d, ek);
+                } else {
+                    self.push_k(lv, ek);
+                }
                 self.snapshot(catch_block)?;
                 self.blocks[disp_b].term = LTerm::Branch {
                     block: catch_block,
@@ -3562,22 +3720,39 @@ fn infer_param_assign(
                 }
                 seen = true;
                 match ks.get(pi) {
-                    Some(k) if matches!(k, Kind::Void | Kind::Num | Kind::VoidNum) => {
-                        // Void|Num family collapses to the pair-backed
-                        // VoidNum marker when any site is a VoidNum.
+                    Some(&k)
+                        if matches!(
+                            k,
+                            Kind::Void
+                                | Kind::Num
+                                | Kind::VoidNum
+                                | Kind::Str
+                                | Kind::IdxStr
+                                | Kind::NumStr
+                        ) =>
+                    {
+                        let nf = |x: Kind| matches!(x, Kind::Void | Kind::Num | Kind::VoidNum);
+                        let sf = |x: Kind| {
+                            matches!(x, Kind::Num | Kind::Str | Kind::IdxStr | Kind::NumStr)
+                        };
                         match want {
-                            None => want = Some(*k),
-                            Some(prev) if prev == *k => {}
-                            Some(prev) if voidnum_marker_kind(prev, *k).is_some() => {
-                                want = Some(Kind::VoidNum)
+                            None => want = Some(k),
+                            Some(prev) if prev == k => {}
+                            Some(prev)
+                                if matches!(prev, Kind::Str | Kind::IdxStr)
+                                    && matches!(k, Kind::Str | Kind::IdxStr) =>
+                            {
+                                want = Some(Kind::Str)
                             }
+                            Some(prev) if nf(prev) && nf(k) => want = Some(Kind::VoidNum),
+                            Some(prev) if sf(prev) && sf(k) => want = Some(Kind::NumStr),
                             Some(_) => {
                                 ok = false;
                                 break;
                             }
                         }
                     }
-                    Some(Kind::ArrIdx | Kind::PhiBool | Kind::ObjNull { .. } | Kind::NumStr) => {
+                    Some(Kind::ArrIdx | Kind::PhiBool | Kind::ObjNull { .. }) => {
                         ok = false;
                         break;
                     }
@@ -4140,6 +4315,25 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                     merged_global_kinds.insert(gi, gk);
                 }
                 Some(_) if gk == Kind::Void => {}
+                // Nested Num-leaf array widened to VoidNum (the leaf
+                // re-type only ever widens, never narrows).
+                Some(prev)
+                    if matches!(
+                        (*prev, gk),
+                        (
+                            Kind::Arr {
+                                depth: d1,
+                                leaf: Leaf::Num
+                            },
+                            Kind::Arr {
+                                depth: d2,
+                                leaf: Leaf::VoidNum
+                            }
+                        ) if d1 == d2
+                    ) =>
+                {
+                    merged_global_kinds.insert(gi, gk);
+                }
                 Some(prev)
                     if *prev != gk
                         && *prev != Kind::Num
@@ -4204,6 +4398,23 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
         }
         for (gi, gk) in ge1 {
             match merged_global_elem_kinds.get(&gi) {
+                Some(prev)
+                    if matches!(
+                        (*prev, gk),
+                        (
+                            Kind::Arr {
+                                depth: d1,
+                                leaf: Leaf::Num
+                            },
+                            Kind::Arr {
+                                depth: d2,
+                                leaf: Leaf::VoidNum
+                            }
+                        ) if d1 == d2
+                    ) =>
+                {
+                    merged_global_elem_kinds.insert(gi, gk);
+                }
                 Some(prev) if *prev != gk && *prev != Kind::Num && gk != Kind::Num => {
                     return Err(format!(
                         "D1 v0: global {gi} elem kind conflict ({prev:?} vs {gk:?})"
@@ -4575,6 +4786,23 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                         }
                         Some(_) if *gk == Kind::Void => {}
                         Some(prev)
+                            if matches!(
+                                (*prev, *gk),
+                                (
+                                    Kind::Arr {
+                                        depth: d1,
+                                        leaf: Leaf::Num
+                                    },
+                                    Kind::Arr {
+                                        depth: d2,
+                                        leaf: Leaf::VoidNum
+                                    }
+                                ) if d1 == d2
+                            ) =>
+                        {
+                            merged_global_kinds.insert(*gi, *gk);
+                        }
+                        Some(prev)
                             if *prev != *gk
                                 && *prev != Kind::Num
                                 && *gk != Kind::Num
@@ -4616,6 +4844,23 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                         changed = true;
                     }
                     match merged_global_elem_kinds.get(gi) {
+                        Some(prev)
+                            if matches!(
+                                (*prev, *gk),
+                                (
+                                    Kind::Arr {
+                                        depth: d1,
+                                        leaf: Leaf::Num
+                                    },
+                                    Kind::Arr {
+                                        depth: d2,
+                                        leaf: Leaf::VoidNum
+                                    }
+                                ) if d1 == d2
+                            ) =>
+                        {
+                            merged_global_elem_kinds.insert(*gi, *gk);
+                        }
                         Some(prev) if *prev != *gk && *prev != Kind::Num && *gk != Kind::Num => {
                             return Err(format!(
                                 "D1 v0: global {gi} elem kind conflict ({prev:?} vs {gk:?})"
@@ -5058,6 +5303,11 @@ fn lower_fn_full(
         cell_ptr_elem: HashMap::new(),
         value_local_origin: HashMap::new(),
         value_global_origin: HashMap::new(),
+        idx_local_origin: HashMap::new(),
+        idx_global_origin: HashMap::new(),
+        local_idx_local_root: HashMap::new(),
+        local_idx_global_root: HashMap::new(),
+        global_idx_array_root: HashMap::new(),
         global_leaf_widen: HashMap::new(),
         local_array_root: HashMap::new(),
         global_array_root: HashMap::new(),
@@ -5187,6 +5437,16 @@ fn lower_fn_full(
             lo.store_local(es, pv);
             lo.local_kinds.insert(i as u32, Kind::VoidNum);
             lo.local_idx_pairs.insert(i as u32, (fs, es, Kind::Num));
+        } else if *k == Kind::NumStr && !lo.cell_locals.contains(&(i as u32)) {
+            let pv = lo.load_local_typed(i as u32, LTy::F64);
+            let idx = lo.transfer_slot(1 + i)?;
+            let flag = lo.load_transfer(idx);
+            let bits = lo.bitcast(pv, LTy::I64)?;
+            let (fs, es) = lo.alloc_tmp_pair()?;
+            lo.store_local(fs, flag);
+            lo.store_local(es, bits);
+            lo.local_kinds.insert(i as u32, Kind::NumStr);
+            lo.local_idx_pairs.insert(i as u32, (fs, es, Kind::Num));
         }
     }
     // first leader block
@@ -5243,6 +5503,17 @@ fn lower_fn_full(
                     let n = lo.const_str("Error");
                     let msg = lo.const_str("");
                     lo.new_error_value(n, msg, "Error")
+                }
+                Kind::NumStr => {
+                    let one = lo.const_i(1);
+                    let z = lo.const_f(0.0);
+                    let bits = lo.bitcast(z, LTy::I64)?;
+                    let (fs, es) = lo.alloc_tmp_pair()?;
+                    lo.store_local(fs, one);
+                    lo.store_local(es, bits);
+                    let d = lo.alloc();
+                    lo.idx_results.insert(d, (fs, es, Kind::Num));
+                    d
                 }
                 _ => lo.const_f(0.0),
             };
@@ -5375,6 +5646,18 @@ fn lower_fn_full(
                             lo.local_array_root.insert(*i, root);
                         } else {
                             lo.local_array_root.insert(*i, *i);
+                        }
+                    }
+                    if k == Kind::ArrIdx {
+                        if let Some(&r) = lo.idx_local_origin.get(&v) {
+                            lo.local_idx_local_root.insert(*i, r);
+                        } else {
+                            lo.local_idx_local_root.remove(i);
+                        }
+                        if let Some(&g) = lo.idx_global_origin.get(&v) {
+                            lo.local_idx_global_root.insert(*i, g);
+                        } else {
+                            lo.local_idx_global_root.remove(i);
                         }
                     }
                     // Kind-stable locals only (Batch EO): D1 locals have
@@ -8507,28 +8790,55 @@ fn lower_fn_full(
                             ));
                         }
                     };
+                    // A nested literal that flows into a widened store
+                    // target re-types its innermost row as VoidNum; the
+                    // surrounding ArrayNew chain then propagates the leaf.
                     let wants_vn = matches!(
                         result_kind,
                         Kind::Arr {
                             depth: 1,
                             leaf: Leaf::Num
                         }
-                    ) && match f.code.get(pc) {
-                        Some(ByteInst::StoreLocal(i) | ByteInst::StoreLocalDecl(i)) => matches!(
-                            seeds.local_kinds_seed.get(i).copied(),
+                    ) && {
+                        let mut j = pc;
+                        let mut saw_outer = false;
+                        let target = loop {
+                            match f.code.get(j) {
+                                Some(ByteInst::ArrayNew { .. }) => {
+                                    saw_outer = true;
+                                    j += 1;
+                                }
+                                Some(ByteInst::StoreLocal(i) | ByteInst::StoreLocalDecl(i)) => {
+                                    break seeds.local_kinds_seed.get(i).copied();
+                                }
+                                Some(ByteInst::StoreGlobal(gi)) => {
+                                    break seeds.global_kinds.get(*gi as usize).copied();
+                                }
+                                Some(
+                                    ByteInst::Return
+                                    | ByteInst::Throw
+                                    | ByteInst::Jump(_)
+                                    | ByteInst::JumpIfFalse(_)
+                                    | ByteInst::JumpIfNullish(_)
+                                    | ByteInst::JumpIfUndefined(_)
+                                    | ByteInst::SetupTry { .. }
+                                    | ByteInst::EndTry,
+                                )
+                                | None => break None,
+                                Some(_) => j += 1,
+                            }
+                        };
+                        match target {
                             Some(Kind::Arr {
                                 depth: 1,
-                                leaf: Leaf::VoidNum
-                            })
-                        ),
-                        Some(ByteInst::StoreGlobal(gi)) => matches!(
-                            seeds.global_kinds.get(*gi as usize).copied(),
+                                leaf: Leaf::VoidNum,
+                            }) => !saw_outer,
                             Some(Kind::Arr {
-                                depth: 1,
-                                leaf: Leaf::VoidNum
-                            })
-                        ),
-                        _ => false,
+                                depth,
+                                leaf: Leaf::VoidNum,
+                            }) => depth > 1 && saw_outer,
+                            _ => false,
+                        }
                     };
                     if wants_vn {
                         let arr = lo.fresh(op::ALLOC_ARR, LTy::Ptr, 0, 0, 0, 0, *len);
@@ -9779,6 +10089,14 @@ fn lower_fn_full(
                         lo.push_k(s, Kind::Str);
                         continue;
                     }
+                    if let Kind::Arr { depth, leaf } = kobj {
+                        // Array root is JSON.stringify's direct argument;
+                        // emit_array_stringify already handles nested
+                        // arrays and the VoidNum leaf.
+                        let s = emit_array_stringify(&mut lo, obj, depth, leaf, 0, &f.name)?;
+                        lo.push_k(s, Kind::Str);
+                        continue;
+                    }
                     let Kind::Obj { shape } = kobj else {
                         return Err(format!(
                             "D1 v0: JSON.stringify of kind {kobj:?} unsupported in {}",
@@ -9860,13 +10178,78 @@ fn lower_fn_full(
                             .idx_results
                             .get(&base)
                             .ok_or("D1 internal: ArrIdx without slots")?;
-                        let Kind::Arr { .. } = oek else {
+                        let Kind::Arr {
+                            depth: row_depth, ..
+                        } = oek
+                        else {
                             return Err(format!(
                                 "D1 v0: nested store into checked-get kind {oek:?} unsupported in {}",
                                 f.name
                             ));
                         };
                         let inner_elem = oek.elem_kind();
+                        let vn_kval = kval == Kind::Void
+                            || kval == Kind::VoidNum
+                            || (kval == Kind::ArrIdx
+                                && lo
+                                    .idx_results
+                                    .get(&val)
+                                    .map(|p| p.2 == Kind::VoidNum)
+                                    .unwrap_or(false));
+                        if inner_elem == Kind::Num && vn_kval {
+                            // Nested Num row widened to VoidNum: re-type
+                            // the owning literal local/global and re-run
+                            // so the row allocations encode markers.
+                            let target = Kind::Arr {
+                                depth: row_depth + 1,
+                                leaf: Leaf::VoidNum,
+                            };
+                            let local_root = lo
+                                .idx_local_origin
+                                .get(&base)
+                                .copied()
+                                .filter(|li| lo.local_has_literal_rows(f, *li));
+                            let global_root = lo
+                                .idx_global_origin
+                                .get(&base)
+                                .copied()
+                                .filter(|gi| lo.global_has_literal_rows(f, *gi));
+                            if let Some(li) = local_root {
+                                lo.local_kinds.insert(li, target);
+                                let aliases: Vec<u32> = lo
+                                    .local_array_root
+                                    .iter()
+                                    .filter(|(_, r)| **r == li)
+                                    .map(|(k, _)| *k)
+                                    .collect();
+                                for a in aliases {
+                                    lo.local_kinds.insert(a, target);
+                                }
+                                lo.probe_used = true;
+                                lo.unknown_loadcell = true;
+                                if keep_old {
+                                    lo.push_k(old_v, kold);
+                                } else if dup_val {
+                                    lo.push_k(val, kval);
+                                }
+                                continue;
+                            }
+                            if let Some(gi) = global_root {
+                                lo.global_leaf_widen.insert(gi, target);
+                                lo.probe_used = true;
+                                lo.unknown_loadcell = true;
+                                if keep_old {
+                                    lo.push_k(old_v, kold);
+                                } else if dup_val {
+                                    lo.push_k(val, kval);
+                                }
+                                continue;
+                            }
+                            return Err(format!(
+                                "D1 v0: nested array widening of non-literal rows unsupported in {}",
+                                f.name
+                            ));
+                        }
                         if matches!(
                             kidx,
                             Kind::Str
@@ -9880,7 +10263,9 @@ fn lower_fn_full(
                                 f.name
                             ));
                         }
-                        let val_id = if kval == inner_elem
+                        let val_id = if inner_elem == Kind::VoidNum {
+                            lo.vn_encode_elem(val, kval)?
+                        } else if kval == inner_elem
                             || (inner_elem == Kind::Str && kval == Kind::IdxStr)
                         {
                             val
@@ -9930,7 +10315,7 @@ fn lower_fn_full(
                         lo.cur_block = d_b;
                         let store_ty = match inner_elem {
                             Kind::Num => LTy::F64,
-                            Kind::Bool => LTy::I64,
+                            Kind::Bool | Kind::VoidNum => LTy::I64,
                             _ => LTy::Ptr,
                         };
                         lo.emit(LInst::new(
@@ -10233,6 +10618,7 @@ fn lower_fn_full(
                         let dummy = lo.alloc();
                         lo.idx_results
                             .insert(dummy, (flag_slot, elem_slot, elem_kind));
+                        lo.inherit_idx_origin(base, dummy);
                         lo.push_k(dummy, Kind::ArrIdx);
                     } else if kbase == Kind::ArrIdx {
                         // Chained checked get (Batch AE): base is itself a
@@ -10372,6 +10758,7 @@ fn lower_fn_full(
                         let dummy = lo.alloc();
                         lo.idx_results
                             .insert(dummy, (flag_r, elem_r, inner_elem_kind));
+                        lo.inherit_idx_origin(base, dummy);
                         lo.push_k(dummy, Kind::ArrIdx);
                     } else if kbase == Kind::Num && lo.probe_obj {
                         lo.probe_used = true;
@@ -11184,6 +11571,11 @@ fn lower_fn_full(
                         lo.global_idx_pairs.insert(*i, (nf, ne, ek));
                         let dummy = lo.alloc();
                         lo.idx_results.insert(dummy, (nf, ne, ek));
+                        if k == Kind::ArrIdx
+                            && let Some(&root) = lo.global_idx_array_root.get(i)
+                        {
+                            lo.idx_global_origin.insert(dummy, root);
+                        }
                         lo.push_k(dummy, k);
                         continue;
                     }
@@ -11341,6 +11733,13 @@ fn lower_fn_full(
                         );
                         lo.store_local(ne, elem);
                         lo.global_idx_pairs.insert(*i, (nf, ne, ek));
+                        if k == Kind::ArrIdx {
+                            if let Some(&root) = lo.idx_global_origin.get(&v) {
+                                lo.global_idx_array_root.insert(*i, root);
+                            } else {
+                                lo.global_idx_array_root.remove(i);
+                            }
+                        }
                         // Batch PS: persist into hidden host slots
                         // (flag = N+2i, elem = N+2i+1) so other fns
                         // can reload the pair.
@@ -11972,11 +12371,17 @@ fn lower_fn_full(
         let root = lo.global_array_root.get(&gi).copied().unwrap_or(gi);
         if let Some(widened) = lo.global_leaf_widen.get(&root).copied()
             && matches!(
-                global_store_kinds.get(&gi).copied(),
-                Some(Kind::Arr {
-                    depth: 1,
-                    leaf: Leaf::Num
-                })
+                (global_store_kinds.get(&gi).copied(), widened),
+                (
+                    Some(Kind::Arr {
+                        depth,
+                        leaf: Leaf::Num
+                    }),
+                    Kind::Arr {
+                        depth: wd,
+                        leaf: Leaf::VoidNum
+                    }
+                ) if depth == wd
             )
         {
             global_store_kinds.insert(gi, widened);
@@ -12103,6 +12508,44 @@ fn emit_stringify(
     Ok(lo.fresh(op::STR_CONCAT, LTy::Ptr, acc, close, 0, 0, 0))
 }
 
+/// JSON string form of one number: NaN/±Infinity render as `null`
+/// (ES JSON.stringify semantics); other values go through NUM_TO_STR.
+fn emit_json_num_str(lo: &mut FnLower, f: u32) -> Result<u32, String> {
+    let is_nan = lo.fresh(op::CMP_F, LTy::I64, f, f, 0, 0, 1);
+    let pinf = lo.const_f(f64::INFINITY);
+    let is_pinf = lo.fresh(op::CMP_F, LTy::I64, f, pinf, 0, 0, 0);
+    let ninf = lo.const_f(f64::NEG_INFINITY);
+    let is_ninf = lo.fresh(op::CMP_F, LTy::I64, f, ninf, 0, 0, 0);
+    let is_inf = lo.fresh(op::OR_I, LTy::I64, is_pinf, is_ninf, 0, 0, 0);
+    let bad = lo.fresh(op::OR_I, LTy::I64, is_nan, is_inf, 0, 0, 0);
+    let tmp = lo.alloc_tmp_n(1)?;
+    let (bad_b, ok_b, join_b) = lo.new_blocks3();
+    let cur = lo.cur_block;
+    lo.blocks[cur].term = LTerm::CondBranch {
+        cond: bad,
+        then_block: bad_b,
+        then_args: vec![],
+        else_block: ok_b,
+        else_args: vec![],
+    };
+    lo.cur_block = bad_b;
+    let nul = lo.const_str("null");
+    lo.store_local(tmp, nul);
+    lo.blocks[bad_b].term = LTerm::Branch {
+        block: join_b,
+        args: vec![],
+    };
+    lo.cur_block = ok_b;
+    let s = lo.fresh(op::NUM_TO_STR, LTy::Ptr, f, 0, 0, 0, 0);
+    lo.store_local(tmp, s);
+    lo.blocks[ok_b].term = LTerm::Branch {
+        block: join_b,
+        args: vec![],
+    };
+    lo.cur_block = join_b;
+    Ok(lo.load_local_typed(tmp, LTy::Ptr))
+}
+
 /// Array stringify composition (Batch FF): a lowering-time index
 /// loop over the array slots (acc/idx in temp locals). Element
 /// serialization recurses by elem kind; depth shares the cap.
@@ -12146,11 +12589,46 @@ fn emit_array_stringify(
     lo.cur_block = body_b;
     let elem_ty = match elem_kind {
         Kind::Num | Kind::Bool => LTy::F64,
+        Kind::VoidNum => LTy::I64,
         _ => LTy::Ptr,
     };
     let elem = lo.fresh(op::LOAD_ARR, elem_ty, arr, idx_v, 0, 0, 0);
     let elem_s = match elem_kind {
-        Kind::Num => lo.fresh(op::NUM_TO_STR, LTy::Ptr, elem, 0, 0, 0, 0),
+        Kind::Num => emit_json_num_str(lo, elem)?,
+        Kind::VoidNum => {
+            // Undefined array elements serialize as null; numbers go
+            // through the non-finite-aware number path.
+            let sent = lo.const_i(VN_UNDEF_BITS as i64);
+            let is_undef = lo.fresh(op::CMP_I, LTy::I64, elem, sent, 0, 0, 0);
+            let eslot = lo.alloc_tmp_n(1)?;
+            let (def_b, undef_b, after_b) = lo.new_blocks3();
+            let cur = lo.cur_block;
+            lo.blocks[cur].term = LTerm::CondBranch {
+                cond: is_undef,
+                then_block: undef_b,
+                then_args: vec![],
+                else_block: def_b,
+                else_args: vec![],
+            };
+            lo.cur_block = def_b;
+            let f = lo.bitcast(elem, LTy::F64)?;
+            let s = emit_json_num_str(lo, f)?;
+            lo.store_local(eslot, s);
+            let tail = lo.cur_block;
+            lo.blocks[tail].term = LTerm::Branch {
+                block: after_b,
+                args: vec![],
+            };
+            lo.cur_block = undef_b;
+            let nul = lo.const_str("null");
+            lo.store_local(eslot, nul);
+            lo.blocks[undef_b].term = LTerm::Branch {
+                block: after_b,
+                args: vec![],
+            };
+            lo.cur_block = after_b;
+            lo.load_local_typed(eslot, LTy::Ptr)
+        }
         Kind::Bool => {
             let ii = lo.fresh(op::TO_INT_F, LTy::I64, elem, 0, 0, 0, 0);
             lo.fresh(op::BOOL_TO_STR, LTy::Ptr, ii, 0, 0, 0, 0)
@@ -12226,7 +12704,12 @@ fn emit_array_search(
 ) -> Result<u32, String> {
     let method = if svz { "includes" } else { "indexOf" };
     let elem_kind = rkind.elem_kind();
-    let (nv, nk) = needle;
+    let (nv, nk) = match needle {
+        (v, Kind::ArrIdx) if matches!(lo.idx_results.get(&v), Some(p) if p.2 == Kind::VoidNum) => {
+            (v, Kind::VoidNum)
+        }
+        other => other,
+    };
     let compat = matches!(
         (elem_kind, nk),
         (Kind::Num, Kind::Num)
@@ -12237,6 +12720,9 @@ fn emit_array_search(
             | (Kind::IdxStr, Kind::IdxStr)
             | (Kind::Obj { .. }, Kind::Obj { .. })
             | (Kind::Arr { .. }, Kind::Arr { .. })
+            | (Kind::VoidNum, Kind::Num)
+            | (Kind::VoidNum, Kind::Void)
+            | (Kind::VoidNum, Kind::VoidNum)
     );
     if !compat {
         return Err(format!(
@@ -12251,6 +12737,11 @@ fn emit_array_search(
             let pos = match fk {
                 Kind::Num | Kind::Bool => lo.fresh(op::TO_INT_F, LTy::I64, fv, 0, 0, 0, 0),
                 Kind::Void | Kind::Null => zero,
+                Kind::VoidNum => {
+                    let (fl, ev) = lo.voidnum_parts(fv)?;
+                    let p = lo.fresh(op::TO_INT_F, LTy::I64, ev, 0, 0, 0, 0);
+                    lo.fresh(op::MUL_I, LTy::I64, fl, p, 0, 0, 0)
+                }
                 _ => {
                     return Err(format!(
                         "D1 v0: {method} fromIndex kind {fk:?} unsupported in {fname}"
@@ -12293,10 +12784,57 @@ fn emit_array_search(
     lo.cur_block = body_b;
     let elem_ty = match elem_kind {
         Kind::Num | Kind::Bool => LTy::F64,
+        Kind::VoidNum => LTy::I64,
         _ => LTy::Ptr,
     };
     let elem = lo.fresh(op::LOAD_ARR, elem_ty, arr, idx_v, 0, 0, 0);
     let eq = match elem_kind {
+        Kind::VoidNum => {
+            // Slot is the undefined marker or NaN-normalized number
+            // bits. A Void needle matches undefined only; a numeric
+            // needle never matches the marker (even for NaN, where
+            // includes follows SameValueZero and indexOf does not).
+            let sent = lo.const_i(VN_UNDEF_BITS as i64);
+            let is_undef = lo.fresh(op::CMP_I, LTy::I64, elem, sent, 0, 0, 0);
+            if nk == Kind::Void {
+                is_undef
+            } else {
+                let (n_undef, n_f) = match nk {
+                    Kind::Num => (lo.const_i(0), nv),
+                    Kind::VoidNum => {
+                        let (fl, f) = lo.voidnum_parts(nv)?;
+                        let z = lo.const_i(0);
+                        let undef = lo.fresh(op::CMP_I, LTy::I64, fl, z, 0, 0, 0);
+                        (undef, f)
+                    }
+                    _ => {
+                        return Err(format!(
+                            "D1 v0: {method} arg kind {nk:?} for element kind {elem_kind:?} unsupported in {fname}"
+                        ));
+                    }
+                };
+                let ef = lo.bitcast(elem, LTy::F64)?;
+                let num_eq = lo.fresh(op::CMP_F, LTy::I64, ef, n_f, 0, 0, 0);
+                let not_undef = {
+                    let one = lo.const_i(1);
+                    lo.fresh(op::SUB_I, LTy::I64, one, is_undef, 0, 0, 0)
+                };
+                let num_eq = if svz {
+                    let nan_e = lo.fresh(op::CMP_F, LTy::I64, ef, ef, 0, 0, 1);
+                    let nan_n = lo.fresh(op::CMP_F, LTy::I64, n_f, n_f, 0, 0, 1);
+                    let both_nan = lo.fresh(op::AND_I, LTy::I64, nan_e, nan_n, 0, 0, 0);
+                    let both_nan = lo.fresh(op::AND_I, LTy::I64, both_nan, not_undef, 0, 0, 0);
+                    lo.fresh(op::OR_I, LTy::I64, num_eq, both_nan, 0, 0, 0)
+                } else {
+                    num_eq
+                };
+                let a = lo.fresh(op::AND_I, LTy::I64, n_undef, is_undef, 0, 0, 0);
+                let one = lo.const_i(1);
+                let n_num = lo.fresh(op::SUB_I, LTy::I64, one, n_undef, 0, 0, 0);
+                let b = lo.fresh(op::AND_I, LTy::I64, n_num, num_eq, 0, 0, 0);
+                lo.fresh(op::OR_I, LTy::I64, a, b, 0, 0, 0)
+            }
+        }
         Kind::Num => {
             let e = lo.fresh(op::CMP_F, LTy::I64, elem, nv, 0, 0, 0);
             if svz {
@@ -13113,12 +13651,20 @@ mod tests {
         let mut vm = anagama_lir::RefVm::new(&lir);
         vm.call("main", &[]).unwrap();
         assert_eq!(vm.output, vec!["1", "number", "s", "string"]);
-        let e = err_of(
+        // NumStr call arguments and throws now lower through the pair
+        // transfer protocol (covered in d1_numstr_call_args_and_throws).
+        for src in [
             "function g(x) { return 1; }\nfunction f(c) { const q = c ? 1 : 's'; return g(q); }\n",
-        );
-        assert!(e.contains("Num|Str union as call argument"), "got: {e}");
-        let e = err_of("function f(c) { const q = c ? 1 : 's'; throw q; }\n");
-        assert!(e.contains("Num|Str union throw"), "got: {e}");
+            "function f(c) { const q = c ? 1 : 's'; throw q; }\n",
+        ] {
+            let out = anagama_syntax::parse_source(src);
+            let dynm = crate::lower_dyn(&out.module).unwrap();
+            assert!(
+                lower_dyn_to_lir(&dynm).is_ok(),
+                "lowers: {:?}",
+                lower_dyn_to_lir(&dynm).err()
+            );
+        }
         let e = err_of("function f(c) { const q = c ? 1 : 's'; const r = {x: q}; return r.x; }\n");
         assert!(e.contains("Num|Str union as object field"), "got: {e}");
         let e = err_of("function f(c) { const s = 'hi'; const q = c ? 1 : s[0]; return q; }\n");
@@ -13142,6 +13688,55 @@ mod tests {
             e.contains("Object.is on Num|Str vs checked-get"),
             "got: {e}"
         );
+    }
+
+    #[test]
+    fn d1_error_stack_first_line_only() {
+        // The Error model has no call-stack trace: `.stack` is the
+        // Node-compatible first line only, explicitly documented.
+        let src = r#"function f() {
+  try { throw new TypeError("boom"); } catch (e) {
+    const lines = e.stack.split("\n");
+    console.log(lines.length);
+    console.log(lines[0]);
+  }
+  const er = new Error();
+  console.log(er.stack);
+  const em = new Error("msg");
+  console.log(em.stack.split("\n")[0]);
+}
+f();
+"#;
+        d1_string_backends(src, "1\nTypeError: boom\nError\nError: msg\n");
+    }
+
+    #[test]
+    fn d1_numstr_call_args_and_throws() {
+        // Num|Str values cross direct-call arguments (tag in the
+        // per-position transfer slot) and throw/catch, both within a
+        // function and across frames.
+        let src = r#"function id(x) { console.log(x); console.log(typeof x); return x; }
+function f(c) {
+  const q = c ? 42 : "hi";
+  const r = id(q);
+  console.log(r);
+  console.log(typeof r);
+  console.log(r === q);
+  try { throw q; } catch (e) { console.log(e); console.log(typeof e); }
+}
+function g(c) { return c ? 1 : "s"; }
+function h1(c) { try { throw g(c); } catch (e) { console.log(e); console.log(typeof e); } }
+function h2() { try { throw 7; } catch (e) { console.log(e); console.log(typeof e); } }
+f(true); f(false); h1(true); h1(false); h2();
+function boom(c) { throw c ? 3 : "z"; }
+function k() {
+  try { boom(true); } catch (e) { console.log(e); console.log(typeof e); }
+  try { boom(false); } catch (e) { console.log(e); console.log(typeof e); }
+}
+k();
+"#;
+        let expect = "42\nnumber\n42\nnumber\ntrue\n42\nnumber\nhi\nstring\nhi\nstring\ntrue\nhi\nstring\n1\nnumber\ns\nstring\n7\nnumber\n3\nnumber\nz\nstring\n";
+        d1_string_backends(src, expect);
     }
 
     #[test]
@@ -14382,25 +14977,49 @@ function f4() {
   c[0] = "a".codePointAt(9);
   console.log(c[0]);
 }
-f1(); f2(); f3(); f4();
+function f5() {
+  const a = [[1, 2]];
+  a[0][0] = "a".codePointAt(9);
+  console.log(a[0][0]);
+  console.log(a[0][0] === undefined);
+  console.log(a[0][1]);
+  a[0][1] = "b".codePointAt(0);
+  console.log(a[0][1]);
+}
+function f6() {
+  const b = [[3], [4]];
+  b[1][0] = "x".codePointAt(9);
+  console.log(b[0][0]);
+  console.log(b[1][0]);
+  console.log(typeof b[1][0]);
+}
+f1(); f2(); f3(); f4(); f5(); f6();
 const g = [3];
 g[0] = "a".codePointAt(9);
 console.log(g[0]);
 console.log(g[1]);
+const h = [[5]];
+h[0][0] = "a".codePointAt(9);
+console.log(h[0][0]);
 "#;
         d1_string_backends(
             src,
-            "undefined\nundefined\ntrue\n2\n3\nfalse\n,2\nundefined,2\n97\nNaN\nfalse\ntrue\nundefined\nundefined\nundefined\n",
+            "undefined\nundefined\ntrue\n2\n3\nfalse\n,2\nundefined,2\n97\nNaN\nfalse\ntrue\nundefined\nundefined\ntrue\n2\n98\n3\nundefined\nundefined\nundefined\nundefined\nundefined\n",
         );
-        // Unsupported sub-shapes keep explicit Errs: nested widening and
-        // an unrelated element kind store.
+        // Non-literal rows cannot be re-typed safely, and an unrelated
+        // element kind store keeps its explicit Err.
         let err_of = |src: &str| -> String {
             let out = anagama_syntax::parse_source(src);
             let dynm = crate::lower_dyn(&out.module).unwrap();
             lower_dyn_to_lir(&dynm).unwrap_err()
         };
-        let e = err_of("function f() { const a = [[1]]; a[0][0] = \"a\".codePointAt(9); }\n");
-        assert!(!e.is_empty());
+        let e = err_of(
+            "function f() { const b = [1]; const a = [b]; a[0][0] = \"a\".codePointAt(9); }\n",
+        );
+        assert!(
+            e.contains("nested array widening of non-literal rows"),
+            "got: {e}"
+        );
         let e = err_of("function f() { const a = [1]; a[0] = \"s\"; }\n");
         assert!(e.contains("array store kind mismatch"), "got: {e}");
     }
@@ -14426,6 +15045,46 @@ two("a".codePointAt(9), "a".codePointAt(0));
 two("a".codePointAt(0), "a".codePointAt(9));
 "#;
         let expect = "undefined\nundefined\n97\nnumber\nundefined\nundefined\n97\nnumber\nundefined\nundefined\n5\nnumber\nundefined\nundefined\n97\nnumber\nundefined\nundefined\n97\nnumber\n97\nnumber\nundefined\nundefined\n";
+        d1_string_backends(src, expect);
+    }
+
+    #[test]
+    fn d1_voidnum_array_search_and_json() {
+        // Void|Num array leaf: indexOf/includes (undefined marker vs
+        // NaN, SameValueZero only for includes) and JSON.stringify
+        // (undefined elements become null; nested arrays too).
+        let src = r#"function f1() {
+  const a = ["a".codePointAt(9), 5, "b".codePointAt(0)];
+  console.log(a.indexOf(5));
+  console.log(a.indexOf(undefined));
+  console.log(a.indexOf(NaN));
+  console.log(a.indexOf("a".codePointAt(9)));
+  console.log(a.includes(undefined));
+  console.log(a.includes(NaN));
+  console.log(a.includes(98));
+  console.log(a.indexOf(98, 1));
+  console.log(a.indexOf(5, -2));
+}
+function f2() {
+  const c = ["a".codePointAt(9), NaN];
+  console.log(c.includes(NaN));
+  console.log(c.indexOf(undefined));
+  console.log(c.indexOf("a".codePointAt(9), 0));
+}
+function f3() {
+  const a = ["a".codePointAt(9), 5, NaN];
+  console.log(JSON.stringify(a));
+  console.log(JSON.stringify(["a".codePointAt(0)]));
+}
+function f4() {
+  const o = {x: 1, y: ["a".codePointAt(9), 2]};
+  console.log(JSON.stringify(o));
+  const n = [[1], [2]];
+  console.log(JSON.stringify(n));
+}
+f1(); f2(); f3(); f4();
+"#;
+        let expect = "1\n0\n-1\n0\ntrue\nfalse\ntrue\n2\n1\ntrue\n0\n0\n[null,5,null]\n[97]\n{\"x\":1,\"y\":[null,2]}\n[[1],[2]]\n";
         d1_string_backends(src, expect);
     }
 
@@ -18868,9 +19527,12 @@ f1();
             let dynm = crate::lower_dyn(&out.module).unwrap();
             lower_dyn_to_lir(&dynm).unwrap_err()
         };
-        // A Num|Str union throw stays an explicit Err.
-        let e = err_of("function f(c) { const q = c ? 1 : 's'; throw q; }\n");
-        assert!(e.contains("Num|Str union throw"), "got: {e}");
+        // A Num|Str union throw lowers through the transfer-cell pair
+        // protocol (covered in d1_numstr_call_args_and_throws).
+        let out =
+            anagama_syntax::parse_source("function f(c) { const q = c ? 1 : 's'; throw q; }\n");
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        assert!(lower_dyn_to_lir(&dynm).is_ok());
         // Constructors (`new` -> NewCallValue) remain unsupported
         // in D1 (plain object literals are Batch EE; `this` flow
         // through constructor calls is not tracked).

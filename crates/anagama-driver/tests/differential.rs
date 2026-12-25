@@ -1761,6 +1761,56 @@ fn d1_unions_leaf_and_closure_identity_match_node() {
 }
 
 #[test]
+fn d1_final_limits_match_node() {
+    // D1 remaining limits cleanup: nested VoidNum widening, VoidNum array
+    // search/JSON.stringify, NumStr call arguments/throws, and the
+    // Node-compatible first line of Error `.stack` (no trace lines).
+    let bin = env!("CARGO_BIN_EXE_anagama");
+    let dir = std::env::temp_dir().join(format!("anagama-d1-final-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sources = [
+        "function f() { const a = [[1, 2]]; a[0][0] = \"a\".codePointAt(9); console.log(a[0][0]); console.log(a[0][0] === undefined); console.log(a[0][1]); }\nf();\n",
+        "function f() { const a = [\"a\".codePointAt(9), 5, NaN]; console.log(a.indexOf(5)); console.log(a.indexOf(undefined)); console.log(a.includes(NaN)); console.log(JSON.stringify(a)); }\nf();\n",
+        "function id(x) { console.log(x); console.log(typeof x); return x; }\nfunction f(c) { const q = c ? 42 : \"s\"; const r = id(q); console.log(r === q); try { throw q; } catch (e) { console.log(e); console.log(typeof e); } }\nf(true); f(false);\nfunction boom(c) { throw c ? 7 : \"z\"; }\nfunction k() { try { boom(true); } catch (e) { console.log(e); } try { boom(false); } catch (e) { console.log(e); } }\nk();\n",
+        "function f() { try { throw new TypeError(\"boom\"); } catch (e) { console.log(e.stack.split(\"\\n\")[0]); } const er = new Error(); console.log(er.stack.split(\"\\n\")[0]); }\nf();\n",
+    ];
+    let run_tier = |file: &std::path::Path, tier: &str| {
+        let out = Command::new(bin)
+            .args(["run", file.to_str().unwrap(), "--tier", tier])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "--tier {tier} {}: {}",
+            file.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    for (i, src) in sources.iter().enumerate() {
+        let file = dir.join(format!("final{i}.js"));
+        std::fs::write(&file, src).unwrap();
+        let d1 = run_tier(&file, "d1");
+        let d0 = run_tier(&file, "d0");
+        assert_eq!(d1, d0, "final case {i}: d1 vs d0");
+        if let Some(node) = node_path() {
+            let out = Command::new(node).arg(&file).output().unwrap();
+            assert!(
+                out.status.success(),
+                "node final case {i}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                d1,
+                String::from_utf8_lossy(&out.stdout),
+                "final case {i}: d1 vs node"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn d1_error_cause_globals_loops_caught_match_node() {
     // D1 Error `.cause` beyond straight-line locals: module globals
     // (including across a function boundary), loops, caught Errors, and
