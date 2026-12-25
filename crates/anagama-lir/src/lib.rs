@@ -1160,6 +1160,11 @@ fn lower_inst(
             // implements instanceof over real prototype links.
             return Err("Error instanceof is T0-only (run --tier t0; D0 for dynamic tiers)".into());
         }
+        T::TypeOfDyn(_) => {
+            // T0 classifies the tagged runtime value; the sealed LIR tier
+            // has no runtime tags for an `any` slot.
+            return Err("typeof on any is T0-only (run --tier t0; D0 for dynamic tiers)".into());
+        }
         T::FnRef { .. }
         | T::ClosureNew { .. }
         | T::CallValue { .. }

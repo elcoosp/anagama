@@ -3550,7 +3550,14 @@ impl<'m> Vm<'m> {
             Op::CollMethodDyn { coll, method, args } => {
                 let recv = vals[*coll as usize].clone();
                 let argv: Vec<Value> = args.iter().map(|id| vals[*id as usize].clone()).collect();
-                let r = self.coll_method(&recv, method, &argv)?;
+                // An `any` slot routed here may hold a Map/Set or a plain
+                // object with a callable method of the same name.
+                let r = if matches!(recv, Value::Map(_) | Value::Set(_)) {
+                    self.coll_method(&recv, method, &argv)?
+                } else {
+                    let f = self.get_field(&recv, method)?.unwrap_or(Value::Void);
+                    self.call_fn_value(&f, &argv, Some(&recv))?
+                };
                 set(r, vals);
             }
             Op::ArrConcat { arr, items } => {
@@ -4256,6 +4263,16 @@ impl<'m> Vm<'m> {
                     _ => self.get_field(&v, name)?.unwrap_or(Value::Void),
                 };
                 set(r, vals);
+            }
+            Op::TypeOfDyn(a) => {
+                let v = &vals[*a as usize];
+                let is_undef = match v {
+                    Value::Void | Value::Tdz | Value::Hole => true,
+                    Value::Num(n) => n.to_bits() == UNDEF_NUM_BITS,
+                    _ => false,
+                };
+                let name = if is_undef { "undefined" } else { v.kind_name() };
+                set(Value::Str(name.to_string()), vals);
             }
             Op::IsError(v) => {
                 // T0 builtin Error identity: the Error shape is the

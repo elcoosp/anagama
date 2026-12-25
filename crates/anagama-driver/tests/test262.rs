@@ -167,6 +167,10 @@ const CASES: &[Case] = &[
         ts: "export type U = {x: number} | null;\nexport function calc(): number { const o: U = null; return typeof o === \"object\" ? 1 : 0; }\nconsole.log(calc());\n",
     },
     Case {
+        name: "union-void-eq-typed",
+        ts: "export type U = number | undefined;\nexport type S = string | undefined;\nexport function calc(): number {\n let u: U = 97;\n let r: number = 0;\n if (u === 97) { r = r + 1; }\n if (u !== 98) { r = r + 10; }\n if (u < 98) { r = r + 100; }\n let d: U = undefined;\n if (d === 97) { r = r + 1000; }\n if (typeof d === \"undefined\") { r = r + 10000; }\n let s: S = \"x\";\n if (s === \"x\") { r = r + 100000; }\n if (s === 97) { r = r + 1000000; }\n if (typeof s === \"string\") { r = r + 10000000; }\n return r;\n}\nconsole.log(calc());\n",
+    },
+    Case {
         name: "null-typed",
         ts: "export function calc(): number { const x = null; return x === null ? 1 : 0; }\nconsole.log(calc());\n",
     },
@@ -1017,6 +1021,14 @@ const T0_CLOSURE_CASES: &[(&str, &str)] = &[
     (
         "t0-closure-arrow-iife",
         "function outer(a: number): any { return (b: number): number => a + b; }\nconst f = outer(20);\nconsole.log(f(22));\nconst q = (function(x: number): number { return x * 3; })(14);\nconsole.log(q);\n",
+    ),
+    (
+        "t0-any-typeof-dynamic",
+        "function what(x: any): string { return typeof x; }\nconsole.log(what(1));\nconsole.log(what(\"a\"));\nconsole.log(what(true));\nconsole.log(what(null));\nconsole.log(what(undefined));\nlet a: any = \"a\".codePointAt(9);\nconsole.log(typeof a);\nlet b: any = \"a\".codePointAt(0);\nconsole.log(typeof b);\n",
+    ),
+    (
+        "t0-any-dynamic-method",
+        "const o: any = { base: 10, add(x: number): number { return this.base + x; } };\nconsole.log(o.add(5));\nconst box: any = { f: (x: number): number => x * 2 };\nconsole.log(box.f(21));\n",
     ),
     (
         "t0-closure-identity-typeof",

@@ -3169,3 +3169,144 @@ fn wasm_json_decode_into_executes() {
     assert_eq!(String::from_utf8_lossy(&run.stdout), "3\n30\n12\n");
     let _ = std::fs::remove_dir_all(&orig_dir);
 }
+
+#[test]
+fn scalar_union_eq_rel_void_parity() {
+    // number|undefined and string|undefined compared against non-undefined
+    // operands (and typeof) on every tier, including the codePointAt OOB
+    // marker and explicit undefined. Node-verified when available.
+    let bin = env!("CARGO_BIN_EXE_anagama");
+    let dir = std::env::temp_dir().join(format!("anagama-union-void-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("prog.ts");
+    let src = r#"let u: number | undefined = 97;
+console.log(u === 97);
+console.log(u !== 97);
+console.log(u === 98);
+console.log(u < 98);
+console.log(u >= 97);
+let d: number | undefined = undefined;
+console.log(d === undefined);
+console.log(d === 97);
+console.log(d < 98);
+console.log(typeof d);
+let oob: number | undefined = "a".codePointAt(9);
+console.log(oob === undefined);
+console.log(oob === 97);
+console.log(oob < 98);
+console.log(oob > 1);
+console.log(typeof oob);
+let cp: number | undefined = "a".codePointAt(0);
+console.log(cp === 97);
+console.log(cp !== 97);
+console.log(cp < 98);
+console.log(typeof cp);
+let s: string | undefined = "x";
+console.log(s === "x");
+console.log(s !== "x");
+console.log(s === "y");
+console.log(s === 97);
+console.log(typeof s);
+let t: string | undefined = undefined;
+console.log(t === undefined);
+console.log(t === "x");
+console.log(s === t);
+console.log(typeof t);
+"#;
+    std::fs::write(&file, src).unwrap();
+    let run_tier = |tier: &str| {
+        let out = Command::new(bin)
+            .args(["run", file.to_str().unwrap(), "--tier", tier])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "--tier {tier}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let t0 = run_tier("t0");
+    assert_eq!(t0, run_tier("d0"));
+    assert_eq!(t0, run_tier("clif"));
+    if let Some(node) = node_path() {
+        let out = Command::new(node).arg(&file).output().unwrap();
+        assert!(
+            out.status.success(),
+            "node: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(t0, String::from_utf8_lossy(&out.stdout));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn any_typeof_and_dynamic_method_tiers() {
+    // typeof on a genuinely dynamic `any` value is classified by the T0
+    // oracle (and D0) including the codePointAt marker; the sealed LIR tier
+    // keeps an explicit Err because it has no runtime tags. A dynamic `any`
+    // receiver holding a callable field is callable in T0/D0.
+    let bin = env!("CARGO_BIN_EXE_anagama");
+    let dir = std::env::temp_dir().join(format!("anagama-any-dyn-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("prog.ts");
+    let src = r#"function what(x: any): string { return typeof x; }
+console.log(what(1));
+console.log(what("a"));
+console.log(what(true));
+console.log(what(null));
+console.log(what(undefined));
+let a: any = "a".codePointAt(9);
+console.log(typeof a);
+console.log(a === 97);
+let b: any = "a".codePointAt(0);
+console.log(typeof b);
+console.log(b === 97);
+const o: any = { base: 10, add(x: number): number { return this.base + x; } };
+console.log(o.add(5));
+const box: any = { f: (x: number): number => x * 2 };
+console.log(box.f(21));
+"#;
+    std::fs::write(&file, src).unwrap();
+    let run_tier = |tier: &str| {
+        let out = Command::new(bin)
+            .args(["run", file.to_str().unwrap(), "--tier", tier])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "--tier {tier}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let t0 = run_tier("t0");
+    assert_eq!(t0, run_tier("d0"));
+    if let Some(node) = node_path() {
+        let out = Command::new(node).arg(&file).output().unwrap();
+        assert!(
+            out.status.success(),
+            "node: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(t0, String::from_utf8_lossy(&out.stdout));
+    }
+    let typeof_file = dir.join("typeof.ts");
+    std::fs::write(
+        &typeof_file,
+        "export function f(x: any): string { return typeof x; }\nconsole.log(f(1));\n",
+    )
+    .unwrap();
+    let clif = Command::new(bin)
+        .args(["run", typeof_file.to_str().unwrap(), "--tier", "clif"])
+        .output()
+        .unwrap();
+    assert!(!clif.status.success(), "clif must explicitly Err");
+    assert!(
+        String::from_utf8_lossy(&clif.stderr).contains("typeof on any is T0-only"),
+        "unexpected clif error: {}",
+        String::from_utf8_lossy(&clif.stderr)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

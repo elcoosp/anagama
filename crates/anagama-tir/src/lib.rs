@@ -504,6 +504,11 @@ pub enum Op {
     /// the runtime value is an object carrying the Error shape (the T0
     /// stand-in for the Error prototype). The sealed LIR tier rejects it.
     IsError(u32),
+    /// T0-only dynamic `typeof` on an `any`-typed value: returns the
+    /// runtime type name (the undefined marker/sentinel maps to
+    /// `"undefined"`). The sealed LIR tier has no runtime tags and rejects
+    /// it explicitly.
+    TypeOfDyn(u32),
 }
 
 /// PAH56: reserved quiet-NaN payload that carries JS `undefined` in a
@@ -946,6 +951,7 @@ fn collect_used(op: &Op, out: &mut Vec<u32>) {
         | Op::IterToArray(a)
         | Op::NumPred(a, _)
         | Op::IsError(a)
+        | Op::TypeOfDyn(a)
         | Op::Print { value: a, .. } => out.push(*a),
         Op::Call { args, .. } => out.extend(args.iter().copied()),
         Op::CallValue { args, this, .. } => {

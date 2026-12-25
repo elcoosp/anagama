@@ -258,6 +258,15 @@ fn numeric_void_union(ty: &Ty) -> bool {
             && ms.iter().all(|m| matches!(m, Ty::Num | Ty::Void)))
 }
 
+/// A `string | undefined` scalar union. Both arms are Ptr values (the
+/// `undefined` sentinel is a distinct Ptr), so StrEq/PtrEq consumers work.
+fn str_void_union(ty: &Ty) -> bool {
+    matches!(ty, Ty::Union(ms)
+        if !ms.is_empty()
+            && ms.contains(&Ty::Void)
+            && ms.iter().all(|m| matches!(m, Ty::Str | Ty::Void)))
+}
+
 /// PAH61: a load from this slot is always numeric-or-undefined (never a
 /// pointer such as a string), so it can be tagged as maybe-marker at the
 /// load. `Any` is excluded: it may hold pointers that must not be treated
@@ -1524,7 +1533,15 @@ impl<'a> FnLower<'a> {
                 if name == "null" {
                     Ok(self.emit(Op::ConstNull, true))
                 } else if name == "undefined" {
-                    Ok(self.emit(Op::ConstUndef, true))
+                    // A `number | undefined` slot carries undefined as the
+                    // reserved NaN marker so numeric comparisons stay F64.
+                    if matches!(expected, Some(t) if numeric_void_union(t)) {
+                        let v = self.marker_const();
+                        self.mark_undef(v);
+                        Ok(v)
+                    } else {
+                        Ok(self.emit(Op::ConstUndef, true))
+                    }
                 } else {
                     match env_get(env, name) {
                         Some((_, id)) => Ok(self.read_ident(name, id)),
@@ -1743,6 +1760,19 @@ impl<'a> FnLower<'a> {
                     let v = self.lower_expr(env, inner, None)?;
                     let flag = self.is_undef_value(v);
                     return self.lower_typeof_maybe_undef_num(flag);
+                }
+                // A `string | undefined` union: the undefined sentinel is
+                // a Ptr, so typeof branches on pointer identity like Str.
+                if str_void_union(&ity) {
+                    let v = self.lower_expr(env, inner, None)?;
+                    return self.lower_typeof_str(v);
+                }
+                // T0 oracle: a genuinely dynamic `any` value is classified
+                // at run time by the interpreter (the sealed LIR tier has
+                // no runtime tags and rejects TypeOfDyn explicitly).
+                if ity == Ty::Any {
+                    let v = self.lower_expr(env, inner, None)?;
+                    return Ok(self.emit(Op::TypeOfDyn(v), true));
                 }
                 // Other types are folded statically; keep the operand's
                 // effects.
@@ -2262,11 +2292,97 @@ impl<'a> FnLower<'a> {
                     }
                 }
             }
-            if matches!(ta, Ty::Union(_)) || matches!(tb, Ty::Union(_)) {
-                return Err(
-                    "equality on union operands unsupported in sealed tier (no runtime tags)"
-                        .into(),
-                );
+            if op == BinOpKind::Eq || op == BinOpKind::Ne {
+                // string | undefined vs a string (or another str|undefined):
+                // both are Ptr values, so value equality is StrEq.
+                let a_sv = str_void_union(&ta);
+                let b_sv = str_void_union(&tb);
+                if (a_sv && (tb == Ty::Str || b_sv)) || (b_sv && ta == Ty::Str) {
+                    let x = self.lower_expr(env, a, None)?;
+                    let y = self.lower_expr(env, b, None)?;
+                    let eq = self.emit(Op::StrEq(x, y), true);
+                    return Ok(if op == BinOpKind::Eq {
+                        eq
+                    } else {
+                        self.emit(Op::Not(eq), true)
+                    });
+                }
+                // Scalar unions are disjoint from a concrete scalar of the
+                // other class (=== is never true, without coercion).
+                let a_num_void = numeric_void_union(&ta);
+                let b_num_void = numeric_void_union(&tb);
+                let disjoint_scalar = |u: &Ty, other: &Ty| {
+                    let num_void = numeric_void_union(u);
+                    let s_void = str_void_union(u);
+                    match other {
+                        Ty::Num | Ty::Void => s_void,
+                        Ty::Str => num_void,
+                        Ty::Bool | Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_) | Ty::Null => {
+                            num_void || s_void
+                        }
+                        Ty::Any | Ty::Union(_) => false,
+                        _ => false,
+                    }
+                };
+                if disjoint_scalar(&ta, &tb) || disjoint_scalar(&tb, &ta) {
+                    let _ = self.lower_expr(env, a, None)?;
+                    let _ = self.lower_expr(env, b, None)?;
+                    return Ok(self.emit(Op::ConstBool(op == BinOpKind::Ne), true));
+                }
+                // numeric | undefined vs number (or another numeric|undefined):
+                // handled like possibly-undefined numbers via the marker tag.
+                if matches!(ta, Ty::Union(_)) || matches!(tb, Ty::Union(_)) {
+                    let a_nv = a_num_void;
+                    let b_nv = b_num_void;
+                    let other_num = |u_num_void: bool, other: &Ty| {
+                        u_num_void && matches!(other, Ty::Num | Ty::Void)
+                    };
+                    if (a_nv && (other_num(true, &tb) || b_nv))
+                        || (b_nv && matches!(ta, Ty::Num | Ty::Void))
+                    {
+                        let x = self.lower_expr(env, a, None)?;
+                        let y = self.lower_expr(env, b, None)?;
+                        if a_nv {
+                            self.mark_undef(x);
+                        }
+                        if b_nv {
+                            self.mark_undef(y);
+                        }
+                        let flag = |this: &mut Self, id: u32| match this.undef_flag(id) {
+                            Some(f) => f,
+                            None => this.emit(Op::ConstBool(false), true),
+                        };
+                        let fx = flag(self, x);
+                        let fy = flag(self, y);
+                        let num_eq = self.emit(Op::Cmp(CmpOp::Eq, x, y), true);
+                        let yes = self.emit(Op::ConstBool(true), true);
+                        let no = self.emit(Op::ConstBool(false), true);
+                        let both = self.select_val(fx, fy, no, Ty::Bool);
+                        let any = self.select_val(fx, yes, fy, Ty::Bool);
+                        let not_any = self.emit(Op::Not(any), true);
+                        let only_numbers = self.select_val(not_any, num_eq, no, Ty::Bool);
+                        let eq = self.select_val(both, yes, only_numbers, Ty::Bool);
+                        return Ok(if op == BinOpKind::Eq {
+                            eq
+                        } else {
+                            self.emit(Op::Not(eq), true)
+                        });
+                    }
+                    return Err(
+                        "equality on union operands unsupported in sealed tier (no runtime tags)"
+                            .into(),
+                    );
+                }
+            } else if matches!(ta, Ty::Union(_)) || matches!(tb, Ty::Union(_)) {
+                // Relational operators have no union tag either; numeric
+                // number|undefined comparisons fall through to the numeric
+                // path below (undefined is NaN/false), others stay Err.
+                let num_ok = |t: &Ty| matches!(t, Ty::Num) || numeric_void_union(t);
+                if !(num_ok(&ta) && num_ok(&tb)) {
+                    return Err(format!(
+                        "arithmetic/relational on non-number operands ({ta:?}, {tb:?}) unsupported in sealed tier"
+                    ));
+                }
             }
             let x = self.lower_expr(env, a, None)?;
             let y = self.lower_expr(env, b, None)?;
@@ -4006,6 +4122,46 @@ impl<'a> FnLower<'a> {
                         obj: ov,
                         shape: sid,
                         offset: off,
+                    },
+                    true,
+                );
+                let mut vals = Vec::new();
+                for a in args {
+                    vals.push(self.lower_expr(env, a, None)?);
+                }
+                return Ok(self.emit(
+                    Op::CallValue {
+                        func: fv,
+                        args: vals,
+                        this: Some(ov),
+                    },
+                    true,
+                ));
+            }
+            // A genuinely dynamic `any` receiver may hold an object with a
+            // callable field (or a method). T0 looks the field up at run
+            // time and calls the resulting function value with the receiver
+            // as `this`.
+            if matches!(self.infer(env, obj), Ty::Any)
+                && !matches!(
+                    m.as_str(),
+                    "get"
+                        | "set"
+                        | "add"
+                        | "has"
+                        | "delete"
+                        | "clear"
+                        | "forEach"
+                        | "keys"
+                        | "values"
+                        | "entries"
+                )
+            {
+                let ov = self.lower_expr(env, obj, None)?;
+                let fv = self.emit(
+                    Op::FieldGetDyn {
+                        obj: ov,
+                        name: m.clone(),
                     },
                     true,
                 );
