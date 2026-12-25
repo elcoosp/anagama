@@ -504,12 +504,52 @@ pub enum Op {
     /// the runtime value is an object carrying the Error shape (the T0
     /// stand-in for the Error prototype). The sealed LIR tier rejects it.
     IsError(u32),
-    /// T0-only dynamic `typeof` on an `any`-typed value: returns the
-    /// runtime type name (the undefined marker/sentinel maps to
-    /// `"undefined"`). The sealed LIR tier has no runtime tags and rejects
-    /// it explicitly.
+    /// Dynamic `typeof` on an `any`/mixed-union value: returns the runtime
+    /// type name (the undefined marker/sentinel maps to `"undefined"`).
+    /// T0 classifies its tagged `Value`; the sealed tiers decode the
+    /// NaN-boxed runtime tag.
     TypeOfDyn(u32),
+    /// Box a concrete value into the NaN-tagged dynamic representation used
+    /// by `Any` and mixed scalar-union slots. `kind` is a `DYN_KIND_*`
+    /// code. T0 is identity (its `Value` already carries the kind).
+    BoxDyn {
+        kind: u8,
+        value: u32,
+    },
+    /// Strict equality (`===`) on two dynamically represented values.
+    EqDyn(u32, u32),
+    /// `Object.is` SameValue on two dynamically represented values.
+    SameValueDyn(u32, u32),
+    /// Array element read on a dynamically represented receiver
+    /// (`any[number]`); a non-array or out-of-range receiver yields
+    /// `undefined`.
+    DynIndex {
+        obj: u32,
+        idx: u32,
+    },
 }
+
+/// Dynamic-slot box kinds for [`Op::BoxDyn`].
+pub const DYN_KIND_NUM: u8 = 0;
+pub const DYN_KIND_STR: u8 = 1;
+pub const DYN_KIND_ARR: u8 = 2;
+pub const DYN_KIND_OBJ: u8 = 3;
+pub const DYN_KIND_BOOL: u8 = 4;
+pub const DYN_KIND_NULL: u8 = 5;
+pub const DYN_KIND_UNDEF: u8 = 6;
+
+/// PAH62: NaN-boxed dynamic value tags. The top 16 bits select the kind and
+/// the low 48 bits carry the payload (heap pointer or bool bit). Ordinary
+/// numbers occupy every other bit pattern; NaN results are canonicalized so
+/// an untagged word is always a number. The undefined marker keeps its
+/// PAH56 payload (0x7ff8_0000_0000_0001), which is outside the tag prefixes.
+pub const DYN_TAG_MASK: u64 = 0xFFFF_0000_0000_0000;
+pub const DYN_PAYLOAD_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
+pub const DYN_TAG_STR: u64 = 0x7ff9_0000_0000_0000;
+pub const DYN_TAG_ARR: u64 = 0x7ffa_0000_0000_0000;
+pub const DYN_TAG_OBJ: u64 = 0x7ffb_0000_0000_0000;
+pub const DYN_TAG_BOOL: u64 = 0x7ffc_0000_0000_0000;
+pub const DYN_TAG_NULL: u64 = 0x7ffd_0000_0000_0000;
 
 /// PAH56: reserved quiet-NaN payload that carries JS `undefined` in a
 /// bare F64 slot (object field / array element). All other numeric NaNs
@@ -843,9 +883,16 @@ fn collect_used(op: &Op, out: &mut Vec<u32>) {
         | Op::StrEq(a, b)
         | Op::PtrEq(a, b)
         | Op::ObjectIsNum(a, b)
-        | Op::SameBits(a, b) => {
+        | Op::SameBits(a, b)
+        | Op::EqDyn(a, b)
+        | Op::SameValueDyn(a, b) => {
             out.push(*a);
             out.push(*b);
+        }
+        Op::BoxDyn { value, .. } => out.push(*value),
+        Op::DynIndex { obj, idx } => {
+            out.push(*obj);
+            out.push(*idx);
         }
         Op::ObjectKeys { obj, .. } => out.push(*obj),
         Op::ObjectIntegrity { obj, .. } => out.push(*obj),

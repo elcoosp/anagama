@@ -2458,6 +2458,27 @@ impl<'m> Vm<'m> {
         }
     }
 
+    /// JS strict equality (`===`) on dynamic values: same-kind primitives
+    /// compare by value (NaN unequal, ±0 equal), objects/arrays/functions by
+    /// identity, and distinct kinds are never equal.
+    fn strict_eq_value(a: &Value, b: &Value) -> bool {
+        match (a, b) {
+            (Value::Num(x), Value::Num(y)) => x == y,
+            (Value::Bool(x), Value::Bool(y)) => x == y,
+            (Value::Str(x), Value::Str(y)) => js_units(x) == js_units(y),
+            (Value::Null, Value::Null) => true,
+            (Value::Void | Value::Hole, Value::Void | Value::Hole) => true,
+            (Value::Obj { fields: x, .. }, Value::Obj { fields: y, .. }) => Rc::ptr_eq(x, y),
+            (Value::Arr(x), Value::Arr(y)) => Rc::ptr_eq(x, y),
+            (Value::Fn(x), Value::Fn(y)) => Rc::ptr_eq(x, y),
+            (Value::ObjRt { rref: x, .. }, Value::ObjRt { rref: y, .. }) => x == y,
+            (Value::BigInt(x), Value::BigInt(y)) => x == y,
+            (Value::Map(x), Value::Map(y)) => Rc::ptr_eq(x, y),
+            (Value::Set(x), Value::Set(y)) => Rc::ptr_eq(x, y),
+            _ => false,
+        }
+    }
+
     /// SameValueZero, the Map/Set key equality: like SameValue except
     /// +0 and -0 are equal.
     fn same_value_zero(a: &Value, b: &Value) -> bool {
@@ -4273,6 +4294,44 @@ impl<'m> Vm<'m> {
                 };
                 let name = if is_undef { "undefined" } else { v.kind_name() };
                 set(Value::Str(name.to_string()), vals);
+            }
+            Op::BoxDyn { value, .. } => {
+                // T0 Values already carry their kind; the tag is a sealed
+                // LIR representation detail.
+                set(vals[*value as usize].clone(), vals);
+            }
+            Op::EqDyn(a, b) | Op::SameValueDyn(a, b) => {
+                let undef_like = |v: &Value| match v {
+                    Value::Void | Value::Hole => true,
+                    Value::Num(n) => n.to_bits() == UNDEF_NUM_BITS,
+                    _ => false,
+                };
+                let x = &vals[*a as usize];
+                let y = &vals[*b as usize];
+                let r = match (undef_like(x), undef_like(y)) {
+                    (true, true) => true,
+                    (true, false) | (false, true) => false,
+                    _ if matches!(&inst.op, Op::EqDyn(..)) => Self::strict_eq_value(x, y),
+                    _ => Self::same_value(x, y),
+                };
+                set(Value::Bool(r), vals);
+            }
+            Op::DynIndex { obj, idx } => {
+                let o = vals[*obj as usize].clone();
+                let i = vals[*idx as usize].as_num()?;
+                let r = if i >= 0.0 && i.fract() == 0.0 {
+                    let ii = i as usize;
+                    match &o {
+                        Value::Arr(a) => a.borrow().elems.get(ii).cloned().unwrap_or(Value::Void),
+                        Value::Str(s) => {
+                            utf16_char_at(s, ii).map(Value::Str).unwrap_or(Value::Void)
+                        }
+                        _ => Value::Void,
+                    }
+                } else {
+                    Value::Void
+                };
+                set(r, vals);
             }
             Op::IsError(v) => {
                 // T0 builtin Error identity: the Error shape is the

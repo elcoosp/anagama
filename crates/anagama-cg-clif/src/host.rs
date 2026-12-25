@@ -753,6 +753,93 @@ pub extern "C" fn anagama_typeof_arridx(flag: i64, code: i64) -> i64 {
     alloc_str_bytes(s)
 }
 
+/// PAH62: classify a NaN-boxed dynamic value into its JS typeof name.
+#[unsafe(no_mangle)]
+pub extern "C" fn anagama_typeof_dyn(v: i64) -> i64 {
+    use anagama_lir::DynKind::*;
+    let s = match anagama_lir::dyn_kind(v) {
+        Num => b"number".as_slice(),
+        Str => b"string".as_slice(),
+        Arr | Obj | Null => b"object".as_slice(),
+        Bool => b"boolean".as_slice(),
+        Undef => b"undefined".as_slice(),
+    };
+    alloc_str_bytes(s)
+}
+
+/// PAH62: strict equality / SameValue on two NaN-boxed dynamic values.
+fn dyn_compare(a: i64, b: i64, same: bool) -> bool {
+    use anagama_lir::DynKind::*;
+    match (anagama_lir::dyn_kind(a), anagama_lir::dyn_kind(b)) {
+        (Num, Num) => {
+            let x = f64::from_bits(a as u64);
+            let y = f64::from_bits(b as u64);
+            if same {
+                (x.is_nan() && y.is_nan()) || x.to_bits() == y.to_bits()
+            } else {
+                x == y
+            }
+        }
+        (Str, Str) => {
+            let sa = str_string(anagama_lir::dyn_tag_payload(a) as i64);
+            let sb = str_string(anagama_lir::dyn_tag_payload(b) as i64);
+            anagama_lir::str_eq_units(&sa, &sb)
+        }
+        (Arr, Arr) | (Obj, Obj) | (Bool, Bool) => {
+            anagama_lir::dyn_tag_payload(a) == anagama_lir::dyn_tag_payload(b)
+        }
+        (Null, Null) | (Undef, Undef) => true,
+        _ => false,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn anagama_eq_dyn(a: i64, b: i64) -> i64 {
+    dyn_compare(a, b, false) as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn anagama_same_value_dyn(a: i64, b: i64) -> i64 {
+    dyn_compare(a, b, true) as i64
+}
+
+/// PAH62: `any[index]` as an array read (string receivers yield their
+/// character; other kinds yield undefined).
+#[unsafe(no_mangle)]
+pub extern "C" fn anagama_dyn_index(v: i64, idx: i64) -> f64 {
+    use anagama_lir::DynKind::*;
+    let undef = f64::from_bits(anagama_lir::dyn_undef_bits() as u64);
+    match anagama_lir::dyn_kind(v) {
+        Arr => {
+            let ptr = anagama_lir::dyn_tag_payload(v) as *const i64;
+            if idx < 0 {
+                return undef;
+            }
+            let len = unsafe { *ptr };
+            if idx < len {
+                let bits = unsafe { *ptr.add(idx as usize + 1) } as u64;
+                f64::from_bits(bits)
+            } else {
+                undef
+            }
+        }
+        Str => {
+            if idx < 0 {
+                return undef;
+            }
+            let s = str_string(anagama_lir::dyn_tag_payload(v) as i64);
+            match anagama_lir::utf16_char_at(&s, idx as usize) {
+                Some(ch) => {
+                    let p = alloc_str_bytes(ch.as_bytes());
+                    f64::from_bits(anagama_lir::dyn_box_str(p) as u64)
+                }
+                None => undef,
+            }
+        }
+        _ => undef,
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn anagama_pow_f(a: f64, b: f64) -> f64 {
     // Batch PAH3 (D11): JS pow semantics (NaN exponent -> NaN;

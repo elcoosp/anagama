@@ -275,6 +275,40 @@ fn f64_num_load(ty: &Ty) -> bool {
     matches!(ty, Ty::Num) || numeric_void_union(ty)
 }
 
+fn union_all(ms: &[Ty], f: impl Fn(&Ty) -> bool) -> bool {
+    !ms.is_empty() && ms.iter().all(f)
+}
+
+/// PAH62: dynamic slots (`Any` and mixed scalar unions) use the NaN-boxed
+/// representation. The existing untagged families (numeric/string void
+/// unions, homogeneous unions) keep their raw representation.
+fn is_tagged_dyn(ty: &Ty) -> bool {
+    match ty {
+        Ty::Any => true,
+        Ty::Union(ms) => {
+            if numeric_void_union(ty) || str_void_union(ty) {
+                return false;
+            }
+            let representable = union_all(ms, |m| {
+                matches!(
+                    m,
+                    Ty::Num | Ty::Str | Ty::Bool | Ty::Null | Ty::Void | Ty::Obj(_) | Ty::Arr(_)
+                )
+            });
+            if !representable {
+                return false;
+            }
+            let homogeneous = union_all(ms, |m| matches!(m, Ty::Num))
+                || union_all(ms, |m| matches!(m, Ty::Str))
+                || union_all(ms, |m| matches!(m, Ty::Bool))
+                || union_all(ms, |m| matches!(m, Ty::Obj(_) | Ty::Arr(_) | Ty::Null))
+                || union_all(ms, |m| matches!(m, Ty::Void));
+            !homogeneous
+        }
+        _ => false,
+    }
+}
+
 /// T0 Error constructors: built as a static Error shape so
 /// `catch (e) { e.message }` is a normal field read. The shape carries
 /// the Error prototype surface T0 can express (`stack`, `cause`); the
@@ -797,6 +831,8 @@ impl<'a> FnLower<'a> {
             Expr::Ident(n) => {
                 if n == "null" {
                     Ty::Null
+                } else if n == "undefined" && env_get(env, n).is_none() {
+                    Ty::Void
                 } else if matches!(n.as_str(), "NaN" | "Infinity") && env_get(env, n).is_none() {
                     // Batch OJ: global numeric constants.
                     Ty::Num
@@ -1436,6 +1472,16 @@ impl<'a> FnLower<'a> {
     }
 
     fn default_const(&mut self, ty: &Ty) -> u32 {
+        if is_tagged_dyn(ty) {
+            let v = self.emit(Op::ConstUndef, true);
+            return self.emit(
+                Op::BoxDyn {
+                    kind: anagama_tir::DYN_KIND_UNDEF,
+                    value: v,
+                },
+                true,
+            );
+        }
         match ty {
             Ty::Str => self.emit(Op::ConstStr(String::new()), true),
             Ty::Bool | Ty::Obj(_) | Ty::Arr(_) | Ty::Union(_) => {
@@ -1768,9 +1814,14 @@ impl<'a> FnLower<'a> {
                     return self.lower_typeof_str(v);
                 }
                 // T0 oracle: a genuinely dynamic `any` value is classified
-                // at run time by the interpreter (the sealed LIR tier has
-                // no runtime tags and rejects TypeOfDyn explicitly).
+                // at run time by the interpreter.
                 if ity == Ty::Any {
+                    let v = self.lower_expr(env, inner, None)?;
+                    return Ok(self.emit(Op::TypeOfDyn(v), true));
+                }
+                // PAH62: mixed scalar unions share the NaN-boxed dynamic
+                // representation, so typeof decodes the runtime tag.
+                if is_tagged_dyn(&ity) {
                     let v = self.lower_expr(env, inner, None)?;
                     return Ok(self.emit(Op::TypeOfDyn(v), true));
                 }
@@ -1969,6 +2020,17 @@ impl<'a> FnLower<'a> {
                     let ii = self.emit(Op::ToInt(iv), true);
                     return Ok(self.emit(Op::StrChar { src: ov, idx: ii }, true));
                 }
+                if is_tagged_dyn(&oty) {
+                    Self::check_static_index(idx)?;
+                    let iv = self.lower_expr(env, idx, Some(&Ty::Num))?;
+                    return Ok(self.emit(
+                        Op::DynIndex {
+                            obj: ov,
+                            idx: iv,
+                        },
+                        true,
+                    ));
+                }
                 Self::check_static_index(idx)?;
                 let iv = self.lower_expr(env, idx, Some(&Ty::Num))?;
                 match oty {
@@ -2003,10 +2065,12 @@ impl<'a> FnLower<'a> {
                 };
                 let mut vals = Vec::new();
                 for el in elems {
+                    let ety = self.infer(env, el);
                     let v = self.lower_expr(env, el, elem_ty.as_ref())?;
-                    // PAH56: bare F64 element slots hold the marker or a
-                    // canonical NaN only.
+                    // PAH56/62: bare F64 element slots hold the marker or a
+                    // canonical NaN only; dynamic slots tag their value.
                     vals.push(match &elem_ty {
+                        Some(t) if is_tagged_dyn(t) => self.box_dyn(v, &ety)?,
                         Some(t) if f64_slot(t) => self.slot_encode(v),
                         _ => v,
                     });
@@ -2029,7 +2093,13 @@ impl<'a> FnLower<'a> {
                     )?;
                     return Ok(self.emit(Op::JsonParse { shape: sid, src }, true));
                 }
+                let ity = self.infer(env, inner);
                 let v = self.lower_expr(env, inner, Some(&ty))?;
+                let v = if is_tagged_dyn(&ty) {
+                    self.box_dyn(v, &ity)?
+                } else {
+                    v
+                };
                 let kind = match &ty {
                     Ty::Num => "number",
                     Ty::Str => "string",
@@ -2104,11 +2174,13 @@ impl<'a> FnLower<'a> {
         let mut vals = Vec::new();
         for (fname, fty) in &shape_fields {
             match given.iter().find(|(n, _, _)| n == fname) {
-                Some((_, _, e)) => {
+                Some((_, t, e)) => {
                     let v = self.lower_expr(env, e, Some(fty))?;
-                    // PAH56: bare F64 field slots hold the marker or a
-                    // canonical NaN only.
-                    vals.push(if f64_slot(fty) {
+                    // PAH56/62: bare F64 field slots hold the marker or a
+                    // canonical NaN only; dynamic slots tag their value.
+                    vals.push(if is_tagged_dyn(fty) {
+                        self.box_dyn(v, t)?
+                    } else if f64_slot(fty) {
                         self.slot_encode(v)
                     } else {
                         v
@@ -2207,6 +2279,22 @@ impl<'a> FnLower<'a> {
                     return Ok(self.emit(Op::ConstBool(op == BinOpKind::Ne), true));
                 }
             }
+            if (op == BinOpKind::Eq || op == BinOpKind::Ne)
+                && (is_tagged_dyn(&ta) || is_tagged_dyn(&tb))
+            {
+                // PAH62: mixed scalar unions / any compare through the
+                // runtime tags (NaN-boxed strings, bools, null, numbers).
+                let x = self.lower_expr(env, a, None)?;
+                let y = self.lower_expr(env, b, None)?;
+                let x = self.box_dyn(x, &ta)?;
+                let y = self.box_dyn(y, &tb)?;
+                let eq = self.emit(Op::EqDyn(x, y), true);
+                return Ok(if op == BinOpKind::Eq {
+                    eq
+                } else {
+                    self.emit(Op::Not(eq), true)
+                });
+            }
             if op == BinOpKind::Eq || op == BinOpKind::Ne {
                 let a_null = ta == Ty::Null;
                 let b_null = tb == Ty::Null;
@@ -2281,7 +2369,7 @@ impl<'a> FnLower<'a> {
                         }
                         return Ok(self.emit(Op::ConstBool(op == BinOpKind::Ne), true));
                     }
-                    if matches!(ty, Ty::Any | Ty::Union(_)) {
+                    if matches!(ty, Ty::Any | Ty::Union(_) | Ty::Void) {
                         let v = self.lower_expr(env, e, None)?;
                         let eq = self.is_undef_value(v);
                         return Ok(if op == BinOpKind::Eq {
@@ -2291,6 +2379,17 @@ impl<'a> FnLower<'a> {
                         });
                     }
                 }
+            }
+            if (op == BinOpKind::Eq || op == BinOpKind::Ne) && (ta == Ty::Void || tb == Ty::Void) {
+                // `undefined === undefined`, or a statically-void operand
+                // against a concrete non-undefined value.
+                let _ = self.lower_expr(env, a, None)?;
+                let _ = self.lower_expr(env, b, None)?;
+                let eq = ta == Ty::Void && tb == Ty::Void;
+                return Ok(self.emit(
+                    Op::ConstBool(if op == BinOpKind::Eq { eq } else { !eq }),
+                    true,
+                ));
             }
             if op == BinOpKind::Eq || op == BinOpKind::Ne {
                 // string | undefined vs a string (or another str|undefined):
@@ -2685,6 +2784,56 @@ impl<'a> FnLower<'a> {
                 self.select_num(flag, marker, norm)
             }
             None => norm,
+        }
+    }
+
+    /// PAH62: box a concrete value into the NaN-tagged dynamic slot
+    /// representation. Values already in a dynamic representation pass
+    /// through unchanged; T0-only kinds are passed through for the T0
+    /// interpreter and rejected by their own sealed-tier ops.
+    fn box_dyn(&mut self, v: u32, from: &Ty) -> Result<u32, String> {
+        let boxed =
+            |this: &mut Self, kind: u8, v: u32| this.emit(Op::BoxDyn { kind, value: v }, true);
+        match from {
+            Ty::Any => Ok(v),
+            Ty::Num => Ok(self.slot_encode(v)),
+            Ty::Str => Ok(boxed(self, anagama_tir::DYN_KIND_STR, v)),
+            Ty::Arr(_) => Ok(boxed(self, anagama_tir::DYN_KIND_ARR, v)),
+            Ty::Obj(_) => Ok(boxed(self, anagama_tir::DYN_KIND_OBJ, v)),
+            Ty::Bool => Ok(boxed(self, anagama_tir::DYN_KIND_BOOL, v)),
+            Ty::Null => Ok(boxed(self, anagama_tir::DYN_KIND_NULL, v)),
+            Ty::Void => Ok(boxed(self, anagama_tir::DYN_KIND_UNDEF, v)),
+            Ty::Union(ms) => {
+                if is_tagged_dyn(from) || numeric_void_union(from) {
+                    Ok(v)
+                } else if union_all(ms, |m| matches!(m, Ty::Num)) {
+                    Ok(self.slot_encode(v))
+                } else if union_all(ms, |m| matches!(m, Ty::Str)) {
+                    Ok(boxed(self, anagama_tir::DYN_KIND_STR, v))
+                } else if union_all(ms, |m| matches!(m, Ty::Bool)) {
+                    Ok(boxed(self, anagama_tir::DYN_KIND_BOOL, v))
+                } else if union_all(ms, |m| matches!(m, Ty::Void)) {
+                    Ok(boxed(self, anagama_tir::DYN_KIND_UNDEF, v))
+                } else {
+                    Err(format!(
+                        "value of type {from:?} cannot flow into a dynamic slot in sealed tier"
+                    ))
+                }
+            }
+            // T0-only values (functions, collections) keep T0's dynamic
+            // behaviour; the sealed tiers reject those producers/consumers
+            // at their own explicit Errs.
+            Ty::Fn(_) | Ty::Map | Ty::Set | Ty::Iter(_) => Ok(v),
+        }
+    }
+
+    /// Box `v` only when the destination slot uses the tagged dynamic
+    /// representation.
+    fn coerce_dyn(&mut self, v: u32, from: &Ty, to: &Ty) -> Result<u32, String> {
+        if is_tagged_dyn(to) {
+            self.box_dyn(v, from)
+        } else {
+            Ok(v)
         }
     }
 
@@ -3561,6 +3710,18 @@ impl<'a> FnLower<'a> {
                     }
                     return Ok(self.emit(Op::ConstBool(false), true));
                 }
+                let dyn_repr = |t: &Ty| {
+                    is_tagged_dyn(t)
+                        || numeric_void_union(t)
+                        || matches!(t, Ty::Union(ms) if union_all(ms, |m| matches!(m, Ty::Num | Ty::Str | Ty::Bool | Ty::Void)))
+                };
+                if dyn_repr(&ta) || dyn_repr(&tb) {
+                    let x = self.lower_expr(env, &args[0], None)?;
+                    let y = self.lower_expr(env, &args[1], None)?;
+                    let x = self.box_dyn(x, &ta)?;
+                    let y = self.box_dyn(y, &tb)?;
+                    return Ok(self.emit(Op::SameValueDyn(x, y), true));
+                }
                 return Err("Object.is on union/any operands unsupported in sealed tier".into());
             }
             // Batch PAH48: Object integrity statics (T0 runtime
@@ -4426,7 +4587,13 @@ impl<'a> FnLower<'a> {
             }
             for (i, a) in args.iter().enumerate() {
                 let exp = ptys.get(i);
+                let aty = self.infer(env, a);
                 let mut v = self.lower_expr(env, a, exp)?;
+                if let Some(e) = exp
+                    && is_tagged_dyn(e)
+                {
+                    v = self.box_dyn(v, &aty)?;
+                }
                 // PAH61: a direct Num argument carrying the marker is
                 // encoded at the call boundary; the callee's marked Param
                 // (see undef_call_summary) decodes the same tag.
@@ -4534,6 +4701,7 @@ impl<'a> FnLower<'a> {
                 ));
             }
             let dval = self.lower_expr(&mut env_d, e, Some(&pty))?;
+            let dval = self.coerce_dyn(dval, &dt, &pty)?;
             if env_d
                 .iter()
                 .any(|(n, v)| env_get(&pre, n).map(|(_, id)| id) != Some(v.1))
@@ -4762,9 +4930,9 @@ impl<'a> FnLower<'a> {
                 let declared = ty.as_ref().map(|t| self.resolve(t));
                 let init_ty = self.infer(env, init);
                 let vty = match declared.clone() {
-                    Some(Ty::Any) if matches!(init_ty, Ty::Fn(_)) => init_ty,
+                    Some(Ty::Any) if matches!(init_ty, Ty::Fn(_)) => init_ty.clone(),
                     Some(t) => t,
-                    None => init_ty,
+                    None => init_ty.clone(),
                 };
                 // A binding captured by a nested closure lives in a
                 // one-element box so both sides observe updates. The box is
@@ -4801,6 +4969,7 @@ impl<'a> FnLower<'a> {
                         }
                     };
                     let v = self.lower_expr(env, init, Some(&vty))?;
+                    let v = self.coerce_dyn(v, &init_ty, &vty)?;
                     let zero = self.emit(Op::ConstNum(0.0), true);
                     self.emit(
                         Op::ArraySet {
@@ -4815,6 +4984,7 @@ impl<'a> FnLower<'a> {
                     return Ok(Flow::Falls);
                 }
                 let v = self.lower_expr(env, init, Some(&vty))?;
+                let v = self.coerce_dyn(v, &init_ty, &vty)?;
                 // A lexical declaration that collides with a slot-backed
                 // outer binding shadows it for the rest of the block
                 // (catch-parameter shadowing is handled at the region).
@@ -4835,11 +5005,12 @@ impl<'a> FnLower<'a> {
                             .ok_or_else(|| format!("assign to unknown {name}"))?;
                         let value_ty = self.infer(env, value);
                         let ty = if ty == Ty::Any && matches!(value_ty, Ty::Fn(_)) {
-                            value_ty
+                            value_ty.clone()
                         } else {
                             ty
                         };
                         let v = self.lower_expr(env, value, Some(&ty))?;
+                        let v = self.coerce_dyn(v, &value_ty, &ty)?;
                         self.write_ident(env, name, ty, v);
                     }
                     Expr::Member(obj, field) => {
@@ -4854,10 +5025,13 @@ impl<'a> FnLower<'a> {
                             .ok_or_else(|| format!("no field {field}"))?
                             as u32;
                         let fty = self.sb.shape(sid).field_ty(field).unwrap_or(Ty::Any);
+                        let value_ty = self.infer(env, value);
                         let ov = self.lower_expr(env, obj, None)?;
                         let v = self.lower_expr(env, value, Some(&fty))?;
-                        // PAH56: keep a bare F64 field slot unambiguous.
-                        let v = if f64_slot(&fty) {
+                        // PAH56/62: keep a bare F64 field slot unambiguous.
+                        let v = if is_tagged_dyn(&fty) {
+                            self.box_dyn(v, &value_ty)?
+                        } else if f64_slot(&fty) {
                             self.slot_encode(v)
                         } else {
                             v
@@ -4878,11 +5052,14 @@ impl<'a> FnLower<'a> {
                             return Err("index assignment on non-array".into());
                         };
                         Self::check_static_index(idx)?;
+                        let value_ty = self.infer(env, value);
                         let ov = self.lower_expr(env, obj, None)?;
                         let iv = self.lower_expr(env, idx, Some(&Ty::Num))?;
                         let v = self.lower_expr(env, value, Some(&elem))?;
-                        // PAH56: keep a bare F64 element slot unambiguous.
-                        let v = if f64_slot(&elem) {
+                        // PAH56/62: keep a bare F64 element slot unambiguous.
+                        let v = if is_tagged_dyn(&elem) {
+                            self.box_dyn(v, &value_ty)?
+                        } else if f64_slot(&elem) {
                             self.slot_encode(v)
                         } else {
                             v
@@ -4907,7 +5084,10 @@ impl<'a> FnLower<'a> {
             StmtKind::Return(v) => {
                 let rv = match v {
                     Some(e) => {
-                        let val = self.lower_expr(env, e, Some(&self.ret_ty.clone()))?;
+                        let ret_ty = self.ret_ty.clone();
+                        let ety = self.infer(env, e);
+                        let val = self.lower_expr(env, e, Some(&ret_ty))?;
+                        let val = self.coerce_dyn(val, &ety, &ret_ty)?;
                         Some(val)
                     }
                     None => None,

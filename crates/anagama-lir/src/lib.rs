@@ -185,6 +185,65 @@ pub mod op {
     /// numeric conversion. The destination type (`inst.ty()`) selects the
     /// direction; the raw bits are unchanged.
     pub const BITCAST: u8 = 130;
+    /// PAH62: dynamic `typeof` on a NaN-boxed value (a = raw bits, dst Ptr).
+    pub const TYPEOF_DYN: u8 = 131;
+    /// PAH62: strict equality on two NaN-boxed values (dst I64 bool).
+    pub const EQ_DYN: u8 = 132;
+    /// PAH62: SameValue on two NaN-boxed values (dst I64 bool).
+    pub const SAME_VALUE_DYN: u8 = 133;
+    /// PAH62: array element read on a NaN-boxed value (a = raw bits,
+    /// b = canonical I64 index, dst F64 raw element bits).
+    pub const DYN_INDEX: u8 = 134;
+}
+
+/// PAH62: the runtime kind decoded from a NaN-boxed dynamic slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DynKind {
+    Num,
+    Str,
+    Arr,
+    Obj,
+    Bool,
+    Null,
+    Undef,
+}
+
+/// PAH62: classify a raw dynamic-slot word. Undefined is the PAH56 marker
+/// or the Ptr sentinel; the tag prefixes are disjoint from canonical NaN.
+pub fn dyn_kind(bits: i64) -> DynKind {
+    let u = bits as u64;
+    if u == anagama_tir::UNDEF_MARKER_BITS || bits == UNDEF_STR {
+        return DynKind::Undef;
+    }
+    match u & anagama_tir::DYN_TAG_MASK {
+        anagama_tir::DYN_TAG_STR => DynKind::Str,
+        anagama_tir::DYN_TAG_ARR => DynKind::Arr,
+        anagama_tir::DYN_TAG_OBJ => DynKind::Obj,
+        anagama_tir::DYN_TAG_BOOL => DynKind::Bool,
+        anagama_tir::DYN_TAG_NULL => DynKind::Null,
+        _ => DynKind::Num,
+    }
+}
+
+/// PAH62: the 48-bit payload of a tagged dynamic word (the heap/ptr or bool
+/// bit; undefined for untagged numbers).
+pub fn dyn_tag_payload(bits: i64) -> u64 {
+    (bits as u64) & anagama_tir::DYN_PAYLOAD_MASK
+}
+
+/// PAH62: box a pointer/bool payload with a kind tag, or a null tag.
+pub fn dyn_box(tag: u64, payload: u64) -> i64 {
+    (tag | (payload & anagama_tir::DYN_PAYLOAD_MASK)) as i64
+}
+
+/// PAH62: tag a string pointer as a dynamic string value.
+pub fn dyn_box_str(ptr: i64) -> i64 {
+    dyn_box(anagama_tir::DYN_TAG_STR, ptr as u64)
+}
+
+/// PAH62: the undefined marker raw bits (a reserved NaN payload).
+pub fn dyn_undef_bits() -> i64 {
+    anagama_tir::UNDEF_MARKER_BITS as i64
 }
 
 /// The shared JS-regex engine (canonical in `anagama-interp`) so the
@@ -559,16 +618,40 @@ fn lower_function(
     f: &anagama_tir::Function,
     fn_index: &HashMap<String, u32>,
 ) -> Result<LirFunction, String> {
-    // Scalar unions have no single LIR representation in M1 subset.
+    // PAH62: mixed scalar unions now cross call/return boundaries in their
+    // NaN-tagged dynamic representation; homogeneous object unions and the
+    // existing untagged scalar families remain supported. A union with
+    // T0-only members (Map/Set/Iter/Fn) still has no LIR representation.
     for (_, t) in f
         .params
         .iter()
         .chain(std::iter::once(&("ret".into(), f.ret.clone())))
     {
-        if let anagama_tir::Ty::Union(u) = t
-            && u.iter().any(|x| !matches!(x, anagama_tir::Ty::Obj(_)))
-        {
-            return Err("scalar union unsupported in LIR M1 subset".into());
+        if let anagama_tir::Ty::Union(u) = t {
+            let all_obj = u.iter().all(|x| matches!(x, anagama_tir::Ty::Obj(_)));
+            let num_void = u.contains(&anagama_tir::Ty::Void)
+                && u.iter()
+                    .all(|x| matches!(x, anagama_tir::Ty::Num | anagama_tir::Ty::Void));
+            let str_void = u.contains(&anagama_tir::Ty::Void)
+                && u.iter()
+                    .all(|x| matches!(x, anagama_tir::Ty::Str | anagama_tir::Ty::Void));
+            let tagged = !num_void
+                && !str_void
+                && u.iter().all(|x| {
+                    matches!(
+                        x,
+                        anagama_tir::Ty::Num
+                            | anagama_tir::Ty::Str
+                            | anagama_tir::Ty::Bool
+                            | anagama_tir::Ty::Null
+                            | anagama_tir::Ty::Void
+                            | anagama_tir::Ty::Obj(_)
+                            | anagama_tir::Ty::Arr(_)
+                    )
+                });
+            if !all_obj && !tagged {
+                return Err("scalar union unsupported in LIR M1 subset".into());
+            }
         }
     }
     let mut em = LirEmitter::new(f.params.len() as u32);
@@ -692,6 +775,17 @@ fn canon_index(em: &mut LirEmitter, x: u32, dst: u32) {
     let mask = em.alloc_id();
     em.emit(Inst::new(op::SUB_I, LTy::I64, mask, eq, one, 0, 0, 0));
     em.emit(Inst::new(op::OR_I, LTy::I64, dst, ti, mask, 0, 0, 0));
+}
+
+/// PAH62: reinterpret an F64 SSA word as I64 bits for a tag/inspection op.
+fn word64(em: &mut LirEmitter, tymap: &HashMap<u32, LTy>, id: u32) -> u32 {
+    if tymap.get(&id) == Some(&LTy::F64) {
+        let d = em.alloc_id();
+        em.emit(Inst::new(op::COPY, LTy::I64, d, id, 0, 0, 0, 0));
+        d
+    } else {
+        id
+    }
 }
 
 fn lower_inst(
@@ -1160,10 +1254,91 @@ fn lower_inst(
             // implements instanceof over real prototype links.
             return Err("Error instanceof is T0-only (run --tier t0; D0 for dynamic tiers)".into());
         }
-        T::TypeOfDyn(_) => {
-            // T0 classifies the tagged runtime value; the sealed LIR tier
-            // has no runtime tags for an `any` slot.
-            return Err("typeof on any is T0-only (run --tier t0; D0 for dynamic tiers)".into());
+        T::TypeOfDyn(x) => {
+            let lx = a(idmap, *x);
+            let bits = word64(em, tymap, lx);
+            let d = dst_lid(em, idmap, tymap, LTy::Ptr);
+            if d != NO_DST {
+                tir_ty.insert(d, anagama_tir::Ty::Str);
+            }
+            em.emit(Inst::new(op::TYPEOF_DYN, LTy::Ptr, d, bits, 0, 0, 0, 0));
+        }
+        T::BoxDyn { kind, value } => {
+            let lv = a(idmap, *value);
+            let d = dst_lid(em, idmap, tymap, LTy::F64);
+            if d != NO_DST {
+                tir_ty.insert(d, anagama_tir::Ty::Any);
+            }
+            match *kind {
+                anagama_tir::DYN_KIND_NUM => {
+                    // Numbers stay raw; canonicalization is emitted by the
+                    // TIR producer (slot_encode / CanonNan).
+                    em.emit(Inst::new(op::COPY, LTy::F64, d, lv, 0, 0, 0, 0));
+                }
+                anagama_tir::DYN_KIND_STR
+                | anagama_tir::DYN_KIND_ARR
+                | anagama_tir::DYN_KIND_OBJ => {
+                    let tag = match *kind {
+                        anagama_tir::DYN_KIND_STR => anagama_tir::DYN_TAG_STR,
+                        anagama_tir::DYN_KIND_ARR => anagama_tir::DYN_TAG_ARR,
+                        _ => anagama_tir::DYN_TAG_OBJ,
+                    };
+                    let bits = word64(em, tymap, lv);
+                    let m = em.const_int(anagama_tir::DYN_PAYLOAD_MASK as i64).plain().0;
+                    let masked = em.alloc_id();
+                    em.emit(Inst::new(op::AND_I, LTy::I64, masked, bits, m, 0, 0, 0));
+                    let tagc = em.const_int(tag as i64).plain().0;
+                    let tagged = em.alloc_id();
+                    em.emit(Inst::new(op::OR_I, LTy::I64, tagged, masked, tagc, 0, 0, 0));
+                    em.emit(Inst::new(op::COPY, LTy::F64, d, tagged, 0, 0, 0, 0));
+                }
+                anagama_tir::DYN_KIND_BOOL => {
+                    let bits = word64(em, tymap, lv);
+                    let tagc = em.const_int(anagama_tir::DYN_TAG_BOOL as i64).plain().0;
+                    let tagged = em.alloc_id();
+                    em.emit(Inst::new(op::OR_I, LTy::I64, tagged, tagc, bits, 0, 0, 0));
+                    em.emit(Inst::new(op::COPY, LTy::F64, d, tagged, 0, 0, 0, 0));
+                }
+                anagama_tir::DYN_KIND_NULL => {
+                    let c = em
+                        .const_num(f64::from_bits(anagama_tir::DYN_TAG_NULL))
+                        .plain()
+                        .0;
+                    em.emit(Inst::new(op::COPY, LTy::F64, d, c, 0, 0, 0, 0));
+                }
+                anagama_tir::DYN_KIND_UNDEF => {
+                    let c = em.const_num(anagama_tir::undef_marker()).plain().0;
+                    em.emit(Inst::new(op::COPY, LTy::F64, d, c, 0, 0, 0, 0));
+                }
+                _ => return Err(format!("unknown DYN_KIND {kind}")),
+            }
+        }
+        T::EqDyn(x, y) | T::SameValueDyn(x, y) => {
+            let lx = word64(em, tymap, a(idmap, *x));
+            let ly = word64(em, tymap, a(idmap, *y));
+            let d = dst_lid(em, idmap, tymap, LTy::I64);
+            let opc = if matches!(inst.op, T::EqDyn(..)) {
+                op::EQ_DYN
+            } else {
+                op::SAME_VALUE_DYN
+            };
+            em.emit(Inst::new(opc, LTy::I64, d, lx, ly, 0, 0, 0));
+        }
+        T::DynIndex { obj, idx } => {
+            let lo = word64(em, tymap, a(idmap, *obj));
+            let li = a(idmap, *idx);
+            let li = if tymap.get(&li) == Some(&LTy::I64) {
+                li
+            } else {
+                let gi = em.alloc_id();
+                canon_index(em, li, gi);
+                gi
+            };
+            let d = dst_lid(em, idmap, tymap, LTy::F64);
+            if d != NO_DST {
+                tir_ty.insert(d, anagama_tir::Ty::Any);
+            }
+            em.emit(Inst::new(op::DYN_INDEX, LTy::F64, d, lo, li, 0, 0, 0));
         }
         T::FnRef { .. }
         | T::ClosureNew { .. }
@@ -2553,6 +2728,83 @@ impl<'m> RefVm<'m> {
             // PAH56: the raw 8-byte slot representation is already the
             // bit pattern for both F64 and I64, so a reinterpret is a move.
             op::BITCAST => set(vals, inst, get(vals, inst.a)),
+            op::TYPEOF_DYN => {
+                let bits = get(vals, inst.a);
+                let name = match dyn_kind(bits) {
+                    DynKind::Num => "number",
+                    DynKind::Str => "string",
+                    DynKind::Arr | DynKind::Obj | DynKind::Null => "object",
+                    DynKind::Bool => "boolean",
+                    DynKind::Undef => "undefined",
+                };
+                let id = self.alloc(HeapObj::Str(name.to_string()));
+                set(vals, inst, id);
+            }
+            op::EQ_DYN | op::SAME_VALUE_DYN => {
+                let ba = get(vals, inst.a);
+                let bb = get(vals, inst.b);
+                let ka = dyn_kind(ba);
+                let kb = dyn_kind(bb);
+                let same = inst.op == op::SAME_VALUE_DYN;
+                let r = match (ka, kb) {
+                    (DynKind::Num, DynKind::Num) => {
+                        let x = frombits(ba);
+                        let y = frombits(bb);
+                        if same {
+                            x.to_bits() == y.to_bits()
+                        } else {
+                            x == y
+                        }
+                    }
+                    (DynKind::Str, DynKind::Str) => {
+                        let sa = self.str_of(dyn_tag_payload(ba) as i64);
+                        let sb = self.str_of(dyn_tag_payload(bb) as i64);
+                        anagama_interp::js_units(&sa) == anagama_interp::js_units(&sb)
+                    }
+                    (DynKind::Arr, DynKind::Arr) | (DynKind::Obj, DynKind::Obj) => {
+                        dyn_tag_payload(ba) == dyn_tag_payload(bb)
+                    }
+                    (DynKind::Bool, DynKind::Bool) => dyn_tag_payload(ba) == dyn_tag_payload(bb),
+                    (DynKind::Null, DynKind::Null) | (DynKind::Undef, DynKind::Undef) => true,
+                    _ => false,
+                };
+                set(vals, inst, if r { 1 } else { 0 });
+            }
+            op::DYN_INDEX => {
+                let bits = get(vals, inst.a);
+                let idx = get(vals, inst.b);
+                let undef = anagama_tir::UNDEF_MARKER_BITS as i64;
+                let r = match dyn_kind(bits) {
+                    DynKind::Arr => {
+                        let id = dyn_tag_payload(bits) as i64;
+                        match self.heap.get(&id) {
+                            Some(HeapObj::Arr(a))
+                                if idx >= 0 && (idx as usize) < a[0].max(0) as usize =>
+                            {
+                                a[(idx as usize) + 1]
+                            }
+                            _ => undef,
+                        }
+                    }
+                    DynKind::Str => {
+                        let id = dyn_tag_payload(bits) as i64;
+                        let s = self.str_of(id);
+                        if idx >= 0 {
+                            match anagama_interp::utf16_char_at(&s, idx as usize) {
+                                Some(ch) => {
+                                    let sid = self.alloc(HeapObj::Str(ch));
+                                    anagama_tir::DYN_TAG_STR as i64 | sid
+                                }
+                                None => undef,
+                            }
+                        } else {
+                            undef
+                        }
+                    }
+                    _ => undef,
+                };
+                set(vals, inst, r);
+            }
             op::GUARD => {
                 let v = get(vals, inst.a);
                 let kind_ok = match inst.aux {
@@ -3692,8 +3944,12 @@ mod tests {
             ("HOST_IO", op::HOST_IO),
             ("NOP", op::NOP),
             ("BITCAST", op::BITCAST),
+            ("TYPEOF_DYN", op::TYPEOF_DYN),
+            ("EQ_DYN", op::EQ_DYN),
+            ("SAME_VALUE_DYN", op::SAME_VALUE_DYN),
+            ("DYN_INDEX", op::DYN_INDEX),
         ];
-        assert_eq!(all.len(), 83, "op const added/removed: update this list");
+        assert_eq!(all.len(), 87, "op const added/removed: update this list");
         let mut seen = std::collections::HashSet::new();
         for (name, v) in all {
             assert!(seen.insert(*v), "duplicate opcode {v} ({name})");

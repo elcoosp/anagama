@@ -3293,10 +3293,9 @@ console.log(typeof t);
 
 #[test]
 fn any_typeof_and_dynamic_method_tiers() {
-    // typeof on a genuinely dynamic `any` value is classified by the T0
-    // oracle (and D0) including the codePointAt marker; the sealed LIR tier
-    // keeps an explicit Err because it has no runtime tags. A dynamic `any`
-    // receiver holding a callable field is callable in T0/D0.
+    // typeof on a genuinely dynamic `any` value is classified by T0, D0
+    // and (PAH62) the sealed LIR/clif tiers via the runtime tag. A dynamic
+    // `any` receiver holding a callable field is callable in T0/D0.
     let bin = env!("CARGO_BIN_EXE_anagama");
     let dir = std::env::temp_dir().join(format!("anagama-any-dyn-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -3348,15 +3347,101 @@ console.log(box.f(21));
         "export function f(x: any): string { return typeof x; }\nconsole.log(f(1));\n",
     )
     .unwrap();
-    let clif = Command::new(bin)
-        .args(["run", typeof_file.to_str().unwrap(), "--tier", "clif"])
-        .output()
-        .unwrap();
-    assert!(!clif.status.success(), "clif must explicitly Err");
-    assert!(
-        String::from_utf8_lossy(&clif.stderr).contains("typeof on any is T0-only"),
-        "unexpected clif error: {}",
-        String::from_utf8_lossy(&clif.stderr)
-    );
+    let run = |path: &std::path::Path, tier: &str| {
+        let out = Command::new(bin)
+            .args(["run", path.to_str().unwrap(), "--tier", tier])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "--tier {tier}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let t0_typeof = run(&typeof_file, "t0");
+    assert_eq!(t0_typeof, run(&typeof_file, "lir"));
+    assert_eq!(t0_typeof, run(&typeof_file, "clif"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sealed_dynamic_any_and_union_parity() {
+    // PAH62: dynamic `typeof` on any, NaN-boxed mixed scalar unions
+    // (number|string, number|null), Object.is on union/any values and
+    // indexing an `any` receiver as an array match Node/T0/D0/LIR/Clif.
+    let bin = env!("CARGO_BIN_EXE_anagama");
+    let dir = std::env::temp_dir().join(format!("anagama-dynbox-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("prog.ts");
+    let src = r#"function kind(x: any): string { return typeof x; }
+function first(x: any): any { return x[0]; }
+function eq(x: number | string, y: number | string): boolean { return x === y; }
+function same(x: any, y: any): boolean { return Object.is(x, y); }
+console.log(kind(42));
+console.log(kind("s"));
+console.log(kind(true));
+console.log(kind(null));
+console.log(kind(undefined));
+let a: number | string = 7;
+let b: number | string = "x";
+let n: number | null = null;
+let m: number | null = 9;
+console.log(typeof a);
+console.log(typeof b);
+console.log(typeof n);
+console.log(typeof m);
+console.log(a === 7);
+console.log(a === "x");
+console.log(b === "x");
+console.log(b === 7);
+console.log(n === null);
+console.log(n === 9);
+console.log(m === null);
+console.log(m === 9);
+console.log(eq(a, 7));
+console.log(eq(b, "x"));
+console.log(eq(a, "x"));
+console.log(same(a, 7));
+console.log(same(b, "x"));
+console.log(same(a, b));
+console.log(same(n, null));
+console.log(same(m, 9));
+console.log(same(1, 1));
+console.log(same("x", "x"));
+console.log(same(true, true));
+console.log(same(undefined, undefined));
+let arr: any = [4, 5, 6];
+console.log(first(arr));
+console.log(first(arr) === 4);
+console.log(typeof first(arr));
+console.log(kind(first(arr)));
+"#;
+    std::fs::write(&file, src).unwrap();
+    let run_tier = |tier: &str| {
+        let out = Command::new(bin)
+            .args(["run", file.to_str().unwrap(), "--tier", tier])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "--tier {tier}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let t0 = run_tier("t0");
+    assert_eq!(t0, run_tier("d0"));
+    assert_eq!(t0, run_tier("lir"));
+    assert_eq!(t0, run_tier("clif"));
+    if let Some(node) = node_path() {
+        let out = Command::new(node).arg(&file).output().unwrap();
+        assert!(
+            out.status.success(),
+            "node: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(t0, String::from_utf8_lossy(&out.stdout));
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
