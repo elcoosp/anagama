@@ -57,6 +57,34 @@ pub fn normalize_flags(flags: &str) -> Result<String, String> {
     Ok(ORDER.chars().filter(|c| seen.contains(*c)).collect())
 }
 
+/// Decode the internal JS string representation of a pattern into
+/// valid Rust text: real scalars stay, and a lone surrogate unit is
+/// written as its `\uXXXX` escape (the regex grammar treats both forms
+/// as the same pattern character in non-unicode mode).
+fn decode_pattern(pattern: &str) -> String {
+    let units = crate::js_units(pattern);
+    let mut out = String::with_capacity(pattern.len());
+    let mut i = 0;
+    while i < units.len() {
+        let u = units[i];
+        if (0xD800..=0xDBFF).contains(&u)
+            && i + 1 < units.len()
+            && (0xDC00..=0xDFFF).contains(&units[i + 1])
+        {
+            let cp = 0x10000 + (((u as u32) - 0xD800) << 10) + ((units[i + 1] as u32) - 0xDC00);
+            out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+            i += 2;
+        } else if (0xD800..=0xDFFF).contains(&u) {
+            out.push_str(&format!("\\u{u:04X}"));
+            i += 1;
+        } else {
+            out.push(char::from_u32(u as u32).unwrap_or('\u{FFFD}'));
+            i += 1;
+        }
+    }
+    out
+}
+
 // ---------- UTF-16 helpers ----------
 
 /// Length of a JS string in UTF-16 code units.
@@ -64,42 +92,18 @@ pub fn utf16_len(s: &str) -> usize {
     crate::js_units(s).len()
 }
 
-/// Byte offset in `s` for a UTF-16 unit index. A `u`/`v` lastIndex
-/// that points at the low half of a surrogate pair round-trips back to
-/// the pair start (RegExpBuiltinExec aligns to the pair's first unit).
-fn unit_to_byte(s: &str, unit: usize) -> usize {
-    let mut u = 0usize;
-    for (b, ch) in s.char_indices() {
-        if u >= unit {
-            return b;
-        }
-        let next = u + ch.len_utf16();
-        if next > unit {
-            return b;
-        }
-        u = next;
-    }
-    s.len()
-}
-
-/// UTF-16 unit index of a byte offset that sits on a char boundary.
-fn byte_to_unit(s: &str, byte: usize) -> usize {
-    crate::js_units(&s[..byte.min(s.len())]).len()
-}
-
 /// A `u`/`v` lastIndex inside the low half of a surrogate pair aligns
 /// back to the pair's first unit (RegExpBuiltinExec).
 pub fn align_start_unit(s: &str, unit: usize, unicode: bool) -> usize {
-    if !unicode {
+    if !unicode || unit == 0 {
         return unit;
     }
-    let mut u = 0usize;
-    for ch in s.chars() {
-        let next = u + ch.len_utf16();
-        if u < unit && unit < next {
-            return u;
-        }
-        u = next;
+    let units = crate::js_units(s);
+    if unit < units.len()
+        && (0xDC00..=0xDFFF).contains(&units[unit])
+        && (0xD800..=0xDBFF).contains(&units[unit - 1])
+    {
+        return unit - 1;
     }
     unit
 }
@@ -107,7 +111,8 @@ pub fn align_start_unit(s: &str, unit: usize, unicode: bool) -> usize {
 /// Next JS index after a zero-length match: one code unit in non-`u`
 /// mode, one whole code point in `u`/`v` mode.
 pub fn advance_unit(s: &str, unit: usize, unicode: bool) -> usize {
-    let total = utf16_len(s);
+    let units = crate::js_units(s);
+    let total = units.len();
     if unit >= total {
         // Past the end: callers treat a position > total as exhausted
         // (the next exec attempt must not match the empty tail again).
@@ -116,18 +121,14 @@ pub fn advance_unit(s: &str, unit: usize, unicode: bool) -> usize {
     if !unicode {
         return unit + 1;
     }
-    let mut u = 0usize;
-    for ch in s.chars() {
-        let len = ch.len_utf16();
-        if u == unit {
-            return unit + len;
-        }
-        if u > unit {
-            return unit + 1;
-        }
-        u += len;
+    if (0xD800..=0xDBFF).contains(&units[unit])
+        && unit + 1 < total
+        && (0xDC00..=0xDFFF).contains(&units[unit + 1])
+    {
+        unit + 2
+    } else {
+        unit + 1
     }
-    total
 }
 
 /// Substring selected by UTF-16 unit indices. Whole characters are kept;
@@ -965,6 +966,61 @@ impl SubjectView {
     }
 }
 
+/// Valid-Unicode view of an internal JS subject for the scalar (`u`/`v`)
+/// engine. A lone surrogate becomes U+FFFD, preserving one UTF-16 unit
+/// per code point so offsets map back exactly.
+struct ScalarView {
+    text: String,
+}
+
+impl ScalarView {
+    fn new(s: &str) -> Self {
+        let units = crate::js_units(s);
+        let mut text = String::with_capacity(units.len());
+        let mut i = 0;
+        while i < units.len() {
+            let u = units[i];
+            if (0xD800..=0xDBFF).contains(&u)
+                && i + 1 < units.len()
+                && (0xDC00..=0xDFFF).contains(&units[i + 1])
+            {
+                let cp = 0x10000 + (((u as u32) - 0xD800) << 10) + ((units[i + 1] as u32) - 0xDC00);
+                text.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+                i += 2;
+            } else if (0xD800..=0xDFFF).contains(&u) {
+                text.push('\u{FFFD}');
+                i += 1;
+            } else {
+                text.push(char::from_u32(u as u32).unwrap_or('\u{FFFD}'));
+                i += 1;
+            }
+        }
+        Self { text }
+    }
+
+    /// Byte offset of the char containing `unit` (aligns a position
+    /// inside a surrogate pair back to the pair start).
+    fn unit_start_byte(&self, unit: usize) -> usize {
+        let mut u = 0usize;
+        for (b, ch) in self.text.char_indices() {
+            let n = ch.len_utf16();
+            if unit < u + n {
+                return b;
+            }
+            u += n;
+        }
+        self.text.len()
+    }
+
+    /// UTF-16 unit offset of a byte boundary in the scalar view.
+    fn unit_of_byte(&self, byte: usize) -> usize {
+        self.text[..byte.min(self.text.len())]
+            .chars()
+            .map(char::len_utf16)
+            .sum()
+    }
+}
+
 // ---------- match results ----------
 
 /// Captures of one match. Spans are UTF-16 unit indices; texts are the
@@ -994,17 +1050,16 @@ impl JsCaptures {
         self.spans.get(i).copied().flatten()
     }
 
-    fn from_scalar(subject: &str, caps: &regex::Captures<'_>) -> Self {
+    fn from_scalar(view: &ScalarView, subject: &str, caps: &regex::Captures<'_>) -> Self {
         let mut spans = Vec::with_capacity(caps.len());
         let mut texts = Vec::with_capacity(caps.len());
         for i in 0..caps.len() {
             match caps.get(i) {
                 Some(m) => {
-                    spans.push(Some((
-                        byte_to_unit(subject, m.start()),
-                        byte_to_unit(subject, m.end()),
-                    )));
-                    texts.push(Some(m.as_str().to_string()));
+                    let s = view.unit_of_byte(m.start());
+                    let e = view.unit_of_byte(m.end());
+                    spans.push(Some((s, e)));
+                    texts.push(Some(unit_slice(subject, s, e)));
                 }
                 None => {
                     spans.push(None);
@@ -1108,9 +1163,10 @@ impl JsRegex {
                 .captures_at(&view.encoded, view.unit_start_byte(start))?;
             Some(JsCaptures::from_encoded(&view, subject, &caps))
         } else {
-            let start = unit_to_byte(subject, start_unit);
-            let caps = self.inner.captures_at(subject, start)?;
-            Some(JsCaptures::from_scalar(subject, &caps))
+            let view = ScalarView::new(subject);
+            let start = view.unit_start_byte(start_unit);
+            let caps = self.inner.captures_at(&view.text, start)?;
+            Some(JsCaptures::from_scalar(&view, subject, &caps))
         }
     }
 
@@ -1122,7 +1178,8 @@ impl JsRegex {
             let view = self.view(subject);
             self.inner.is_match(&view.encoded)
         } else {
-            self.inner.is_match(subject)
+            let view = ScalarView::new(subject);
+            self.inner.is_match(&view.text)
         }
     }
 
@@ -1170,14 +1227,16 @@ impl JsRegex {
                 })
                 .collect()
         } else {
+            let view = ScalarView::new(subject);
             self.inner
-                .find_iter(subject)
-                .map(|m| JsCaptures {
-                    spans: vec![Some((
-                        byte_to_unit(subject, m.start()),
-                        byte_to_unit(subject, m.end()),
-                    ))],
-                    texts: vec![Some(m.as_str().to_string())],
+                .find_iter(&view.text)
+                .map(|m| {
+                    let s = view.unit_of_byte(m.start());
+                    let e = view.unit_of_byte(m.end());
+                    JsCaptures {
+                        spans: vec![Some((s, e))],
+                        texts: vec![Some(unit_slice(subject, s, e))],
+                    }
                 })
                 .collect()
         }
@@ -1690,6 +1749,7 @@ fn validate_properties(pattern: &str, vflag: bool, icase: bool) -> Result<bool, 
 pub fn compile(pattern: &str, flags: &str) -> Result<JsRegex, String> {
     let flags = normalize_flags(flags)?;
     let unicode = flags.contains('u') || flags.contains('v');
+    let pattern = decode_pattern(pattern);
     let chars: Vec<char> = pattern.chars().collect();
     let (ncap, names) = prescan_groups(&chars);
     let named = names.iter().any(|n| n.is_some());
@@ -1706,11 +1766,11 @@ pub fn compile(pattern: &str, flags: &str) -> Result<JsRegex, String> {
         return Err("SyntaxError: duplicate capture group name".to_string());
     }
     let prop_force_bt = if unicode {
-        validate_properties(pattern, flags.contains('v'), flags.contains('i'))?
+        validate_properties(&pattern, flags.contains('v'), flags.contains('i'))?
     } else {
         false
     };
-    let syntax_force_bt = validate_regex_syntax(pattern, unicode, flags.contains('v'))?;
+    let syntax_force_bt = validate_regex_syntax(&pattern, unicode, flags.contains('v'))?;
     let empty_v_class = flags.contains('v') && has_empty_v_class(&chars);
     if bt_needed(&chars, ncap, named)
         || has_repeated_captures(&chars)
@@ -1770,7 +1830,7 @@ pub fn compile(pattern: &str, flags: &str) -> Result<JsRegex, String> {
     let mut marks_start = false;
     let mut marks_end = false;
     if unicode {
-        pat.push_str(pattern);
+        pat.push_str(&pattern);
         // JS \\uD800-\\uDFFF escapes (UTF-16 code units) have no
         // Rust-regex scalar equivalent; degrade to U+FFFD
         // (documented subset — lone surrogates are unrepresentable
@@ -1885,7 +1945,7 @@ pub fn compile(pattern: &str, flags: &str) -> Result<JsRegex, String> {
         }
     } else {
         let (translated, ms, me) = translate_code_unit_pattern(
-            pattern,
+            &pattern,
             flags.contains('m'),
             flags.contains('s'),
             flags.contains('i'),
@@ -4691,21 +4751,37 @@ fn bt_exec(
 /// Subject as engine symbols plus the UTF-16 unit index of every symbol
 /// boundary (`units[k]` is the unit offset before symbol `k`).
 fn bt_symbols(subject: &str, unicode: bool) -> (Vec<u32>, Vec<usize>) {
+    let subject_units = crate::js_units(subject);
     let mut syms = Vec::new();
     let mut units = vec![0usize];
     let mut u = 0usize;
-    for ch in subject.chars() {
-        if unicode {
-            syms.push(ch as u32);
-            u += ch.len_utf16();
+    let mut i = 0;
+    if !unicode {
+        for unit in subject_units {
+            syms.push(unit as u32);
+            u += 1;
             units.push(u);
+        }
+        return (syms, units);
+    }
+    while i < subject_units.len() {
+        let unit = subject_units[i];
+        if (0xD800..=0xDBFF).contains(&unit)
+            && i + 1 < subject_units.len()
+            && (0xDC00..=0xDFFF).contains(&subject_units[i + 1])
+        {
+            let cp = 0x10000
+                + (((unit as u32) - 0xD800) << 10)
+                + ((subject_units[i + 1] as u32) - 0xDC00);
+            syms.push(cp);
+            u += 2;
+            units.push(u);
+            i += 2;
         } else {
-            let mut buf = [0u16; 2];
-            for unit in ch.encode_utf16(&mut buf) {
-                syms.push(*unit as u32);
-                u += 1;
-                units.push(u);
-            }
+            syms.push(unit as u32);
+            u += 1;
+            units.push(u);
+            i += 1;
         }
     }
     (syms, units)
@@ -5167,8 +5243,8 @@ mod tests {
             [1, 1, 1, 1]
         );
         // Lone halves round-trip as internal markers, one unit each.
-        let hs = crate::js_lone_surrogate_char(0xD83D).to_string();
-        let ls = crate::js_lone_surrogate_char(0xDE00).to_string();
+        let hs = crate::js_lone_surrogate_string(0xD83D);
+        let ls = crate::js_lone_surrogate_string(0xDE00);
         assert_eq!(m, ["a", hs.as_str(), ls.as_str(), "b"]);
 
         let pairs = host_match("..", "", "a😀b").unwrap();
@@ -5185,7 +5261,7 @@ mod tests {
         let hs = host_exec("[\\uD800-\\uDBFF]", "", "😀").unwrap().unwrap();
         assert_eq!(hs.index, 0);
         assert_eq!(hs.end, 1);
-        let hs_ch = crate::js_lone_surrogate_char(0xD83D).to_string();
+        let hs_ch = crate::js_lone_surrogate_string(0xD83D);
         assert_eq!(hs.groups[0].as_deref(), Some(hs_ch.as_str()));
 
         let ls = host_exec("[\\uDE00]", "", "a😀b").unwrap().unwrap();
@@ -5411,7 +5487,7 @@ mod tests {
         // A match inside a lookahead still maps to unit offsets.
         let m = host_exec("(?=(.))", "", "😀").unwrap().unwrap();
         assert_eq!((m.index, m.end), (0, 0));
-        let hs_ch = crate::js_lone_surrogate_char(0xD83D).to_string();
+        let hs_ch = crate::js_lone_surrogate_string(0xD83D);
         assert_eq!(m.groups[1].as_deref(), Some(hs_ch.as_str()));
         // Bounded repeat and lazy order.
         let m = host_exec("(a{2,3}?)b", "", "aaab").unwrap().unwrap();

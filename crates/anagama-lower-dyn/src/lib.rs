@@ -4765,31 +4765,40 @@ fn truncate_utf16(s: &str, max: usize) -> String {
 }
 
 fn json_quote(s: &str) -> String {
+    let units = anagama_interp::js_units(s);
     let mut out = String::from("\"");
-    for c in s.chars() {
-        let cp = c as u32;
-        if (anagama_interp::JS_LONE_SURROGATE_BASE..=anagama_interp::JS_LONE_SURROGATE_BASE + 0x7FF)
-            .contains(&cp)
+    let mut i = 0;
+    while i < units.len() {
+        let u = units[i];
+        if (0xD800..=0xDBFF).contains(&u)
+            && i + 1 < units.len()
+            && (0xDC00..=0xDFFF).contains(&units[i + 1])
         {
-            // Well-formed JSON.stringify escapes a lone surrogate half.
-            let unit = 0xD800 + (cp - anagama_interp::JS_LONE_SURROGATE_BASE);
-            out.push_str(&format!("\\u{unit:04x}"));
+            let cp = 0x10000 + (((u as u32) - 0xD800) << 10) + ((units[i + 1] as u32) - 0xDC00);
+            out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+            i += 2;
             continue;
         }
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0C}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
+        if (0xD800..=0xDFFF).contains(&u) {
+            out.push_str(&format!("\\u{u:04x}"));
+            i += 1;
+            continue;
         }
+        match u {
+            0x22 => out.push_str("\\\""),
+            0x5C => out.push_str("\\\\"),
+            0x0A => out.push_str("\\n"),
+            0x0D => out.push_str("\\r"),
+            0x09 => out.push_str("\\t"),
+            0x08 => out.push_str("\\b"),
+            0x0C => out.push_str("\\f"),
+            c if c < 0x20 => out.push_str(&format!("\\u{:04x}", c)),
+            c => out.push(char::from_u32(c as u32).unwrap_or('\u{FFFD}')),
+        }
+        i += 1;
     }
     out.push('"');
-    out
+    anagama_interp::js_encode_str(&out)
 }
 
 /// JS ToNumber subset (Batch FR): strings are trimmed, empty
@@ -4955,7 +4964,10 @@ fn encode_bytes(s: &str, enc: &str) -> Result<Vec<u8>, String> {
             .into_iter()
             .map(|u| u as u8)
             .collect()),
-        "ascii" => Ok(s.bytes().map(|b| b & 0x7F).collect()),
+        "ascii" => Ok(anagama_interp::js_units(s)
+            .into_iter()
+            .map(|u| (u as u8) & 0x7F)
+            .collect()),
         // Node's hex decoder consumes complete valid pairs and stops at
         // the first invalid or dangling one (never throws).
         "hex" => {
@@ -4994,7 +5006,9 @@ fn encode_bytes(s: &str, enc: &str) -> Result<Vec<u8>, String> {
 /// Decode bytes to a string per Buffer encoding (Batch GI).
 fn decode_bytes(bytes: &[u8], enc: &str) -> Result<String, String> {
     match enc {
-        "utf8" | "utf-8" => Ok(String::from_utf8_lossy(bytes).to_string()),
+        "utf8" | "utf-8" => Ok(anagama_interp::js_encode_str(&String::from_utf8_lossy(
+            bytes,
+        ))),
         "latin1" | "binary" => Ok(bytes.iter().map(|b| *b as char).collect()),
         "ascii" => Ok(bytes.iter().map(|b| (b & 0x7F) as char).collect()),
         "hex" => Ok(bytes.iter().map(|b| format!("{b:02x}")).collect()),
@@ -5006,7 +5020,7 @@ fn decode_bytes(bytes: &[u8], enc: &str) -> Result<String, String> {
                 units.push(u16::from_le_bytes([bytes[i], bytes[i + 1]]));
                 i += 2;
             }
-            Ok(String::from_utf16_lossy(&units))
+            Ok(anagama_interp::js_from_units(&units))
         }
         other => Err(format!("TypeError: Unknown encoding: {other}")),
     }
@@ -6061,10 +6075,11 @@ fn inspect_reduce(
 /// a backtick or a `${`). Control characters use the named escapes
 /// Node emits (\\b \\t \\n \\f \\r) and uppercase `\\xHH` otherwise.
 fn inspect_quote(s: &str) -> String {
-    let quote = if s.contains('\'') {
-        if !s.contains('"') {
+    let raw = anagama_interp::js_decode_lossy(s);
+    let quote = if raw.contains('\'') {
+        if !raw.contains('"') {
             '"'
-        } else if !s.contains('`') && !s.contains("${") {
+        } else if !raw.contains('`') && !raw.contains("${") {
             '`'
         } else {
             '\''
@@ -6074,25 +6089,51 @@ fn inspect_quote(s: &str) -> String {
     };
     let mut out = String::with_capacity(s.len() + 2);
     out.push(quote);
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '\u{08}' => out.push_str("\\b"),
-            '\t' => out.push_str("\\t"),
-            '\n' => out.push_str("\\n"),
-            '\u{0c}' => out.push_str("\\f"),
-            '\r' => out.push_str("\\r"),
-            '$' if quote == '`' && chars.peek() == Some(&'{') => out.push_str("\\$"),
-            c if c == quote => {
-                out.push('\\');
-                out.push(c);
-            }
-            c if (c as u32) < 0x20 || (0x7f..=0x9f).contains(&(c as u32)) => {
-                out.push_str(&format!("\\x{:02X}", c as u32));
-            }
-            c => out.push(c),
+    let units = anagama_interp::js_units(s);
+    let mut i = 0usize;
+    let push_scalar = |c: char, out: &mut String| match c {
+        '\\' => out.push_str("\\\\"),
+        '\u{08}' => out.push_str("\\b"),
+        '\t' => out.push_str("\\t"),
+        '\n' => out.push_str("\\n"),
+        '\u{0c}' => out.push_str("\\f"),
+        '\r' => out.push_str("\\r"),
+        c if c == quote => {
+            out.push('\\');
+            out.push(c);
         }
+        c if (c as u32) < 0x20 || (0x7f..=0x9f).contains(&(c as u32)) => {
+            out.push_str(&format!("\\x{:02X}", c as u32));
+        }
+        '\u{E000}' => {
+            out.push('\u{E000}');
+            out.push('\u{E000}');
+        }
+        c => out.push(c),
+    };
+    while i < units.len() {
+        let u = units[i];
+        if (0xD800..=0xDBFF).contains(&u)
+            && i + 1 < units.len()
+            && (0xDC00..=0xDFFF).contains(&units[i + 1])
+        {
+            let cp = 0x10000 + (((u as u32) - 0xD800) << 10) + ((units[i + 1] as u32) - 0xDC00);
+            push_scalar(char::from_u32(cp).unwrap_or('\u{FFFD}'), &mut out);
+            i += 2;
+            continue;
+        }
+        if (0xD800..=0xDFFF).contains(&u) {
+            out.push_str(&format!("\\u{:04x}", u));
+            i += 1;
+            continue;
+        }
+        let c = char::from_u32(u as u32).unwrap_or('\u{FFFD}');
+        if c == '$' && quote == '`' && units.get(i + 1) == Some(&('{' as u16)) {
+            out.push_str("\\$");
+        } else {
+            push_scalar(c, &mut out);
+        }
+        i += 1;
     }
     out.push(quote);
     out
@@ -10670,7 +10711,10 @@ impl<'m> DynVm<'m> {
                     }
                 })
                 .collect()),
-            Value::Str(s) => Ok(s.chars().map(|c| Value::Str(c.to_string())).collect()),
+            Value::Str(s) => Ok(anagama_interp::js_code_points(s)
+                .into_iter()
+                .map(Value::Str)
+                .collect()),
             Value::Cell(c) => {
                 let inner = c.borrow().clone();
                 self.iterable_elems(&inner)
@@ -14183,7 +14227,11 @@ impl<'m> DynVm<'m> {
                 if code == 0xFFFF_FF49
                     && let Value::Str(s) = &recv
                 {
-                    let elems: Vec<Value> = s.chars().map(|c| Value::Str(c.to_string())).collect();
+                    let elems: Vec<Value> = (0..anagama_interp::utf16_len(s))
+                        .map(|i| {
+                            Value::Str(anagama_interp::utf16_char_at(s, i).unwrap_or_default())
+                        })
+                        .collect();
                     let av = Rc::new(RefCell::new(anagama_interp::ArrVal::new(elems)));
                     return arr_method_value(self, &av, "slice", &argv[1..]);
                 }
@@ -14267,7 +14315,7 @@ impl<'m> DynVm<'m> {
                         return Err(self.throw_class_str("RangeError: Invalid code point"));
                     }
                     match anagama_interp::js_char_from_code_point(cp as u32) {
-                        Some(c) => out.push(c),
+                        Some(c) => out.push_str(&c),
                         None => return Err(self.throw_class_str("RangeError: Invalid code point")),
                     }
                 }
@@ -15560,9 +15608,9 @@ impl<'m> DynVm<'m> {
                     _ => None,
                 };
                 if let Some(s) = str_recv {
-                    let items = s
-                        .chars()
-                        .map(|c| Value::Str(c.to_string()))
+                    let items = anagama_interp::js_code_points(&s)
+                        .into_iter()
+                        .map(Value::Str)
                         .collect::<Vec<_>>();
                     return Ok(self.new_iter(items, IterProtoKind::String));
                 }
@@ -17537,7 +17585,10 @@ impl<'m> DynVm<'m> {
                         }
                         // Strings iterate code points, not UTF-16 units.
                         Value::Str(s) => {
-                            elems = s.chars().map(|c| Value::Str(c.to_string())).collect()
+                            elems = anagama_interp::js_code_points(s)
+                                .into_iter()
+                                .map(Value::Str)
+                                .collect()
                         }
                         _ => {
                             // PAH51: a custom @@iterator wins over the
@@ -28225,7 +28276,10 @@ impl<'m> DynVm<'m> {
         match v {
             Value::Arr(_) => return Ok(self.new_array_iter(v.clone(), ArrayIterKind::Values)),
             Value::Str(s) => {
-                let items = s.chars().map(|c| Value::Str(c.to_string())).collect();
+                let items = anagama_interp::js_code_points(s)
+                    .into_iter()
+                    .map(Value::Str)
+                    .collect();
                 return Ok(self.new_iter(items, IterProtoKind::String));
             }
             Value::Cell(c) => {
@@ -31744,7 +31798,10 @@ impl<'m> DynVm<'m> {
         let vals: Vec<Value> = match init {
             None | Some(Value::Void) | Some(Value::Null) => Vec::new(),
             Some(Value::Arr(a)) => a.borrow().elems.clone(),
-            Some(Value::Str(s)) => s.chars().map(|c| Value::Str(c.to_string())).collect(),
+            Some(Value::Str(s)) => anagama_interp::js_code_points(s)
+                .into_iter()
+                .map(Value::Str)
+                .collect(),
             Some(other) => {
                 if let Some(items) = self.iter_drain(other)? {
                     // A3/PAH49: Set(iterator) drains the iterator.
@@ -36159,7 +36216,7 @@ impl<'m> DynVm<'m> {
                                     "readTextFile path must be string".into(),
                                 ));
                             };
-                            Value::Str(host.read_file(path)?)
+                            Value::Str(anagama_interp::js_encode_str(&host.read_file(path)?))
                         }
                         _ => return Err(DynFlow::Error("bad host io kind".into())),
                     };
@@ -36435,7 +36492,7 @@ impl<'m> DynVm<'m> {
                                     "readTextFile path must be string".into(),
                                 ));
                             };
-                            Value::Str(host.read_file(path)?)
+                            Value::Str(anagama_interp::js_encode_str(&host.read_file(path)?))
                         }
                         _ => return Err(DynFlow::Error("bad host io kind".into())),
                     };
@@ -38385,12 +38442,12 @@ impl<'m> DynVm<'m> {
                 }
                 ByteInst::PrintSpread { counts } => {
                     let vals = expand_spread_counts(self, &mut stack, &counts)?;
-                    self.output.push(
-                        vals.iter()
-                            .map(|v| self.print_display(v))
-                            .collect::<Vec<_>>()
-                            .join(" "),
-                    );
+                    let line = vals
+                        .iter()
+                        .map(|v| self.print_display(v))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    self.output.push(anagama_interp::js_decode_lossy(&line));
                 }
                 ByteInst::TdzThrow => {
                     unwind(
@@ -38412,12 +38469,12 @@ impl<'m> DynVm<'m> {
                         vals.push(stack.pop().ok_or("D0 stack underflow")?);
                     }
                     vals.reverse();
-                    self.output.push(
-                        vals.iter()
-                            .map(|v| self.print_display(v))
-                            .collect::<Vec<_>>()
-                            .join(" "),
-                    );
+                    let line = vals
+                        .iter()
+                        .map(|v| self.print_display(v))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    self.output.push(anagama_interp::js_decode_lossy(&line));
                 }
                 ByteInst::ArrayNew { len } => {
                     let mut elems = Vec::new();

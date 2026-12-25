@@ -10,6 +10,40 @@ use oxc_span::{GetSpan, SourceType};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 
+/// Encode an oxc string literal value into the internal JS string
+/// encoding: literal `U+E000` doubles as the escape, and a lone
+/// surrogate unit becomes `U+E000` followed by `U+E800 + d`.
+macro_rules! encode_js_literal {
+    ($chars:expr) => {{
+        let mut out = String::new();
+        for c in $chars {
+            match c.to_char() {
+                Some('\u{E000}') => {
+                    out.push('\u{E000}');
+                    out.push('\u{E000}');
+                }
+                Some(ch) => out.push(ch),
+                None => {
+                    out.push('\u{E000}');
+                    out.push(char::from_u32(0xE800 + (c.to_u32() - 0xD800)).unwrap_or('\u{FFFD}'));
+                }
+            }
+        }
+        out
+    }};
+}
+
+fn encode_js_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        out.push(c);
+        if c == '\u{E000}' {
+            out.push(c);
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum TyExpr {
     Num,
@@ -758,7 +792,7 @@ fn module_export_name(n: &ModuleExportName<'_>) -> String {
     match n {
         ModuleExportName::IdentifierName(id) => id.name.to_string(),
         ModuleExportName::IdentifierReference(r) => r.name.to_string(),
-        ModuleExportName::StringLiteral(l) => l.value.as_str().unwrap_or("").to_string(),
+        ModuleExportName::StringLiteral(l) => encode_js_literal!(l.value.chars()),
     }
 }
 
@@ -1453,8 +1487,9 @@ fn parse_source_with_type_opts(
                 // and CJS). Named/default bindings are live reads of
                 // namespace properties (module namespace accessors),
                 // not snapshots taken at the import statement.
-                let src = d.source.value.as_str().unwrap_or("").to_string();
-                module.static_imports.push(src.clone());
+                let raw_src = d.source.value.as_str().unwrap_or("").to_string();
+                module.static_imports.push(raw_src);
+                let src = encode_js_literal!(d.source.value.chars());
                 let tmp_raw = format!("__import_{}", ctx.id());
                 let tmp = ctx.declare(&tmp_raw);
                 module.toplevel.push(Stmt {
@@ -1477,7 +1512,7 @@ fn parse_source_with_type_opts(
                                     ModuleExportName::IdentifierName(n) => n.name.to_string(),
                                     ModuleExportName::IdentifierReference(r) => r.name.to_string(),
                                     ModuleExportName::StringLiteral(l) => {
-                                        l.value.as_str().unwrap_or("").to_string()
+                                        encode_js_literal!(l.value.chars())
                                     }
                                 };
                                 (s.local.name.to_string(), Some(imported))
@@ -1505,8 +1540,9 @@ fn parse_source_with_type_opts(
                 }
             }
             Statement::ExportFromDeclaration(d) => {
-                let src = d.source.value.as_str().unwrap_or("").to_string();
-                module.static_imports.push(src.clone());
+                let raw_src = d.source.value.as_str().unwrap_or("").to_string();
+                module.static_imports.push(raw_src);
+                let src = encode_js_literal!(d.source.value.chars());
                 if d.specifiers.is_empty() {
                     module.toplevel.push(Stmt {
                         id: ctx.id(),
@@ -1533,8 +1569,9 @@ fn parse_source_with_type_opts(
                 }
             }
             Statement::ExportAllDeclaration(d) => {
-                let src = d.source.value.as_str().unwrap_or("").to_string();
-                module.static_imports.push(src.clone());
+                let raw_src = d.source.value.as_str().unwrap_or("").to_string();
+                module.static_imports.push(raw_src);
+                let src = encode_js_literal!(d.source.value.chars());
                 let call = match &d.exported {
                     Some(n) => Expr::Call(
                         Box::new(Expr::Ident("__anagama_export_ns__".to_string())),
@@ -1716,7 +1753,7 @@ fn iface_ty_fields(ctx: &mut Ctx, iface: &TSInterfaceDeclaration<'_>) -> Vec<(St
         if let TSSignature::TSPropertySignature(p) = m {
             let name = match &p.key {
                 PropertyKey::StaticIdentifier(id) => id.name.to_string(),
-                PropertyKey::StaticStringLiteral(s) => s.value.as_str().unwrap_or("").to_string(),
+                PropertyKey::StaticStringLiteral(s) => encode_js_literal!(s.value.chars()),
                 other => {
                     fields.push(("?".into(), TyExpr::Any));
                     let _ = other;
@@ -4605,9 +4642,7 @@ pub(crate) fn convert_ty(ctx: &mut Ctx, t: &TSType<'_>) -> TyExpr {
             _ => "<qualified>".into(),
         }),
         TSType::TSLiteralType(l) => match &l.literal {
-            TSLiteral::StringLiteral(s) => {
-                TyExpr::Literal(s.value.as_str().unwrap_or("").to_string())
-            }
+            TSLiteral::StringLiteral(s) => TyExpr::Literal(encode_js_literal!(s.value.chars())),
             TSLiteral::NumericLiteral(n) => TyExpr::Literal(n.value.to_string()),
             TSLiteral::BooleanLiteral(b) => TyExpr::Literal(b.value.to_string()),
             _ => {
@@ -4623,7 +4658,7 @@ pub(crate) fn convert_ty(ctx: &mut Ctx, t: &TSType<'_>) -> TyExpr {
                         let name = match &p.key {
                             PropertyKey::StaticIdentifier(id) => id.name.to_string(),
                             PropertyKey::StaticStringLiteral(s) => {
-                                s.value.as_str().unwrap_or("").to_string()
+                                encode_js_literal!(s.value.chars())
                             }
                             _ => "?".into(),
                         };
@@ -4765,7 +4800,7 @@ fn desugar_object_pattern(
     for prop in op.properties.iter() {
         let key_name = match &prop.key {
             PropertyKey::StaticIdentifier(id) => id.name.to_string(),
-            PropertyKey::StringLiteral(l) => l.value.as_str().unwrap_or("").to_string(),
+            PropertyKey::StringLiteral(l) => encode_js_literal!(l.value.chars()),
             _ => {
                 ctx.err("unsupported destructuring key");
                 return None;
@@ -5108,7 +5143,7 @@ fn class_key_expr(ctx: &mut Ctx, base: Expr, key: &PropertyKey<'_>) -> Option<Ex
         }
         PropertyKey::StaticStringLiteral(s) => Some(Expr::Member(
             Box::new(base),
-            s.value.as_str().unwrap_or("").to_string(),
+            encode_js_literal!(s.value.chars()),
         )),
         PropertyKey::StaticNumericLiteral(n) => {
             Some(Expr::Member(Box::new(base), format!("{}", n.value)))
@@ -5662,7 +5697,7 @@ fn name_fn(mut e: Expr, name: Option<String>) -> Expr {
 fn class_element_name(key: &PropertyKey<'_>, accessor: Option<bool>) -> Option<String> {
     let base = match key {
         PropertyKey::StaticIdentifier(id) => id.name.to_string(),
-        PropertyKey::StaticStringLiteral(s) => s.value.as_str()?.to_string(),
+        PropertyKey::StaticStringLiteral(s) => encode_js_literal!(s.value.chars()),
         PropertyKey::StaticNumericLiteral(n) => format!("{}", n.value),
         PropertyKey::PrivateIdentifier(id) => format!("#{}", id.name),
         _ => return None,
@@ -5761,9 +5796,7 @@ fn convert_class_accessor(
     // have effects, so bind them to a local first.
     let key = match key {
         PropertyKey::StaticIdentifier(id) => Expr::Str(id.name.to_string()),
-        PropertyKey::StaticStringLiteral(s) => {
-            Expr::Str(s.value.as_str().unwrap_or("").to_string())
-        }
+        PropertyKey::StaticStringLiteral(s) => Expr::Str(encode_js_literal!(s.value.chars())),
         PropertyKey::StaticNumericLiteral(n) => Expr::Str(format!("{}", n.value)),
         PropertyKey::PrivateIdentifier(_) => {
             ctx.err("private accessors unsupported in subset");
@@ -7150,7 +7183,7 @@ fn assignment_inferred_name(left: &AssignmentTarget<'_>) -> Option<String> {
         AssignmentTarget::AssignmentTargetIdentifier(id) => Some(id.name.to_string()),
         AssignmentTarget::StaticMemberExpression(m) => Some(m.property.name.to_string()),
         AssignmentTarget::ComputedMemberExpression(m) => match &m.expression {
-            Expression::StringLiteral(s) => Some(s.value.as_str().unwrap_or("").to_string()),
+            Expression::StringLiteral(s) => Some(encode_js_literal!(s.value.chars())),
             Expression::NumericLiteral(n) => Some(format!("{}", n.value)),
             _ => None,
         },
@@ -8995,15 +9028,7 @@ fn binop_kind(op: BinaryOperator) -> Option<BinOpKind> {
 fn template_quasis(ctx: &mut Ctx, t: &TemplateLiteral<'_>) -> Option<Vec<String>> {
     let mut quasi = |el: &TemplateElement<'_>| -> Option<String> {
         match &el.value.cooked {
-            Some(c) => Some(
-                c.chars()
-                    .map(|c| {
-                        c.to_char().unwrap_or_else(|| {
-                            char::from_u32(0xE000 + (c.to_u32() - 0xD800)).unwrap_or('\u{FFFD}')
-                        })
-                    })
-                    .collect(),
-            ),
+            Some(c) => Some(encode_js_literal!(c.chars())),
             None => {
                 ctx.err("template literal with invalid escape unsupported");
                 None
@@ -9046,7 +9071,7 @@ fn convert_template(ctx: &mut Ctx, t: &TemplateLiteral<'_>) -> Option<Expr> {
 fn static_prop_key_name(key: &PropertyKey<'_>) -> Option<String> {
     match key {
         PropertyKey::StaticIdentifier(id) => Some(id.name.to_string()),
-        PropertyKey::StaticStringLiteral(s) => s.value.as_str().map(str::to_string),
+        PropertyKey::StaticStringLiteral(s) => Some(encode_js_literal!(s.value.chars())),
         _ => None,
     }
 }
@@ -9057,9 +9082,7 @@ fn object_key_expr(ctx: &mut Ctx, key: &PropertyKey<'_>) -> Option<Expr> {
     }
     match key {
         PropertyKey::StaticIdentifier(id) => Some(Expr::Str(id.name.to_string())),
-        PropertyKey::StaticStringLiteral(s) => {
-            Some(Expr::Str(s.value.as_str().unwrap_or("").to_string()))
-        }
+        PropertyKey::StaticStringLiteral(s) => Some(Expr::Str(encode_js_literal!(s.value.chars()))),
         PropertyKey::StaticNumericLiteral(n) => Some(Expr::Num(n.value)),
         _ => match key.as_expression() {
             Some(e) => convert_expr(ctx, e),
@@ -9416,7 +9439,7 @@ fn object_literal_shape_ty(ctx: &mut Ctx, props: &[ObjectPropertyKind<'_>]) -> T
                 let key = match &prop.key {
                     PropertyKey::StaticIdentifier(id) => Some(id.name.to_string()),
                     PropertyKey::StaticStringLiteral(s) => {
-                        Some(s.value.as_str().unwrap_or("").to_string())
+                        Some(encode_js_literal!(s.value.chars()))
                     }
                     k => t0_symbol_iterator_key(ctx, k),
                 };
@@ -9430,7 +9453,7 @@ fn object_literal_shape_ty(ctx: &mut Ctx, props: &[ObjectPropertyKind<'_>]) -> T
                 let key = match &prop.key {
                     PropertyKey::StaticIdentifier(id) => Some(id.name.to_string()),
                     PropertyKey::StaticStringLiteral(s) => {
-                        Some(s.value.as_str().unwrap_or("").to_string())
+                        Some(encode_js_literal!(s.value.chars()))
                     }
                     k => t0_symbol_iterator_key(ctx, k),
                 };
@@ -9474,7 +9497,7 @@ fn oxc_object_shape(o: &ObjectExpression<'_>) -> TyExpr {
                 let k = match &p.key {
                     PropertyKey::StaticIdentifier(id) => id.name.to_string(),
                     PropertyKey::StaticStringLiteral(s) => {
-                        s.value.as_str().unwrap_or("").to_string()
+                        encode_js_literal!(s.value.chars())
                     }
                     _ => continue,
                 };
@@ -9484,7 +9507,7 @@ fn oxc_object_shape(o: &ObjectExpression<'_>) -> TyExpr {
                 let k = match &p.key {
                     PropertyKey::StaticIdentifier(id) => id.name.to_string(),
                     PropertyKey::StaticStringLiteral(s) => {
-                        s.value.as_str().unwrap_or("").to_string()
+                        encode_js_literal!(s.value.chars())
                     }
                     _ => continue,
                 };
@@ -9563,19 +9586,7 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
         // BigInt literals carry their exact value; the decimal form
         // keeps every tier's parser free of radix/separator handling.
         Expression::BigIntLiteral(b) => Some(Expr::BigInt(b.value.to_string())),
-        Expression::StringLiteral(s) => Some(Expr::Str(
-            // Lone surrogates are unrepresentable in the UTF-8-backed
-            // value type: they degrade to U+FFFD (recorded). Valid
-            // surrogate pairs are already one scalar in `chars()`.
-            s.value
-                .chars()
-                .map(|c| {
-                    c.to_char().unwrap_or_else(|| {
-                        char::from_u32(0xE000 + (c.to_u32() - 0xD800)).unwrap_or('\u{FFFD}')
-                    })
-                })
-                .collect(),
-        )),
+        Expression::StringLiteral(s) => Some(Expr::Str(encode_js_literal!(s.value.chars()))),
         Expression::TemplateLiteral(t) => convert_template(ctx, t),
         Expression::TaggedTemplateExpression(tt) => {
             // Desugar: tag`a${x}b` => tag(TMPL(["a", "b"], ["a", "b"]), x)
@@ -9589,16 +9600,7 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                 .quasis
                 .iter()
                 .map(|el| match &el.value.cooked {
-                    Some(c) => Expr::Str(
-                        c.chars()
-                            .map(|c| {
-                                c.to_char().unwrap_or_else(|| {
-                                    char::from_u32(0xE000 + (c.to_u32() - 0xD800))
-                                        .unwrap_or('\u{FFFD}')
-                                })
-                            })
-                            .collect(),
-                    ),
+                    Some(c) => Expr::Str(encode_js_literal!(c.chars())),
                     None => Expr::Ident("undefined".to_string()),
                 })
                 .collect();
@@ -9606,7 +9608,7 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                 .quasi
                 .quasis
                 .iter()
-                .map(|el| Expr::Str(el.value.raw.as_str().to_string()))
+                .map(|el| Expr::Str(encode_js_text(el.value.raw.as_str())))
                 .collect();
             let template = Expr::Call(
                 Box::new(Expr::Ident("__anagama_template_object__".to_string())),
@@ -10240,7 +10242,7 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                         let key = match &prop.key {
                             PropertyKey::StaticIdentifier(id) => id.name.to_string(),
                             PropertyKey::StaticStringLiteral(s) => {
-                                s.value.as_str().unwrap_or("").to_string()
+                                encode_js_literal!(s.value.chars())
                             }
                             k if t0_symbol_iterator_key(ctx, k).is_some() => {
                                 t0_symbol_iterator_key(ctx, k).unwrap()
@@ -10280,7 +10282,7 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                         let key = match &prop.key {
                             PropertyKey::StaticIdentifier(id) => id.name.to_string(),
                             PropertyKey::StaticStringLiteral(s) => {
-                                s.value.as_str().unwrap_or("").to_string()
+                                encode_js_literal!(s.value.chars())
                             }
                             k if t0_symbol_iterator_key(ctx, k).is_some() => {
                                 t0_symbol_iterator_key(ctx, k).unwrap()

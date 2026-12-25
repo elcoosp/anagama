@@ -98,7 +98,7 @@ pub extern "C" fn anagama_str_concat(a: i64, b: i64) -> i64 {
 pub extern "C" fn anagama_utf16_len(ptr: i64) -> i64 {
     let bytes = unsafe { str_bytes(ptr) };
     let s = String::from_utf8_lossy(&bytes);
-    s.chars().map(char::len_utf16).sum::<usize>() as i64
+    anagama_lir::utf16_len(&s) as i64
 }
 
 /// JS string indexing semantics for the print slice: in-range yields a
@@ -323,9 +323,9 @@ fn arr_slot_eq(slot: i64, needle: i64, digit: i64, svz: bool) -> bool {
         }
         1 => (slot != 0) == (needle != 0),
         2 => {
-            let x = unsafe { str_bytes(slot) };
-            let y = unsafe { str_bytes(needle) };
-            x == y
+            let x = String::from_utf8_lossy(&unsafe { str_bytes(slot) }).into_owned();
+            let y = String::from_utf8_lossy(&unsafe { str_bytes(needle) }).into_owned();
+            anagama_lir::str_eq_units(&x, &y)
         }
         _ => slot == needle,
     }
@@ -556,9 +556,10 @@ pub extern "C" fn anagama_print_num(v: f64) {
 #[unsafe(no_mangle)]
 pub extern "C" fn anagama_print_str(ptr: i64) {
     let bytes = unsafe { str_bytes(ptr) };
-    // String payloads are host-owned byte strings; emit as lossy text,
-    // matching how the T0/RefVm tiers render them.
-    emit_print(&String::from_utf8_lossy(&bytes));
+    // Decode the internal string for output: real characters stay,
+    // an unpaired surrogate becomes U+FFFD like Node's UTF-8 output.
+    let s = String::from_utf8_lossy(&bytes);
+    emit_print(&anagama_lir::js_decode_lossy(&s));
 }
 
 #[unsafe(no_mangle)]
@@ -601,7 +602,10 @@ pub extern "C" fn anagama_print_arr(ptr: i64, kind: i64) {
                 // PAH59: the undefined sentinel (a non-participating
                 // capture) renders as empty text in array toString.
                 2 if *v == anagama_lir::UNDEF_STR => String::new(),
-                2 => String::from_utf8_lossy(&unsafe { str_bytes(*v) }).into_owned(),
+                2 => {
+                    let s = String::from_utf8_lossy(&unsafe { str_bytes(*v) }).into_owned();
+                    anagama_lir::js_decode_lossy(&s)
+                }
                 3 => "[object Object]".to_string(),
                 // PAH54: RegExp element -> /pattern/flags from its
                 // payload [len, lastIndex, pat, flags].
@@ -700,7 +704,8 @@ pub extern "C" fn anagama_json_stringify_obj(
 
 pub extern "C" fn anagama_json_parse(src: i64, names_ptr: i64, types_ptr: i64, n: i64) -> i64 {
     let text_bytes = unsafe { str_bytes(src) };
-    let text = String::from_utf8_lossy(&text_bytes).into_owned();
+    let raw = String::from_utf8_lossy(&text_bytes).into_owned();
+    let text = anagama_lir::js_json_text(&raw);
     let fail = |msg: &str| -> ! {
         eprintln!("guard failed: {msg} (cranelift anagama_json_parse)");
         std::process::exit(3);
@@ -773,7 +778,8 @@ pub extern "C" fn anagama_json_decode_into(
     n: i64,
 ) -> i64 {
     let text_bytes = unsafe { str_bytes(src) };
-    let text = String::from_utf8_lossy(&text_bytes).into_owned();
+    let raw = String::from_utf8_lossy(&text_bytes).into_owned();
+    let text = anagama_lir::js_json_text(&raw);
     let fail = |msg: &str| -> ! {
         eprintln!("guard failed: {msg} (cranelift anagama_json_decode_into)");
         std::process::exit(3);
@@ -869,11 +875,16 @@ impl Scanner<'_> {
         if let Some(end) = memchr::memchr2(b'"', b'\\', rest)
             && rest[end] == b'"'
         {
-            let s = std::str::from_utf8(&rest[..end]).ok()?.to_string();
+            let s = std::str::from_utf8(&rest[..end]).ok()?;
+            let mut units = Vec::with_capacity(s.len());
+            let mut buf = [0u16; 2];
+            for ch in s.chars() {
+                units.extend_from_slice(ch.encode_utf16(&mut buf));
+            }
             self.i += end + 1;
-            return Some(s);
+            return Some(anagama_lir::js_from_units(&units));
         }
-        let mut out = String::new();
+        let mut units: Vec<u16> = Vec::new();
         loop {
             let c = *self.b.get(self.i)?;
             self.i += 1;
@@ -883,36 +894,18 @@ impl Scanner<'_> {
                     let e = *self.b.get(self.i)?;
                     self.i += 1;
                     match e {
-                        b'n' => out.push('\n'),
-                        b't' => out.push('\t'),
-                        b'r' => out.push('\r'),
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
+                        b'n' => units.push('\n' as u16),
+                        b't' => units.push('\t' as u16),
+                        b'r' => units.push('\r' as u16),
+                        b'"' => units.push('"' as u16),
+                        b'\\' => units.push('\\' as u16),
+                        b'/' => units.push('/' as u16),
                         b'u' => {
                             let hex = self.b.get(self.i..self.i + 4)?;
                             let cp =
                                 u32::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?;
                             self.i += 4;
-                            // A high surrogate followed by an escaped low
-                            // surrogate is one supplementary code point.
-                            if (0xD800..=0xDBFF).contains(&cp)
-                                && self.b.get(self.i) == Some(&b'\\')
-                                && self.b.get(self.i + 1) == Some(&b'u')
-                                && let Some(hex2) = self.b.get(self.i + 2..self.i + 6)
-                            {
-                                let cp2 = u32::from_str_radix(std::str::from_utf8(hex2).ok()?, 16)
-                                    .ok()?;
-                                if (0xDC00..=0xDFFF).contains(&cp2) {
-                                    self.i += 6;
-                                    let c = 0x10000 + ((cp - 0xD800) << 10) + (cp2 - 0xDC00);
-                                    out.push(char::from_u32(c).unwrap_or('\u{fffd}'));
-                                    continue;
-                                }
-                            }
-                            // Lone surrogates are unrepresentable in the
-                            // UTF-8-backed value type (recorded).
-                            out.push(char::from_u32(cp).unwrap_or('\u{fffd}'));
+                            units.push(cp as u16);
                         }
                         _ => return None,
                     }
@@ -929,12 +922,16 @@ impl Scanner<'_> {
                         2
                     };
                     let end = (start + len).min(self.b.len());
-                    out.push_str(std::str::from_utf8(&self.b[start..end]).ok()?);
+                    let txt = std::str::from_utf8(&self.b[start..end]).ok()?;
+                    let mut buf = [0u16; 2];
+                    for ch in txt.chars() {
+                        units.extend_from_slice(ch.encode_utf16(&mut buf));
+                    }
                     self.i = end;
                 }
             }
         }
-        Some(out)
+        Some(anagama_lir::js_from_units(&units))
     }
     fn number(&mut self) -> Option<f64> {
         let start = self.i;
@@ -1099,7 +1096,7 @@ pub extern "C" fn anagama_read_file(ptr: i64) -> i64 {
     let bytes = unsafe { str_bytes(ptr) };
     let path = String::from_utf8_lossy(&bytes).into_owned();
     match real_host().lock().unwrap().read_file(&path) {
-        Ok(text) => alloc_str_bytes(text.as_bytes()),
+        Ok(text) => alloc_str_bytes(anagama_lir::js_encode_str(&text).as_bytes()),
         Err(e) => {
             eprintln!("host read_file failed: {e}");
             std::process::exit(3);
