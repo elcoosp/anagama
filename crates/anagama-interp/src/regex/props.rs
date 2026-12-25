@@ -6410,6 +6410,12 @@ fn resolve_binary(name: &str) -> Option<Property> {
 /// Resolve the exact text inside `\p{...}` or `\P{...}` as ECMAScript
 /// requires: exact UCD alias spelling (no loose matching), and only the
 /// property types and values the spec allows.
+/// Whether `table` is the Basic_Emoji table, whose single-code-point
+/// entries are stored as concatenated runs by the generator.
+pub fn is_basic_emoji_table(table: &'static [&'static str]) -> bool {
+    table.as_ptr() == EMOJI_BASIC_EMOJI.as_ptr()
+}
+
 pub fn resolve(raw: &str) -> Option<Property> {
     if let Some((prop, value)) = raw.split_once('=') {
         return match prop {
