@@ -9,6 +9,9 @@ pub enum Property {
     CodePoint(&'static str),
     /// Code-point ranges the regex crate does not know (Unicode 17 data).
     Ranges(&'static [(u32, u32)]),
+    /// Ranges plus the surrogate code points (Script=Unknown includes
+    /// lone surrogates in JS, though the generated table omits them).
+    RangesWithSurrogates(&'static [(u32, u32)]),
     /// Properties of strings: each entry is a list of tables to search.
     Strings(&'static [&'static [&'static str]]),
 }
@@ -6383,6 +6386,11 @@ fn resolve_script(
 ) -> Option<Property> {
     let canon = lookup(table, value)?;
     if let Some(p) = range_lookup(ranges, canon) {
+        if matches!(canon, "sc=Unknown" | "scx=Unknown")
+            && let Property::Ranges(r) = p
+        {
+            return Some(Property::RangesWithSurrogates(r));
+        }
         return Some(p);
     }
     Some(Property::CodePoint(canon))
