@@ -5102,7 +5102,11 @@ fn lower_fn_full(
         }),
         cell_locals,
         cell_ptrs: HashSet::new(),
-        fn_names: module.functions.iter().map(|g| g.name.clone()).collect(),
+        fn_names: module
+            .functions
+            .iter()
+            .map(|g| g.inferred_name.clone().unwrap_or_else(|| g.name.clone()))
+            .collect(),
         global_cell: HashMap::new(),
         catch_cells: HashMap::new(),
         global_store_cause: HashMap::new(),
@@ -17134,7 +17138,7 @@ console.log(s + 1);
         let src = r#"function counter() { let n = 0; function inc() { n = n + 1; return n; } return inc; }
 function f1() { const c = counter(); console.log(c()); console.log(c()); }
 function f2() { let x = 1; const g = () => { x = x + 1; return x; }; console.log(g()); console.log(x); }
-function f3() { let x = 1; const g = () => x; x = 2; console.log(g()); }
+function f3() { let x = 1; const h = () => x; x = 2; console.log(h()); }
 function f4() { function get() { return n; } let n = 1; console.log(get()); n = 2; console.log(get()); }
 function f5() {
   function even(n) { return n === 0 ? 1 : odd(n - 1); }
@@ -17169,7 +17173,7 @@ p1(); p2(); p3(); p4();
 "#;
         d1_string_backends(
             src,
-            "97\n20\n1\nnumber\ns\nstring\n[Function: hi]\n[Function (anonymous)]\ntrue\nfalse\n",
+            "97\n20\n1\nnumber\ns\nstring\n[Function: hi]\n[Function: d]\ntrue\nfalse\n",
         );
     }
 
@@ -17368,11 +17372,17 @@ f();
         let dynm = crate::lower_dyn(&out.module).unwrap();
         let mut d0 = crate::DynVm::new(&dynm);
         assert!(d0.call("main", &[]).is_err());
-        // RESOLVED (Batch BW): assignment to an undeclared name is
-        // a lowering error (strict modules throw ReferenceError).
-        let src = "function f() { y = 42; return y; }\n";
+        // Assignment to an undeclared name lowers to a global-object
+        // store: strict modules throw ReferenceError at runtime, sloppy
+        // code creates a global (Node globalThis semantics).
+        let src = "\"use strict\"; function f() { y = 42; return y; }\n";
         let out = anagama_syntax::parse_source(src);
-        assert!(crate::lower_dyn(&out.module).is_err());
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        assert!(
+            d0.call("f", &[]).is_err(),
+            "strict undeclared store must Err"
+        );
         // Local TDZ: reading a let before its declaration executes
         // Errs (slots start Tdz; params exempt).
         let src = "function f() { return x; let x = 5; }\n";
@@ -18326,6 +18336,7 @@ f();
             generator: false,
             async_fn: false,
             runtime_global: false,
+            inferred_name: None,
             code: vec![
                 crate::ByteInst::ConstNum(1.0),
                 crate::ByteInst::ConstNum(2.0),
@@ -18371,6 +18382,7 @@ f();
             generator: false,
             async_fn: false,
             runtime_global: false,
+            inferred_name: None,
             code: vec![crate::ByteInst::LoadLocal(0), crate::ByteInst::Return],
         };
         let main = crate::DynFn {
@@ -18387,6 +18399,7 @@ f();
             generator: false,
             async_fn: false,
             runtime_global: false,
+            inferred_name: None,
             code: vec![
                 crate::ByteInst::ConstNum(1.0),
                 crate::ByteInst::MakeClosure {
@@ -18798,7 +18811,7 @@ f1();
         // writes inside the closure and after creation stay visible.
         let live_cases = [
             "function f() { let x = 1; const g = () => { x = x + 1; return x; }; console.log(g()); console.log(g()); }\n",
-            "function f() { let x = 1; const g = () => x; x = 2; console.log(g()); }\n",
+            "function f() { let x = 1; const h = () => x; x = 2; console.log(h()); }\n",
             "function f() { let x = 1; function get() { return x; } console.log(get()); x = 2; console.log(get()); }\n",
             "function f() { const g = (() => { let n = 0; return () => { n = n + 1; return n; }; })(); console.log(g()); console.log(g()); }\n",
         ];
@@ -18832,13 +18845,7 @@ f1();
         vm.call("f", &[]).unwrap();
         assert_eq!(
             vm.output,
-            vec![
-                "[Function: hi]",
-                "[Function (anonymous)]",
-                "true",
-                "true",
-                "false"
-            ]
+            vec!["[Function: hi]", "[Function: d]", "true", "true", "false"]
         );
         let err_of = |src: &str| -> String {
             let out = anagama_syntax::parse_source(src);

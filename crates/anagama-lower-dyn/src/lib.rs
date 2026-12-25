@@ -232,6 +232,11 @@ pub enum ByteInst {
     /// creation must not throw for a TDZ binding).
     LoadGlobalCapture(u32),
     StoreGlobal(u32),
+    /// Unqualified global-object property reads/writes/typeof for names
+    /// not declared in module or frame scope (globalThis bridge).
+    GlobalGet(String),
+    GlobalSet(String),
+    GlobalTypeof(String),
     /// Replace locals[i] with a fresh cell (per-iteration loop-body
     /// bindings: closures from prior iterations keep their cell).
     ReboxLocal(u32),
@@ -378,6 +383,10 @@ pub struct DynFn {
     /// Runtime `new Function(...)` body: unresolved free identifiers
     /// start TDZ (ReferenceError) instead of undefined.
     pub runtime_global: bool,
+    /// NamedEvaluation inferred name for an anonymous template; kept
+    /// separate from `name` (which stays the unique `__closure_N`
+    /// template id used by D1 identity/capture tables).
+    pub inferred_name: Option<String>,
     pub code: Vec<ByteInst>,
 }
 
@@ -521,6 +530,9 @@ struct Lower {
     in_async: bool,
     /// Inside an arrow template: `new.target` is a lexical capture.
     in_arrow: bool,
+    /// Inferred named-evaluation name for the next anonymous function
+    /// expression (variable/property/assignment inference).
+    infer_name: Option<String>,
 }
 
 struct LoopCtx {
@@ -725,7 +737,22 @@ impl Lower {
         self_name: Option<&str>,
         source: Option<String>,
     ) -> Vec<String> {
+        let inferred_name = self.infer_name.take();
         let mut captures = fn_free_vars(body, params, defaults, &self.fn_index);
+        // Unresolved free identifiers are global-object references, not
+        // lexical captures: keep only names bound in this frame, module
+        // globals, arguments/this, or names the body declares itself.
+        let mut inner_decls: Vec<String> = Vec::new();
+        Lower::collect_locals(body, &mut inner_decls);
+        captures.retain(|c| {
+            c == "this"
+                || c == "__anagama_new_target__"
+                || c == "__anagama_tdz__"
+                || self.global_slot(c).is_some()
+                || inner_decls.contains(c)
+                || self.locals.iter().any(|l| l == c)
+                || (c == "arguments" && !self.in_arrow)
+        });
         // PAH61: a module-level function name can be shadowed by an
         // enclosing local (a parameter or let named like a top-level
         // helper). fn_free_vars skips fn_index names, so re-add any
@@ -808,6 +835,7 @@ impl Lower {
             finally_sites: 0,
             in_async: is_async,
             in_arrow: arrow,
+            infer_name: None,
         };
         // Batch LM: var inits before defaults (hoisted reads
         // yield undefined); params/captures excluded.
@@ -854,6 +882,7 @@ impl Lower {
             generator,
             async_fn: is_async,
             runtime_global: false,
+            inferred_name,
             code: sub.code,
         };
         self.templates.borrow_mut().push((template_idx, tmpl));
@@ -880,9 +909,18 @@ impl Lower {
         captures
     }
 
+    fn is_unresolved_global(&self, n: &str) -> bool {
+        !(n == "arguments" && !self.in_arrow)
+            && self.global_slot(n).is_none()
+            && !self.locals.iter().any(|x| x == n)
+            && !self.declared.iter().any(|x| x == n)
+            && !self.fn_index.contains_key(n)
+    }
     fn emit_load_ident(&mut self, n: &str) {
         if let Some(gi) = self.global_slot(n) {
             self.emit(ByteInst::LoadGlobal(gi));
+        } else if self.is_unresolved_global(n) {
+            self.emit(ByteInst::GlobalGet(n.to_string()));
         } else {
             let i = self.local(n);
             self.emit(ByteInst::LoadLocal(i));
@@ -891,11 +929,9 @@ impl Lower {
     fn emit_store_ident(&mut self, n: &str) {
         if let Some(gi) = self.global_slot(n) {
             self.emit(ByteInst::StoreGlobal(gi));
+        } else if self.is_unresolved_global(n) {
+            self.emit(ByteInst::GlobalSet(n.to_string()));
         } else {
-            if !self.locals.iter().any(|x| x == n) {
-                self.errors
-                    .push(format!("D0: assignment to undeclared name {n} (strict)"));
-            }
             let i = self.local(n);
             self.emit(ByteInst::StoreLocal(i));
         }
@@ -907,6 +943,24 @@ impl Lower {
                 other => self.expr(other),
             }
         }
+    }
+    /// Lower `e`, supplying a NamedEvaluation name when it is an
+    /// anonymous function/arrow (variable/assignment/property names).
+    fn expr_named(&mut self, e: &Expr, inferred: Option<&str>) {
+        if let Some(name) = inferred {
+            let anon = match e {
+                Expr::FnExpr { name: None, .. } => true,
+                Expr::GeneratorFnExpr(inner) | Expr::AsyncFnExpr(inner) => {
+                    matches!(&**inner, Expr::FnExpr { name: None, .. })
+                }
+                _ => false,
+            };
+            if anon {
+                self.infer_name = Some(name.to_string());
+            }
+        }
+        self.expr(e);
+        self.infer_name = None;
     }
     fn expr(&mut self, e: &Expr) {
         match e {
@@ -964,6 +1018,7 @@ impl Lower {
                     || n == "String"
                     || n == "Object"
                     || n == "Error"
+                    || n == "EvalError"
                     || n == "AggregateError"
                     || n == "TypeError"
                     || n == "RangeError"
@@ -1013,6 +1068,7 @@ impl Lower {
                     || n == "URLSearchParams"
                     || n == "JSON"
                     || n == "console"
+                    || n == "eval"
                 {
                     // Batch FR/FT builtin globals (user
                     // declarations were renamed away in the
@@ -1032,6 +1088,7 @@ impl Lower {
                             "String" => 11,
                             "Object" => 12,
                             "Error" => 13,
+                            "EvalError" => 13,
                             "AggregateError" => 48,
                             "TypeError" => 14,
                             "RangeError" => 15,
@@ -1080,6 +1137,7 @@ impl Lower {
                             "URLSearchParams" => 61,
                             "JSON" => 64,
                             "console" => 65,
+                            "eval" => 66,
                             _ => 4,
                         },
                     });
@@ -1115,16 +1173,22 @@ impl Lower {
                     // plain `undefined` also arises from no-init
                     // declarator desugars, Batch GL).
                     self.emit(ByteInst::ConstVoid);
-                } else if self.locals.iter().any(|x| x == n) {
+                } else if self.locals.iter().any(|x| x == n) || self.declared.iter().any(|x| x == n)
+                {
                     let i = self.local(n);
                     self.emit(ByteInst::LoadLocal(i));
                 } else if let Some(idx) = self.fn_index.get(n).copied() {
                     // Top-level function referenced as a value:
                     // memoized singleton (identity + prototype).
                     self.emit(ByteInst::MakeClosureMemo { func: idx });
-                } else {
+                } else if n == "arguments" && !self.in_arrow {
                     let i = self.local(n);
                     self.emit(ByteInst::LoadLocal(i));
+                } else {
+                    // Unresolved free identifier: resolve against the
+                    // global object at runtime (Node ReferenceError
+                    // when absent); undeclared so never a frame slot.
+                    self.emit(ByteInst::GlobalGet(n.clone()));
                 }
             }
             Expr::Hole => {
@@ -1204,16 +1268,82 @@ impl Lower {
                 // semantics); everything else answers statically.
                 if let Expr::Ident(n) = &**inner
                     && !self.locals.iter().any(|x| x == n)
+                    && !self.declared.iter().any(|x| x == n)
                     && self.global_slot(n).is_none()
+                    && !self.fn_index.contains_key(n)
+                    && !(n == "arguments" && !self.in_arrow)
                 {
                     let s = match n.as_str() {
                         "module" | "exports" | "Math" | "JSON" | "console" | "process"
-                        | "global" | "globalThis" | "crypto" | "Reflect" | "null" => "object",
-                        "undefined" => "undefined",
-                        "NaN" | "Infinity" => "number",
-                        _ => "function",
+                        | "global" | "globalThis" | "crypto" | "Reflect" | "null" => Some("object"),
+                        "undefined" => Some("undefined"),
+                        "NaN" | "Infinity" => Some("number"),
+                        "Number"
+                        | "Array"
+                        | "isFinite"
+                        | "isNaN"
+                        | "parseFloat"
+                        | "parseInt"
+                        | "encodeURIComponent"
+                        | "decodeURIComponent"
+                        | "encodeURI"
+                        | "decodeURI"
+                        | "String"
+                        | "Object"
+                        | "Error"
+                        | "EvalError"
+                        | "AggregateError"
+                        | "TypeError"
+                        | "RangeError"
+                        | "SyntaxError"
+                        | "ReferenceError"
+                        | "URIError"
+                        | "Boolean"
+                        | "BigInt"
+                        | "Promise"
+                        | "queueMicrotask"
+                        | "structuredClone"
+                        | "Uint8Array"
+                        | "setTimeout"
+                        | "setImmediate"
+                        | "clearImmediate"
+                        | "clearTimeout"
+                        | "setInterval"
+                        | "clearInterval"
+                        | "RegExp"
+                        | "Buffer"
+                        | "Map"
+                        | "Set"
+                        | "WeakMap"
+                        | "WeakSet"
+                        | "WeakRef"
+                        | "Iterator"
+                        | "FinalizationRegistry"
+                        | "Function"
+                        | "Date"
+                        | "Symbol"
+                        | "ArrayBuffer"
+                        | "Proxy"
+                        | "TextEncoder"
+                        | "TextDecoder"
+                        | "atob"
+                        | "btoa"
+                        | "AbortController"
+                        | "AbortSignal"
+                        | "EventTarget"
+                        | "Event"
+                        | "URL"
+                        | "URLSearchParams"
+                        | "eval"
+                        | "require"
+                        | "performance" => Some("function"),
+                        _ => None,
                     };
-                    self.emit(ByteInst::ConstStr(s.to_string()));
+                    if let Some(s) = s {
+                        self.emit(ByteInst::ConstStr(s.to_string()));
+                    } else {
+                        self.emit(ByteInst::GlobalTypeof(n.clone()));
+                    }
                     return;
                 }
                 self.expr(inner);
@@ -1391,15 +1521,14 @@ impl Lower {
             }
             Expr::AssignVal(target, value) => match &**target {
                 Expr::Ident(n) => {
-                    self.expr(value);
+                    self.expr_named(value, Some(n));
                     if let Some(gi) = self.global_slot(n) {
                         self.emit(ByteInst::Dup);
                         self.emit(ByteInst::StoreGlobal(gi));
+                    } else if self.is_unresolved_global(n) {
+                        self.emit(ByteInst::Dup);
+                        self.emit(ByteInst::GlobalSet(n.clone()));
                     } else {
-                        if !self.locals.iter().any(|x| x == n) {
-                            self.errors
-                                .push(format!("D0: assignment to undeclared name {n} (strict)"));
-                        }
                         self.emit(ByteInst::Dup);
                         let i = self.local(n);
                         self.emit(ByteInst::StoreLocal(i));
@@ -1418,7 +1547,7 @@ impl Lower {
                         self.emit(ByteInst::StoreExports);
                     } else {
                         self.expr(obj);
-                        self.expr(value);
+                        self.expr_named(value, Some(f));
                         self.emit(ByteInst::Dup);
                         self.emit(ByteInst::FieldSetKeep(f.clone()));
                     }
@@ -1426,7 +1555,11 @@ impl Lower {
                 Expr::Index(obj, idx) => {
                     self.expr(obj);
                     self.expr(idx);
-                    self.expr(value);
+                    if let Expr::Str(k) = &**idx {
+                        self.expr_named(value, Some(k));
+                    } else {
+                        self.expr(value);
+                    }
                     self.emit(ByteInst::Dup);
                     self.emit(ByteInst::ArraySetKeep);
                 }
@@ -1510,10 +1643,6 @@ impl Lower {
                 delta,
                 prefix,
             } => {
-                if self.global_slot(n).is_none() && !self.locals.iter().any(|x| x == n) {
-                    self.errors
-                        .push(format!("D0: increment of undeclared name {n} (strict)"));
-                }
                 if let Some(gi) = self.global_slot(n) {
                     self.emit(ByteInst::LoadGlobal(gi));
                     // ++/-- apply ToNumeric to the old value.
@@ -1525,6 +1654,17 @@ impl Lower {
                         self.emit(ByteInst::Dup);
                         self.emit(ByteInst::AddDelta(*delta));
                         self.emit(ByteInst::StoreGlobal(gi));
+                    }
+                } else if self.is_unresolved_global(n) {
+                    self.emit(ByteInst::GlobalGet(n.clone()));
+                    if *prefix {
+                        self.emit(ByteInst::AddDelta(*delta));
+                        self.emit(ByteInst::Dup);
+                        self.emit(ByteInst::GlobalSet(n.clone()));
+                    } else {
+                        self.emit(ByteInst::Dup);
+                        self.emit(ByteInst::AddDelta(*delta));
+                        self.emit(ByteInst::GlobalSet(n.clone()));
                     }
                 } else {
                     let i = self.local(n);
@@ -2175,6 +2315,7 @@ impl Lower {
                     ) || name.starts_with("__anagama_accessor")
                         || matches!(name.as_str(), "__anagama_define__" | "__anagama_proto__")
                         || self.global_slot(name).is_some()
+                        || self.is_unresolved_global(name)
                     {
                         self.expr(callee);
                         match &spread_counts {
@@ -2392,8 +2533,8 @@ impl Lower {
                 self.emit(ByteInst::ArrayGet);
             }
             Expr::ObjectLit(fields) => {
-                for (_, v) in fields {
-                    self.expr(v);
+                for (k, v) in fields {
+                    self.expr_named(v, Some(k));
                 }
                 let names: Vec<String> = fields.iter().map(|(k, _)| k.clone()).collect();
                 let shape = match self.shapes.iter().position(|s| *s == names) {
@@ -2759,7 +2900,7 @@ impl Lower {
     fn stmt(&mut self, s: &Stmt) {
         match &s.kind {
             StmtKind::VarDecl { name, init, .. } => {
-                self.expr(init);
+                self.expr_named(init, Some(name));
                 if let Some(gi) = self.global_slot(name) {
                     self.emit(ByteInst::StoreGlobal(gi));
                 } else {
@@ -2832,14 +2973,12 @@ impl Lower {
             }
             StmtKind::Assign { target, value } => match target {
                 Expr::Ident(n) => {
-                    self.expr(value);
+                    self.expr_named(value, Some(n));
                     if let Some(gi) = self.global_slot(n) {
                         self.emit(ByteInst::StoreGlobal(gi));
+                    } else if self.is_unresolved_global(n) {
+                        self.emit(ByteInst::GlobalSet(n.clone()));
                     } else {
-                        if !self.locals.iter().any(|x| x == n) {
-                            self.errors
-                                .push(format!("D0: assignment to undeclared name {n} (strict)"));
-                        }
                         let i = self.local(n);
                         self.emit(ByteInst::StoreLocal(i));
                     }
@@ -3396,6 +3535,7 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
             finally_sites: 0,
             in_async: is_async,
             in_arrow: false,
+            infer_name: None,
         };
         // Batch LM: var inits before defaults.
         lo.emit_var_inits(body, &tmpl_params);
@@ -3418,6 +3558,7 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
             generator,
             async_fn: is_async,
             runtime_global: false,
+            inferred_name: None,
             locals: lo.locals.clone(),
             cell_locals: lo
                 .locals
@@ -6882,6 +7023,30 @@ fn arr_hof_code(name: &str) -> Option<u32> {
     std::iter::once(0xFFFF_FE75)
         .chain(0xFFFF_FE60..=0xFFFF_FE6F)
         .find(|code| arr_hof_method(*code) == Some(name))
+}
+
+/// First-class Array.prototype method sentinels outside the HOF block.
+fn arr_sentinel_method(code: u32) -> Option<&'static str> {
+    Some(match code {
+        0xFFFF_FEE2 => "push",
+        0xFFFF_FEE3 => "pop",
+        0xFFFF_FEE4 => "shift",
+        0xFFFF_FEE5 => "unshift",
+        0xFFFF_FEE6 => "join",
+        0xFFFF_FEE7 => "indexOf",
+        0xFFFF_FEE8 => "lastIndexOf",
+        0xFFFF_FEE9 => "includes",
+        0xFFFF_FEEA => "at",
+        0xFFFF_FEEB => "concat",
+        0xFFFF_FEEC => "flat",
+        0xFFFF_FEED => "toString",
+        0xFFFF_FEEE => "toLocaleString",
+        _ => return None,
+    })
+}
+
+fn arr_sentinel_code(name: &str) -> Option<u32> {
+    (0xFFFF_FEE2..=0xFFFF_FEEE).find(|code| arr_sentinel_method(*code) == Some(name))
 }
 
 /// Batch PAH55: array-like receiver view for HOF dispatch. Real
@@ -14691,6 +14856,51 @@ impl<'m> DynVm<'m> {
                 }
                 return Ok(Value::Bool(self.proxy_prevent_extensions(&target)?));
             }
+            0xFFFF_FEE2..=0xFFFF_FEEE => {
+                // First-class Array.prototype methods (`[].push`,
+                // `Array.prototype.concat`): route through the shared
+                // array dispatch on the receiver.
+                let method = arr_sentinel_method(code).ok_or("D0 unknown array sentinel")?;
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let args: Vec<Value> = argv.iter().skip(1).cloned().collect();
+                let mut scratch: Vec<Value> = vec![recv];
+                scratch.extend(args.iter().cloned());
+                let mut handlers = HandlerStack::new();
+                let mut pc = 0usize;
+                self.exec_arr_call(
+                    method.to_string(),
+                    args.len() as u32,
+                    &mut scratch,
+                    &mut handlers,
+                    &mut pc,
+                )?;
+                return scratch
+                    .pop()
+                    .ok_or_else(|| "D0 array sentinel produced no value".into());
+            }
+            0xFFFF_FEF0 => {
+                // Object.is(a, b): SameValue.
+                let a = argv.first().cloned().unwrap_or(Value::Void);
+                let b = argv.get(1).cloned().unwrap_or(Value::Void);
+                return Ok(Value::Bool(same_value(&a, &b)));
+            }
+            0xFFFF_FEF1 => {
+                // First-class `eval`: indirect eval runs in global scope.
+                let v = argv.first().cloned().unwrap_or(Value::Void);
+                let Value::Str(src) = v else {
+                    return Ok(v);
+                };
+                let expr_src = format!("function __anagama_eval__() {{ return ({}); }}", src);
+                let stmt_src = format!("function __anagama_eval__() {{ {} }}", src);
+                let mut tmpl = match self.compile_runtime_fn(&expr_src, "__anagama_eval__") {
+                    Ok(t) => t,
+                    Err(_) => self.compile_runtime_fn(&stmt_src, "__anagama_eval__")?,
+                };
+                tmpl.runtime_global = true;
+                tmpl.strict = self.strict_code;
+                let locals = self.initial_locals(&tmpl);
+                return self.exec_prepared(&tmpl, locals, &[], None);
+            }
             0xFFFF_FE60..=0xFFFF_FE6F | 0xFFFF_FE75 => {
                 // First-class Array HOF method value (`[].map`):
                 // invoke the shared array dispatch on the receiver
@@ -17678,6 +17888,7 @@ impl<'m> DynVm<'m> {
                         || (0xFFFF_FFED..=0xFFFF_FFFC).contains(&cl.func)
                         || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func)
                         || (0xFFFF_FE60..=0xFFFF_FE6F).contains(&cl.func)
+                        || (0xFFFF_FEE2..=0xFFFF_FEEE).contains(&cl.func)
                         || (0xFFFF_FEC7..=0xFFFF_FECC).contains(&cl.func)
                         || (0xFFFF_FE91..=0xFFFF_FE97).contains(&cl.func)
                         || cl.func == 0xFFFF_FE75 || cl.func == 0xFFFF_FE77 || cl.func == 0xFFFF_FE30
@@ -17747,6 +17958,7 @@ impl<'m> DynVm<'m> {
                         || (0xFFFF_FFED..=0xFFFF_FFFC).contains(&cl.func)
                         || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func)
                         || (0xFFFF_FE60..=0xFFFF_FE6F).contains(&cl.func)
+                        || (0xFFFF_FEE2..=0xFFFF_FEEE).contains(&cl.func)
                         || (0xFFFF_FEC7..=0xFFFF_FECC).contains(&cl.func)
                         || (0xFFFF_FE91..=0xFFFF_FE97).contains(&cl.func)
                         || cl.func == 0xFFFF_FE75 || cl.func == 0xFFFF_FE77 || cl.func == 0xFFFF_FE30
@@ -22880,6 +23092,21 @@ impl<'m> DynVm<'m> {
             0xFFFF_FEAA => "abort",
             0xFFFF_FEAB => "any",
             0xFFFF_FEAC => "timeout",
+            0xFFFF_FEE2 => "push",
+            0xFFFF_FEE3 => "pop",
+            0xFFFF_FEE4 => "shift",
+            0xFFFF_FEE5 => "unshift",
+            0xFFFF_FEE6 => "join",
+            0xFFFF_FEE7 => "indexOf",
+            0xFFFF_FEE8 => "lastIndexOf",
+            0xFFFF_FEE9 => "includes",
+            0xFFFF_FEEA => "at",
+            0xFFFF_FEEB => "concat",
+            0xFFFF_FEEC => "flat",
+            0xFFFF_FEED => "toString",
+            0xFFFF_FEEE => "toLocaleString",
+            0xFFFF_FEF0 => "is",
+            0xFFFF_FEF1 => "eval",
             0xFFFF_FEC5 => "EventTarget",
             0xFFFF_FEC6 => "Event",
             0xFFFF_FEC7 => "addEventListener",
@@ -23368,6 +23595,17 @@ impl<'m> DynVm<'m> {
                 _ => 1,
             },
             // Array prototype.
+            0xFFFF_FEE2 => 1,
+            0xFFFF_FEE5 => 1,
+            0xFFFF_FEE6 => 1,
+            0xFFFF_FEE7 => 1,
+            0xFFFF_FEE8 => 1,
+            0xFFFF_FEE9 => 1,
+            0xFFFF_FEEA => 1,
+            0xFFFF_FEEB => 1,
+            0xFFFF_FEE3 | 0xFFFF_FEE4 | 0xFFFF_FEEC | 0xFFFF_FEED | 0xFFFF_FEEE => 0,
+            0xFFFF_FEF0 => 2,
+            0xFFFF_FEF1 => 1,
             0xFFFF_FF49 => 2,
             0xFFFF_FF4B => 1,
             0xFFFF_FF52 => 1,
@@ -23432,6 +23670,9 @@ impl<'m> DynVm<'m> {
             // `__closure_N`); Node's inferred names are a separate
             // NamedEvaluation surface.
             if t.name.starts_with("__closure_") {
+                if let Some(n) = &t.inferred_name {
+                    return Some(n.clone());
+                }
                 return Some(
                     t.source
                         .as_deref()
@@ -23508,10 +23749,21 @@ impl<'m> DynVm<'m> {
         let proto = self.ensure_proto(&cl);
         if let Some(sk) = symbol_key(&self.iterator_symbol()) {
             // Array.prototype[@@iterator] === Array.prototype.values.
-            let _ = self.dyn_field_set(&proto, &sk, Self::sentinel_fn(0xFFFF_FE50));
+            let vs = self.sentinel_cached(0xFFFF_FE50);
+            let _ = self.dyn_field_set(&proto, &sk, vs);
         }
-        let _ = self.dyn_field_set(&proto, "slice", Self::sentinel_fn(0xFFFF_FF49));
-        let _ = self.dyn_field_set(&proto, "splice", Self::sentinel_fn(0xFFFF_FF86));
+        let sl = self.sentinel_cached(0xFFFF_FF49);
+        let _ = self.dyn_field_set(&proto, "slice", sl);
+        let sp = self.sentinel_cached(0xFFFF_FF86);
+        let _ = self.dyn_field_set(&proto, "splice", sp);
+        for (name, code) in [
+            ("shift", 0xFFFF_FF4Au32),
+            ("unshift", 0xFFFF_FF4B),
+            ("reverse", 0xFFFF_FF4C),
+        ] {
+            let f = self.sentinel_cached(code);
+            let _ = self.dyn_field_set(&proto, name, f);
+        }
         // Batch D0-missing: mutators and iterator-valued methods on
         // the Array prototype so both `a.fill(...)` and
         // `Array.prototype.fill.call(a, ...)` reach the same sentinel.
@@ -23522,18 +23774,27 @@ impl<'m> DynVm<'m> {
             ("values", 0xFFFF_FE50),
             ("entries", 0xFFFF_FE51),
         ] {
-            let _ = self.dyn_field_set(&proto, name, Self::sentinel_fn(code));
+            let f = self.sentinel_cached(code);
+            let _ = self.dyn_field_set(&proto, name, f);
         }
         // First-class HOF method values: `[].map` and
         // `Array.prototype.map` are the same callable sentinel that
         // invokes the shared array dispatch on its receiver.
         for code in 0xFFFF_FE60u32..=0xFFFF_FE6F {
             if let Some(name) = arr_hof_method(code) {
-                let _ = self.dyn_field_set(&proto, name, Self::sentinel_fn(code));
+                let f = self.sentinel_cached(code);
+                let _ = self.dyn_field_set(&proto, name, f);
             }
         }
         // PAH56: `with` lives outside the FE60..FE6F block.
-        let _ = self.dyn_field_set(&proto, "with", Self::sentinel_fn(0xFFFF_FE75));
+        let wf = self.sentinel_cached(0xFFFF_FE75);
+        let _ = self.dyn_field_set(&proto, "with", wf);
+        for code in 0xFFFF_FEE2u32..=0xFFFF_FEEE {
+            if let Some(name) = arr_sentinel_method(code) {
+                let f = self.sentinel_cached(code);
+                let _ = self.dyn_field_set(&proto, name, f);
+            }
+        }
         self.closure_cache0.insert(0xFFFF_FF11, a.clone());
         a
     }
@@ -26841,6 +27102,7 @@ impl<'m> DynVm<'m> {
                 || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
                 || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF1F | 0xFFFF_FF5F | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FFE7..=0xFFFF_FFEA | 0xFFFF_FFED..=0xFFFF_FFFC | 0xFFFF_FFCB..=0xFFFF_FFCD | 0xFFFF_FE43..=0xFFFF_FE44 | 0xFFFF_FE48..=0xFFFF_FE4B | 0xFFFF_FE4D..=0xFFFF_FE51 | 0xFFFF_FE55 | 0xFFFF_FE75 | 0xFFFF_FE77 | 0xFFFF_FE37 | 0xFFFF_FE79..=0xFFFF_FE7B)
                 || (0xFFFF_FE60..=0xFFFF_FE6F).contains(&cl.func)
+                || (0xFFFF_FEE2..=0xFFFF_FEEE).contains(&cl.func)
                 || (0xFFFF_FE91..=0xFFFF_FE97).contains(&cl.func)
                 || matches!(cl.func, 0xFFFF_FEC7..=0xFFFF_FECC)
                 || (0xFFFF_FE82..=0xFFFF_FE90).contains(&cl.func)
@@ -30091,6 +30353,30 @@ impl<'m> DynVm<'m> {
         Ok(s)
     }
 
+    /// Read an own property of the global object (unqualified
+    /// identifier resolution against globalThis).
+    fn global_prop_value(&mut self, name: &str) -> Option<Value> {
+        let g = self.global_object();
+        let Value::Obj { shape, fields } = &g else {
+            return None;
+        };
+        let names = self.shape_names(shape.get());
+        let idx = names.iter().position(|n| n == name)?;
+        fields.borrow().get(idx).cloned()
+    }
+
+    /// Unqualified store to a name with no declared binding: existing
+    /// global-object properties are updated; missing ones throw in
+    /// strict code and are created in sloppy code (Node semantics).
+    fn global_set_name(&mut self, name: &str, v: Value) -> Result<(), DynFlow> {
+        let g = self.global_object();
+        let exists = self.global_prop_value(name).is_some();
+        if !exists && self.strict_code {
+            return Err(self.throw_class_str(&format!("ReferenceError: {name} is not defined")));
+        }
+        self.dyn_field_set(&g, name, v)
+    }
+
     /// The global object singleton (Batch HN): `global` /
     /// `globalThis` and the `Function('return this')()` idiom.
     /// Fields: Object, global, globalThis (self-refs).
@@ -30101,6 +30387,10 @@ impl<'m> DynVm<'m> {
         let o = self.empty_obj();
         let obj_ctor = self.builtin_object();
         let _ = self.dyn_field_set(&o, "Object", obj_ctor);
+        let eval_err_v = self.error_ctor(0);
+        let _ = self.dyn_field_set(&o, "EvalError", eval_err_v);
+        let eval_v = self.sentinel_cached(0xFFFF_FEF1);
+        let _ = self.dyn_field_set(&o, "eval", eval_v);
         // Batch IR: global isFinite/isNaN bindings (lodash
         // `root.isFinite` detection reads these).
         let _ = self.dyn_field_set(&o, "isFinite", Self::sentinel_fn(0xFFFF_FF40));
@@ -30136,6 +30426,21 @@ impl<'m> DynVm<'m> {
         let _ = self.dyn_field_set(&o, "EventTarget", et_v);
         let ev_v = self.event_ctor();
         let _ = self.dyn_field_set(&o, "Event", ev_v);
+        // Common JS globals exposed on globalThis (Node surface for
+        // `globalThis.X` and `new Function` bodies).
+        for (name, v) in [
+            ("Math", self.builtin_math()),
+            ("Array", self.builtin_array()),
+            ("Number", self.builtin_number()),
+            ("String", self.string_ctor()),
+            ("Boolean", self.boolean_ctor()),
+            ("JSON", self.builtin_json()),
+            ("console", self.builtin_console()),
+            ("RegExp", self.regexp_ctor()),
+            ("Function", self.function_ctor()),
+        ] {
+            let _ = self.dyn_field_set(&o, name, v);
+        }
         let _ = self.dyn_field_set(&o, "global", o.clone());
         let _ = self.dyn_field_set(&o, "globalThis", o.clone());
         // Web base64 globals (Node exposes these on globalThis too).
@@ -32769,6 +33074,7 @@ impl<'m> DynVm<'m> {
             generator: false,
             async_fn: false,
             runtime_global: false,
+            inferred_name: None,
             code: vec![
                 ByteInst::LoadLocal(0),
                 ByteInst::FieldGet(field.to_string()),
@@ -32801,6 +33107,7 @@ impl<'m> DynVm<'m> {
             generator: false,
             async_fn: false,
             runtime_global: false,
+            inferred_name: None,
             code: vec![ByteInst::LoadLocal(0), ByteInst::Return],
         });
         Value::Fn(Rc::new(anagama_interp::ClosureVal {
@@ -32834,6 +33141,7 @@ impl<'m> DynVm<'m> {
             generator: false,
             async_fn: false,
             runtime_global: false,
+            inferred_name: None,
             code: vec![ByteInst::LoadGlobal(gi), ByteInst::Return],
         });
         Value::Fn(Rc::new(anagama_interp::ClosureVal {
@@ -35327,6 +35635,68 @@ impl<'m> DynVm<'m> {
                         .ok_or("D0 global index out of bounds")?;
                     *slot = v;
                 }
+                ByteInst::GlobalGet(name) => match self.global_prop_value(&name) {
+                    Some(v) => stack.push(v),
+                    None => unwind(
+                        &mut handlers,
+                        &mut stack,
+                        &mut pc,
+                        self.make_error(
+                            0xFFFF_FF94,
+                            &[Value::Str(format!("{name} is not defined"))],
+                        ),
+                    )?,
+                },
+                ByteInst::GlobalSet(name) => {
+                    let v = stack.pop().ok_or("D0 stack underflow")?;
+                    match self.global_set_name(&name, v) {
+                        Ok(()) => {}
+                        Err(DynFlow::Throw(tv)) => unwind(&mut handlers, &mut stack, &mut pc, tv)?,
+                        Err(e) => return Err(e),
+                    }
+                }
+                ByteInst::GlobalTypeof(name) => {
+                    let s = match self.global_prop_value(&name) {
+                        None => "undefined",
+                        Some(v) => match &v {
+                            Value::Cell(c) => match &*c.borrow() {
+                                Value::Num(_) => "number",
+                                Value::Bool(_) => "boolean",
+                                Value::Str(_) => "string",
+                                Value::Fn(_) => "function",
+                                Value::Void | Value::Tdz => "undefined",
+                                Value::Null => "object",
+                                Value::BigInt(_) => "bigint",
+                                Value::Arr(a)
+                                    if matches!(
+                                        a.borrow().prop("__anagama_symbol"),
+                                        Some(Value::Bool(true))
+                                    ) =>
+                                {
+                                    "symbol"
+                                }
+                                _ => "object",
+                            },
+                            Value::Num(_) => "number",
+                            Value::Bool(_) => "boolean",
+                            Value::Str(_) => "string",
+                            Value::Fn(_) => "function",
+                            Value::Void | Value::Tdz => "undefined",
+                            Value::Null => "object",
+                            Value::BigInt(_) => "bigint",
+                            Value::Arr(a)
+                                if matches!(
+                                    a.borrow().prop("__anagama_symbol"),
+                                    Some(Value::Bool(true))
+                                ) =>
+                            {
+                                "symbol"
+                            }
+                            _ => "object",
+                        },
+                    };
+                    stack.push(Value::Str(s.to_string()));
+                }
                 ByteInst::LoadCell(i) => {
                     let v = locals
                         .get(i as usize)
@@ -36360,6 +36730,7 @@ impl<'m> DynVm<'m> {
                         63 => self.sentinel_cached(0xFFFF_FEDB),
                         64 => self.builtin_json(),
                         65 => self.builtin_console(),
+                        66 => self.sentinel_cached(0xFFFF_FEF1),
                         _ => self.builtin_math(),
                     };
                     stack.push(v);
@@ -36382,7 +36753,7 @@ impl<'m> DynVm<'m> {
                         Err(_) => self.compile_runtime_fn(&stmt_src, "__anagama_eval__"),
                     };
                     // Batch PAH3: catchable SyntaxErrors unwind locally.
-                    let tmpl = match tmpl_res {
+                    let mut tmpl = match tmpl_res {
                         Ok(t) => t,
                         Err(DynFlow::Throw(tv)) => {
                             unwind(&mut handlers, &mut stack, &mut pc, tv)?;
@@ -36390,6 +36761,68 @@ impl<'m> DynVm<'m> {
                         }
                         Err(e) => return Err(e),
                     };
+                    // Direct eval inherits the caller's strictness, and
+                    // free identifiers resolve to the caller's locals
+                    // and module bindings before the global object.
+                    tmpl.strict = self.strict_code;
+                    tmpl.runtime_global = true;
+                    let caller_locals: Vec<(String, usize)> = f
+                        .locals
+                        .iter()
+                        .enumerate()
+                        .map(|(i, n)| (n.clone(), i))
+                        .collect();
+                    let mut rewritten: Vec<ByteInst> = Vec::with_capacity(tmpl.code.len());
+                    for inst in std::mem::take(&mut tmpl.code) {
+                        let gname = match &inst {
+                            ByteInst::GlobalGet(n)
+                            | ByteInst::GlobalSet(n)
+                            | ByteInst::GlobalTypeof(n) => Some(n.clone()),
+                            _ => None,
+                        };
+                        if let Some(n) = gname {
+                            if let Some(&(_, pos)) = caller_locals.iter().find(|(ln, _)| *ln == n) {
+                                let ti = match tmpl.locals.iter().position(|l| *l == n) {
+                                    Some(i) => i,
+                                    None => {
+                                        tmpl.locals.push(n.clone());
+                                        tmpl.locals.len() - 1
+                                    }
+                                };
+                                let _ = pos;
+                                match &inst {
+                                    ByteInst::GlobalGet(_) => {
+                                        rewritten.push(ByteInst::LoadLocal(ti as u32));
+                                    }
+                                    ByteInst::GlobalSet(_) => {
+                                        rewritten.push(ByteInst::StoreLocal(ti as u32));
+                                    }
+                                    _ => {
+                                        rewritten.push(ByteInst::LoadLocal(ti as u32));
+                                        rewritten.push(ByteInst::Typeof);
+                                    }
+                                }
+                                continue;
+                            }
+                            if let Some(gi) = self.module.globals.iter().position(|g| *g == n) {
+                                match &inst {
+                                    ByteInst::GlobalGet(_) => {
+                                        rewritten.push(ByteInst::LoadGlobal(gi as u32));
+                                    }
+                                    ByteInst::GlobalSet(_) => {
+                                        rewritten.push(ByteInst::StoreGlobal(gi as u32));
+                                    }
+                                    _ => {
+                                        rewritten.push(ByteInst::LoadGlobal(gi as u32));
+                                        rewritten.push(ByteInst::Typeof);
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                        rewritten.push(inst);
+                    }
+                    tmpl.code = rewritten;
                     // Seed same-named caller locals (reads; cell
                     // locals stay shared) and host globals.
                     let mut locals2: Vec<Value> = self.initial_locals(&tmpl);
@@ -37303,6 +37736,7 @@ impl<'m> DynVm<'m> {
                             || (0xFFFF_FE48..=0xFFFF_FE4B).contains(&cl.func)
                             || (0xFFFF_FE4D..=0xFFFF_FE51).contains(&cl.func)
                             || (0xFFFF_FE60..=0xFFFF_FE6F).contains(&cl.func)
+                            || (0xFFFF_FEE2..=0xFFFF_FEEE).contains(&cl.func)
                             || (0xFFFF_FE91..=0xFFFF_FE97).contains(&cl.func)
                             || matches!(cl.func, 0xFFFF_FEC7..=0xFFFF_FECC)
                             || cl.func == 0xFFFF_FE75
@@ -37471,6 +37905,7 @@ impl<'m> DynVm<'m> {
                             || (0xFFFF_FE48..=0xFFFF_FE4B).contains(&cl.func)
                             || (0xFFFF_FE4D..=0xFFFF_FE51).contains(&cl.func)
                             || (0xFFFF_FE60..=0xFFFF_FE6F).contains(&cl.func)
+                            || (0xFFFF_FEE2..=0xFFFF_FEEE).contains(&cl.func)
                             || (0xFFFF_FE91..=0xFFFF_FE97).contains(&cl.func)
                             || (0xFFFF_FEC7..=0xFFFF_FECC).contains(&cl.func)
                             || cl.func == 0xFFFF_FE75
@@ -39437,6 +39872,7 @@ impl<'m> DynVm<'m> {
                         // reverse sentinels (own props win).
                         if let Value::Arr(aa) = &obj
                             && !Self::is_uint8(&obj)
+                            && Self::buffer_bytes(&obj).is_none()
                             && aa.borrow().prop(&name).is_none()
                         {
                             let code = match name.as_str() {
@@ -39455,11 +39891,15 @@ impl<'m> DynVm<'m> {
                                 _ => None,
                             };
                             if let Some(code) = code {
-                                stack.push(Self::sentinel_fn(code));
+                                let f = self.sentinel_cached(code);
+                                stack.push(f);
                                 continue;
                             }
-                            if let Some(code) = arr_hof_code(&name) {
-                                stack.push(Self::sentinel_fn(code));
+                            if let Some(code) =
+                                arr_hof_code(&name).or_else(|| arr_sentinel_code(&name))
+                            {
+                                let f = self.sentinel_cached(code);
+                                stack.push(f);
                                 continue;
                             }
                         }
@@ -39649,35 +40089,39 @@ impl<'m> DynVm<'m> {
                             stack.push(Self::sentinel_fn(0xFFFF_FFA7));
                             continue;
                         }
-                        if matches!(
-                            name.as_str(),
-                            "keys"
-                                | "values"
-                                | "entries"
-                                | "assign"
-                                | "create"
-                                | "defineProperty"
-                                | "getOwnPropertyNames"
-                                | "getOwnPropertySymbols"
-                                | "getOwnPropertyDescriptor"
-                                | "getPrototypeOf"
-                                | "setPrototypeOf"
-                                | "hasOwn"
-                                | "fromEntries"
-                                | "groupBy"
-                                | "defineProperties"
-                                | "freeze"
-                                | "isFrozen"
-                                | "seal"
-                                | "isSealed"
-                                | "preventExtensions"
-                                | "isExtensible"
-                        ) {
+                        if cl.func == u32::MAX
+                            && matches!(
+                                name.as_str(),
+                                "keys"
+                                    | "values"
+                                    | "entries"
+                                    | "assign"
+                                    | "create"
+                                    | "is"
+                                    | "defineProperty"
+                                    | "getOwnPropertyNames"
+                                    | "getOwnPropertySymbols"
+                                    | "getOwnPropertyDescriptor"
+                                    | "getPrototypeOf"
+                                    | "setPrototypeOf"
+                                    | "hasOwn"
+                                    | "fromEntries"
+                                    | "groupBy"
+                                    | "defineProperties"
+                                    | "freeze"
+                                    | "isFrozen"
+                                    | "seal"
+                                    | "isSealed"
+                                    | "preventExtensions"
+                                    | "isExtensible"
+                            )
+                        {
                             let code = match name.as_str() {
                                 "keys" => 0xFFFF_FF80u32,
                                 "values" => 0xFFFF_FF81,
                                 "entries" => 0xFFFF_FF82,
                                 "assign" => 0xFFFF_FF83,
+                                "is" => 0xFFFF_FEF0,
                                 "defineProperty" => 0xFFFF_FF85,
                                 "getOwnPropertyNames" => 0xFFFF_FF88,
                                 "getOwnPropertySymbols" => 0xFFFF_FE0B,
@@ -39697,7 +40141,8 @@ impl<'m> DynVm<'m> {
                                 "isExtensible" => 0xFFFF_FE0A,
                                 _ => 0xFFFF_FF84,
                             };
-                            stack.push(Self::sentinel_fn(code));
+                            let f = self.sentinel_cached(code);
+                            stack.push(f);
                             continue;
                         }
                         if name == "fromCodePoint" && cl.func == 0xFFFF_FF48 {
@@ -43879,6 +44324,7 @@ console.log(r.w);
                 generator: false,
                 async_fn: false,
                 runtime_global: false,
+                inferred_name: None,
                 code: vec![ByteInst::LoadLocal(3), ByteInst::Return],
             }],
             globals: vec![],
@@ -43910,6 +44356,7 @@ console.log(r.w);
                 generator: false,
                 async_fn: false,
                 runtime_global: false,
+                inferred_name: None,
                 code: vec![
                     ByteInst::ConstNum(1.0),
                     ByteInst::StoreLocal(2),
@@ -43946,6 +44393,7 @@ console.log(r.w);
                 generator: false,
                 async_fn: false,
                 runtime_global: false,
+                inferred_name: None,
                 code: vec![ByteInst::LoadLocal(0), ByteInst::Return],
             }],
             globals: vec![],
