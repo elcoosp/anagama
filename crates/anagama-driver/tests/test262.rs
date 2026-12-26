@@ -5346,6 +5346,14 @@ const from = Array.from(new Map([[1, 'a'], [2, 'b']]).values());
 console.log(from.join(','));
 "##,
     ),
+    (
+        "d0-do-while-break-continue",
+        "let i = 0, seen = [];\ndo { i++; if (i === 2) continue; if (i === 5) break; seen.push(i); } while (i < 10);\nconsole.log(seen.join(\",\"));\n",
+    ),
+    (
+        "d0-for-of-assignment-target",
+        "const seen = [];\nlet key = \"init\";\nfor (key of new Map([[\"a\", 1], [\"b\", 2]]).keys()) seen.push(key);\nconsole.log(seen.join(\",\"), key);\n",
+    ),
 ];
 
 const D0_BUILTIN_CASES: &[(&str, &str)] = &[

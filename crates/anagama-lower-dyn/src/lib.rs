@@ -14550,6 +14550,7 @@ impl<'m> DynVm<'m> {
             return v.clone();
         }
         let v = Self::sentinel_fn(0xFFFF_FF0A);
+        let _ = self.dyn_field_set(&v, "isView", Self::sentinel_fn(0xFFFF_FCF0));
         self.closure_cache0.insert(0xFFFF_FF0A, v.clone());
         v
     }
@@ -15538,6 +15539,24 @@ impl<'m> DynVm<'m> {
                     return Ok(Value::Bool(self.proxy_is_array_checked(&v)?));
                 }
                 return Self::builtin_call(0xFFFF_FF30, argv).map_err(|e| self.throw_class_str(&e));
+            }
+            0xFFFF_FCF0 => {
+                // ArrayBuffer.isView: typed arrays, Uint8Array, Buffer
+                // and DataView; plain ArrayBuffer holders are not views.
+                let v = argv.first().cloned().unwrap_or(Value::Void);
+                let is_view = match &v {
+                    Value::Arr(a) => {
+                        let b = a.borrow();
+                        matches!(b.prop("__anagama_uint8array"), Some(Value::Bool(true)))
+                            || matches!(b.prop("__anagama_buffer"), Some(Value::Bool(true)))
+                            || matches!(b.prop("__anagama_ta_kind"), Some(Value::Str(_)))
+                    }
+                    _ => matches!(
+                        self.field_get_value(&v, "__anagama_dataview"),
+                        Value::Bool(true)
+                    ),
+                };
+                return Ok(Value::Bool(is_view));
             }
             0xFFFF_F050 => {
                 let mut streams: Vec<Value> = argv.to_vec();
