@@ -48,7 +48,7 @@ breadth swarm then added Node builtin breadth (events/util/stream/fs/path/os),
 Q15 coverage report renderers, Q14 fuzz expansion, D1/T0 stack frames, Q13 D0
 compatibility breadth, D0 residual parity and a corpus object-inspect flip
 (STATUS rows 1125-1131). Workspace lib tests 678; test262 38; differential 37;
-corpus 496 (473 run after object-inspect flip, 20 pinned Err, 3 diff).
+corpus 496 (474 run, 19 pinned Err, 3 diff).
 
 ## 1b. Follow-up defect-fix swarm (2026-12-24)
 
@@ -220,7 +220,7 @@ These are deliberate, documented gaps, not regressions:
 
 - Claims: 883 (`LEDGER.json`, 0 dupes, PAH61 closeout + async frames)
 - Crates: 25 in the 27 envelope
-- Corpus: 496 libs (473 run, 20 pinned Err, 3 recorded divergent runs)
+- Corpus: 496 libs (474 run, 19 pinned Err, 3 recorded divergent runs)
 - test262: 38 driver tests (D0 Node-compared cases + typed skeleton + module interop)
 - workspace lib tests: 678 (breadth swarm included)
 - Gate: fmt, clippy `-D warnings`, `whizzler check --workspace`, workspace lib
