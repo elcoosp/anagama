@@ -1500,6 +1500,8 @@ pub struct Vm<'m> {
     /// reports errors as strings, but a caller's catch must receive the
     /// original thrown value (an Error object, a number, ...).
     thrown: Option<Value>,
+    /// Optional per-frame block-step budget for bounded fuzz runs.
+    step_budget: Option<u64>,
 }
 
 impl<'m> Vm<'m> {
@@ -1519,8 +1521,15 @@ impl<'m> Vm<'m> {
             fn_cache: HashMap::new(),
             bound_fns: HashMap::new(),
             thrown: None,
+            step_budget: None,
         }
         .with_rt()
+    }
+
+    /// Cap the block-step count per frame (deterministic bounded fuzzing).
+    pub fn with_step_budget(mut self, budget: Option<u64>) -> Self {
+        self.step_budget = budget;
+        self
     }
 
     pub fn without_rt(mut self) -> Self {
@@ -2695,7 +2704,14 @@ impl<'m> Vm<'m> {
         let mut caught: Option<Value> = None;
         let mut block_idx: usize = 0;
         let mut partial_line = String::new();
+        let mut steps: u64 = 0;
         'outer: loop {
+            steps += 1;
+            if let Some(budget) = self.step_budget
+                && steps > budget
+            {
+                return Err("step budget exceeded".into());
+            }
             let block = &f.blocks[block_idx];
             for inst in &block.insts {
                 if let Err(e) = self.exec_inst(
@@ -5954,5 +5970,371 @@ mod fuzz_tests {
         assert!(parse_json(&deep).is_err());
         let ok = format!("{}{}", "[".repeat(128), "]".repeat(128));
         assert!(parse_json(&ok).is_ok());
+    }
+
+    fn ssa_fresh(next: &mut u32) -> u32 {
+        let id = *next;
+        *next += 1;
+        id
+    }
+
+    fn ssa_emit(insts: &mut Vec<Inst>, avail: &mut Vec<u32>, next: &mut u32, op: Op) -> u32 {
+        let d = ssa_fresh(next);
+        insts.push(Inst { dst: Some(d), op });
+        avail.push(d);
+        d
+    }
+
+    fn ssa_safe_op(rng: &mut FuzzRng, avail: &[u32]) -> Op {
+        if avail.is_empty() {
+            return match rng.below(3) {
+                0 => Op::ConstNum(f64::from(rng.below(9)) - 4.0),
+                1 => Op::ConstStr("s".into()),
+                _ => Op::ConstBool(rng.coin()),
+            };
+        }
+        let pick = |r: &mut FuzzRng| avail[r.below(avail.len() as u32) as usize];
+        match rng.below(13) {
+            0 => Op::BinOp(anagama_tir::BinOp::Add, pick(rng), pick(rng)),
+            1 => Op::Cmp(anagama_tir::CmpOp::Lt, pick(rng), pick(rng)),
+            2 => Op::ConstNum(f64::from(rng.below(9)) - 4.0),
+            3 => Op::ConstBool(rng.coin()),
+            4 => Op::Guard {
+                kind: random_kind(rng),
+                value: pick(rng),
+            },
+            5 => Op::Print {
+                value: pick(rng),
+                newline: rng.coin(),
+            },
+            6 => Op::ArrayNew {
+                values: vec![pick(rng)],
+            },
+            7 => Op::ArrayGet {
+                arr: pick(rng),
+                idx: pick(rng),
+            },
+            8 => Op::Neg(pick(rng)),
+            9 => Op::ToInt(pick(rng)),
+            10 => Op::NumPred(pick(rng), rng.below(4) as u8),
+            11 => Op::BoxDyn {
+                kind: rng.below(7) as u8,
+                value: pick(rng),
+            },
+            _ => Op::TypeOfDyn(pick(rng)),
+        }
+    }
+
+    fn random_ssa_loop_module(rng: &mut FuzzRng) -> Module {
+        let mut next = 0u32;
+        let mut entry_insts = Vec::new();
+        let mut entry_avail = Vec::new();
+        for _ in 0..1 + rng.below(3) {
+            let op = ssa_safe_op(rng, &entry_avail);
+            ssa_emit(&mut entry_insts, &mut entry_avail, &mut next, op);
+        }
+        let cond = ssa_emit(
+            &mut entry_insts,
+            &mut entry_avail,
+            &mut next,
+            Op::ConstBool(true),
+        );
+        let exit_val = ssa_emit(
+            &mut entry_insts,
+            &mut entry_avail,
+            &mut next,
+            Op::ConstNum(1.0),
+        );
+        let body_param = ssa_fresh(&mut next);
+        let exit_param = ssa_fresh(&mut next);
+        let mut body_insts = Vec::new();
+        let mut body_avail = entry_avail.clone();
+        body_avail.push(body_param);
+        for _ in 0..1 + rng.below(2) {
+            let op = ssa_safe_op(rng, &body_avail);
+            ssa_emit(&mut body_insts, &mut body_avail, &mut next, op);
+        }
+        let body_cond = ssa_emit(
+            &mut body_insts,
+            &mut body_avail,
+            &mut next,
+            Op::ConstBool(rng.coin()),
+        );
+        let body_val = ssa_emit(
+            &mut body_insts,
+            &mut body_avail,
+            &mut next,
+            Op::ConstNum(2.0),
+        );
+        let mut exit_insts = Vec::new();
+        let mut exit_avail = entry_avail.clone();
+        exit_avail.push(exit_param);
+        for _ in 0..rng.below(2) {
+            let op = ssa_safe_op(rng, &exit_avail);
+            ssa_emit(&mut exit_insts, &mut exit_avail, &mut next, op);
+        }
+        Module {
+            shapes: vec![],
+            functions: vec![Function {
+                name: "main".into(),
+                params: vec![],
+                ret: Ty::Num,
+                blocks: vec![
+                    Block {
+                        params: vec![],
+                        param_ids: vec![],
+                        insts: entry_insts,
+                        term: Terminator::CondBranch {
+                            cond,
+                            then: anagama_tir::BranchTarget {
+                                block: 1,
+                                args: vec![cond],
+                            },
+                            els: anagama_tir::BranchTarget {
+                                block: 2,
+                                args: vec![exit_val],
+                            },
+                        },
+                    },
+                    Block {
+                        params: vec![Ty::Bool],
+                        param_ids: vec![body_param],
+                        insts: body_insts,
+                        term: Terminator::CondBranch {
+                            cond: body_cond,
+                            then: anagama_tir::BranchTarget {
+                                block: 1,
+                                args: vec![body_cond],
+                            },
+                            els: anagama_tir::BranchTarget {
+                                block: 2,
+                                args: vec![body_val],
+                            },
+                        },
+                    },
+                    Block {
+                        params: vec![Ty::Num],
+                        param_ids: vec![exit_param],
+                        insts: exit_insts,
+                        term: Terminator::Return(Some(exit_param)),
+                    },
+                ],
+                value_count: next,
+                slots: 0,
+                rest: None,
+            }],
+        }
+    }
+
+    #[test]
+    fn fuzz_ssa_tir_loop_execution_never_panics() {
+        for seed in 0..400u64 {
+            let mut rng = FuzzRng::new(seed ^ 0x1005);
+            let m = random_ssa_loop_module(&mut rng);
+            anagama_tir::validate(&m)
+                .unwrap_or_else(|e| panic!("seed {seed}: generated SSA loop rejected: {e:?}"));
+            let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut vm = Vm::new(&m).with_step_budget(Some(64));
+                let _ = vm.call("main", &[]);
+            }));
+            assert!(
+                run.is_ok(),
+                "seed {seed}: T0 panicked on validated SSA loop"
+            );
+        }
+    }
+
+    #[test]
+    fn fuzz_numeric_casts_and_boxing_never_panic() {
+        const FLOATS: &[f64] = &[
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            0.5,
+            10.5,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::MAX,
+            f64::MIN_POSITIVE,
+            5e-324,
+            1e21,
+            -9e15,
+        ];
+        for seed in 0..500u64 {
+            let mut rng = FuzzRng::new(seed ^ 0xCA57);
+            let mut next = 0u32;
+            let mut insts = Vec::new();
+            let mut avail = Vec::new();
+            for _ in 0..2 + rng.below(2) {
+                let op = match rng.below(4) {
+                    0 => Op::ConstNum(FLOATS[rng.below(FLOATS.len() as u32) as usize]),
+                    1 => Op::ConstStr(format!("{}", rng.below(97))),
+                    2 => Op::ConstBool(rng.coin()),
+                    _ => Op::ConstNum(f64::from(rng.below(97)) / 7.0),
+                };
+                ssa_emit(&mut insts, &mut avail, &mut next, op);
+            }
+            let pick = |r: &mut FuzzRng, avail: &[u32]| avail[r.below(avail.len() as u32) as usize];
+            for _ in 0..4 + rng.below(5) {
+                let a = pick(&mut rng, &avail);
+                let b = pick(&mut rng, &avail);
+                let op = match rng.below(20) {
+                    0 => Op::Neg(a),
+                    1 => Op::Not(a),
+                    2 => Op::ToInt(a),
+                    3 => Op::BinOp(anagama_tir::BinOp::Div, a, b),
+                    4 => Op::BinOp(anagama_tir::BinOp::Rem, a, b),
+                    5 => Op::BinOp(anagama_tir::BinOp::Pow, a, b),
+                    6 => Op::Cmp(anagama_tir::CmpOp::Lt, a, b),
+                    7 => Op::NumPred(a, rng.below(8) as u8),
+                    8 => Op::NumToStr(a),
+                    9 => Op::ParseNum {
+                        mode: rng.below(3) as u8,
+                        src: a,
+                        radix: rng.coin().then_some(b),
+                    },
+                    10 => Op::ObjectIsNum(a, b),
+                    11 => Op::SameBits(a, b),
+                    12 => Op::UndefNumFlag(a),
+                    13 => Op::CanonNan(a),
+                    14 => Op::BoxDyn {
+                        kind: rng.below(7) as u8,
+                        value: a,
+                    },
+                    15 => Op::EqDyn(a, b),
+                    16 => Op::SameValueDyn(a, b),
+                    17 => Op::TypeOfDyn(a),
+                    18 => Op::Guard {
+                        kind: random_kind(&mut rng),
+                        value: a,
+                    },
+                    _ => Op::DynIndex { obj: a, idx: b },
+                };
+                ssa_emit(&mut insts, &mut avail, &mut next, op);
+            }
+            let ret = avail[rng.below(avail.len() as u32) as usize];
+            let m = module_with(insts, Terminator::Return(Some(ret)), next, vec![]);
+            anagama_tir::validate(&m)
+                .unwrap_or_else(|e| panic!("seed {seed}: cast module rejected: {e:?}"));
+            let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut vm = Vm::new(&m).with_step_budget(Some(256));
+                let _ = vm.call("main", &[]);
+            }));
+            assert!(
+                run.is_ok(),
+                "seed {seed}: T0 panicked on numeric cast/boxing module"
+            );
+        }
+    }
+
+    #[test]
+    fn fuzz_json_parse_and_decode_paths_never_panic() {
+        const SEEDS: &[&str] = &[
+            "{\"a\":1,\"b\":\"x\"}",
+            "{\"a\":1e999,\"b\":\"\"}",
+            "[1,2,3]",
+            "{\"a\":\"\\uD83D\\uDCA5\"}",
+            "\"hello\"",
+            "123",
+            "{\"a\":01}",
+            "{\"a\":1e}",
+            "{\"a\":-0,\"b\":\"\\u0000\"}",
+            "{\"a\":true,\"b\":null}",
+        ];
+        const CHARS: &[char] = &[
+            '{', '}', '[', ']', '"', ':', ',', '\\', 'u', '0', '1', '9', 'e', '.', '-', '+', ' ',
+            '\n', '\0', 'é', '💥',
+        ];
+        let shapes = vec![Shape {
+            name: "S".into(),
+            fields: vec![("a".into(), Ty::Num), ("b".into(), Ty::Str)],
+        }];
+        for seed in 0..400u64 {
+            let mut rng = FuzzRng::new(seed ^ 0x1504);
+            let mut src: Vec<char> = SEEDS[(seed as usize) % SEEDS.len()].chars().collect();
+            for _ in 0..rng.below(5) {
+                match rng.below(3) {
+                    0 => {
+                        let at = rng.below(src.len() as u32 + 1) as usize;
+                        src.insert(at, CHARS[rng.below(CHARS.len() as u32) as usize]);
+                    }
+                    1 if !src.is_empty() => {
+                        let at = rng.below(src.len() as u32) as usize;
+                        src.remove(at);
+                    }
+                    _ if !src.is_empty() => {
+                        let at = rng.below(src.len() as u32) as usize;
+                        src[at] = CHARS[rng.below(CHARS.len() as u32) as usize];
+                    }
+                    _ => {}
+                }
+            }
+            let src: String = src.into_iter().collect();
+            let direct = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = parse_json(&src);
+            }));
+            assert!(
+                direct.is_ok(),
+                "seed {seed}: parse_json panicked on {src:?}"
+            );
+            let mut next = 0u32;
+            let mut insts = Vec::new();
+            let mut avail = Vec::new();
+            let s = ssa_emit(&mut insts, &mut avail, &mut next, Op::ConstStr(src.clone()));
+            let parsed = ssa_emit(
+                &mut insts,
+                &mut avail,
+                &mut next,
+                Op::JsonParse { shape: 0, src: s },
+            );
+            let into = ssa_emit(
+                &mut insts,
+                &mut avail,
+                &mut next,
+                Op::JsonDecodeInto {
+                    shape: 0,
+                    src: s,
+                    dst: parsed,
+                },
+            );
+            let _ = ssa_emit(
+                &mut insts,
+                &mut avail,
+                &mut next,
+                Op::Guard {
+                    kind: "object".into(),
+                    value: into,
+                },
+            );
+            let m = Module {
+                shapes: shapes.clone(),
+                functions: vec![Function {
+                    name: "main".into(),
+                    params: vec![],
+                    ret: Ty::Void,
+                    blocks: vec![Block {
+                        params: vec![],
+                        param_ids: vec![],
+                        insts,
+                        term: Terminator::Return(None),
+                    }],
+                    value_count: next,
+                    slots: 0,
+                    rest: None,
+                }],
+            };
+            anagama_tir::validate(&m)
+                .unwrap_or_else(|e| panic!("seed {seed}: JSON module rejected: {e:?}"));
+            let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut vm = Vm::new(&m);
+                let _ = vm.call("main", &[]);
+            }));
+            assert!(
+                run.is_ok(),
+                "seed {seed}: T0 panicked on JSON path for {src:?}"
+            );
+        }
     }
 }
