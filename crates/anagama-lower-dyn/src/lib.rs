@@ -9,7 +9,7 @@ pub mod coverage;
 pub mod d1;
 
 use anagama_interp::Value;
-use anagama_syntax::{BinOpKind, Expr, Stmt, StmtKind, SyntaxModule};
+use anagama_syntax::{BinOpKind, ChainStep, Expr, Stmt, StmtKind, SyntaxModule};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -1084,6 +1084,143 @@ impl Lower {
             match a {
                 Expr::Spread(inner) => self.expr(inner),
                 other => self.expr(other),
+            }
+        }
+    }
+    fn spread_counts(args: &[Expr]) -> Option<Vec<u32>> {
+        let mut counts = Vec::new();
+        let mut cur = 0u32;
+        let mut any = false;
+        for a in args.iter() {
+            if matches!(a, Expr::Spread(_)) {
+                any = true;
+                counts.push(cur);
+                cur = 0;
+            } else {
+                cur += 1;
+            }
+        }
+        if any {
+            counts.push(cur);
+            Some(counts)
+        } else {
+            None
+        }
+    }
+    /// Emit an optional chain's lookup steps. `call_as_callee` is set
+    /// for a parenthesized chain immediately invoked as a call
+    /// (`(o?.m)()`): the last member step keeps its receiver on the
+    /// stack and a short-circuit stub pushes two undefined
+    /// placeholders so the following CallValueThis throws the
+    /// TypeError Node produces rather than skipping the call.
+    fn emit_optional_chain(&mut self, base: &Expr, steps: &[ChainStep], call_as_callee: bool) {
+        self.expr(base);
+        let final_member = call_as_callee
+            && matches!(
+                steps.last(),
+                Some(ChainStep::Field { .. } | ChainStep::Index { .. })
+            );
+        let stub_values = if final_member { 2 } else { 1 };
+        let mut shortcuts: Vec<(usize, u32)> = Vec::new();
+        for (i, step) in steps.iter().enumerate() {
+            let is_last = i + 1 == steps.len();
+            match step {
+                ChainStep::Field {
+                    name,
+                    optional,
+                    keep_recv,
+                } => {
+                    if *optional {
+                        self.emit(ByteInst::Dup);
+                        let jf = self.emit(ByteInst::JumpIfNullish(u32::MAX));
+                        shortcuts.push((jf, 1));
+                    }
+                    if *keep_recv || (final_member && is_last) {
+                        self.emit(ByteInst::Dup);
+                    }
+                    if name == "length" {
+                        self.emit(ByteInst::MemberLength);
+                    } else {
+                        self.emit(ByteInst::FieldGet(name.clone()));
+                    }
+                }
+                ChainStep::Index {
+                    index,
+                    optional,
+                    keep_recv,
+                } => {
+                    if *optional {
+                        self.emit(ByteInst::Dup);
+                        let jf = self.emit(ByteInst::JumpIfNullish(u32::MAX));
+                        shortcuts.push((jf, 1));
+                    }
+                    if *keep_recv || (final_member && is_last) {
+                        self.emit(ByteInst::Dup);
+                    }
+                    self.expr(index);
+                    self.emit(ByteInst::ArrayGet);
+                }
+                ChainStep::Call {
+                    args,
+                    optional,
+                    has_recv,
+                } => {
+                    if *optional {
+                        self.emit(ByteInst::Dup);
+                        let jf = self.emit(ByteInst::JumpIfNullish(u32::MAX));
+                        shortcuts.push((jf, if *has_recv { 2 } else { 1 }));
+                    }
+                    let spread = Self::spread_counts(args);
+                    match (&spread, has_recv) {
+                        (Some(counts), true) => {
+                            self.emit_spread_args(args);
+                            self.emit(ByteInst::CallValueThisSpread {
+                                counts: counts.clone(),
+                            });
+                        }
+                        (Some(counts), false) => {
+                            self.emit_spread_args(args);
+                            self.emit(ByteInst::CallValueSpread {
+                                counts: counts.clone(),
+                            });
+                        }
+                        (None, true) => {
+                            for a in args {
+                                self.expr(a);
+                            }
+                            self.emit(ByteInst::CallValueThis {
+                                argc: args.len() as u32,
+                            });
+                        }
+                        (None, false) => {
+                            for a in args {
+                                self.expr(a);
+                            }
+                            self.emit(ByteInst::CallValue {
+                                argc: args.len() as u32,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        if !shortcuts.is_empty() {
+            let over = self.emit(ByteInst::Jump(u32::MAX));
+            let mut end_jumps = vec![over];
+            for (jf, pops) in shortcuts {
+                let stub = self.code.len() as u32;
+                self.code[jf] = ByteInst::JumpIfNullish(stub);
+                for _ in 0..pops {
+                    self.emit(ByteInst::Pop);
+                }
+                for _ in 0..stub_values {
+                    self.emit(ByteInst::ConstVoid);
+                }
+                end_jumps.push(self.emit(ByteInst::Jump(u32::MAX)));
+            }
+            let end = self.code.len() as u32;
+            for j in end_jumps {
+                self.code[j] = ByteInst::Jump(end);
             }
         }
     }
@@ -2653,6 +2790,35 @@ impl Lower {
                     }
                     return;
                 }
+                // A parenthesized optional chain invoked as a call
+                // keeps the final member reference's receiver for
+                // `this` (`(o?.m)()`), while a short-circuit still
+                // throws when the resulting undefined is called.
+                if let Expr::OptionalChain { base, steps } = &**callee
+                    && matches!(
+                        steps.last(),
+                        Some(ChainStep::Field { .. } | ChainStep::Index { .. })
+                    )
+                {
+                    self.emit_optional_chain(base, steps, true);
+                    match &spread_counts {
+                        Some(counts) => {
+                            self.emit_spread_args(args);
+                            self.emit(ByteInst::CallValueThisSpread {
+                                counts: counts.clone(),
+                            });
+                        }
+                        None => {
+                            for a in args {
+                                self.expr(a);
+                            }
+                            self.emit(ByteInst::CallValueThis {
+                                argc: args.len() as u32,
+                            });
+                        }
+                    }
+                    return;
+                }
                 self.expr(callee);
                 match &spread_counts {
                     Some(counts) => {
@@ -2965,6 +3131,21 @@ impl Lower {
                 self.expr(right);
                 let end = self.code.len() as u32;
                 self.code[jf] = ByteInst::JumpIfFalse(end);
+            }
+            Expr::Nullish { left, right } => {
+                self.expr(left);
+                self.emit(ByteInst::Dup);
+                let jnull = self.emit(ByteInst::JumpIfNullish(u32::MAX));
+                let jend = self.emit(ByteInst::Jump(u32::MAX));
+                let null_pc = self.code.len() as u32;
+                self.code[jnull] = ByteInst::JumpIfNullish(null_pc);
+                self.emit(ByteInst::Pop);
+                self.expr(right);
+                let end = self.code.len() as u32;
+                self.code[jend] = ByteInst::Jump(end);
+            }
+            Expr::OptionalChain { base, steps } => {
+                self.emit_optional_chain(base, steps, false);
             }
         }
     }
@@ -4256,9 +4437,23 @@ fn captured_names(body: &[Stmt], fn_index: &HashMap<String, u32>) -> Vec<String>
                 walk_expr(b, acc, fn_index);
                 walk_expr(c, acc, fn_index);
             }
-            Expr::Logical { left, right, .. } => {
+            Expr::Logical { left, right, .. } | Expr::Nullish { left, right } => {
                 walk_expr(left, acc, fn_index);
                 walk_expr(right, acc, fn_index);
+            }
+            Expr::OptionalChain { base, steps } => {
+                walk_expr(base, acc, fn_index);
+                for st in steps {
+                    match st {
+                        ChainStep::Field { .. } => {}
+                        ChainStep::Index { index, .. } => walk_expr(index, acc, fn_index),
+                        ChainStep::Call { args, .. } => {
+                            for a in args {
+                                walk_expr(a, acc, fn_index);
+                            }
+                        }
+                    }
+                }
             }
             Expr::Sequence(es) => {
                 for e in es {

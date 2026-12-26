@@ -5274,11 +5274,9 @@
       "expected_node_output": [
         "{\"isNpm\":false,\"isYarn\":false,\"isPnpm\":false,\"isBun\":false,\"isNpmOrYarn\":false,\"isPackageManager\":false,\"keys\":[\"isBun\",\"isNpm\",\"isNpmOrYarn\",\"isPackageManager\",\"isPnpm\",\"isYarn\"]}"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "unsupported expression"
-      ],
-      "losses": "Parse-time Err: optional chaining unsupported (ESM entry, scouted round 22)."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "ESM entry using optional chaining on strings; runs byte-identical in D0."
     },
     {
       "name": "is-fn",
@@ -9117,12 +9115,9 @@
         "{\"b\":2,\"c\":3}",
         "{\"b\":2}"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "unsupported expression at span Span { start: 434, end: 456 }",
-        "unsupported expression at span Span { start: 736, end: 758 }"
-      ],
-      "losses": "Both rejected spans are `descriptor?.enumerable`: optional chaining is unsupported in the D0 subset, so the entry never lowers."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "ESM entry using optional chaining on descriptors; runs byte-identical in D0."
     },
     {
       "name": "blueimp-md5",
