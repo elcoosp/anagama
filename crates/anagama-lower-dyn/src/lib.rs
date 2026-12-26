@@ -6864,7 +6864,7 @@ fn inspect_reduce(
 /// and one holding both switches to a backtick (unless it also holds
 /// a backtick or a `${`). Control characters use the named escapes
 /// Node emits (\\b \\t \\n \\f \\r) and uppercase `\\xHH` otherwise.
-fn inspect_quote(s: &str) -> String {
+fn util_inspect_quote(s: &str) -> String {
     let raw = anagama_interp::js_decode_lossy(s);
     let quote = if raw.contains('\'') {
         if !raw.contains('"') {
@@ -15225,7 +15225,7 @@ impl<'m> DynVm<'m> {
                     }
                     _ => 2,
                 };
-                return Ok(Value::Str(self.inspect_value(&v, depth)));
+                return Ok(Value::Str(self.util_inspect_value(&v, depth)));
             }
             0xFFFF_FE62..=0xFFFF_FE6F => {
                 let v = argv.first().cloned().unwrap_or(Value::Void);
@@ -15239,7 +15239,7 @@ impl<'m> DynVm<'m> {
                 };
                 let n = Self::obj_key(&em)
                     .and_then(|k| self.emitter_listeners.get(&k))
-                    .map(|l| l.iter().filter(|(t, _, _, _)| *t == ty).count())
+                    .map(|l| l.1.iter().filter(|(t, _, _, _)| *t == ty).count())
                     .unwrap_or(0);
                 return Ok(Value::Num(n as f64));
             }
@@ -23357,7 +23357,7 @@ impl<'m> DynVm<'m> {
                         if self.is_native_error_value(&val) {
                             return Err(DynFlow::Throw(val));
                         }
-                        let msg = format!("Unhandled error. ({})", self.inspect_value(&val, 2));
+                        let msg = format!("Unhandled error. ({})", self.util_inspect_value(&val, 2));
                         let err = self.make_error(0xFFFF_FF90, &[Value::Str(msg)]);
                         let _ = self.dyn_field_set(
                             &err,
@@ -23429,7 +23429,7 @@ impl<'m> DynVm<'m> {
                     .get(&key)
                     .map(|l| {
                         let mut out: Vec<String> = Vec::new();
-                        for (t, _, _, _) in l {
+                        for (t, _, _, _) in &l.1 {
                             if !out.contains(t) {
                                 out.push(t.clone());
                             }
@@ -24561,7 +24561,7 @@ impl<'m> DynVm<'m> {
         match self.fs_stat_value(path) {
             Ok(v) => Ok(v),
             Err(DynFlow::Error(msg)) => Err(msg),
-            Err(DynFlow::Throw(_)) => Err(format!("stat {path}: error")),
+            Err(DynFlow::Throw(_)) | Err(_) => Err(format!("stat {path}: error")),
         }
     }
 
@@ -27674,12 +27674,12 @@ impl<'m> DynVm<'m> {
     /// bracket spacing, depth default 2 and special-value forms for the
     /// shapes common packages log. Non-compact line wrapping beyond 72
     /// columns is not modeled.
-    fn inspect_value(&self, v: &Value, depth: i64) -> String {
+    fn util_inspect_value(&self, v: &Value, depth: i64) -> String {
         if let Some(desc) = symbol_desc(v) {
             return format!("Symbol({desc})");
         }
         match v {
-            Value::Str(s) => inspect_quote(s),
+            Value::Str(s) => util_inspect_quote(s),
             Value::Num(n) => {
                 if *n == 0.0 && n.is_sign_negative() {
                     "-0".to_string()
@@ -27722,7 +27722,7 @@ impl<'m> DynVm<'m> {
                                 _ => "[Object]".to_string(),
                             }
                         } else {
-                            self.inspect_value(e, depth - 1)
+                            self.util_inspect_value(e, depth - 1)
                         }
                     })
                     .collect();
@@ -27769,8 +27769,8 @@ impl<'m> DynVm<'m> {
                         .map(|(k, val)| {
                             format!(
                                 "{} => {}",
-                                self.inspect_value(k, depth - 1),
-                                self.inspect_value(val, depth - 1)
+                                self.util_inspect_value(k, depth - 1),
+                                self.util_inspect_value(val, depth - 1)
                             )
                         })
                         .collect();
@@ -27783,7 +27783,7 @@ impl<'m> DynVm<'m> {
                     }
                     let parts: Vec<String> = entries
                         .iter()
-                        .map(|x| self.inspect_value(x, depth - 1))
+                        .map(|x| self.util_inspect_value(x, depth - 1))
                         .collect();
                     return format!("Set({}) {{ {} }}", entries.len(), parts.join(", "));
                 }
@@ -27793,8 +27793,8 @@ impl<'m> DynVm<'m> {
                         .get(&id)
                         .map(|st| match st.status {
                             0 => "<pending>".to_string(),
-                            1 => self.inspect_value(&st.value, depth - 1),
-                            _ => format!("<rejected> {}", self.inspect_value(&st.value, depth - 1)),
+                            1 => self.util_inspect_value(&st.value, depth - 1),
+                            _ => format!("<rejected> {}", self.util_inspect_value(&st.value, depth - 1)),
                         })
                         .unwrap_or_else(|| "<pending>".to_string());
                     return format!("Promise {{ {inner} }}");
@@ -27814,12 +27814,12 @@ impl<'m> DynVm<'m> {
                             _ => "[Object]".to_string(),
                         }
                     } else {
-                        self.inspect_value(&val, depth - 1)
+                        self.util_inspect_value(&val, depth - 1)
                     };
                     let key = if inspect_ident(name) {
                         name.clone()
                     } else {
-                        inspect_quote(name)
+                        util_inspect_quote(name)
                     };
                     parts.push(format!("{key}: {shown}"));
                 }
@@ -27829,8 +27829,12 @@ impl<'m> DynVm<'m> {
                     format!("{{ {} }}", parts.join(", "))
                 }
             }
+            Value::Iter(_) | Value::Map(_) | Value::Set(_) => {
+                self.inspect_value(v, &mut InspectCtx::new(), 0, true)
+            }
+            Value::BigInt(b) => format!("{}n", b.to_decimal_string()),
             Value::ObjRt { .. } => "[Object]".to_string(),
-            Value::Cell(c) => self.inspect_value(&c.borrow().clone(), depth),
+            Value::Cell(c) => self.util_inspect_value(&c.borrow().clone(), depth),
         }
     }
 
@@ -27842,7 +27846,7 @@ impl<'m> DynVm<'m> {
         let Value::Str(fmt) = &argv[0] else {
             return argv
                 .iter()
-                .map(|v| self.inspect_value(v, 2))
+                .map(|v| self.util_inspect_value(v, 2))
                 .collect::<Vec<_>>()
                 .join(" ");
         };
@@ -27857,7 +27861,7 @@ impl<'m> DynVm<'m> {
                             let v = &argv[argi];
                             match v {
                                 Value::Str(s) => out.push_str(s),
-                                other => out.push_str(&self.inspect_value(other, 2)),
+                                other => out.push_str(&self.util_inspect_value(other, 2)),
                             }
                             argi += 1;
                         } else {
@@ -27910,7 +27914,7 @@ impl<'m> DynVm<'m> {
                     }
                     Some('o' | 'O') => {
                         if argi < argv.len() {
-                            out.push_str(&self.inspect_value(&argv[argi], 4));
+                            out.push_str(&self.util_inspect_value(&argv[argi], 4));
                             argi += 1;
                         } else {
                             out.push_str("%o");
@@ -27934,7 +27938,7 @@ impl<'m> DynVm<'m> {
         }
         for extra in argv.iter().skip(argi) {
             out.push(' ');
-            out.push_str(&self.inspect_value(extra, 2));
+            out.push_str(&self.util_inspect_value(extra, 2));
         }
         out
     }
