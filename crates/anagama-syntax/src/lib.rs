@@ -5892,16 +5892,15 @@ fn call_with_receiver(method: Expr, receiver: Expr, args: Vec<Expr>) -> Expr {
 
 /// Name a converted function expression (Function.prototype.name).
 fn name_fn(mut e: Expr, name: Option<String>) -> Expr {
-    if let Some(n) = name {
-        match &mut e {
-            Expr::FnExpr { name: slot, .. } => *slot = Some(n),
-            Expr::GeneratorFnExpr(inner) | Expr::AsyncFnExpr(inner) => {
-                if let Expr::FnExpr { name: slot, .. } = &mut **inner {
-                    *slot = Some(n);
-                }
-            }
+    fn set_name(e: &mut Expr, n: &str) {
+        match e {
+            Expr::FnExpr { name: slot, .. } => *slot = Some(n.to_string()),
+            Expr::GeneratorFnExpr(inner) | Expr::AsyncFnExpr(inner) => set_name(inner, n),
             _ => {}
         }
+    }
+    if let Some(n) = name {
+        set_name(&mut e, &n);
     }
     e
 }

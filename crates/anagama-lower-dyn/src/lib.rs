@@ -4584,6 +4584,9 @@ struct GenState {
     /// An async `yield*` delegate promise is being awaited; the next
     /// resume delivers its resolved iterator result.
     delegate_pending: bool,
+    /// Which delegate operation is awaiting its promise: 0 next,
+    /// 1 return, 2 throw, 3 throw-without-throw-method return wait.
+    delegate_pending_kind: u8,
     /// Async frame: the promise settled when the frame completes.
     result_key: Option<usize>,
 }
@@ -14179,8 +14182,18 @@ impl<'m> DynVm<'m> {
         }
         let v = self.empty_obj();
         *cl.proto.borrow_mut() = Some(v.clone());
-        // Batch HZ: F.prototype.constructor === F from creation.
-        let _ = self.dyn_field_set(&v, "constructor", Value::Fn(cl.clone()));
+        let gen_tmpl = self.tmpl_by_idx(cl.func);
+        let is_gen = gen_tmpl
+            .as_ref()
+            .is_some_and(|t| t.generator && !t.async_fn);
+        let is_agen = gen_tmpl.as_ref().is_some_and(|t| t.generator && t.async_fn);
+        if !is_gen && !is_agen {
+            // Batch HZ: F.prototype.constructor === F from creation.
+            // Generator function prototypes inherit their constructor
+            // from %GeneratorPrototype% / %AsyncGeneratorPrototype%,
+            // matching Node (F.prototype.constructor === F is false).
+            let _ = self.dyn_field_set(&v, "constructor", Value::Fn(cl.clone()));
+        }
         // Error-family prototypes own non-enumerable name/message
         // (Node: Error.prototype.name === "Error", message === ""),
         // so instances expose them by inheritance and
@@ -14208,6 +14221,10 @@ impl<'m> DynVm<'m> {
             // and it is the anchor every other prototype chains to.
             self.object_proto = Some(v.clone());
             Value::Null
+        } else if is_agen {
+            self.async_generator_proto()
+        } else if is_gen {
+            self.generator_proto()
         } else if (0xFFFF_FF91..=0xFFFF_FF95).contains(&cl.func) || cl.func == 0xFFFF_FE54 {
             let ecl = match self.error_ctor(0) {
                 Value::Fn(ecl) => ecl,
@@ -29991,6 +30008,11 @@ impl<'m> DynVm<'m> {
 
     #[allow(clippy::wrong_self_convention)]
     fn to_string_vm(&mut self, v: &Value) -> Result<String, DynFlow> {
+        if matches!(v, Value::Fn(_))
+            && let Ok(Value::Str(s)) = self.builtin_dispatch(0xFFFF_FE0C, std::slice::from_ref(v))
+        {
+            return Ok(s);
+        }
         if let Some((pat, flags)) = Self::regex_of(v) {
             return Ok(format!("/{}/{}", inspect_regex_source(&pat), flags));
         }
@@ -32517,6 +32539,13 @@ impl<'m> DynVm<'m> {
     ) -> Value {
         let id = self.next_gen_id;
         self.next_gen_id += 1;
+        let proto = match &callee {
+            Some(v @ Value::Fn(_)) if self.fn_has_prototype(v) => match v {
+                Value::Fn(cl) => self.ensure_proto(cl),
+                _ => unreachable!(),
+            },
+            _ => self.generator_proto(),
+        };
         self.gen_states.insert(
             id,
             GenState {
@@ -32533,6 +32562,7 @@ impl<'m> DynVm<'m> {
                 running: false,
                 delegate: None,
                 delegate_pending: false,
+                delegate_pending_kind: 0,
                 result_key: None,
             },
         );
@@ -32547,7 +32577,6 @@ impl<'m> DynVm<'m> {
                 configurable: true,
             },
         );
-        let proto = self.generator_proto();
         self.set_proto_link(&obj, proto);
         obj
     }
@@ -32662,18 +32691,6 @@ impl<'m> DynVm<'m> {
         let done = truthy(&self.field_get_value(res, "done"));
         let value = self.field_get_value(res, "value");
         Ok((value, done))
-    }
-
-    /// One step of a `yield*` delegate: call `method` on the delegate
-    /// and report `(value, done)`.
-    fn gen_delegate_step(
-        &mut self,
-        it: &Value,
-        method: &str,
-        arg: Value,
-    ) -> Result<(Value, bool), DynFlow> {
-        let res = self.gen_delegate_call(it, method, arg)?;
-        self.parse_delegate_result(&res)
     }
 
     /// `next`/`return`/`throw` on a generator object (PAH57): run the
@@ -32826,6 +32843,7 @@ impl<'m> DynVm<'m> {
                 running: false,
                 delegate: None,
                 delegate_pending: false,
+                delegate_pending_kind: 0,
                 result_key: Some(pk),
             },
         );
@@ -32907,15 +32925,40 @@ impl<'m> DynVm<'m> {
         let _ = self.dyn_field_set(&p, "next", Self::sentinel_fn(0xFFFF_FEB8));
         let _ = self.dyn_field_set(&p, "return", Self::sentinel_fn(0xFFFF_FEB9));
         let _ = self.dyn_field_set(&p, "throw", Self::sentinel_fn(0xFFFF_FEBA));
-        for sym in ["iterator", "asyncIterator"] {
-            let sc = self.symbol_ctor();
-            let sv = self.field_get_value(&sc, sym);
-            if let Some(sk) = symbol_key(&sv) {
-                let _ = self.dyn_field_set(&p, &sk, Self::sentinel_fn(0xFFFF_FE44));
-            }
+        let sc = self.symbol_ctor();
+        let sv = self.field_get_value(&sc, "asyncIterator");
+        if let Some(sk) = symbol_key(&sv) {
+            let _ = self.dyn_field_set(&p, &sk, Self::sentinel_fn(0xFFFF_FE44));
         }
-        let ip = self.iterator_proto();
+        let tt = self.field_get_value(&sc, "toStringTag");
+        if let Some(tk) = symbol_key(&tt) {
+            let _ = self.dyn_field_set(&p, &tk, Value::Str("AsyncGenerator".to_string()));
+            self.set_prop_attrs(
+                &p,
+                &tk,
+                PropAttrs {
+                    writable: false,
+                    enumerable: false,
+                    configurable: true,
+                },
+            );
+        }
+        let ip = self.async_iterator_proto();
         self.set_proto_link(&p, ip);
+        self.closure_cache0.insert(CACHE_KEY, p.clone());
+        p
+    }
+
+    /// `%AsyncIteratorPrototype%`: empty object whose [[Prototype]] is
+    /// Object.prototype (Node's async generator prototype chain).
+    fn async_iterator_proto(&mut self) -> Value {
+        const CACHE_KEY: u32 = 0xFFFF_FEC0;
+        if let Some(v) = self.closure_cache0.get(&CACHE_KEY) {
+            return v.clone();
+        }
+        let p = self.empty_obj();
+        let op = self.object_proto_value();
+        self.set_proto_link(&p, op);
         self.closure_cache0.insert(CACHE_KEY, p.clone());
         p
     }
@@ -32933,6 +32976,13 @@ impl<'m> DynVm<'m> {
         self.next_agen_id += 1;
         let frame = self.next_gen_id;
         self.next_gen_id += 1;
+        let proto = match &callee {
+            Some(v @ Value::Fn(_)) if self.fn_has_prototype(v) => match v {
+                Value::Fn(cl) => self.ensure_proto(cl),
+                _ => unreachable!(),
+            },
+            _ => self.async_generator_proto(),
+        };
         self.gen_states.insert(
             frame,
             GenState {
@@ -32949,6 +32999,7 @@ impl<'m> DynVm<'m> {
                 running: false,
                 delegate: None,
                 delegate_pending: false,
+                delegate_pending_kind: 0,
                 result_key: None,
             },
         );
@@ -32973,7 +33024,6 @@ impl<'m> DynVm<'m> {
                 configurable: true,
             },
         );
-        let proto = self.async_generator_proto();
         self.set_proto_link(&obj, proto);
         obj
     }
@@ -40433,6 +40483,7 @@ impl<'m> DynVm<'m> {
                 saved_mapped,
                 delegate,
                 delegate_pending,
+                delegate_pending_kind,
             ) = {
                 let st = self.gen_states.get_mut(&inc.id).expect("active generator");
                 (
@@ -40443,6 +40494,7 @@ impl<'m> DynVm<'m> {
                     st.mapped_args.take(),
                     st.delegate.clone(),
                     st.delegate_pending,
+                    st.delegate_pending_kind,
                 )
             };
             locals = saved_locals;
@@ -40454,30 +40506,80 @@ impl<'m> DynVm<'m> {
             if delegate_pending {
                 if let Some(st) = self.gen_states.get_mut(&inc.id) {
                     st.delegate_pending = false;
+                    st.delegate_pending_kind = 0;
                 }
                 match inc.kind {
-                    GenIncoming::Next(res) => match self.parse_delegate_result(&res) {
-                        Ok((val, done)) => {
-                            if done {
-                                if let Some(st) = self.gen_states.get_mut(&inc.id) {
-                                    st.delegate = None;
+                    GenIncoming::Next(res) => {
+                        if delegate_pending_kind == 3 {
+                            // The delegate has no `throw`: the awaited
+                            // return() call resolved, so raise the
+                            // spec TypeError inside the generator.
+                            if let Some(st) = self.gen_states.get_mut(&inc.id) {
+                                st.delegate = None;
+                            }
+                            let tv = self.make_error(
+                                0xFFFF_FF91,
+                                &[Value::Str(
+                                    "The iterator does not provide a 'throw' method.".to_string(),
+                                )],
+                            );
+                            unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                        } else {
+                            match self.parse_delegate_result(&res) {
+                                Ok((val, done)) => {
+                                    if delegate_pending_kind == 1 {
+                                        if done {
+                                            if let Some(st) = self.gen_states.get_mut(&inc.id) {
+                                                st.delegate = None;
+                                            }
+                                            if let Some(v) = dispatch_completion(
+                                                &mut handlers,
+                                                &mut stack,
+                                                &mut pc,
+                                                Completion::Return(val),
+                                            )? {
+                                                return Ok(v);
+                                            }
+                                        } else {
+                                            let st = self
+                                                .gen_states
+                                                .get_mut(&inc.id)
+                                                .expect("active generator");
+                                            st.locals = std::mem::take(&mut locals);
+                                            st.stack = std::mem::take(&mut stack);
+                                            st.handlers = std::mem::take(&mut handlers);
+                                            st.pc = pc;
+                                            st.mapped_args = mapped_args.take();
+                                            return Err(DynFlow::Yield(val));
+                                        }
+                                    } else if done {
+                                        if let Some(st) = self.gen_states.get_mut(&inc.id) {
+                                            st.delegate = None;
+                                        }
+                                        stack.push(val);
+                                    } else {
+                                        let st = self
+                                            .gen_states
+                                            .get_mut(&inc.id)
+                                            .expect("active generator");
+                                        st.locals = std::mem::take(&mut locals);
+                                        st.stack = std::mem::take(&mut stack);
+                                        st.handlers = std::mem::take(&mut handlers);
+                                        st.pc = pc;
+                                        st.mapped_args = mapped_args.take();
+                                        return Err(DynFlow::Yield(val));
+                                    }
                                 }
-                                stack.push(val);
-                            } else {
-                                let st =
-                                    self.gen_states.get_mut(&inc.id).expect("active generator");
-                                st.locals = std::mem::take(&mut locals);
-                                st.stack = std::mem::take(&mut stack);
-                                st.handlers = std::mem::take(&mut handlers);
-                                st.pc = pc;
-                                st.mapped_args = mapped_args.take();
-                                return Err(DynFlow::Yield(val));
+                                Err(DynFlow::Throw(tv)) => {
+                                    unwind(&mut handlers, &mut stack, &mut pc, tv)?
+                                }
+                                Err(e) => return Err(e),
                             }
                         }
-                        Err(DynFlow::Throw(tv)) => unwind(&mut handlers, &mut stack, &mut pc, tv)?,
-                        Err(e) => return Err(e),
-                    },
+                    }
                     GenIncoming::Throw(v) => {
+                        // The awaited delegate promise rejected (next,
+                        // return or throw): throw at the yield* site.
                         if let Some(st) = self.gen_states.get_mut(&inc.id) {
                             st.delegate = None;
                         }
@@ -40511,6 +40613,7 @@ impl<'m> DynVm<'m> {
                                 st.mapped_args = mapped_args.take();
                                 st.delegate = Some(it);
                                 st.delegate_pending = true;
+                                st.delegate_pending_kind = 0;
                                 return Err(DynFlow::Await(res));
                             }
                             match self.parse_delegate_result(&res) {
@@ -40547,21 +40650,7 @@ impl<'m> DynVm<'m> {
                         if matches!(m, Value::Fn(_)) {
                             match self.call_fn_value_this(&m, &it, std::slice::from_ref(&v)) {
                                 Ok(res) => {
-                                    let done = truthy(&self.field_get_value(&res, "done"));
-                                    let val = self.field_get_value(&res, "value");
-                                    if done {
-                                        if let Some(st) = self.gen_states.get_mut(&inc.id) {
-                                            st.delegate = None;
-                                        }
-                                        if let Some(v) = dispatch_completion(
-                                            &mut handlers,
-                                            &mut stack,
-                                            &mut pc,
-                                            Completion::Return(val),
-                                        )? {
-                                            return Ok(v);
-                                        }
-                                    } else {
+                                    if async_frame && self.promise_key(&res).is_some() {
                                         let st = self
                                             .gen_states
                                             .get_mut(&inc.id)
@@ -40571,7 +40660,55 @@ impl<'m> DynVm<'m> {
                                         st.handlers = std::mem::take(&mut handlers);
                                         st.pc = pc;
                                         st.mapped_args = mapped_args.take();
-                                        return Err(DynFlow::Yield(val));
+                                        st.delegate = Some(it);
+                                        st.delegate_pending = true;
+                                        st.delegate_pending_kind = 1;
+                                        return Err(DynFlow::Await(res));
+                                    }
+                                    if !matches!(
+                                        res,
+                                        Value::Obj { .. }
+                                            | Value::ObjRt { .. }
+                                            | Value::Arr(_)
+                                            | Value::Fn(_)
+                                    ) {
+                                        if let Some(st) = self.gen_states.get_mut(&inc.id) {
+                                            st.delegate = None;
+                                        }
+                                        let tv = self.make_error(
+                                            0xFFFF_FF91,
+                                            &[Value::Str(
+                                                "iterator result is not an object".to_string(),
+                                            )],
+                                        );
+                                        unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                                    } else {
+                                        let done = truthy(&self.field_get_value(&res, "done"));
+                                        let val = self.field_get_value(&res, "value");
+                                        if done {
+                                            if let Some(st) = self.gen_states.get_mut(&inc.id) {
+                                                st.delegate = None;
+                                            }
+                                            if let Some(v) = dispatch_completion(
+                                                &mut handlers,
+                                                &mut stack,
+                                                &mut pc,
+                                                Completion::Return(val),
+                                            )? {
+                                                return Ok(v);
+                                            }
+                                        } else {
+                                            let st = self
+                                                .gen_states
+                                                .get_mut(&inc.id)
+                                                .expect("active generator");
+                                            st.locals = std::mem::take(&mut locals);
+                                            st.stack = std::mem::take(&mut stack);
+                                            st.handlers = std::mem::take(&mut handlers);
+                                            st.pc = pc;
+                                            st.mapped_args = mapped_args.take();
+                                            return Err(DynFlow::Yield(val));
+                                        }
                                     }
                                 }
                                 Err(DynFlow::Throw(tv)) => {
@@ -40597,16 +40734,11 @@ impl<'m> DynVm<'m> {
                         }
                     }
                     GenIncoming::Throw(v) => {
-                        let has_throw = matches!(self.field_get_value(&it, "throw"), Value::Fn(_));
-                        if has_throw {
-                            match self.gen_delegate_step(&it, "throw", v) {
-                                Ok((val, done)) => {
-                                    if done {
-                                        if let Some(st) = self.gen_states.get_mut(&inc.id) {
-                                            st.delegate = None;
-                                        }
-                                        stack.push(val);
-                                    } else {
+                        let throw_m = self.field_get_value(&it, "throw");
+                        if matches!(throw_m, Value::Fn(_)) {
+                            match self.call_fn_value_this(&throw_m, &it, std::slice::from_ref(&v)) {
+                                Ok(res) => {
+                                    if async_frame && self.promise_key(&res).is_some() {
                                         let st = self
                                             .gen_states
                                             .get_mut(&inc.id)
@@ -40616,29 +40748,101 @@ impl<'m> DynVm<'m> {
                                         st.handlers = std::mem::take(&mut handlers);
                                         st.pc = pc;
                                         st.mapped_args = mapped_args.take();
-                                        return Err(DynFlow::Yield(val));
+                                        st.delegate = Some(it);
+                                        st.delegate_pending = true;
+                                        st.delegate_pending_kind = 2;
+                                        return Err(DynFlow::Await(res));
+                                    }
+                                    if !matches!(
+                                        res,
+                                        Value::Obj { .. }
+                                            | Value::ObjRt { .. }
+                                            | Value::Arr(_)
+                                            | Value::Fn(_)
+                                    ) {
+                                        if let Some(st) = self.gen_states.get_mut(&inc.id) {
+                                            st.delegate = None;
+                                        }
+                                        let tv = self.make_error(
+                                            0xFFFF_FF91,
+                                            &[Value::Str(
+                                                "iterator result is not an object".to_string(),
+                                            )],
+                                        );
+                                        unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                                    } else {
+                                        let done = truthy(&self.field_get_value(&res, "done"));
+                                        let val = self.field_get_value(&res, "value");
+                                        if done {
+                                            if let Some(st) = self.gen_states.get_mut(&inc.id) {
+                                                st.delegate = None;
+                                            }
+                                            stack.push(val);
+                                        } else {
+                                            let st = self
+                                                .gen_states
+                                                .get_mut(&inc.id)
+                                                .expect("active generator");
+                                            st.locals = std::mem::take(&mut locals);
+                                            st.stack = std::mem::take(&mut stack);
+                                            st.handlers = std::mem::take(&mut handlers);
+                                            st.pc = pc;
+                                            st.mapped_args = mapped_args.take();
+                                            return Err(DynFlow::Yield(val));
+                                        }
                                     }
                                 }
                                 Err(DynFlow::Throw(tv)) => {
-                                    unwind(&mut handlers, &mut stack, &mut pc, tv)?
+                                    if let Some(st) = self.gen_states.get_mut(&inc.id) {
+                                        st.delegate = None;
+                                    }
+                                    unwind(&mut handlers, &mut stack, &mut pc, tv)?;
                                 }
                                 Err(e) => return Err(e),
                             }
                         } else {
+                            // No `throw` on the delegate: close it via
+                            // return() (if present), then raise the
+                            // spec TypeError at the yield* site.
                             let m = self.field_get_value(&it, "return");
                             if matches!(m, Value::Fn(_)) {
-                                let _ = self.call_fn_value_this(&m, &it, &[]);
+                                match self.call_fn_value_this(&m, &it, &[]) {
+                                    Ok(res) => {
+                                        if async_frame && self.promise_key(&res).is_some() {
+                                            let st = self
+                                                .gen_states
+                                                .get_mut(&inc.id)
+                                                .expect("active generator");
+                                            st.locals = std::mem::take(&mut locals);
+                                            st.stack = std::mem::take(&mut stack);
+                                            st.handlers = std::mem::take(&mut handlers);
+                                            st.pc = pc;
+                                            st.mapped_args = mapped_args.take();
+                                            st.delegate = Some(it);
+                                            st.delegate_pending = true;
+                                            st.delegate_pending_kind = 3;
+                                            return Err(DynFlow::Await(res));
+                                        }
+                                    }
+                                    Err(DynFlow::Throw(tv)) => {
+                                        if let Some(st) = self.gen_states.get_mut(&inc.id) {
+                                            st.delegate = None;
+                                        }
+                                        unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                                    }
+                                    Err(e) => return Err(e),
+                                }
                             }
                             if let Some(st) = self.gen_states.get_mut(&inc.id) {
                                 st.delegate = None;
-                                st.done = true;
                             }
-                            return Err(DynFlow::Throw(self.make_error(
+                            let tv = self.make_error(
                                 0xFFFF_FF91,
                                 &[Value::Str(
-                                    "iterator does not have a throw method".to_string(),
+                                    "The iterator does not provide a 'throw' method.".to_string(),
                                 )],
-                            )));
+                            );
+                            unwind(&mut handlers, &mut stack, &mut pc, tv)?;
                         }
                     }
                 }
@@ -43594,6 +43798,7 @@ impl<'m> DynVm<'m> {
                                     st.started = true;
                                     st.delegate = Some(it);
                                     st.delegate_pending = true;
+                                    st.delegate_pending_kind = 0;
                                 }
                                 return Err(DynFlow::Await(res));
                             }
