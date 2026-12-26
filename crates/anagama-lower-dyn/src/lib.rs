@@ -20475,7 +20475,7 @@ impl<'m> DynVm<'m> {
                 let inst = self.new_emitter();
                 return Ok(inst);
             }
-            0xFFFF_FF62..=0xFFFF_FF68 | 0xFFFF_FE60 => {
+            0xFFFF_FF62..=0xFFFF_FF68 | 0xFFFF_F040 => {
                 return self.emitter_method(code, argv);
             }
             _ => {}

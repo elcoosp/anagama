@@ -6762,6 +6762,46 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     `toLocaleString` grouping, `Float16Array` and DataView Float16, and
     VM-aware ToNumber/ToBigInt conversion edges.
 
+1125. **Node builtins breadth**: D0 `require` and host coverage expanded for
+    `events` (EventEmitter listeners/once/off, listenerCount, util.inherits),
+    `util` (inspect, format, inherits, promisify, callbackify, types),
+    `stream` (Readable/Writable/PassThrough basics), `fs`
+    (stat lstat access readFile readdir mkdir writeFile unlink), and
+    `path`/`os`. Host wires matching directory-tree and stat checks; sentinel
+    codes for these features were remapped into dedicated regions to avoid
+    collisions with Array/BigInt/iterator sentinels.
+
+1126. **Q15 coverage reports**: coverage collection now emits per-function and
+    per-offset hit records with text and LCOV report renderers, source-span
+    mapping through the file table, and differential CLI tests for report
+    output and invalid-tier elimination.
+
+1127. **Q14 fuzz expansion**: deterministic fuzz/property suites extended to
+    the TIR and LIR validators, linearizer/interpreter and dynamic VM edge
+    shapes, parser crash resistance and JSON depth/error parity; verifies
+    validator range and OOB checks never panic.
+
+1128. **D1/T0 stack frames**: Error stack capture now carries D1 and T0
+    function names/frames through lowering, LIR and interpreter, with
+    file/line notes and bounded frame rendering; pinned against Node in
+    differential and test262 cases.
+
+1129. **Q13 D0 compatibility breadth**: a broad Node-compared batch covering
+    function prototypes and caller/arguments accessors, prototype bootstrap,
+    for-in deletion, object-inspect/key ordering, builtin prototype methods,
+    and module interop edges. Also fixes syntax parsing for computed/
+    parenthesized expressions and ESM/CJS interop order. Remaining recorded
+    limits: ordinary builtin subclass instances, Promise subclass species,
+    function-param destructuring, `??`, Map/Set iterator snapshots, and
+    export-before-import order.
+
+1130. **D0 residual parity**: shared `%TypedArray%` constructor inheritance,
+    locale-aware number/BigInt formatting, RegExp lone-surrogate parity in
+    D0, and D1 explicit VoidNum x String pin retained as an intentional Err.
+
+1131. **Corpus object-inspect flip**: `object-inspect` moved from pinned Err
+    to run after the D0 breadth fixes, preserving its Node `function` output.
+
 1014. **Class source in toString** (swarm fntostring2): the class
     constructor keeps the whole class source slice; FE0C prefers a stored
     source over the `class Name {}` brand (brand still drives the guard

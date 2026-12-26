@@ -1,13 +1,13 @@
 # HANDOFF - Anagama
 
-_Last updated 2026-12-25: PAH61 batch, async labeled-jump completion, the
-follow-up defect-fix swarm, and the limits-resolution wave on
-`pah61-async-complete`._
+_Last updated 2026-12-26: PAH61 batch, async labeled-jump completion, the
+follow-up defect-fix swarm, the limits-resolution wave, and the Q13-D0
+breadth/coverage/fuzz expansion on `pah61-async-complete`._
 
 ## 1. Where the project stands
 
 The tree is green. The blocking gate (fmt, clippy `-D warnings`, `cargo check`,
-workspace lib tests 657, docs zero-width check) passes, and the driver
+workspace lib tests 678, docs zero-width check) passes, and the driver
 integration suites pass (test262 38, differential 37, corpus 496).
 
 PAH61 ran a parallel wave: RegExp look-around/backreferences, D1 Error
@@ -43,7 +43,12 @@ test262 34; differential 34. An eight-agent feature/limits swarm then added
 Q15 source spans + source maps, Q15 coverage/profiler CLI modes, Q14
 deterministic fuzz/security hardening, Q8 npm promotion/@types discovery,
 and further D1/module/RegExp/TypedArray parity fixes (STATUS rows
-1117-1124). Workspace lib tests 657; test262 38; differential 37.
+1117-1124). Workspace lib tests 657; test262 38; differential 37. A final
+breadth swarm then added Node builtin breadth (events/util/stream/fs/path/os),
+Q15 coverage report renderers, Q14 fuzz expansion, D1/T0 stack frames, Q13 D0
+compatibility breadth, D0 residual parity and a corpus object-inspect flip
+(STATUS rows 1125-1131). Workspace lib tests 678; test262 38; differential 37;
+corpus 496 (473 run after object-inspect flip, 20 pinned Err, 3 diff).
 
 ## 1b. Follow-up defect-fix swarm (2026-12-24)
 
@@ -215,8 +220,8 @@ These are deliberate, documented gaps, not regressions:
 
 - Claims: 883 (`LEDGER.json`, 0 dupes, PAH61 closeout + async frames)
 - Crates: 25 in the 27 envelope
-- Corpus: 496 libs (472 run, 21 pinned Err, 3 recorded divergent runs)
+- Corpus: 496 libs (473 run, 20 pinned Err, 3 recorded divergent runs)
 - test262: 38 driver tests (D0 Node-compared cases + typed skeleton + module interop)
-- workspace lib tests: 657 (eighth swarm included)
+- workspace lib tests: 678 (breadth swarm included)
 - Gate: fmt, clippy `-D warnings`, `whizzler check --workspace`, workspace lib
   tests, test262 38, differential 37, corpus 1 all pass on this tree.

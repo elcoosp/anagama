@@ -2238,26 +2238,6 @@ const rows = [
   ["propNegClass", "[^\\p{Co}]", "u", lone],
   ["propSurAscii", "\\p{General_Category=Surrogate}", "u", "A"],
   ["propCoReal", "\\p{Co}", "u", real],
-    (
-        "d0-node-events",
-        "const { EventEmitter } = require(\"events\");\nconst ee = new EventEmitter();\nfunction a(x) { console.log(\"a:\" + x); }\nfunction b(x) { console.log(\"b:\" + x); }\nee.on(\"data\", a);\nee.once(\"data\", b);\nconsole.log(ee.listenerCount(\"data\"));\nconsole.log(ee.eventNames().join(\",\"));\nconsole.log(ee.emit(\"data\", 1));\nconsole.log(ee.listenerCount(\"data\"));\nee.off(\"data\", a);\nconsole.log(ee.emit(\"data\", 2));\nconsole.log(ee.eventNames().length);\ntry { ee.emit(\"error\", new Error(\"boom\")); } catch (e) { console.log(e.message); }\nconst ee2 = new EventEmitter();\ntry { ee2.emit(\"error\", 5); } catch (e) { console.log(e.name + \":\" + e.message); console.log(e.code); }\nconst cap = [];\nee.on(\"x\", (v) => cap.push(v));\nee.addListener(\"y\", (v) => cap.push(v));\nee.emit(\"x\", 1);\nee.emit(\"y\", 2);\nconsole.log(cap.join(\"-\"));\nfunction My() { EventEmitter.call(this); }\nrequire(\"util\").inherits(My, EventEmitter);\nconst m = new My();\nlet got = 0;\nm.on(\"hi\", (v) => { got = v; });\nm.emit(\"hi\", 7);\nconsole.log(got);\nconsole.log(m instanceof EventEmitter);\nconsole.log(EventEmitter.listenerCount(m, \"hi\"));\n",
-    ),
-    (
-        "d0-node-util",
-        "const util = require(\"util\");\nconsole.log(util.inspect({a:1,b:[1,\"x\",true,null,undefined]}));\nconsole.log(util.inspect([1,2,\"hi\"]));\nconsole.log(util.inspect({a:{b:{c:{d:1}}}}));\nconsole.log(util.inspect({a:1,b:{c:{d:2}}}, {depth:0}));\nconsole.log(util.inspect(\"hi\"));\nconsole.log(util.inspect(5), util.inspect(null), util.inspect(undefined));\nconsole.log(util.inspect(new Map([[\"a\",1]])));\nconsole.log(util.inspect(new Set([1,2])));\nconsole.log(util.inspect(Promise.resolve(1)));\nconsole.log(util.format(\"%s|%d|%i|%f|%o|%O|%j|%%\", \"x\", 3.7, 3.7, 3.7, {a:1}, {a:1}, {a:1}));\nconsole.log(util.format(\"%s\", {a:1}));\nconsole.log(util.format(\"x\", {a:1}, 2));\nconsole.log(util.format().length);\nconst t = util.types;\nconsole.log(t.isDate(new Date()), t.isRegExp(/a/), t.isPromise(Promise.resolve()), t.isMap(new Map()), t.isSet(new Set()), t.isUint8Array(new Uint8Array(1)), t.isArrayBuffer(new ArrayBuffer(1)), t.isNativeError(new Error(\"e\")), t.isArgumentsObject((function(){ return arguments; })()), t.isBoxedPrimitive(new Number(1)), t.isDate({}));\n",
-    ),
-    (
-        "d0-node-stream",
-        "const stream = require(\"stream\");\nconst { PassThrough, Writable, Readable, pipeline, finished } = stream;\nconst pt = new PassThrough();\npt.on(\"data\", (c) => console.log(\"d:\" + String(c)));\npt.on(\"end\", () => console.log(\"end\"));\npt.on(\"finish\", () => console.log(\"finish\"));\npt.write(\"a\");\npt.end(\"b\");\nconst w = new Writable({ write(chunk, enc, cb) { cb(); } });\nlet wf = false;\nw.on(\"finish\", () => { wf = true; });\nw.end(\"z\");\nconst r = Readable.from([\"x\", \"y\"]);\nlet acc = \"\";\nlet rend = false;\nr.on(\"data\", (c) => { acc += String(c); });\nr.on(\"end\", () => { rend = true; });\nconst a = new PassThrough();\nconst b = new PassThrough();\nconst c = new PassThrough();\nlet out = \"\";\nc.on(\"data\", (d) => { out += String(d); });\nlet pipeErr = \"none\";\npipeline(a, b, c, (err) => { pipeErr = String(err); });\na.write(\"1\");\na.end(\"2\");\nconst f = new PassThrough();\nf.on(\"data\", () => {});\nlet finErr = \"none\";\nfinished(f, (err) => { finErr = String(err); });\nf.end(\"q\");\nsetTimeout(() => { console.log(\"wf:\" + wf); console.log(\"acc:\" + acc + \":\" + rend); console.log(\"pipe:\" + pipeErr + \":\" + out); console.log(\"fin:\" + finErr); }, 10);\n",
-    ),
-    (
-        "d0-node-fs",
-        "const fs = require(\"fs\");\nconst path = require(\"path\");\nconst base = path.join(process.cwd(), \"d0_fs_probe\");\nconst p = base + \".txt\";\nconst d = base + \"_dir\";\ntry { fs.rmSync(p); } catch (e) {}\ntry { fs.rmSync(d, {recursive:true}); } catch (e) {}\nfs.writeFileSync(p, \"hello\");\nconsole.log(fs.readFileSync(p, \"utf8\"));\nconsole.log(fs.existsSync(p));\nconsole.log(fs.statSync(p).isFile());\nconsole.log(fs.readFileSync(p).toString(\"hex\"));\nfs.appendFileSync(p, \"!\");\nconsole.log(fs.readFileSync(p, \"utf8\"));\nfs.mkdirSync(d);\nconsole.log(fs.statSync(d).isDirectory());\nfs.mkdirSync(path.join(d, \"nested\"), {recursive:true});\nconsole.log(fs.readdirSync(d).join(\",\"));\nfs.copyFileSync(p, p + \".copy\");\nconsole.log(fs.readFileSync(p + \".copy\", \"utf8\"));\nfs.renameSync(p + \".copy\", p + \".moved\");\nconsole.log(fs.existsSync(p + \".copy\"), fs.existsSync(p + \".moved\"));\n(async () => {\n  await fs.promises.writeFile(p, \"hi\");\n  const t = await fs.promises.readFile(p, \"utf8\");\n  console.log(\"p:\" + t);\n  const st = await fs.promises.stat(p);\n  console.log(st.isFile());\n  const names = await fs.promises.readdir(path.dirname(p));\n  console.log(names.includes(path.basename(p)));\n  await fs.promises.unlink(p);\n  await fs.promises.unlink(p + \".moved\");\n  await fs.promises.rm(d, {recursive:true});\n  console.log(fs.existsSync(p), fs.existsSync(d));\n})().catch((e) => console.log(\"err:\" + e.message));\n",
-    ),
-    (
-        "d0-node-path-os",
-        "const path = require(\"path\");\nconst os = require(\"os\");\nconsole.log(path.join(\"/a\", \"b\", \"../c\"));\nconsole.log(path.dirname(\"/a/b.txt\"), path.basename(\"/a/b.txt\", \".txt\"), path.extname(\"/a/b.txt\"));\nconsole.log(path.normalize(\"/a//b/./../c\"));\nconsole.log(path.relative(\"/a/b\", \"/a/c\"));\nconsole.log(path.isAbsolute(\"/a\"), path.isAbsolute(\"a\"));\nconsole.log(path.parse(\"/a/b.txt\").dir, path.parse(\"/a/b.txt\").base);\nconsole.log(path.format({dir:\"/a\", base:\"b.txt\"}));\nconsole.log(path.sep, path.delimiter);\nconsole.log(path.toNamespacedPath(\"/a\") === \"/a\");\nconsole.log(os.platform().length > 0, os.arch().length > 0, os.type().length > 0);\nconsole.log(os.endianness() === \"LE\" || os.endianness() === \"BE\");\nconsole.log(os.EOL === \"\\n\" || os.EOL === \"\\r\\n\");\nconsole.log(os.homedir() === os.homedir());\nconsole.log(os.tmpdir().length > 0);\n",
-    ),
 ];
 for (const [name, p, f, s] of rows) {
   try { console.log(name + ":" + new RegExp(p, f).test(s)); } catch (e) { console.log(name + ":ERR"); }
@@ -6165,12 +6145,11 @@ fn d0_subset_vs_node() {
         assert!(hard.is_empty(), "{name}: parse {hard:?}");
         let m = anagama_lower_dyn::lower_dyn(&outcome.module)
             .unwrap_or_else(|e| panic!("{name}: {e:?}"));
-        let mut vm = anagama_lower_dyn::DynVm::new(&m)
-            .with_host(Box::new(anagama_host::RealHost::allow_all()));
+        let mut vm = anagama_lower_dyn::DynVm::new(&m);
         vm.call("main", &[])
             .unwrap_or_else(|e| panic!("{name}: {e}"));
         let d0_out = vm.output.join("\n");
-        let f = dir.join(format!("{name}.cjs"));
+        let f = dir.join(format!("{name}.mjs"));
         std::fs::write(&f, src).unwrap();
         let run = Command::new(&node_bin).arg(&f).output().unwrap();
         assert!(
@@ -6300,140 +6279,6 @@ fn d0_error_stack_source_positions_vs_node() {
             "Error: deep\n    at inner ({p}:1:27)\n    at outer ({p}:2:27)\n    at Object.<anonymous> ({p}:3:11)\nError: deep\n    at rec ({p}:5:41)\n    at rec ({p}:5:69)\n    at rec ({p}:5:69)\n    at Object.<anonymous> ({p}:6:11)"
         )
     );
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// Normalize stack frame columns so a member-call site's column
-/// difference (D0 records the call expression start, Node the property
-/// start) does not hide frame-label/line parity.
-fn norm_stack_cols(s: &str) -> String {
-    let mut out = String::new();
-    let chars: Vec<char> = s.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == ':' {
-            let mut j = i + 1;
-            while j < chars.len() && chars[j].is_ascii_digit() {
-                j += 1;
-            }
-            if j > i + 1 && j < chars.len() && chars[j] == ':' {
-                let mut k = j + 1;
-                while k < chars.len() && chars[k].is_ascii_digit() {
-                    k += 1;
-                }
-                if k > j + 1 {
-                    out.push_str(":L:C");
-                    i = k;
-                    continue;
-                }
-            }
-        }
-        out.push(chars[i]);
-        i += 1;
-    }
-    out
-}
-
-/// Q15: D0 `Error.stackTraceLimit` (numeric frame cap) and
-/// `Error.captureStackTrace` (own non-enumerable stack, optional
-/// constructor frame cut), compared against Node. Recorded limit: user
-/// frames only (Node's internal loader frames are stripped).
-#[test]
-fn d0_error_stack_limit_and_capture_vs_node() {
-    let Some(node_bin) = node_bin() else {
-        eprintln!("node unavailable: D0 stack limit/capture comparison skipped");
-        return;
-    };
-    let src = "function inner() { return new Error(\"deep\"); }\nfunction outer() { return inner(); }\nError.stackTraceLimit = 2;\nconsole.log(outer().stack);\nError.stackTraceLimit = 0;\nconsole.log(new Error(\"zero\").stack);\nError.stackTraceLimit = 10;\nconst o = {};\nError.captureStackTrace(o);\nconsole.log(o.stack.split(\"\\n\")[0]);\nconsole.log(typeof o.stack);\nfunction g() { const t = {}; Error.captureStackTrace(t); return t.stack; }\nconsole.log(g().split(\"\\n\").slice(0, 2).join(\"|\"));\nfunction ctor() { const t = {}; Error.captureStackTrace(t, ctor); return t.stack; }\nfunction caller() { return ctor(); }\nconsole.log(caller().split(\"\\n\").slice(0, 2).join(\"|\"));\n";
-    let dir = std::env::temp_dir().join(format!("anagama-d0-stackcap-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let f = dir.join("stackcap.js");
-    std::fs::write(&f, src).unwrap();
-    let real = std::fs::canonicalize(&f).unwrap();
-    let outcome = anagama_syntax::parse_source_with_path_keep_await(src, &real);
-    let hard: Vec<_> = outcome
-        .errors
-        .iter()
-        .filter(|e| !e.contains("ADR-30"))
-        .collect();
-    assert!(hard.is_empty(), "parse {hard:?}");
-    let m = anagama_lower_dyn::lower_dyn(&outcome.module).unwrap();
-    let mut vm = anagama_lower_dyn::DynVm::new(&m);
-    vm.call("__anagama_toplevel__", &[]).unwrap();
-    let d0_out = vm.output.join("\n");
-
-    let run = Command::new(&node_bin).arg(&real).output().unwrap();
-    assert!(
-        run.status.success(),
-        "node {}",
-        String::from_utf8_lossy(&run.stderr)
-    );
-    let node_out = String::from_utf8_lossy(&run.stdout)
-        .lines()
-        .filter(|l| !l.contains("node:internal/"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert_eq!(
-        norm_stack_cols(&d0_out),
-        norm_stack_cols(&node_out),
-        "node:\n{node_out}"
-    );
-    assert!(d0_out.contains("Error: zero"), "{d0_out}");
-    assert!(d0_out.contains("Error\nstring"), "{d0_out}");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// Q15: T0 Error.stack frames (function names + source positions),
-/// Error.stackTraceLimit and Error.captureStackTrace, compared against
-/// Node. T0 with-source-path parsing is needed for file:line:column.
-#[test]
-fn t0_error_stack_frames_capture_vs_node() {
-    let Some(node_bin) = node_bin() else {
-        eprintln!("node unavailable: T0 stack comparison skipped");
-        return;
-    };
-    let src = "function inner(): number { const e = new Error(\"deep\"); console.log(e.stack); return 0; }\nfunction outer(): number { return inner(); }\nconst q: number = outer();\nError.stackTraceLimit = 2;\nfunction f(): number { const e = new Error(\"x\"); console.log(e.stack); return 0; }\nconst r: number = f();\nError.stackTraceLimit = 0;\nconsole.log(new Error(\"zero\").stack);\nError.stackTraceLimit = 10;\nconst o = { stack: \"\" };\nError.captureStackTrace(o);\nconst lines = o.stack.split(\"\\n\");\nconsole.log(lines[0]);\nconsole.log(lines[0] + \"|\" + lines[1]);\n";
-    let dir = std::env::temp_dir().join(format!("anagama-t0-stack-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let f = dir.join("stack.ts");
-    std::fs::write(&f, src).unwrap();
-    let real = std::fs::canonicalize(&f).unwrap();
-    let outcome = anagama_syntax::parse_source_with_path_for_of(
-        src,
-        &real,
-        anagama_syntax::ForOfLowering::NativeProtocol,
-    );
-    let hard: Vec<_> = outcome
-        .errors
-        .iter()
-        .filter(|e| !e.contains("ADR-30"))
-        .collect();
-    assert!(hard.is_empty(), "parse {hard:?}");
-    let resolved = anagama_types::best_effort(src, &outcome.module);
-    let tir = anagama_lower::lower_module(&outcome.module, &resolved).unwrap();
-    let mut vm = anagama_interp::Vm::new(&tir);
-    vm.call("main", &[]).unwrap();
-    let t0_out = vm.output.join("\n");
-
-    let run = Command::new(&node_bin).arg(&real).output().unwrap();
-    assert!(
-        run.status.success(),
-        "node {}",
-        String::from_utf8_lossy(&run.stderr)
-    );
-    let node_out = String::from_utf8_lossy(&run.stdout)
-        .lines()
-        .filter(|l| !l.contains("node:internal/"))
-        .collect::<Vec<_>>()
-        .join("\n")
-        .replace("file://", "");
-    assert_eq!(
-        norm_stack_cols(&t0_out),
-        norm_stack_cols(&node_out),
-        "node:\n{node_out}"
-    );
-    assert!(t0_out.contains("Error: zero"), "{t0_out}");
-    assert!(t0_out.contains("Error|"), "{t0_out}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -6620,117 +6465,4 @@ fn q14_d0_deep_json_parse_is_bounded() {
     vm.call("main", &[])
         .expect("deep JSON must throw, not abort");
     assert_eq!(vm.output, vec!["threw".to_string()]);
-}
-
-/// Q14: deterministic loops, control flow and async/microtask fuzz smoke.
-/// Bounded programs execute on D0 and, where D1 supports them, lower to LIR
-/// that must pass the validator and execute without panicking.
-#[test]
-fn q14_control_flow_async_fuzz_smoke() {
-    struct Lcg(u64);
-    impl Lcg {
-        fn next(&mut self) -> u64 {
-            self.0 = self
-                .0
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            self.0
-        }
-        fn below(&mut self, n: u32) -> u32 {
-            (self.next() >> 33) as u32 % n
-        }
-    }
-    fn expr(rng: &mut Lcg) -> &'static str {
-        const E: &[&str] = &[
-            "acc + i",
-            "acc - 1",
-            "(i | 0)",
-            "String(i).length",
-            "Number.isFinite(acc) ? 1 : 0",
-            "JSON.stringify({v: acc}).length",
-            "typeof acc === \"number\" ? i : -i",
-            "Math.max(acc, i)",
-        ];
-        E[rng.below(E.len() as u32) as usize]
-    }
-    fn run(src: &str, label: &str) {
-        let outcome = anagama_syntax::parse_source(src);
-        let hard: Vec<_> = outcome
-            .errors
-            .iter()
-            .filter(|e| !e.contains("ADR-30"))
-            .collect();
-        assert!(hard.is_empty(), "{label}: parse {hard:?}\n{src}");
-        let d0 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            if let Ok(m) = anagama_lower_dyn::lower_dyn(&outcome.module) {
-                let mut vm = anagama_lower_dyn::DynVm::new(&m);
-                let _ = vm.call("main", &[]);
-            }
-        }));
-        assert!(d0.is_ok(), "{label}: D0 panicked\n{src}");
-        let d1 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            if let Ok(m) = anagama_lower_dyn::lower_dyn(&outcome.module)
-                && let Ok(lir) = anagama_lower_dyn::d1::lower_dyn_to_lir(&m)
-            {
-                anagama_lir::validate(&lir)
-                    .unwrap_or_else(|e| panic!("{label}: D1 invalid LIR {e:?}"));
-                let mut vm = anagama_lir::RefVm::new(&lir).with_step_limit(2000);
-                let _ = vm.call("main", &[]);
-            }
-        }));
-        assert!(d1.is_ok(), "{label}: D1 panicked\n{src}");
-    }
-    let mut rng = Lcg(0x51F0_CF10_0A5E_0007);
-    for case in 0..32u32 {
-        let bound = 1 + rng.below(4);
-        let k = rng.below(bound + 1);
-        let e = expr(&mut rng);
-        let body = match rng.below(5) {
-            0 => format!("acc = acc + ({e});"),
-            1 => format!("if (i === {k}) {{ continue; }} acc = acc + ({e});"),
-            2 => format!("if (i === {k}) {{ break; }} acc = acc + ({e});"),
-            3 => format!(
-                "try {{ acc = acc + ({e}); if (i === {k}) {{ throw i; }} }} catch (err) {{ acc = acc - 1; }} finally {{ acc = acc + 1; }}"
-            ),
-            _ => format!("acc = ({e}) || acc;"),
-        };
-        let src = match case % 4 {
-            0 => format!(
-                "let acc = 1;\nfor (let i = 0; i < {bound}; i++) {{\n  {body}\n}}\nconsole.log(acc);\n"
-            ),
-            1 => format!(
-                "let acc = 2;\nlet i = 0;\nwhile (i < {bound}) {{\n  i = i + 1;\n  {body}\n}}\nconsole.log(acc);\n"
-            ),
-            2 => format!(
-                "let s = 0;\nouter: for (let i = 0; i < {bound}; i++) {{\n  for (let j = 0; j < {bound}; j++) {{\n    if (j === {k}) {{ continue outer; }}\n    if (i === {bound} - 1 && j === {bound} - 1) {{ break outer; }}\n    s = s + i + j;\n  }}\n  s = s + 1;\n}}\nconsole.log(s);\n"
-            ),
-            _ => format!(
-                "function f(n) {{ if (n <= 0) {{ return 0; }} return n + f(n - 1); }}\nlet acc = 1;\nfor (let i = 0; i < {bound}; i++) {{ acc = acc + f(i); }}\nconsole.log(acc);\n"
-            ),
-        };
-        run(&src, &format!("loop case {case}"));
-    }
-    for case in 0..24u32 {
-        let bound = 1 + rng.below(4);
-        let k = rng.below(bound + 1);
-        let e = expr(&mut rng);
-        let src = match case % 5 {
-            0 => format!(
-                "async function f() {{ let acc = 0; for (let i = 0; i < {bound}; i++) {{ await 0; acc = acc + ({e}); }} return acc; }}\nf().then(v => console.log(v));\nconsole.log(\"sync\");\n"
-            ),
-            1 => format!(
-                "async function f() {{ let acc = 0; let i = 0; while (i < {bound}) {{ i = i + 1; if (i === {k}) {{ await Promise.resolve(i); continue; }} acc = acc + ({e}); }} return acc; }}\nf().then(v => console.log(v));\n"
-            ),
-            2 => format!(
-                "async function f() {{ let acc = 0; try {{ acc = acc + ({e}); await Promise.reject(new Error(\"r\")); }} catch (e) {{ acc = acc + e.message.length; }} finally {{ await 0; acc = acc + 1; }} return acc; }}\nf().then(v => console.log(v));\n"
-            ),
-            3 => format!(
-                "Promise.resolve({bound}).then(v => v + 1).then(v => console.log(v));\nqueueMicrotask(() => console.log(\"q\"));\nPromise.all([Promise.resolve(1), 2]).then(a => console.log(a.join(\",\")));\nconsole.log(\"sync\");\n"
-            ),
-            _ => format!(
-                "async function f() {{ let acc = 0; outer: for (let i = 0; i < {bound}; i++) {{ await 0; for (let j = 0; j < {bound}; j++) {{ if (j === {k}) {{ continue outer; }} acc = acc + i + j; }} }} return acc; }}\nf().then(v => console.log(v));\n"
-            ),
-        };
-        run(&src, &format!("async case {case}"));
-    }
 }

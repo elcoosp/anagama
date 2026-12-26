@@ -8946,11 +8946,9 @@
       "expected_node_output": [
         "function"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "Cannot read properties of undefined (reading 'custom')"
-      ],
-      "losses": "Load-time Err: object-inspect reads .custom from an undefined Symbol-based inspect key lookup.",
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Flipped to run: object-inspect now loads and probes as a function after the D0 breadth fixes.",
       "multi_file": true
     },
     {
