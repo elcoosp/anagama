@@ -404,6 +404,9 @@ pub struct DynFn {
     /// separate from `name` (which stays the unique `__closure_N`
     /// template id used by D1 identity/capture tables).
     pub inferred_name: Option<String>,
+    /// `(bytecode pc, 1-based source line)` starts recorded by lowering.
+    /// Empty for synthetic/runtime-compiled functions.
+    pub lines: Vec<(u32, u32)>,
     pub code: Vec<ByteInst>,
 }
 
@@ -560,6 +563,9 @@ struct Lower {
     locs: Rc<RefCell<Vec<ResolvedLoc>>>,
     module_path: Option<String>,
     source_spans: Rc<anagama_syntax::SourceSpanTable>,
+    stmt_locs: Rc<std::collections::HashMap<u32, u32>>,
+    /// `(bytecode pc, 1-based source line)` starts for this function.
+    lines: Vec<(u32, u32)>,
 }
 
 struct LoopCtx {
@@ -629,6 +635,16 @@ fn call_expr_label(e: &Expr) -> Option<String> {
 }
 
 impl Lower {
+    fn record_line(&mut self, line: u32) {
+        let pc = self.code.len() as u32;
+        if self
+            .lines
+            .last()
+            .is_none_or(|(last_pc, last_line)| *last_pc != pc && *last_line != line)
+        {
+            self.lines.push((pc, line));
+        }
+    }
     fn emit(&mut self, inst: ByteInst) -> usize {
         self.code.push(inst);
         self.code.len() - 1
@@ -955,8 +971,11 @@ impl Lower {
             locs: self.locs.clone(),
             module_path: self.module_path.clone(),
             source_spans: self.source_spans.clone(),
+            stmt_locs: self.stmt_locs.clone(),
+            lines: Vec::new(),
         };
         if let Some(loc) = entry_loc {
+            sub.record_line(loc.line);
             let idx = sub.push_resolved_loc(&loc);
             sub.emit(ByteInst::SetLoc(idx));
         }
@@ -1006,6 +1025,7 @@ impl Lower {
             async_fn: is_async,
             runtime_global: false,
             inferred_name,
+            lines: sub.lines,
             code: sub.code,
         };
         self.templates.borrow_mut().push((template_idx, tmpl));
@@ -3043,6 +3063,9 @@ impl Lower {
                 source,
             } = &s.kind
             {
+                if let Some(line) = self.stmt_locs.get(&s.id).copied() {
+                    self.record_line(line);
+                }
                 let captures = self.closure_expr(
                     params,
                     body,
@@ -3093,6 +3116,9 @@ impl Lower {
         self.hoisted_here = saved_hoisted;
     }
     fn stmt(&mut self, s: &Stmt) {
+        if let Some(line) = self.stmt_locs.get(&s.id).copied() {
+            self.record_line(line);
+        }
         match &s.kind {
             StmtKind::VarDecl { name, init, .. } => {
                 self.expr_named(init, Some(name));
@@ -3698,6 +3724,14 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
     let next_template_site: Rc<Cell<u32>> = Rc::new(Cell::new(0));
     let locs: Rc<RefCell<Vec<ResolvedLoc>>> = Rc::new(RefCell::new(Vec::new()));
     let source_spans = Rc::new(module.source_spans.clone());
+    let stmt_locs: Rc<std::collections::HashMap<u32, u32>> = Rc::new(
+        module
+            .source_spans
+            .statements
+            .iter()
+            .map(|(id, loc)| (*id, loc.line))
+            .collect(),
+    );
     let mut lower_one = |name: &str,
                          params: Vec<String>,
                          rest_index: Option<usize>,
@@ -3762,8 +3796,11 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
             locs: locs.clone(),
             module_path: module.module_path.clone(),
             source_spans: source_spans.clone(),
+            stmt_locs: stmt_locs.clone(),
+            lines: Vec::new(),
         };
         if let Some(loc) = source_decl_loc(&source_spans, name) {
+            lo.record_line(loc.line);
             let idx = lo.push_resolved_loc(&loc);
             lo.emit(ByteInst::SetLoc(idx));
         }
@@ -3795,6 +3832,7 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
                 .iter()
                 .map(|n| lo.cell_names.contains(n))
                 .collect(),
+            lines: lo.lines,
             code: lo.code,
         }
     };
@@ -10550,17 +10588,30 @@ impl<'m> DynVm<'m> {
         self
     }
 
-    /// Rendered D0 coverage report, if `with_coverage` was enabled.
-    pub fn coverage_report(&self) -> Option<String> {
-        let cov = self.run_stats.as_ref()?.coverage.as_ref()?;
-        let defined: Vec<(String, usize)> = self
-            .module
+    fn coverage_fn_reports(&self) -> Vec<coverage::FnReport> {
+        self.module
             .functions
             .iter()
             .chain(self.extra_fns.iter())
-            .map(|f| (f.name.clone(), f.code.len()))
-            .collect();
-        Some(cov.render(&defined))
+            .map(|f| coverage::FnReport {
+                name: f.name.clone(),
+                code_len: f.code.len(),
+                lines: f.lines.clone(),
+            })
+            .collect()
+    }
+
+    /// Rendered D0 coverage report, if `with_coverage` was enabled.
+    pub fn coverage_report(&self) -> Option<String> {
+        let cov = self.run_stats.as_ref()?.coverage.as_ref()?;
+        Some(cov.render_with_lines(&self.coverage_fn_reports()))
+    }
+
+    /// Machine-readable JSON D0 coverage report, if `with_coverage` was
+    /// enabled.
+    pub fn coverage_json_report(&self) -> Option<String> {
+        let cov = self.run_stats.as_ref()?.coverage.as_ref()?;
+        Some(cov.render_json(&self.coverage_fn_reports()))
     }
 
     /// Rendered D0 profile report, if `with_profile` was enabled.
@@ -37191,6 +37242,7 @@ impl<'m> DynVm<'m> {
             async_fn: false,
             runtime_global: false,
             inferred_name: None,
+            lines: Vec::new(),
             code: vec![
                 ByteInst::LoadLocal(0),
                 ByteInst::FieldGet(field.to_string()),
@@ -37224,6 +37276,7 @@ impl<'m> DynVm<'m> {
             async_fn: false,
             runtime_global: false,
             inferred_name: None,
+            lines: Vec::new(),
             code: vec![ByteInst::LoadLocal(0), ByteInst::Return],
         });
         Value::Fn(Rc::new(anagama_interp::ClosureVal {
@@ -37268,6 +37321,7 @@ impl<'m> DynVm<'m> {
             async_fn: false,
             runtime_global: false,
             inferred_name: None,
+            lines: Vec::new(),
             code: vec![ByteInst::LoadGlobal(gi), ByteInst::Return],
         });
         Value::Fn(Rc::new(anagama_interp::ClosureVal {
@@ -49239,6 +49293,7 @@ console.log(r.w);
                 async_fn: false,
                 runtime_global: false,
                 inferred_name: None,
+                lines: Vec::new(),
                 code: vec![ByteInst::LoadLocal(3), ByteInst::Return],
             }],
             globals: vec![],
@@ -49272,6 +49327,7 @@ console.log(r.w);
                 async_fn: false,
                 runtime_global: false,
                 inferred_name: None,
+                lines: Vec::new(),
                 code: vec![
                     ByteInst::ConstNum(1.0),
                     ByteInst::StoreLocal(2),
@@ -49310,6 +49366,7 @@ console.log(r.w);
                 async_fn: false,
                 runtime_global: false,
                 inferred_name: None,
+                lines: Vec::new(),
                 code: vec![ByteInst::LoadLocal(0), ByteInst::Return],
             }],
             globals: vec![],

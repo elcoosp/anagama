@@ -3615,11 +3615,78 @@ fn d0_coverage_flag_reports_functions_and_statements() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("# D0 coverage"), "{stderr}");
     assert!(stderr.contains("functions: 2/3"), "{stderr}");
+    assert!(stderr.contains("lines: 3/5"), "{stderr}");
     assert!(stderr.contains("fn used: calls=1"), "{stderr}");
     assert!(stderr.contains("fn unused: calls=0"), "{stderr}");
     assert!(stderr.contains("uncovered=["), "{stderr}");
+    assert!(stderr.contains("uncovered_lines=[3]"), "{stderr}");
+    assert!(stderr.contains("uncovered_lines=[5]"), "{stderr}");
+    assert!(stderr.contains("source lines:"), "{stderr}");
+    assert!(stderr.contains("line 3: miss"), "{stderr}");
     let bad = Command::new(bin)
         .args(["run", file.to_str().unwrap(), "--tier", "t0", "--coverage"])
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("D0-only"));
+    let unknown = Command::new(bin)
+        .args(["run", file.to_str().unwrap(), "--coverage=xml"])
+        .output()
+        .unwrap();
+    assert_eq!(unknown.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&unknown.stderr).contains("unknown coverage format"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn d0_coverage_json_flag_reports_machine_readable_lines() {
+    let bin = env!("CARGO_BIN_EXE_anagama");
+    let dir = std::env::temp_dir().join(format!("anagama-covjson-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("cov.ts");
+    std::fs::write(
+        &file,
+        "function used(x: number): number {\n  if (x > 0) { return x; }\n  return 0;\n}\nfunction unused(): number { return 1; }\nconsole.log(used(5));\n",
+    )
+    .unwrap();
+    for flag in ["--coverage=json", "--coverage-json"] {
+        let out = Command::new(bin)
+            .args(["run", file.to_str().unwrap(), "--tier", "d0", flag])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{flag} run: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "5\n");
+        let report: serde_json::Value =
+            serde_json::from_slice(&out.stderr).expect("coverage JSON must parse");
+        assert_eq!(report["coverage"]["functions"]["covered"], 2);
+        assert_eq!(report["coverage"]["functions"]["total"], 3);
+        assert_eq!(report["coverage"]["lines"]["covered"], 3);
+        assert_eq!(report["coverage"]["lines"]["total"], 5);
+        let fns = report["functions"].as_array().expect("functions array");
+        let used = fns.iter().find(|f| f["name"] == "used").expect("used row");
+        assert_eq!(used["calls"], 1);
+        assert_eq!(used["lines"]["covered"], 2);
+        assert_eq!(used["lines"]["total"], 3);
+        assert_eq!(used["uncovered_lines"], serde_json::json!([3]));
+        let lines = report["source_lines"]
+            .as_array()
+            .expect("source_lines array");
+        let line3 = lines.iter().find(|l| l["line"] == 3).expect("line 3 row");
+        assert_eq!(line3["covered"], false);
+        assert_eq!(line3["functions"], serde_json::json!(["used"]));
+    }
+    let bad = Command::new(bin)
+        .args([
+            "run",
+            file.to_str().unwrap(),
+            "--tier",
+            "t0",
+            "--coverage=json",
+        ])
         .output()
         .unwrap();
     assert_eq!(bad.status.code(), Some(2));
@@ -3654,5 +3721,9 @@ fn d0_profile_flag_reports_steps_ops_and_function_counts() {
     assert!(stderr.contains("functions: "), "{stderr}");
     assert!(stderr.contains("add=4"), "{stderr}");
     assert!(stderr.contains("Call="), "{stderr}");
+    assert!(stderr.contains("op summary: distinct="), "{stderr}");
+    assert!(stderr.contains("hot ops: "), "{stderr}");
+    assert!(stderr.contains("hot functions: "), "{stderr}");
+    assert!(stderr.contains("add steps="), "{stderr}");
     let _ = std::fs::remove_dir_all(&dir);
 }

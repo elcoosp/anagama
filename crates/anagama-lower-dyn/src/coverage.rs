@@ -3,10 +3,11 @@
 //! Instrumentation is opt-in: `DynVm` carries `None` by default, so the
 //! ordinary interpreter loop pays one branch per instruction and allocates
 //! nothing. `RunStats` holds the executed bytecode entries per function
-//! (function/statement coverage) plus total steps, function call counts and
-//! per-opcode counts (profile). D0 bytecode has no source line table, so
-//! statement coverage is reported over bytecode offsets within each
-//! function.
+//! (function/statement/line coverage) plus total steps, function call
+//! counts, per-function step counts and per-opcode counts (profile).
+//! Source positions come from the syntax source-span table; D0 bytecode
+//! has no line table of its own, so lowering records the statement span
+//! that starts each bytecode range.
 
 use crate::ByteInst;
 use std::collections::{BTreeMap, BTreeSet};
@@ -18,9 +19,50 @@ pub struct FnCoverage {
     pub executed: BTreeSet<usize>,
 }
 
+/// One function as seen by the coverage renderer: its compiled size and
+/// the `(bytecode pc, 1-based source line)` starts recorded by lowering.
+#[derive(Debug, Clone, Default)]
+pub struct FnReport {
+    pub name: String,
+    pub code_len: usize,
+    pub lines: Vec<(u32, u32)>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct D0Coverage {
     pub functions: BTreeMap<String, FnCoverage>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LineStats {
+    pub name: String,
+    pub calls: u64,
+    pub code_len: usize,
+    pub statements_covered: usize,
+    pub statements_total: usize,
+    pub lines_covered: usize,
+    pub lines_total: usize,
+    pub uncovered_statements: Vec<usize>,
+    pub uncovered_lines: Vec<u32>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SourceLineStats {
+    pub line: u32,
+    pub hits: u64,
+    pub functions: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CoverageSummary {
+    pub functions: Vec<LineStats>,
+    pub source_lines: Vec<SourceLineStats>,
+    pub functions_covered: usize,
+    pub functions_total: usize,
+    pub statements_covered: usize,
+    pub statements_total: usize,
+    pub lines_covered: usize,
+    pub lines_total: usize,
 }
 
 impl D0Coverage {
@@ -36,69 +78,319 @@ impl D0Coverage {
         }
     }
 
-    /// Render a text report. `defined` supplies every function compiled in
-    /// the module (including never-entered ones); any runtime-compiled
-    /// function seen in the coverage table is included too.
-    pub fn render(&self, defined: &[(String, usize)]) -> String {
-        let mut rows: Vec<(String, usize, &FnCoverage)> = Vec::new();
+    /// Build the report structures from the compiled function list.
+    /// Functions seen only at runtime (eval/new Function) are included
+    /// with no source lines.
+    pub fn report(&self, defined: &[FnReport]) -> CoverageSummary {
         let empty = FnCoverage::default();
-        for (name, code_len) in defined {
-            let entry = self.functions.get(name).unwrap_or(&empty);
-            rows.push((name.clone(), *code_len, entry));
+        let mut rows: Vec<(FnReport, &FnCoverage)> = Vec::new();
+        for def in defined {
+            let entry = self.functions.get(&def.name).unwrap_or(&empty);
+            rows.push((def.clone(), entry));
         }
         for (name, entry) in &self.functions {
-            if !defined.iter().any(|(n, _)| n == name) {
-                rows.push((name.clone(), entry.code_len, entry));
+            if !defined.iter().any(|d| &d.name == name) {
+                rows.push((
+                    FnReport {
+                        name: name.clone(),
+                        code_len: entry.code_len,
+                        lines: Vec::new(),
+                    },
+                    entry,
+                ));
             }
         }
-        let total_fns = rows.len();
-        let covered_fns = rows.iter().filter(|(_, _, e)| e.calls > 0).count();
-        let total_insts: usize = rows.iter().map(|(_, len, _)| *len).sum();
-        let covered_insts: usize = rows
-            .iter()
-            .map(|(_, len, e)| e.executed.range(0..*len).count())
-            .sum();
-        let mut out = String::new();
-        out.push_str("# D0 coverage (function/bytecode-statement; D0 has no source line table)\n");
-        out.push_str(&format!(
-            "functions: {covered_fns}/{total_fns} ({})\n",
-            pct(covered_fns, total_fns)
-        ));
-        out.push_str(&format!(
-            "statements: {covered_insts}/{total_insts} ({})\n",
-            pct(covered_insts, total_insts)
-        ));
-        for (name, len, entry) in rows {
-            let hit = entry.executed.range(0..len).count();
-            let mut line = format!(
-                "  fn {name}: calls={} statements={hit}/{len} ({})",
-                entry.calls,
-                pct(hit, len)
-            );
-            if hit < len && len > 0 {
-                let missing: Vec<String> = (0..len)
+        let mut summary = CoverageSummary {
+            functions_total: rows.len(),
+            ..CoverageSummary::default()
+        };
+        let mut source: BTreeMap<u32, (u64, BTreeSet<String>)> = BTreeMap::new();
+        for (def, entry) in rows {
+            let covered: Vec<usize> = (0..def.code_len)
+                .filter(|pc| entry.executed.contains(pc))
+                .collect();
+            let ranges = line_ranges(&def.lines, def.code_len);
+            let mut covered_lines = 0usize;
+            let mut uncovered_lines = Vec::new();
+            for (line, spans) in &ranges {
+                let mut hits = 0u64;
+                for (start, end) in spans {
+                    let n = entry.executed.range(*start..*end).count();
+                    hits += n as u64;
+                }
+                let hit = hits > 0;
+                if hit {
+                    covered_lines += 1;
+                } else {
+                    uncovered_lines.push(*line);
+                }
+                let slot = source.entry(*line).or_insert_with(|| (0, BTreeSet::new()));
+                slot.0 += hits;
+                slot.1.insert(def.name.clone());
+            }
+            let total_lines = ranges.len();
+            let total_statements = def.code_len;
+            let covered_statements = covered.len();
+            if entry.calls > 0 {
+                summary.functions_covered += 1;
+            }
+            summary.statements_covered += covered_statements;
+            summary.statements_total += total_statements;
+            summary.lines_covered += covered_lines;
+            summary.lines_total += total_lines;
+            summary.functions.push(LineStats {
+                name: def.name,
+                calls: entry.calls,
+                code_len: def.code_len,
+                statements_covered: covered_statements,
+                statements_total: total_statements,
+                lines_covered: covered_lines,
+                lines_total: total_lines,
+                uncovered_statements: (0..def.code_len)
                     .filter(|pc| !entry.executed.contains(pc))
                     .take(16)
+                    .collect(),
+                uncovered_lines,
+            });
+        }
+        summary.source_lines = source
+            .into_iter()
+            .map(|(line, (hits, functions))| SourceLineStats {
+                line,
+                hits,
+                functions: functions.into_iter().collect(),
+            })
+            .collect();
+        summary
+    }
+
+    /// Render a text report over `defined` without source lines (kept for
+    /// callers that only know bytecode sizes).
+    pub fn render(&self, defined: &[(String, usize)]) -> String {
+        let defs: Vec<FnReport> = defined
+            .iter()
+            .map(|(name, code_len)| FnReport {
+                name: name.clone(),
+                code_len: *code_len,
+                lines: Vec::new(),
+            })
+            .collect();
+        self.render_with_lines(&defs)
+    }
+
+    /// Render the full text report, including line-level coverage when
+    /// lowering recorded source positions.
+    pub fn render_with_lines(&self, defined: &[FnReport]) -> String {
+        let sum = self.report(defined);
+        let mut out = String::new();
+        out.push_str(
+            "# D0 coverage (functions, bytecode statements, source lines from span table)\n",
+        );
+        out.push_str(&format!(
+            "functions: {}/{} ({})\n",
+            sum.functions_covered,
+            sum.functions_total,
+            pct(sum.functions_covered, sum.functions_total)
+        ));
+        out.push_str(&format!(
+            "statements: {}/{} ({})\n",
+            sum.statements_covered,
+            sum.statements_total,
+            pct(sum.statements_covered, sum.statements_total)
+        ));
+        out.push_str(&format!(
+            "lines: {}/{} ({})\n",
+            sum.lines_covered,
+            sum.lines_total,
+            pct(sum.lines_covered, sum.lines_total)
+        ));
+        for f in &sum.functions {
+            let mut line = format!(
+                "  fn {}: calls={} statements={}/{} ({})",
+                f.name,
+                f.calls,
+                f.statements_covered,
+                f.statements_total,
+                pct(f.statements_covered, f.statements_total)
+            );
+            if f.statements_covered < f.statements_total {
+                let missing: Vec<String> = f
+                    .uncovered_statements
+                    .iter()
                     .map(|pc| pc.to_string())
                     .collect();
-                let more = len - hit > missing.len();
+                let more = f.statements_total - f.statements_covered > f.uncovered_statements.len();
                 line.push_str(&format!(
                     " uncovered=[{}{}]",
                     missing.join(","),
                     if more { ",..." } else { "" }
                 ));
             }
+            if f.lines_total > 0 {
+                line.push_str(&format!(
+                    " lines={}/{} ({})",
+                    f.lines_covered,
+                    f.lines_total,
+                    pct(f.lines_covered, f.lines_total)
+                ));
+                if !f.uncovered_lines.is_empty() {
+                    let shown: Vec<String> = f
+                        .uncovered_lines
+                        .iter()
+                        .take(16)
+                        .map(|l| l.to_string())
+                        .collect();
+                    let more = f.uncovered_lines.len() > shown.len();
+                    line.push_str(&format!(
+                        " uncovered_lines=[{}{}]",
+                        shown.join(","),
+                        if more { ",..." } else { "" }
+                    ));
+                }
+            }
             out.push_str(&line);
             out.push('\n');
         }
+        if !sum.source_lines.is_empty() {
+            out.push_str("source lines:\n");
+            for l in &sum.source_lines {
+                let state = if l.hits > 0 { "hit" } else { "miss" };
+                out.push_str(&format!(
+                    "  line {}: {state} ({} hits; {})\n",
+                    l.line,
+                    l.hits,
+                    l.functions.join(",")
+                ));
+            }
+        }
         out
     }
+
+    /// Render a machine-readable JSON coverage report.
+    pub fn render_json(&self, defined: &[FnReport]) -> String {
+        let sum = self.report(defined);
+        let mut out = String::new();
+        out.push_str("{\n");
+        out.push_str("  \"coverage\": {\n");
+        out.push_str(&format!(
+            "    \"functions\": {{\"covered\": {}, \"total\": {}, \"percent\": {}}},\n",
+            sum.functions_covered,
+            sum.functions_total,
+            pct_num(sum.functions_covered, sum.functions_total)
+        ));
+        out.push_str(&format!(
+            "    \"statements\": {{\"covered\": {}, \"total\": {}, \"percent\": {}}},\n",
+            sum.statements_covered,
+            sum.statements_total,
+            pct_num(sum.statements_covered, sum.statements_total)
+        ));
+        out.push_str(&format!(
+            "    \"lines\": {{\"covered\": {}, \"total\": {}, \"percent\": {}}}\n",
+            sum.lines_covered,
+            sum.lines_total,
+            pct_num(sum.lines_covered, sum.lines_total)
+        ));
+        out.push_str("  },\n");
+        out.push_str("  \"functions\": [\n");
+        for (i, f) in sum.functions.iter().enumerate() {
+            out.push_str(&format!(
+                "    {{\"name\": {}, \"calls\": {}, \"statements\": {{\"covered\": {}, \"total\": {}, \"percent\": {}}}, \"lines\": {{\"covered\": {}, \"total\": {}, \"percent\": {}}}, \"uncovered_statements\": [{}], \"uncovered_lines\": [{}]}}",
+                json_str(&f.name),
+                f.calls,
+                f.statements_covered,
+                f.statements_total,
+                pct_num(f.statements_covered, f.statements_total),
+                f.lines_covered,
+                f.lines_total,
+                pct_num(f.lines_covered, f.lines_total),
+                f.uncovered_statements
+                    .iter()
+                    .map(|pc| pc.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                f.uncovered_lines
+                    .iter()
+                    .map(|l| l.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+            out.push_str(if i + 1 == sum.functions.len() {
+                "\n"
+            } else {
+                ",\n"
+            });
+        }
+        out.push_str("  ],\n");
+        out.push_str("  \"source_lines\": [\n");
+        for (i, l) in sum.source_lines.iter().enumerate() {
+            let fns: Vec<String> = l.functions.iter().map(|n| json_str(n)).collect();
+            out.push_str(&format!(
+                "    {{\"line\": {}, \"covered\": {}, \"hits\": {}, \"functions\": [{}]}}",
+                l.line,
+                l.hits > 0,
+                l.hits,
+                fns.join(", ")
+            ));
+            out.push_str(if i + 1 == sum.source_lines.len() {
+                "\n"
+            } else {
+                ",\n"
+            });
+        }
+        out.push_str("  ]\n");
+        out.push_str("}\n");
+        out
+    }
+}
+
+/// Map source line -> bytecode ranges. `lines` holds `(pc, line)` starts
+/// in emission order; duplicates at one pc keep the last recorded line.
+fn line_ranges(lines: &[(u32, u32)], code_len: usize) -> BTreeMap<u32, Vec<(usize, usize)>> {
+    let mut starts: BTreeMap<u32, u32> = BTreeMap::new();
+    for (pc, line) in lines {
+        if (*pc as usize) < code_len {
+            starts.insert(*pc, *line);
+        }
+    }
+    let entries: Vec<(usize, u32)> = starts
+        .into_iter()
+        .map(|(pc, line)| (pc as usize, line))
+        .collect();
+    let mut out: BTreeMap<u32, Vec<(usize, usize)>> = BTreeMap::new();
+    for (i, (start, line)) in entries.iter().enumerate() {
+        let end = entries
+            .get(i + 1)
+            .map(|(next, _)| *next)
+            .unwrap_or(code_len);
+        if *start < end {
+            out.entry(*line).or_default().push((*start, end));
+        }
+    }
+    out
+}
+
+fn json_str(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct D0Profile {
     pub steps: u64,
     pub function_calls: BTreeMap<String, u64>,
+    pub function_steps: BTreeMap<String, u64>,
     pub op_counts: BTreeMap<&'static str, u64>,
 }
 
@@ -108,8 +400,15 @@ impl D0Profile {
     }
 
     pub fn record_step(&mut self, inst: &ByteInst) {
+        self.record_step_named("", inst);
+    }
+
+    pub fn record_step_named(&mut self, name: &str, inst: &ByteInst) {
         self.steps += 1;
         *self.op_counts.entry(op_name(inst)).or_default() += 1;
+        if !name.is_empty() {
+            *self.function_steps.entry(name.to_string()).or_default() += 1;
+        }
     }
 
     pub fn render(&self) -> String {
@@ -147,6 +446,48 @@ impl D0Profile {
             String::new()
         };
         out.push_str(&format!("functions: {shown_fns}{rest_fns}\n"));
+        out.push_str(&format!(
+            "op summary: distinct={} total={}\n",
+            ops.len(),
+            self.steps
+        ));
+        let hot_ops = ops
+            .iter()
+            .take(8)
+            .map(|(k, v)| format!("{k}={v} ({})", pct_u64(*v, self.steps)))
+            .collect::<Vec<_>>()
+            .join(" ");
+        out.push_str(&format!("hot ops: {hot_ops}\n"));
+        if !self.function_steps.is_empty() {
+            let mut hot: Vec<(&str, u64, u64)> = self
+                .function_steps
+                .iter()
+                .map(|(k, steps)| {
+                    (
+                        k.as_str(),
+                        *steps,
+                        self.function_calls.get(k).copied().unwrap_or(0),
+                    )
+                })
+                .collect();
+            hot.sort_by(|a, b| {
+                b.1.cmp(&a.1)
+                    .then_with(|| b.2.cmp(&a.2))
+                    .then_with(|| a.0.cmp(b.0))
+            });
+            let rendered = hot
+                .iter()
+                .take(8)
+                .map(|(name, steps, calls)| {
+                    format!(
+                        "{name} steps={steps} calls={calls} ({})",
+                        pct_u64(*steps, self.steps)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            out.push_str(&format!("hot functions: {rendered}\n"));
+        }
         out
     }
 }
@@ -172,16 +513,32 @@ impl RunStats {
             cov.record_inst(name, pc);
         }
         if let Some(prof) = &mut self.profile {
-            prof.record_step(inst);
+            prof.record_step_named(name, inst);
         }
     }
 }
 
 fn pct(hit: usize, total: usize) -> String {
+    format!("{:.1}%", pct_value(hit, total))
+}
+
+fn pct_num(hit: usize, total: usize) -> String {
+    format!("{:.1}", pct_value(hit, total))
+}
+
+fn pct_u64(hit: u64, total: u64) -> String {
     if total == 0 {
         "100.0%".to_string()
     } else {
         format!("{:.1}%", (hit as f64) * 100.0 / (total as f64))
+    }
+}
+
+fn pct_value(hit: usize, total: usize) -> f64 {
+    if total == 0 {
+        100.0
+    } else {
+        (hit as f64) * 100.0 / (total as f64)
     }
 }
 
@@ -324,6 +681,33 @@ mod tests {
     }
 
     #[test]
+    fn coverage_reports_line_level_hits_and_misses() {
+        let mut cov = D0Coverage::default();
+        cov.record_entry("f", 6);
+        for pc in [0, 1, 3, 4] {
+            cov.record_inst("f", pc);
+        }
+        let defined = vec![FnReport {
+            name: "f".into(),
+            code_len: 6,
+            lines: vec![(0, 1), (1, 2), (3, 3), (5, 4)],
+        }];
+        let report = cov.render_with_lines(&defined);
+        assert!(report.contains("lines: 3/4 (75.0%)"), "{report}");
+        assert!(report.contains("lines=3/4 (75.0%)"), "{report}");
+        assert!(report.contains("uncovered_lines=[4]"), "{report}");
+        assert!(report.contains("line 1: hit"), "{report}");
+        assert!(report.contains("line 4: miss"), "{report}");
+        let json = cov.render_json(&defined);
+        assert!(
+            json.contains("\"lines\": {\"covered\": 3, \"total\": 4, \"percent\": 75.0}"),
+            "{json}"
+        );
+        assert!(json.contains("\"uncovered_lines\": [4]"), "{json}");
+        assert!(json.contains("\"line\": 4, \"covered\": false"), "{json}");
+    }
+
+    #[test]
     fn profile_counts_steps_and_ops() {
         let mut prof = D0Profile::default();
         prof.record_entry("f");
@@ -335,5 +719,28 @@ mod tests {
         assert!(report.contains("ConstNum=1"));
         assert!(report.contains("Call=1"));
         assert!(report.contains("functions: f=2"));
+    }
+
+    #[test]
+    fn profile_reports_hot_functions_and_op_summary() {
+        let mut prof = D0Profile::default();
+        prof.record_entry("f");
+        prof.record_entry("g");
+        prof.record_step_named("f", &ByteInst::ConstNum(1.0));
+        prof.record_step_named("f", &ByteInst::ConstNum(2.0));
+        prof.record_step_named("g", &ByteInst::Call { func: 0, argc: 0 });
+        let report = prof.render();
+        assert!(
+            report.contains("op summary: distinct=2 total=3"),
+            "{report}"
+        );
+        assert!(
+            report.contains("hot ops: ConstNum=2 (66.7%) Call=1 (33.3%)"),
+            "{report}"
+        );
+        assert!(
+            report.contains("hot functions: f steps=2 calls=1 (66.7%); g steps=1 calls=1 (33.3%)"),
+            "{report}"
+        );
     }
 }

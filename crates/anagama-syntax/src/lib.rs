@@ -395,6 +395,9 @@ pub struct SourceLoc {
 pub struct SourceSpanTable {
     pub functions: Vec<(String, SourceLoc)>,
     pub calls: Vec<(String, String, SourceLoc)>,
+    /// Statement id -> start position, for D0 line coverage.
+    #[serde(default)]
+    pub statements: Vec<(u32, SourceLoc)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -7343,8 +7346,8 @@ fn convert_stmt(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
 
 fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
     let id = ctx.id();
-    let span = s.span();
-    let _ = span;
+    let loc = ctx.loc_of(s.span());
+    ctx.source_spans.statements.push((id, loc));
     let kind = match s {
         Statement::BlockStatement(b) => StmtKind::Block(convert_block(ctx, b)),
         Statement::ExpressionStatement(e) => {

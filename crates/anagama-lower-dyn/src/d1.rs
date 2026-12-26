@@ -19975,6 +19975,7 @@ f();
             async_fn: false,
             runtime_global: false,
             inferred_name: None,
+            lines: Vec::new(),
             code: vec![
                 crate::ByteInst::ConstNum(1.0),
                 crate::ByteInst::ConstNum(2.0),
@@ -20022,6 +20023,7 @@ f();
             async_fn: false,
             runtime_global: false,
             inferred_name: None,
+            lines: Vec::new(),
             code: vec![crate::ByteInst::LoadLocal(0), crate::ByteInst::Return],
         };
         let main = crate::DynFn {
@@ -20039,6 +20041,7 @@ f();
             async_fn: false,
             runtime_global: false,
             inferred_name: None,
+            lines: Vec::new(),
             code: vec![
                 crate::ByteInst::ConstNum(1.0),
                 crate::ByteInst::MakeClosure {
@@ -20151,6 +20154,7 @@ two(true); two(false); field(true); field(false); causesub();
             async_fn: false,
             runtime_global: false,
             inferred_name: None,
+            lines: Vec::new(),
             code: vec![crate::ByteInst::ConstNum(1.0), crate::ByteInst::Return],
         };
         let main = crate::DynFn {
@@ -20168,6 +20172,7 @@ two(true); two(false); field(true); field(false); causesub();
             async_fn: false,
             runtime_global: false,
             inferred_name: None,
+            lines: Vec::new(),
             code: vec![
                 crate::ByteInst::ConstBool(true),
                 crate::ByteInst::MakeClosure {
@@ -20222,6 +20227,7 @@ two(true); two(false); field(true); field(false); causesub();
             async_fn: false,
             runtime_global: false,
             inferred_name: None,
+            lines: Vec::new(),
             code: vec![crate::ByteInst::ConstNum(1.0), crate::ByteInst::Return],
         };
         let main = crate::DynFn {
@@ -20239,6 +20245,7 @@ two(true); two(false); field(true); field(false); causesub();
             async_fn: false,
             runtime_global: false,
             inferred_name: None,
+            lines: Vec::new(),
             code: vec![
                 crate::ByteInst::ConstStr("a".into()),
                 crate::ByteInst::ConstNum(9.0),

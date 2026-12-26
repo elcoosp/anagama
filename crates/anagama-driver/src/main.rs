@@ -3,7 +3,7 @@ use std::process::ExitCode;
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  anagama run <file.ts> [--tier t0|lir|clif|d0|d1|patch|both] [--coverage] [--profile]\n  anagama build <file.ts> [--out dir] [--native|--wasm]\n  anagama explain <file.ts>"
+        "usage:\n  anagama run <file.ts> [--tier t0|lir|clif|d0|d1|patch|both] [--coverage[=text|json]|--coverage-json] [--profile]\n  anagama build <file.ts> [--out dir] [--native|--wasm]\n  anagama explain <file.ts>"
     );
     std::process::exit(2)
 }
@@ -40,7 +40,23 @@ fn real_main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let coverage = args.iter().any(|a| a == "--coverage");
+    if let Some(bad) = args.iter().find(|a| {
+        a.starts_with("--coverage=")
+            && a.as_str() != "--coverage=json"
+            && a.as_str() != "--coverage=text"
+    }) {
+        eprintln!(
+            "anagama run: unknown coverage format {bad} (use --coverage=text or --coverage=json)"
+        );
+        return ExitCode::from(2);
+    }
+    let coverage_json = args
+        .iter()
+        .any(|a| a == "--coverage=json" || a == "--coverage-json");
+    let coverage = coverage_json
+        || args
+            .iter()
+            .any(|a| a == "--coverage" || a == "--coverage=text");
     let profile = args.iter().any(|a| a == "--profile");
     let tier_flag = flag("--tier");
     if cmd == "run" && (coverage || profile) && matches!(tier_flag.as_deref(), Some(t) if t != "d0")
@@ -91,12 +107,12 @@ fn real_main() -> ExitCode {
                         }
                         // Value is !Send (Rc interiors): reduce to () here.
                         let r = vm.call("__anagama_toplevel__", &[]).map(|_| ());
-                        (
-                            vm.output.clone(),
-                            r,
-                            vm.coverage_report(),
-                            vm.profile_report(),
-                        )
+                        let coverage_report = if coverage_json {
+                            vm.coverage_json_report()
+                        } else {
+                            vm.coverage_report()
+                        };
+                        (vm.output.clone(), r, coverage_report, vm.profile_report())
                     });
                 if let Some(report) = coverage_report {
                     eprint!("{report}");
