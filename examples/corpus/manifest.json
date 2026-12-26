@@ -8096,11 +8096,9 @@
         "function",
         "undefined"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "TypeError: undefined is not a function"
-      ],
-      "losses": "Multi-file package loaded via absolute require; the host EventEmitter surface is incomplete, so module load throws TypeError: undefined is not a function."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Flipped to run: extended host EventEmitter/process/assert surface."
     },
     {
       "name": "yocto-queue",
@@ -8928,11 +8926,9 @@
         "6",
         "function"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "TypeError: undefined is not a function"
-      ],
-      "losses": "Host `util` module exposes no `deprecate`, so util-deprecate's node entry exports undefined."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Flipped to run: util.deprecate implemented and low-sentinel util dispatch fixed."
     },
     {
       "name": "object-inspect",

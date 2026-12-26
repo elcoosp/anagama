@@ -10090,7 +10090,7 @@ macro_rules! invoke_obj_method {
             )?;
             continue;
         };
-        if cl.func >= 0xFFFF_FD00 {
+        if cl.func >= 0xFFFF_F000 {
             // Batch NR: sentinel JS-throws unwind to
             // handlers like user-function throws.
             match $slf.dispatch_sentinel(cl, &$argv) {
@@ -12177,7 +12177,7 @@ impl<'m> DynVm<'m> {
             for (name, val) in &fields {
                 if name == "constructor"
                     || name.starts_with("__anagama_")
-                    || matches!(val, Value::Fn(cl) if cl.func >= 0xFFFF_FD00)
+                    || matches!(val, Value::Fn(cl) if cl.func >= 0xFFFF_F000)
                 {
                     continue;
                 }
@@ -14979,6 +14979,9 @@ impl<'m> DynVm<'m> {
             };
             return Ok(str_method_value(self, &s, &name, &argv[1..])?);
         }
+        if cl.func == 0xFFFF_FDA1 {
+            return self.deprecate_wrapper_call(cl, argv);
+        }
         if cl.func == 0xFFFF_FF4E {
             // Bound-function call (Batch HF): captures =
             // [target, thisArg(ignored), ...preset].
@@ -15407,7 +15410,7 @@ impl<'m> DynVm<'m> {
                 };
                 return Ok(Value::Str(self.util_inspect_value(&v, depth)));
             }
-            0xFFFF_F042..=0xFFFF_F04F => {
+            0xFFFF_F042..=0xFFFF_F04F | 0xFFFF_FDAC..=0xFFFF_FDBD => {
                 let v = argv.first().cloned().unwrap_or(Value::Void);
                 return Ok(Value::Bool(self.util_type_predicate(code, &v)));
             }
@@ -19697,6 +19700,7 @@ impl<'m> DynVm<'m> {
                 // (Batch HF `hop.call(obj, key)` composition).
                 let recv_prefixed = |fv: &Value| -> bool {
                     matches!(fv, Value::Fn(cl) if (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func) || cl.func == 0xFFFF_F040
+                        || (0xFFFF_FD90..=0xFFFF_FD94).contains(&cl.func)
                         || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                             || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func) || (0xFFFF_FD20..=0xFFFF_FD3D).contains(&cl.func)
                             || cl.func == 0xFFFF_FD40 || cl.func == 0xFFFF_FD41
@@ -19776,6 +19780,7 @@ impl<'m> DynVm<'m> {
                 // (Batch HF `hop.call(obj, key)` composition).
                 let recv_prefixed = |fv: &Value| -> bool {
                     matches!(fv, Value::Fn(cl) if (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func) || cl.func == 0xFFFF_F040
+                        || (0xFFFF_FD90..=0xFFFF_FD94).contains(&cl.func)
                         || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                             || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func) || (0xFFFF_FD20..=0xFFFF_FD3D).contains(&cl.func)
                             || cl.func == 0xFFFF_FD40 || cl.func == 0xFFFF_FD41
@@ -20475,8 +20480,232 @@ impl<'m> DynVm<'m> {
                 let inst = self.new_emitter();
                 return Ok(inst);
             }
-            0xFFFF_FF62..=0xFFFF_FF68 | 0xFFFF_F040 => {
+            0xFFFF_FF62..=0xFFFF_FF68 | 0xFFFF_F040 | 0xFFFF_FD90..=0xFFFF_FD94 => {
                 return self.emitter_method(code, argv);
+            }
+            0xFFFF_FD95 => {
+                // process.kill(pid, signal): validated no-op in the
+                // sandbox (no real signal delivery).
+                let pid = argv.first().map(to_number_js).unwrap_or(0.0);
+                if pid.is_nan() {
+                    return Err(self.throw_class_str(
+                        "TypeError: The \"pid\" argument must be of type number",
+                    ));
+                }
+                return Ok(Value::Bool(true));
+            }
+            0xFFFF_FD96 => {
+                // process.reallyExit(code): records exitCode instead of
+                // terminating the VM.
+                let code = argv.first().map(to_number_js).unwrap_or(0.0);
+                if let Some(pv) = self.closure_cache0.get(&0xFFFF_FF16).cloned() {
+                    let _ = self.dyn_field_set(&pv, "exitCode", Value::Num(code));
+                }
+                return Ok(Value::Void);
+            }
+            0xFFFF_FD97 => {
+                // assert(value, message) / assert.ok.
+                let v = argv.first().cloned().unwrap_or(Value::Void);
+                let msg = argv.get(1).map(|m| m.to_display());
+                if truthy(&v) {
+                    return Ok(Value::Void);
+                }
+                let m =
+                    msg.unwrap_or_else(|| "The expression evaluated to a falsy value".to_string());
+                return Err(self.assert_failure(m, v, Value::Bool(true), "=="));
+            }
+            0xFFFF_FD98..=0xFFFF_FD9B => {
+                let actual = argv.first().cloned().unwrap_or(Value::Void);
+                let expected = argv.get(1).cloned().unwrap_or(Value::Void);
+                let (loose, negate) = match code {
+                    0xFFFF_FD98 => (true, false),
+                    0xFFFF_FD99 => (false, false),
+                    0xFFFF_FD9A => (true, true),
+                    _ => (false, true),
+                };
+                let eq = if loose {
+                    loose_eq(&actual, &expected)
+                } else {
+                    dyn_eq(&actual, &expected)
+                };
+                if eq != negate {
+                    return Ok(Value::Void);
+                }
+                let op = if loose { "==" } else { "===" };
+                let op = if negate {
+                    if loose { "!=" } else { "!==" }
+                } else {
+                    op
+                };
+                let msg = argv
+                    .get(2)
+                    .filter(|m| !matches!(m, Value::Void | Value::Null))
+                    .map(|m| m.to_display())
+                    .unwrap_or_else(|| "Expected values to be strictly equal".to_string());
+                return Err(self.assert_failure(msg, actual, expected, op));
+            }
+            0xFFFF_FD9C | 0xFFFF_FD9D => {
+                let actual = argv.first().cloned().unwrap_or(Value::Void);
+                let expected = argv.get(1).cloned().unwrap_or(Value::Void);
+                let ok = self.assert_deep_eq(&actual, &expected, code == 0xFFFF_FD9D);
+                if ok {
+                    return Ok(Value::Void);
+                }
+                let msg = argv
+                    .get(2)
+                    .filter(|m| !matches!(m, Value::Void | Value::Null))
+                    .map(|m| m.to_display())
+                    .unwrap_or_else(|| "Expected values to be deeply equal".to_string());
+                return Err(self.assert_failure(msg, actual, expected, "deepEqual"));
+            }
+            0xFFFF_FD9E => {
+                let f = argv.first().cloned().unwrap_or(Value::Void);
+                return match self.call_fn_value(&f, &[]) {
+                    Ok(_) => Err(self.assert_failure(
+                        "Missing expected exception.".to_string(),
+                        Value::Void,
+                        Value::Void,
+                        "throws",
+                    )),
+                    Err(DynFlow::Throw(_)) => Ok(Value::Void),
+                    Err(e) => Err(e),
+                };
+            }
+            0xFFFF_FD9F => {
+                let msg = argv
+                    .first()
+                    .filter(|m| !matches!(m, Value::Void | Value::Null))
+                    .map(|m| m.to_display())
+                    .unwrap_or_else(|| "Failed".to_string());
+                return Err(self.assert_failure(msg, Value::Void, Value::Void, "fail"));
+            }
+            0xFFFF_FDA0 => {
+                // util.deprecate(fn, msg[, code]): wrapper warns once and
+                // forwards `this`/arguments/return value.
+                let Some(f) = argv.first().cloned() else {
+                    return Err(self.throw_class_str(
+                        "TypeError: The \"original\" argument must be of type function",
+                    ));
+                };
+                if !matches!(f, Value::Fn(_)) {
+                    return Err(self.throw_class_str(
+                        "TypeError: The \"original\" argument must be of type function",
+                    ));
+                }
+                let msg = argv
+                    .get(1)
+                    .map(|m| match m {
+                        Value::Str(s) => s.clone(),
+                        other => other.to_display(),
+                    })
+                    .unwrap_or_default();
+                let state = Self::arr_value(vec![Value::Bool(false)]);
+                return Ok(Self::fn_with_captures(
+                    0xFFFF_FDA1,
+                    vec![f, Value::Str(msg), state],
+                ));
+            }
+            0xFFFF_FDA2 => return self.querystring_parse(argv),
+            0xFFFF_FDA3 => {
+                let s = self.querystring_stringify(argv)?;
+                return Ok(Value::Str(s));
+            }
+            0xFFFF_FDA4 => {
+                let s = match argv.first() {
+                    Some(Value::Str(s)) => s.clone(),
+                    Some(v) => v.to_display(),
+                    None => String::new(),
+                };
+                return Ok(Value::Str(encode_uri_js(&s, true)));
+            }
+            0xFFFF_FDA5 => {
+                let s = match argv.first() {
+                    Some(Value::Str(s)) => s.clone(),
+                    Some(v) => v.to_display(),
+                    None => String::new(),
+                };
+                return Ok(Value::Str(Self::querystring_unescape(&s)));
+            }
+            0xFFFF_FDA6 => return self.url_format(argv),
+            0xFFFF_FDA7 => {
+                let from = match argv.first() {
+                    Some(Value::Str(s)) => s.clone(),
+                    Some(v) => self.to_string_vm(v)?,
+                    None => String::new(),
+                };
+                let to = match argv.get(1) {
+                    Some(Value::Str(s)) => s.clone(),
+                    Some(v) => self.to_string_vm(v)?,
+                    None => String::new(),
+                };
+                let resolved = match url_parse_parts(&from, None) {
+                    Some(base) => url_parse_parts(&to, Some(&base))
+                        .map(|p| url_href(&p))
+                        .unwrap_or(to.clone()),
+                    None => to.clone(),
+                };
+                return Ok(Value::Str(resolved));
+            }
+            0xFFFF_FDA8 => {
+                let input = match argv.first() {
+                    Some(Value::Str(s)) => s.clone(),
+                    Some(v) => self.to_string_vm(v)?,
+                    None => String::new(),
+                };
+                let Some(p) = url_parse_parts(&input, None) else {
+                    return Err(self.throw_class_str("TypeError: Invalid URL"));
+                };
+                if p.scheme != "file" {
+                    return Err(self.throw_class_str("TypeError: The URL must be of scheme file"));
+                }
+                if !p.hostname.is_empty() && p.hostname != "localhost" {
+                    return Err(self.throw_class_str(
+                        "TypeError: File URL host must be \"localhost\" or empty",
+                    ));
+                }
+                let decoded =
+                    decode_uri_js(&p.pathname, true).map_err(|e| self.throw_class_str(&e))?;
+                return Ok(Value::Str(decoded));
+            }
+            0xFFFF_FDA9 => {
+                let input = match argv.first() {
+                    Some(Value::Str(s)) => s.clone(),
+                    Some(v) => self.to_string_vm(v)?,
+                    None => String::new(),
+                };
+                let abs = if input.starts_with('/') {
+                    input.clone()
+                } else {
+                    let cwd = std::env::current_dir()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_else(|_| "/".to_string());
+                    if input.is_empty() {
+                        cwd
+                    } else {
+                        format!("{}/{}", cwd.trim_end_matches('/'), input)
+                    }
+                };
+                let file_url = path_to_file_url(&abs);
+                if let Some(parts) = url_parse_parts(&file_url, None) {
+                    return Ok(self.url_make(parts));
+                }
+                return Ok(Value::Str(file_url));
+            }
+            0xFFFF_FDAA => {
+                let delay = argv.first().map(to_number_js).unwrap_or(0.0);
+                let delay_ms = if delay.is_nan() || delay < 0.0 {
+                    0
+                } else {
+                    delay as i64
+                };
+                let value = argv.get(1).cloned().unwrap_or(Value::Void);
+                let p = self.timer_promise(delay_ms, false, value);
+                return Ok(p);
+            }
+            0xFFFF_FDAB => {
+                let value = argv.first().cloned().unwrap_or(Value::Void);
+                let p = self.timer_promise(0, true, value);
+                return Ok(p);
             }
             _ => {}
         }
@@ -23408,11 +23637,38 @@ impl<'m> DynVm<'m> {
         }
         let _ = self.dyn_field_set(&m, "env", env);
         let _ = self.dyn_field_set(&m, "version", Value::Str("v0.0.0-anagama".to_string()));
-        let _ = self.dyn_field_set(&m, "platform", Value::Str("darwin".to_string()));
+        let platform = match std::env::consts::OS {
+            "macos" => "darwin",
+            "windows" => "win32",
+            other => other,
+        };
+        let _ = self.dyn_field_set(&m, "platform", Value::Str(platform.to_string()));
+        let _ = self.dyn_field_set(&m, "pid", Value::Num(std::process::id() as f64));
         let _ = self.dyn_field_set(&m, "cwd", Self::sentinel_fn(0xFFFF_FF96));
         let _ = self.dyn_field_set(&m, "getuid", Self::sentinel_fn(0xFFFF_FFA3));
         let _ = self.dyn_field_set(&m, "getgid", Self::sentinel_fn(0xFFFF_FFA4));
         let _ = self.dyn_field_set(&m, "nextTick", Self::sentinel_fn(0xFFFF_FFD1));
+        for (name, code) in [
+            ("on", 0xFFFF_FF62u32),
+            ("addListener", 0xFFFF_FF62),
+            ("once", 0xFFFF_FF63),
+            ("emit", 0xFFFF_FF64),
+            ("removeListener", 0xFFFF_FF65),
+            ("off", 0xFFFF_FF65),
+            ("removeAllListeners", 0xFFFF_FF66),
+            ("listenerCount", 0xFFFF_FF67),
+            ("listeners", 0xFFFF_FF68),
+            ("eventNames", 0xFFFF_F040),
+            ("setMaxListeners", 0xFFFF_FD90),
+            ("getMaxListeners", 0xFFFF_FD91),
+            ("prependListener", 0xFFFF_FD92),
+            ("prependOnceListener", 0xFFFF_FD93),
+            ("rawListeners", 0xFFFF_FD94),
+            ("kill", 0xFFFF_FD95),
+            ("reallyExit", 0xFFFF_FD96),
+        ] {
+            let _ = self.dyn_field_set(&m, name, Self::sentinel_fn(code));
+        }
         self.closure_cache0.insert(0xFFFF_FF16, m.clone());
         m
     }
@@ -23477,6 +23733,7 @@ impl<'m> DynVm<'m> {
         let _ = self.dyn_field_set(&m, "inherits", Self::sentinel_fn(0xFFFF_FF60));
         let _ = self.dyn_field_set(&m, "format", Self::sentinel_fn(0xFFFF_FF97));
         let _ = self.dyn_field_set(&m, "inspect", Self::sentinel_fn(0xFFFF_F041));
+        let _ = self.dyn_field_set(&m, "deprecate", Self::sentinel_fn(0xFFFF_FDA0));
         let types = self.empty_obj();
         for (name, code) in [
             ("isDate", 0xFFFF_F042u32),
@@ -23493,6 +23750,24 @@ impl<'m> DynVm<'m> {
             ("isWeakMap", 0xFFFF_F04D),
             ("isWeakSet", 0xFFFF_F04E),
             ("isAnyArrayBuffer", 0xFFFF_F04F),
+            ("isInt8Array", 0xFFFF_FDAC),
+            ("isUint8ClampedArray", 0xFFFF_FDAD),
+            ("isInt16Array", 0xFFFF_FDAE),
+            ("isUint16Array", 0xFFFF_FDAF),
+            ("isInt32Array", 0xFFFF_FDB0),
+            ("isUint32Array", 0xFFFF_FDB1),
+            ("isFloat32Array", 0xFFFF_FDB2),
+            ("isFloat64Array", 0xFFFF_FDB3),
+            ("isBigInt64Array", 0xFFFF_FDB4),
+            ("isBigUint64Array", 0xFFFF_FDB5),
+            ("isStringObject", 0xFFFF_FDB6),
+            ("isNumberObject", 0xFFFF_FDB7),
+            ("isBooleanObject", 0xFFFF_FDB8),
+            ("isSymbolObject", 0xFFFF_FDB9),
+            ("isBigIntObject", 0xFFFF_FDBA),
+            ("isFloat16Array", 0xFFFF_FDBB),
+            ("isSharedArrayBuffer", 0xFFFF_FDBC),
+            ("isArrayBufferView", 0xFFFF_FDBD),
         ] {
             let _ = self.dyn_field_set(&types, name, Self::sentinel_fn(code));
         }
@@ -23549,11 +23824,17 @@ impl<'m> DynVm<'m> {
             ("listenerCount", 0xFFFF_FF67),
             ("listeners", 0xFFFF_FF68),
             ("eventNames", 0xFFFF_F040),
+            ("setMaxListeners", 0xFFFF_FD90),
+            ("getMaxListeners", 0xFFFF_FD91),
+            ("prependListener", 0xFFFF_FD92),
+            ("prependOnceListener", 0xFFFF_FD93),
+            ("rawListeners", 0xFFFF_FD94),
         ] {
             let _ = self.dyn_field_set(&proto, name, Self::sentinel_fn(code));
         }
         let ctor_val = self.closure_cache0.get(&0xFFFF_FF61).unwrap().clone();
         let _ = self.dyn_field_set(&ctor_val, "listenerCount", Self::sentinel_fn(0xFFFF_F052));
+        let _ = self.dyn_field_set(&ctor_val, "defaultMaxListeners", Value::Num(10.0));
         let _ = self.dyn_field_set(&ctor_val, "EventEmitter", ctor_val.clone());
         let _ = self.dyn_field_set(&ctor_val, "default", ctor_val.clone());
         self.closure_cache0.insert(0xFFFF_FF15, ctor_val.clone());
@@ -23575,12 +23856,17 @@ impl<'m> DynVm<'m> {
             }
         };
         match code {
-            0xFFFF_FF62 | 0xFFFF_FF63 => {
+            0xFFFF_FF62 | 0xFFFF_FF63 | 0xFFFF_FD92 | 0xFFFF_FD93 => {
                 let ty = ty_of(1);
                 let cb = argv.get(2).cloned().unwrap_or(Value::Void);
-                let once = code == 0xFFFF_FF63;
+                let once = code == 0xFFFF_FF63 || code == 0xFFFF_FD93;
+                let prepend = code == 0xFFFF_FD92 || code == 0xFFFF_FD93;
                 let is_stream = self.stream_states.contains_key(&key);
-                self.emitter_push(&recv, (ty.clone(), cb.clone(), cb, once));
+                if prepend {
+                    self.emitter_prepend(&recv, (ty.clone(), cb.clone(), cb, once));
+                } else {
+                    self.emitter_push(&recv, (ty.clone(), cb.clone(), cb, once));
+                }
                 if is_stream && ty == "data" {
                     if let Some(st) = self.stream_states.get_mut(&key) {
                         st.flowing = true;
@@ -23669,6 +23955,36 @@ impl<'m> DynVm<'m> {
                 Ok(Value::Arr(Rc::new(RefCell::new(
                     anagama_interp::ArrVal::new(fns),
                 ))))
+            }
+            0xFFFF_FD90 => {
+                let n = argv.get(1).map(to_number_js).unwrap_or(0.0);
+                if n.is_nan() || n < 0.0 {
+                    return Err(self.throw_class_str(
+                        "RangeError: The value of \"n\" is out of range. It must be >= 0",
+                    ));
+                }
+                let _ = self.dyn_field_set(&recv, "__anagama_max_listeners", Value::Num(n));
+                Ok(recv)
+            }
+            0xFFFF_FD91 => {
+                let stored = self.field_get_value(&recv, "__anagama_max_listeners");
+                match stored {
+                    Value::Num(n) => Ok(Value::Num(n)),
+                    _ => Ok(Value::Num(10.0)),
+                }
+            }
+            0xFFFF_FD94 => {
+                let ty = ty_of(1);
+                let fns: Vec<Value> = self
+                    .emitter_list(&recv)
+                    .map(|l| {
+                        l.iter()
+                            .filter(|(t, _, _, _)| *t == ty)
+                            .map(|(_, orig, _, _)| orig.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                Ok(Self::arr_value(fns))
             }
             0xFFFF_F040 => {
                 let names: Vec<String> = self
@@ -24984,8 +25300,364 @@ impl<'m> DynVm<'m> {
         let m = self.empty_obj();
         let _ = self.dyn_field_set(&m, "parse", Self::sentinel_fn(0xFFFF_FF50));
         let _ = self.dyn_field_set(&m, "Url", url_fn);
+        let _ = self.dyn_field_set(&m, "format", Self::sentinel_fn(0xFFFF_FDA6));
+        let _ = self.dyn_field_set(&m, "resolve", Self::sentinel_fn(0xFFFF_FDA7));
+        let _ = self.dyn_field_set(&m, "fileURLToPath", Self::sentinel_fn(0xFFFF_FDA8));
+        let _ = self.dyn_field_set(&m, "pathToFileURL", Self::sentinel_fn(0xFFFF_FDA9));
+        let url_c = self.url_ctor();
+        let _ = self.dyn_field_set(&m, "URL", url_c);
+        let usp_c = self.urlsp_ctor();
+        let _ = self.dyn_field_set(&m, "URLSearchParams", usp_c);
         self.closure_cache0.insert(0xFFFF_FF12, m.clone());
         m
+    }
+
+    /// Node `assert` builtin subset (signal-exit needs assert.equal).
+    fn builtin_assert(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FC05) {
+            return v.clone();
+        }
+        let m = Self::sentinel_fn(0xFFFF_FD97);
+        for (name, code) in [
+            ("ok", 0xFFFF_FD97u32),
+            ("equal", 0xFFFF_FD98),
+            ("strictEqual", 0xFFFF_FD99),
+            ("notEqual", 0xFFFF_FD9A),
+            ("notStrictEqual", 0xFFFF_FD9B),
+            ("deepStrictEqual", 0xFFFF_FD9C),
+            ("deepEqual", 0xFFFF_FD9D),
+            ("throws", 0xFFFF_FD9E),
+            ("fail", 0xFFFF_FD9F),
+        ] {
+            let f = Self::sentinel_fn(code);
+            let _ = self.dyn_field_set(&f, "name", Value::Str(name.to_string()));
+            let _ = self.dyn_field_set(&m, name, f);
+        }
+        let ae = self.sentinel_cached(0xFFFF_FF90);
+        let _ = self.dyn_field_set(&m, "AssertionError", ae);
+        self.closure_cache0.insert(0xFFFF_FC05, m.clone());
+        m
+    }
+
+    /// Node `querystring` builtin subset.
+    fn builtin_querystring(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FC02) {
+            return v.clone();
+        }
+        let m = self.empty_obj();
+        for (name, code) in [
+            ("parse", 0xFFFF_FDA2u32),
+            ("decode", 0xFFFF_FDA2),
+            ("stringify", 0xFFFF_FDA3),
+            ("encode", 0xFFFF_FDA3),
+            ("escape", 0xFFFF_FDA4),
+            ("unescape", 0xFFFF_FDA5),
+        ] {
+            let _ = self.dyn_field_set(&m, name, Self::sentinel_fn(code));
+        }
+        self.closure_cache0.insert(0xFFFF_FC02, m.clone());
+        m
+    }
+
+    /// Node `timers` builtin subset (global timer functions).
+    fn builtin_timers(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FC03) {
+            return v.clone();
+        }
+        let m = self.empty_obj();
+        for (name, code) in [
+            ("setTimeout", 0xFFFF_FFB4u32),
+            ("clearTimeout", 0xFFFF_FFB5),
+            ("setInterval", 0xFFFF_FFB6),
+            ("clearInterval", 0xFFFF_FFB7),
+            ("setImmediate", 0xFFFF_FFB8),
+            ("clearImmediate", 0xFFFF_FFB9),
+        ] {
+            let _ = self.dyn_field_set(&m, name, Self::sentinel_fn(code));
+        }
+        self.closure_cache0.insert(0xFFFF_FC03, m.clone());
+        m
+    }
+
+    /// Node `timers/promises` subset: setTimeout/setImmediate promises.
+    fn builtin_timers_promises(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FC04) {
+            return v.clone();
+        }
+        let m = self.empty_obj();
+        let _ = self.dyn_field_set(&m, "setTimeout", Self::sentinel_fn(0xFFFF_FDAA));
+        let _ = self.dyn_field_set(&m, "setImmediate", Self::sentinel_fn(0xFFFF_FDAB));
+        self.closure_cache0.insert(0xFFFF_FC04, m.clone());
+        m
+    }
+
+    /// Build a promise resolved after a virtual-clock timer/immediate.
+    fn timer_promise(&mut self, delay_ms: i64, immediate: bool, value: Value) -> Value {
+        let p = self.new_promise();
+        let resolve = Self::fn_with_captures(0xFFFF_FFC9, vec![p.clone()]);
+        let id = self.next_timer_id;
+        self.next_timer_id += 1;
+        let seq = self.next_timer_seq;
+        self.next_timer_seq += 1;
+        let due = if immediate {
+            self.timer_clock
+        } else {
+            self.timer_clock + delay_ms
+        };
+        self.timers.push(TimerState {
+            id,
+            due,
+            seq,
+            interval: None,
+            cb: resolve,
+            args: vec![value],
+            immediate,
+        });
+        p
+    }
+
+    /// Legacy url.format subset over a parsed object.
+    fn url_format(&mut self, argv: &[Value]) -> Result<Value, DynFlow> {
+        let Some(v) = argv.first() else {
+            return Err(self.throw_class_str("TypeError: url.format expects an object"));
+        };
+        let mut protocol = String::new();
+        let mut hostname = String::new();
+        let mut port = String::new();
+        let mut host = String::new();
+        let mut auth = String::new();
+        let mut pathname = String::new();
+        let mut search = String::new();
+        let mut hash = String::new();
+        let mut slashes: Option<bool> = None;
+        let mut query: Option<Value> = None;
+        let str_field = |this: &Self, key: &str| -> String {
+            if matches!(this.field_get_value(v, key), Value::Void | Value::Null) {
+                String::new()
+            } else {
+                let f = this.field_get_value(v, key);
+                match f {
+                    Value::Str(s) => s,
+                    other => other.to_display(),
+                }
+            }
+        };
+        if let Value::Obj { shape, .. } = v {
+            let names = self.shape_names(shape.get());
+            if names.iter().any(|n| n == "protocol") {
+                protocol = str_field(self, "protocol");
+            }
+            if names.iter().any(|n| n == "hostname") {
+                hostname = str_field(self, "hostname");
+            }
+            if names.iter().any(|n| n == "port") {
+                port = str_field(self, "port");
+            }
+            if names.iter().any(|n| n == "host") {
+                host = str_field(self, "host");
+            }
+            if names.iter().any(|n| n == "auth") {
+                auth = str_field(self, "auth");
+            }
+            if names.iter().any(|n| n == "pathname") {
+                pathname = str_field(self, "pathname");
+            }
+            if names.iter().any(|n| n == "search") {
+                search = str_field(self, "search");
+            }
+            if names.iter().any(|n| n == "hash") {
+                hash = str_field(self, "hash");
+            }
+            if names.iter().any(|n| n == "query") {
+                query = Some(self.field_get_value(v, "query"));
+            }
+            if names.iter().any(|n| n == "slashes") {
+                slashes = Some(truthy(&self.field_get_value(v, "slashes")));
+            }
+        }
+        if !protocol.is_empty() && !protocol.ends_with(':') {
+            protocol.push(':');
+        }
+        if search.is_empty()
+            && let Some(q) = query
+        {
+            match q {
+                Value::Str(s) if !s.is_empty() => {
+                    search = if s.starts_with('?') {
+                        s
+                    } else {
+                        format!("?{s}")
+                    };
+                }
+                Value::Obj { .. } => {
+                    let s = self.querystring_stringify(std::slice::from_ref(&q))?;
+                    if !s.is_empty() {
+                        search = format!("?{s}");
+                    }
+                }
+                _ => {}
+            }
+        }
+        if host.is_empty() && !hostname.is_empty() {
+            host = if port.is_empty() {
+                hostname
+            } else {
+                format!("{hostname}:{port}")
+            };
+        }
+        let sch = protocol.trim_end_matches(':').to_ascii_lowercase();
+        let has_slashes = slashes.unwrap_or_else(|| {
+            url_is_special(&sch)
+                || (!host.is_empty() && !protocol.is_empty())
+                || url_default_port(&sch).is_some()
+        });
+        let mut out = String::new();
+        out.push_str(&protocol);
+        if has_slashes {
+            out.push_str("//");
+            if !auth.is_empty() {
+                out.push_str(&auth);
+                out.push('@');
+            }
+            out.push_str(&host);
+        }
+        if !pathname.is_empty() {
+            if !pathname.starts_with('/') && (has_slashes || !protocol.is_empty()) {
+                out.push('/');
+            }
+            out.push_str(&pathname);
+        }
+        out.push_str(&search);
+        out.push_str(&hash);
+        Ok(Value::Str(out))
+    }
+
+    fn querystring_unescape(s: &str) -> String {
+        let bytes = s.as_bytes();
+        let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%'
+                && i + 2 < bytes.len()
+                && let (Some(h), Some(l)) = (url_hex_val(bytes[i + 1]), url_hex_val(bytes[i + 2]))
+            {
+                out.push(h * 16 + l);
+                i += 3;
+                continue;
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    fn querystring_parse(&mut self, argv: &[Value]) -> Result<Value, DynFlow> {
+        let input = match argv.first() {
+            Some(Value::Str(s)) => s.clone(),
+            Some(other) => self.to_string_vm(other)?,
+            None => String::new(),
+        };
+        let sep = match argv.get(1) {
+            Some(Value::Str(s)) if !s.is_empty() => s.clone(),
+            _ => "&".to_string(),
+        };
+        let eq = match argv.get(2) {
+            Some(Value::Str(s)) if !s.is_empty() => s.clone(),
+            _ => "=".to_string(),
+        };
+        let obj = self.empty_obj();
+        let np = self.null_proto();
+        self.set_proto_link(&obj, np);
+        for seg in input.split(&sep) {
+            if seg.is_empty() {
+                continue;
+            }
+            let (k, v) = seg.split_once(&eq).unwrap_or((seg, ""));
+            let k = url_form_decode(k);
+            let v = url_form_decode(v);
+            let prev = self.field_get_value(&obj, &k);
+            match prev {
+                Value::Void => {
+                    let _ = self.dyn_field_set(&obj, &k, Value::Str(v));
+                }
+                Value::Arr(a) => {
+                    a.borrow_mut().elems.push(Value::Str(v));
+                }
+                other => {
+                    let arr = Self::arr_value(vec![other, Value::Str(v)]);
+                    let _ = self.dyn_field_set(&obj, &k, arr);
+                }
+            }
+        }
+        Ok(obj)
+    }
+
+    fn querystring_stringify(&mut self, argv: &[Value]) -> Result<String, DynFlow> {
+        let Some(obj) = argv.first().cloned() else {
+            return Ok(String::new());
+        };
+        let sep = match argv.get(1) {
+            Some(Value::Str(s)) if !s.is_empty() => s.clone(),
+            _ => "&".to_string(),
+        };
+        let eq = match argv.get(2) {
+            Some(Value::Str(s)) if !s.is_empty() => s.clone(),
+            _ => "=".to_string(),
+        };
+        let pair = |k: &str, v: &Value| -> Option<String> {
+            let val = match v {
+                Value::Str(s) => s.clone(),
+                Value::Num(n) => anagama_interp::js_num_to_string(*n),
+                Value::Bool(b) => b.to_string(),
+                Value::BigInt(b) => b.to_decimal_string(),
+                Value::Null | Value::Void => return None,
+                other => other.to_display(),
+            };
+            Some(format!(
+                "{}{}{}",
+                encode_uri_js(k, true),
+                eq,
+                encode_uri_js(&val, true)
+            ))
+        };
+        let mut parts: Vec<String> = Vec::new();
+        match &obj {
+            Value::Obj { shape, fields } => {
+                let names = self.shape_names(shape.get());
+                let vals = fields.borrow().clone();
+                for (i, k) in names.iter().enumerate() {
+                    if k.starts_with("__anagama") || k.starts_with("__sym_") {
+                        continue;
+                    }
+                    let v = vals.get(i).cloned().unwrap_or(Value::Void);
+                    if let Value::Arr(a) = &v {
+                        for e in a.borrow().elems.clone() {
+                            if let Some(p) = pair(k, &e) {
+                                parts.push(p);
+                            }
+                        }
+                    } else if let Some(p) = pair(k, &v) {
+                        parts.push(p);
+                    }
+                }
+            }
+            Value::Arr(a) => {
+                for (i, v) in a.borrow().elems.clone().into_iter().enumerate() {
+                    let k = i.to_string();
+                    if let Value::Arr(inner) = &v {
+                        for e in inner.borrow().elems.clone() {
+                            if let Some(p) = pair(&k, &e) {
+                                parts.push(p);
+                            }
+                        }
+                    } else if let Some(p) = pair(&k, &v) {
+                        parts.push(p);
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(parts.join(&sep))
     }
 
     /// Legacy url.parse subset (Batch FY): scheme/slashes/auth/
@@ -27871,8 +28543,138 @@ impl<'m> DynVm<'m> {
         )
     }
 
+    /// Build an AssertionError throw for the assert module subset.
+    fn assert_failure(
+        &mut self,
+        message: String,
+        actual: Value,
+        expected: Value,
+        operator: &str,
+    ) -> DynFlow {
+        let e = self.make_error(0xFFFF_FF90, &[Value::Str(message)]);
+        let _ = self.dyn_field_set(&e, "name", Value::Str("AssertionError".to_string()));
+        let _ = self.dyn_field_set(&e, "code", Value::Str("ERR_ASSERTION".to_string()));
+        let _ = self.dyn_field_set(&e, "actual", actual);
+        let _ = self.dyn_field_set(&e, "expected", expected);
+        let _ = self.dyn_field_set(&e, "operator", Value::Str(operator.to_string()));
+        DynFlow::Throw(e)
+    }
+
+    fn assert_deep_eq(&self, a: &Value, b: &Value, strict: bool) -> bool {
+        let eq = |x: &Value, y: &Value| {
+            if strict { dyn_eq(x, y) } else { loose_eq(x, y) }
+        };
+        match (a, b) {
+            (Value::Arr(x), Value::Arr(y)) => {
+                let xs = x.borrow().elems.clone();
+                let ys = y.borrow().elems.clone();
+                xs.len() == ys.len()
+                    && xs
+                        .iter()
+                        .zip(ys.iter())
+                        .all(|(u, v)| self.assert_deep_eq(u, v, strict))
+            }
+            (Value::Obj { shape: sx, .. }, Value::Obj { shape: sy, .. }) => {
+                if Rc::ptr_eq(sx, sy) {
+                    let fx = match a {
+                        Value::Obj { fields, .. } => fields.borrow().clone(),
+                        _ => Vec::new(),
+                    };
+                    let fy = match b {
+                        Value::Obj { fields, .. } => fields.borrow().clone(),
+                        _ => Vec::new(),
+                    };
+                    fx.len() == fy.len()
+                        && fx
+                            .iter()
+                            .zip(fy.iter())
+                            .all(|(u, v)| self.assert_deep_eq(u, v, strict))
+                } else {
+                    let nx = self.shape_names(sx.get());
+                    let ny = self.shape_names(sy.get());
+                    if nx != ny {
+                        return false;
+                    }
+                    let (fx, fy) = match (a, b) {
+                        (Value::Obj { fields: fx, .. }, Value::Obj { fields: fy, .. }) => {
+                            (fx.borrow().clone(), fy.borrow().clone())
+                        }
+                        _ => return false,
+                    };
+                    fx.iter()
+                        .zip(fy.iter())
+                        .all(|(u, v)| self.assert_deep_eq(u, v, strict))
+                }
+            }
+            _ => eq(a, b),
+        }
+    }
+
+    /// util.deprecate wrapper invocation (captures target, msg, state).
+    fn deprecate_wrapper_call(
+        &mut self,
+        cl: &anagama_interp::ClosureVal,
+        argv: &[Value],
+    ) -> Result<Value, DynFlow> {
+        self.deprecate_wrapper_call_this(cl, &Value::Void, argv)
+    }
+
+    fn deprecate_wrapper_call_this(
+        &mut self,
+        cl: &anagama_interp::ClosureVal,
+        this_v: &Value,
+        argv: &[Value],
+    ) -> Result<Value, DynFlow> {
+        let caps = cl.captures.borrow().clone();
+        let target = caps.first().cloned().unwrap_or(Value::Void);
+        if let Some(Value::Arr(state)) = caps.get(2)
+            && !matches!(state.borrow().elems.first(), Some(Value::Bool(true)))
+        {
+            state.borrow_mut().elems[0] = Value::Bool(true);
+        }
+        self.call_fn_value_this(&target, this_v, argv)
+    }
+
+    /// Boxed-primitive kind for util.types.is*Object predicates.
+    fn util_boxed_kind(&self, v: &Value) -> Option<&'static str> {
+        match v {
+            Value::Obj { shape, fields } => {
+                let names = self.shape_names(shape.get());
+                let core: Vec<usize> = (0..names.len())
+                    .filter(|&i| !names[i].starts_with("__sym_"))
+                    .collect();
+                let single = |t: &str| core.len() == 1 && names[core[0]] == t;
+                if single("__anagama_number") {
+                    return Some("number");
+                }
+                if single("__anagama_bool") {
+                    return Some("boolean");
+                }
+                if single("__anagama_bigint") {
+                    return Some("bigint");
+                }
+                if names.iter().any(|n| n == "__anagama_symbol_box") {
+                    return Some("symbol");
+                }
+                let is_str = !core.is_empty()
+                    && names[core[core.len() - 1]] == "length"
+                    && (0..core.len() - 1).all(|j| names[core[j]] == j.to_string())
+                    && matches!(
+                        fields.borrow().get(core[core.len() - 1]),
+                        Some(Value::Num(n)) if *n == (core.len() - 1) as f64
+                    );
+                if is_str {
+                    return Some("string");
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
     /// Q13: util.types.* predicate subset (Node-compared cases).
     fn util_type_predicate(&self, code: u32, v: &Value) -> bool {
+        let kind_of = Self::ta_kind_of(v);
         match code {
             0xFFFF_F042 => {
                 matches!(v, Value::Obj { shape, .. } if self.shape_names(shape.get()).iter().any(|n| n == "__anagama_time"))
@@ -27883,43 +28685,39 @@ impl<'m> DynVm<'m> {
             0xFFFF_F044 => self.coll_key(v, "__anagama_map_id").is_some(),
             0xFFFF_F045 => self.coll_key(v, "__anagama_set_id").is_some(),
             0xFFFF_F046 => self.promise_key(v).is_some(),
-            0xFFFF_F047 | 0xFFFF_F04C => match v {
-                Value::Arr(a) => {
-                    let b = a.borrow();
-                    matches!(b.prop("__anagama_uint8array"), Some(Value::Bool(true)))
-                        || matches!(b.prop("__anagama_buffer"), Some(Value::Bool(true)))
-                }
-                _ => false,
-            },
-            0xFFFF_F048 | 0xFFFF_F04F => {
+            0xFFFF_F047 => kind_of == Some(TaKind::Uint8),
+            0xFFFF_F048 => {
                 matches!(v, Value::Arr(a) if matches!(a.borrow().prop("__anagama_arraybuffer"), Some(Value::Bool(true))))
             }
-            0xFFFF_F049 => self.is_native_error_value(v),
-            0xFFFF_F04A => match v {
-                Value::Obj { shape, fields } => {
-                    let names = self.shape_names(shape.get());
-                    let core: Vec<usize> = (0..names.len())
-                        .filter(|&i| !names[i].starts_with("__sym_"))
-                        .collect();
-                    let is_num_bool = core.len() == 1
-                        && matches!(
-                            names[core[0]].as_str(),
-                            "__anagama_number" | "__anagama_bool"
-                        );
-                    let is_str = !core.is_empty()
-                        && names[core[core.len() - 1]] == "length"
-                        && (0..core.len() - 1).all(|j| names[core[j]] == j.to_string())
-                        && matches!(
-                            fields.borrow().get(core[core.len() - 1]),
-                            Some(Value::Num(n)) if *n == (core.len() - 1) as f64
-                        );
-                    is_num_bool || is_str
-                }
-                _ => false,
-            },
+            0xFFFF_F049 => self.is_error_object(v) || self.is_native_error_value(v),
+            0xFFFF_F04A => self.util_boxed_kind(v).is_some(),
             0xFFFF_F04B => matches!(v, Value::Arr(a) if a.borrow().prop("callee").is_some()),
+            0xFFFF_F04C => kind_of.is_some(),
             0xFFFF_F04D => self.coll_key(v, "__anagama_weakmap_id").is_some(),
             0xFFFF_F04E => self.coll_key(v, "__anagama_weakset_id").is_some(),
+            0xFFFF_F04F => {
+                matches!(v, Value::Arr(a) if matches!(a.borrow().prop("__anagama_arraybuffer"), Some(Value::Bool(true))))
+            }
+            0xFFFF_FDAC => kind_of == Some(TaKind::Int8),
+            0xFFFF_FDAD => kind_of == Some(TaKind::Uint8Clamped),
+            0xFFFF_FDAE => kind_of == Some(TaKind::Int16),
+            0xFFFF_FDAF => kind_of == Some(TaKind::Uint16),
+            0xFFFF_FDB0 => kind_of == Some(TaKind::Int32),
+            0xFFFF_FDB1 => kind_of == Some(TaKind::Uint32),
+            0xFFFF_FDB2 => kind_of == Some(TaKind::Float32),
+            0xFFFF_FDB3 => kind_of == Some(TaKind::Float64),
+            0xFFFF_FDB4 => kind_of == Some(TaKind::BigInt64),
+            0xFFFF_FDB5 => kind_of == Some(TaKind::BigUint64),
+            0xFFFF_FDB6 => self.util_boxed_kind(v) == Some("string"),
+            0xFFFF_FDB7 => self.util_boxed_kind(v) == Some("number"),
+            0xFFFF_FDB8 => self.util_boxed_kind(v) == Some("boolean"),
+            0xFFFF_FDB9 => self.util_boxed_kind(v) == Some("symbol"),
+            0xFFFF_FDBA => self.util_boxed_kind(v) == Some("bigint"),
+            0xFFFF_FDBB => kind_of == Some(TaKind::Float16),
+            0xFFFF_FDBC => {
+                matches!(v, Value::Arr(a) if matches!(a.borrow().prop("__anagama_arraybuffer"), Some(Value::Bool(true))))
+            }
+            0xFFFF_FDBD => kind_of.is_some(),
             _ => false,
         }
     }
@@ -27948,6 +28746,7 @@ impl<'m> DynVm<'m> {
                 let name = self
                     .tmpl_by_idx(cl.func)
                     .map(|t| t.name.clone())
+                    .or_else(|| Self::sentinel_fn_name(cl.func).map(str::to_string))
                     .unwrap_or_default();
                 if name.is_empty() || name.starts_with("__anagama") {
                     "[Function (anonymous)]".to_string()
@@ -29630,6 +30429,23 @@ impl<'m> DynVm<'m> {
         }
         if let Some((_, list)) = self.emitter_listeners.get_mut(&k) {
             list.push(entry);
+        }
+    }
+
+    fn emitter_prepend(&mut self, v: &Value, entry: (String, Value, Value, bool)) {
+        let Some(k) = Self::obj_key(v) else { return };
+        let valid = matches!(
+            self.emitter_listeners.get(&k),
+            Some((t, _)) if Self::weak_key_matches(t, v)
+        );
+        if !valid {
+            let Some(token) = Self::weak_key_of(v) else {
+                return;
+            };
+            self.emitter_listeners.insert(k, (token, Vec::new()));
+        }
+        if let Some((_, list)) = self.emitter_listeners.get_mut(&k) {
+            list.insert(0, entry);
         }
     }
 
@@ -31410,7 +32226,10 @@ impl<'m> DynVm<'m> {
             a2.extend(args);
             return self.builtin_dispatch(0xFFFF_FF4E, &a2);
         }
-        if cl.func >= 0xFFFF_FD00 {
+        if cl.func == 0xFFFF_FDA1 {
+            return self.deprecate_wrapper_call_this(cl, &this_v, &args);
+        }
+        if cl.func >= 0xFFFF_F000 {
             if matches!(cl.func, 0xFFFF_FFC9 | 0xFFFF_FFCA | 0xFFFF_FF08) {
                 return self.call_fn_value(&target, &args);
             }
@@ -31468,7 +32287,8 @@ impl<'m> DynVm<'m> {
                 }
             }
             let recv_prefixed = ((0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
-                || cl.func == 0xFFFF_F040)
+                || cl.func == 0xFFFF_F040
+                || (0xFFFF_FD90..=0xFFFF_FD94).contains(&cl.func))
                 || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                 || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func)
                 || (0xFFFF_FD20..=0xFFFF_FD3D).contains(&cl.func)
@@ -31649,7 +32469,10 @@ impl<'m> DynVm<'m> {
             }
             return Ok(Value::Void);
         }
-        if cl.func >= 0xFFFF_FD00 {
+        if cl.func == 0xFFFF_FDA1 {
+            return self.deprecate_wrapper_call(cl, argv);
+        }
+        if cl.func >= 0xFFFF_F000 {
             let r = self.builtin_dispatch(cl.func, argv)?;
             return Ok(r);
         }
@@ -34568,7 +35391,7 @@ impl<'m> DynVm<'m> {
 
     fn abort_listener_call(&mut self, f: &Value, event: &Value) -> Result<(), DynFlow> {
         if let Value::Fn(cl) = f
-            && cl.func >= 0xFFFF_FD00
+            && cl.func >= 0xFFFF_F000
         {
             self.dispatch_sentinel(cl, std::slice::from_ref(event))?;
             return Ok(());
@@ -36330,7 +37153,7 @@ impl<'m> DynVm<'m> {
         let Value::Fn(cl) = f else {
             return Err("D0 accessor is not a function".into());
         };
-        if cl.func >= 0xFFFF_FD00 {
+        if cl.func >= 0xFFFF_F000 {
             // URL and Object.prototype.__proto__ accessors need the
             // receiver prefix and their captures.
             if matches!(
@@ -38071,6 +38894,27 @@ impl<'m> DynVm<'m> {
                 let m = self.builtin_fs();
                 return self.builtin_module_value(m, mode);
             }
+            "fs/promises" => {
+                let m = self.builtin_fs();
+                let p = self.field_get_value(&m, "promises");
+                return self.builtin_module_value(p, mode);
+            }
+            "assert" | "assert/strict" => {
+                let m = self.builtin_assert();
+                return self.builtin_module_value(m, mode);
+            }
+            "querystring" => {
+                let m = self.builtin_querystring();
+                return self.builtin_module_value(m, mode);
+            }
+            "timers" => {
+                let m = self.builtin_timers();
+                return self.builtin_module_value(m, mode);
+            }
+            "timers/promises" => {
+                let m = self.builtin_timers_promises();
+                return self.builtin_module_value(m, mode);
+            }
             "http" => {
                 let m = self.builtin_http();
                 return self.builtin_module_value(m, mode);
@@ -38850,9 +39694,16 @@ impl<'m> DynVm<'m> {
                 | "buffer"
                 | "crypto"
                 | "fs"
+                | "fs/promises"
                 | "http"
                 | "stream"
                 | "zlib"
+                | "assert"
+                | "assert/strict"
+                | "querystring"
+                | "timers"
+                | "timers/promises"
+                | "process"
         ) {
             return Ok(None);
         }
@@ -42977,7 +43828,17 @@ impl<'m> DynVm<'m> {
                         )?;
                         continue;
                     };
-                    if cl.func >= 0xFFFF_FD00 {
+                    if cl.func == 0xFFFF_FDA1 {
+                        match self.deprecate_wrapper_call_this(cl, &recv, &argv) {
+                            Ok(v) => stack.push(v),
+                            Err(DynFlow::Throw(tv)) => {
+                                unwind(&mut handlers, &mut stack, &mut pc, tv)?
+                            }
+                            Err(e) => return Err(e),
+                        }
+                        continue;
+                    }
+                    if cl.func >= 0xFFFF_F000 {
                         // Batch HF: bind invocation (empty
                         // captures, recv = target, argv =
                         // [thisArg, ...preset]) vs bound-fn
@@ -43007,7 +43868,8 @@ impl<'m> DynVm<'m> {
                             continue;
                         }
                         let r = if ((0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
-                            || cl.func == 0xFFFF_F040)
+                            || cl.func == 0xFFFF_F040
+                            || (0xFFFF_FD90..=0xFFFF_FD94).contains(&cl.func))
                             || cl.func == 0xFFFF_FF70
                             || cl.func == 0xFFFF_FF71
                             || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
@@ -43159,7 +44021,7 @@ impl<'m> DynVm<'m> {
                         )?;
                         continue;
                     };
-                    if cl.func >= 0xFFFF_FD00 {
+                    if cl.func >= 0xFFFF_F000 {
                         // Batch HF: bind special-case (see
                         // CallValueThis).
                         if cl.func == 0xFFFF_FF4E {
@@ -43187,7 +44049,8 @@ impl<'m> DynVm<'m> {
                             continue;
                         }
                         let r = if ((0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
-                            || cl.func == 0xFFFF_F040)
+                            || cl.func == 0xFFFF_F040
+                            || (0xFFFF_FD90..=0xFFFF_FD94).contains(&cl.func))
                             || cl.func == 0xFFFF_FF70
                             || cl.func == 0xFFFF_FF71
                             || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
@@ -43345,7 +44208,7 @@ impl<'m> DynVm<'m> {
                         )?;
                         continue;
                     };
-                    if cl.func >= 0xFFFF_FD00 {
+                    if cl.func >= 0xFFFF_F000 {
                         // Batch NR: sentinel JS-throws unwind.
                         match self.dispatch_sentinel(cl, &argv) {
                             Ok(r) => stack.push(r),
@@ -43446,7 +44309,7 @@ impl<'m> DynVm<'m> {
                         )?;
                         continue;
                     };
-                    if cl.func >= 0xFFFF_FD00 {
+                    if cl.func >= 0xFFFF_F000 {
                         // Batch NR: sentinel JS-throws unwind.
                         match self.dispatch_sentinel(cl, &argv) {
                             Ok(r) => stack.push(r),
