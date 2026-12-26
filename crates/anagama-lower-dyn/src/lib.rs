@@ -23357,7 +23357,8 @@ impl<'m> DynVm<'m> {
                         if self.is_native_error_value(&val) {
                             return Err(DynFlow::Throw(val));
                         }
-                        let msg = format!("Unhandled error. ({})", self.util_inspect_value(&val, 2));
+                        let msg =
+                            format!("Unhandled error. ({})", self.util_inspect_value(&val, 2));
                         let err = self.make_error(0xFFFF_FF90, &[Value::Str(msg)]);
                         let _ = self.dyn_field_set(
                             &err,
@@ -27794,7 +27795,10 @@ impl<'m> DynVm<'m> {
                         .map(|st| match st.status {
                             0 => "<pending>".to_string(),
                             1 => self.util_inspect_value(&st.value, depth - 1),
-                            _ => format!("<rejected> {}", self.util_inspect_value(&st.value, depth - 1)),
+                            _ => format!(
+                                "<rejected> {}",
+                                self.util_inspect_value(&st.value, depth - 1)
+                            ),
                         })
                         .unwrap_or_else(|| "<pending>".to_string());
                     return format!("Promise {{ {inner} }}");
