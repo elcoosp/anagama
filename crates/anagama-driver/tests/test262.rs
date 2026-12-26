@@ -3951,6 +3951,67 @@ for (const [name, fn] of cases) {
 }
 "#,
     ),
+    (
+        // Concrete typed-array constructors share one %TypedArray%
+        // constructor: from/of are inherited (not own), the abstract
+        // constructor rejects construction like Node, and `this`
+        // selects the result kind.
+        "d0-typedarray-ctor-inheritance",
+        r#"const TA = Object.getPrototypeOf(Uint8Array);
+console.log(typeof TA, TA === Object.getPrototypeOf(Int32Array), TA === Object.getPrototypeOf(Float16Array));
+console.log(Object.getOwnPropertyNames(Uint8Array).join(","));
+console.log(Object.getOwnPropertyNames(TA).join(","));
+console.log(TA.name, TA.length);
+console.log(Uint8Array.from === TA.from, Uint8Array.of === TA.of, Int32Array.from === TA.from);
+console.log(Object.getPrototypeOf(TA) === Function.prototype, Object.getPrototypeOf(TA.prototype) === Object.prototype);
+try { TA(); } catch (e) { console.log(e.name + ":" + e.message); }
+try { new TA(); } catch (e) { console.log(e.name + ":" + e.message); }
+console.log(TA.from.call(Int32Array, [1, 2]).join(","));
+console.log(TA.of.call(Float64Array, 1.5, 2.5).join(","));
+console.log(TA.from.length, TA.from.name, TA.of.length, TA.of.name);
+console.log(Uint8Array.from.call(Int32Array, [3, 4]) instanceof Int32Array, Uint8Array.of.call(Uint8Array, 5) instanceof Uint8Array);
+"#,
+    ),
+    (
+        // Number.prototype.toLocaleString and BigInt.prototype.toLocaleString
+        // share the locale pattern table (decimal/group separators,
+        // minimumGroupingDigits for es/it/pt-PT/pl, Indian grouping),
+        // including locale/options arguments and receiver checks.
+        "d0-locale-number-bigint",
+        r#"const n = 1234567.891;
+const b = 1234567890123n;
+for (const loc of ["en-US", "de-CH", "fr-CA", "es-ES", "it-IT", "pt-BR", "pt-PT", "nl-NL", "ru-RU", "sv-SE", "pl-PL", "tr-TR", "ja-JP"]) {
+  console.log(loc + ":" + n.toLocaleString(loc) + "|" + b.toLocaleString(loc));
+}
+console.log((1234).toLocaleString("es-ES"), (12345).toLocaleString("es-ES"), (1234).toLocaleString("pt-PT"), (12345).toLocaleString("pt-PT"));
+console.log((-1234).toLocaleString("de-DE"), (0).toLocaleString("en-US"), (-0).toLocaleString("en-US"), (NaN).toLocaleString("en-US"), (Infinity).toLocaleString("en-US"));
+console.log((1234).toLocaleString("en-US", { useGrouping: false }));
+console.log(Number.prototype.toLocaleString.call(new Number(1234)));
+console.log(Number.prototype.toLocaleString === (5).toLocaleString, (5).toLocaleString.length, (5).toLocaleString.name);
+console.log(BigInt.prototype.toLocaleString === (5n).toLocaleString, (5n).toLocaleString.length, (5n).toLocaleString.name);
+console.log(BigInt.prototype.toLocaleString.call(1234567n, "de-DE"));
+console.log(Object.getOwnPropertyNames(BigInt.prototype).join(","));
+try { Number.prototype.toLocaleString.call("x"); } catch (e) { console.log(e.name); }
+try { BigInt.prototype.toLocaleString.call(1); } catch (e) { console.log(e.name); }
+"#,
+    ),
+    (
+        // Negated v-mode classes accept single-code-point \q strings
+        // (Node rejects only multi-code-point strings/property-of-strings),
+        // and the backtracking repeat bound now covers 10001 copies.
+        "d0-regexp-v-negated-quantifier-bounds",
+        r#"const r = new RegExp("[^\\q{a}]", "v");
+console.log(["a", "b", "ab", "c", "", "😀"].map(s => r.test(s) ? 1 : 0).join(""));
+console.log(new RegExp("[^[\\q{a}]]", "v").test("b"), new RegExp("[^[\\q{a}]]", "v").test("a"));
+for (const p of ["[^\\q{ab}]", "[^\\q{a|ab}]", "[^\\q{|a}]", "[^\\p{Basic_Emoji}]"]) {
+  try { new RegExp(p, "v"); console.log("ok"); } catch (e) { console.log(e.name); }
+}
+console.log("qbt", /a{10001}(?=b)/.test("a".repeat(10001) + "b"), /a{0,10001}(?=b)/.test("a".repeat(10001) + "b"), /a{10001}(?=b)/.test("a"));
+for (const p of ["a{2,1}", "a**"]) {
+  try { new RegExp(p); console.log("ok"); } catch (e) { console.log(e.name); }
+}
+"#,
+    ),
 ];
 
 type ModFile<'a> = (&'a str, &'a str);
