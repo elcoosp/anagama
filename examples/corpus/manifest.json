@@ -504,7 +504,7 @@
       ],
       "expected_anagama": "run",
       "expected_err_substrings": [],
-      "losses": "wrappy copies own enumerable props only (no .wrapped marker — matches upstream)."
+      "losses": "wrappy copies own enumerable props only (no .wrapped marker \u2014 matches upstream)."
     },
     {
       "name": "once",
@@ -3037,7 +3037,7 @@
       "entry_bytes": 8662,
       "entry_sha256": "80e699a179d9055ed1c44f26e4173da17837005a51441f58c8ceefc54352618c",
       "node_ext": "cjs",
-      "probe_suffix": "\nconsole.log(JSON.stringify(module.exports('déjà vu')));\nconsole.log(JSON.stringify(module.exports('Æneid ñandú œuf')));\nconsole.log(JSON.stringify(module.exports('plain ascii 123')));\nconsole.log(JSON.stringify(module.exports('Crème brûlée')));\n",
+      "probe_suffix": "\nconsole.log(JSON.stringify(module.exports('d\u00e9j\u00e0 vu')));\nconsole.log(JSON.stringify(module.exports('\u00c6neid \u00f1and\u00fa \u0153uf')));\nconsole.log(JSON.stringify(module.exports('plain ascii 123')));\nconsole.log(JSON.stringify(module.exports('Cr\u00e8me br\u00fbl\u00e9e')));\n",
       "expected_node_output": [
         "\"deja vu\"",
         "\"Aeneid nandu oeuf\"",
@@ -3745,7 +3745,7 @@
       "node_ext": "cjs",
       "probe_suffix": "\nconst factory = __lib.default || __lib;\nconst re = factory();\nconsole.log(JSON.stringify('a\\u2764\\uFE0Fb'.match(re)));\nconsole.log(typeof factory);\n",
       "expected_node_output": [
-        "[\"❤️\"]",
+        "[\"\u2764\ufe0f\"]",
         "function"
       ],
       "expected_anagama": "run",
@@ -4622,7 +4622,7 @@
         "date:true"
       ],
       "expected_anagama": "run",
-      "losses": "Load-time Err: TypeError 'callee' is a poisoned accessor (strict) — execution now passes the former TDZ fatal via catchable TDZ throws (Batch PAH2) and reaches the poisoned-accessor site."
+      "losses": "Load-time Err: TypeError 'callee' is a poisoned accessor (strict) \u2014 execution now passes the former TDZ fatal via catchable TDZ throws (Batch PAH2) and reaches the poisoned-accessor site."
     },
     {
       "name": "is-integer",
@@ -5253,7 +5253,7 @@
       ],
       "expected_anagama": "run",
       "expected_err_substrings": [],
-      "losses": "Function predicate over Object.prototype.toString tags (scouted round 23; generator/class inputs untested under Anagama — parse subset). Runs byte-identical in D0."
+      "losses": "Function predicate over Object.prototype.toString tags (scouted round 23; generator/class inputs untested under Anagama \u2014 parse subset). Runs byte-identical in D0."
     },
     {
       "name": "is-plain-obj",
@@ -5742,7 +5742,7 @@
       "entry_bytes": 1764,
       "entry_sha256": "1ca2641780f6e4124c5618864ba89b4d25f5d5d1d4c7f70cb2fd6c05cd25dadc",
       "node_ext": "cjs",
-      "probe_suffix": "const __lib = module.exports;\nconsole.log('leven:kitten-sitting:' + __lib('kitten', 'sitting'));\nconsole.log('leven:empty-abc:' + __lib('', 'abc'));\nconsole.log('leven:same:' + __lib('hello', 'hello'));\nconsole.log('leven:unicode:' + __lib('héllo', 'hello'));\n",
+      "probe_suffix": "const __lib = module.exports;\nconsole.log('leven:kitten-sitting:' + __lib('kitten', 'sitting'));\nconsole.log('leven:empty-abc:' + __lib('', 'abc'));\nconsole.log('leven:same:' + __lib('hello', 'hello'));\nconsole.log('leven:unicode:' + __lib('h\u00e9llo', 'hello'));\n",
       "expected_node_output": [
         "leven:kitten-sitting:3",
         "leven:empty-abc:3",
@@ -5780,7 +5780,7 @@
         "lp:zero:005",
         "lp:default:   abc",
         "lp:longer:abcdef",
-        "lp:unicode:☃☃x"
+        "lp:unicode:\u2603\u2603x"
       ],
       "expected_anagama": "run"
     },
@@ -5840,7 +5840,7 @@
       "entry_bytes": 3566,
       "entry_sha256": "8450a98f18b8a24ed088d07d64c5134896e54079757f783945054167a9d2e75e",
       "node_ext": "cjs",
-      "probe_suffix": "const __lib = module.exports;\nconsole.log('crc:str:' + __lib.str('hello'));\nconsole.log('crc:empty:' + __lib.str(''));\nconsole.log('crc:unicode:' + __lib.str('héllo'));\n",
+      "probe_suffix": "const __lib = module.exports;\nconsole.log('crc:str:' + __lib.str('hello'));\nconsole.log('crc:empty:' + __lib.str(''));\nconsole.log('crc:unicode:' + __lib.str('h\u00e9llo'));\n",
       "expected_node_output": [
         "crc:str:907060870",
         "crc:empty:0",
@@ -5893,8 +5893,8 @@
       "probe_suffix": "const __lib = module.exports;\nconst splitter = new __lib();\nconst s = 'a\\u0301b\\u{1F469}\\u200D\\u{1F469}\\u{1F3FB}c';\nconst graphemes = splitter.splitGraphemes(s);\nconsole.log('gs:count:' + graphemes.length);\nconsole.log('gs:items:' + JSON.stringify(graphemes));\nconst it = splitter.iterateGraphemes('e\\u0301\\u{1F1EB}\\u{1F1F7}');\nconst collected = [];\nlet step;\nwhile (!(step = it.next()).done) { collected.push(step.value); }\nconsole.log('gs:iterate:' + JSON.stringify(collected));\n",
       "expected_node_output": [
         "gs:count:4",
-        "gs:items:[\"á\",\"b\",\"👩‍👩🏻\",\"c\"]",
-        "gs:iterate:[\"é\",\"🇫🇷\"]"
+        "gs:items:[\"a\u0301\",\"b\",\"\ud83d\udc69\u200d\ud83d\udc69\ud83c\udffb\",\"c\"]",
+        "gs:iterate:[\"e\u0301\",\"\ud83c\uddeb\ud83c\uddf7\"]"
       ],
       "expected_anagama": "run"
     },
@@ -7179,7 +7179,7 @@
       "entry_bytes": 9191,
       "entry_sha256": "307d6f0a2edfcf258689d68af4eb8d4c270a28441cda20e5a35da28899d3cd65",
       "node_ext": "js",
-      "probe_suffix": "\nconsole.log(module.exports.remove(\"Héllo Wörld\"));\n",
+      "probe_suffix": "\nconsole.log(module.exports.remove(\"H\u00e9llo W\u00f6rld\"));\n",
       "expected_node_output": [
         "Hello World"
       ],
@@ -7286,7 +7286,7 @@
       "entry_bytes": 12229,
       "entry_sha256": "82cb2fa400c52c89608c52cafd338fc699c89d03ff050e5602b3ea2b14bdb101",
       "node_ext": "js",
-      "probe_suffix": "\nconst e = module.exports;\nconsole.log(e.eastAsianWidth(\"A\"));\nconsole.log(e.eastAsianWidth(\"あ\"));\n",
+      "probe_suffix": "\nconst e = module.exports;\nconsole.log(e.eastAsianWidth(\"A\"));\nconsole.log(e.eastAsianWidth(\"\u3042\"));\n",
       "expected_node_output": [
         "Na",
         "W"
@@ -8149,11 +8149,9 @@
         "[{\"x\":1,\"self\":\"0\"}]",
         "true"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "unsupported binding pattern in for-init declarator"
-      ],
-      "losses": "Entry uses a for-init binding pattern the converter rejects (subset). Published loss: expected_err_substrings."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Flipped to run after D0 for-init destructuring support; probe output matches Node."
     },
     {
       "name": "ci-info",
@@ -8526,7 +8524,7 @@
       "probe_suffix": "\nconst fn = __lib.default || __lib;\nconsole.log(fn(\"%20%2C\"));\nconsole.log(fn(\"%E4%B8%AD\"));\nconsole.log(fn(\"%zz\"));\n",
       "expected_node_output": [
         " ,",
-        "中",
+        "\u4e2d",
         "%zz"
       ],
       "expected_anagama": "run",
@@ -8566,11 +8564,9 @@
         "false",
         "true"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "unsupported for-of left (only a binding declaration)"
-      ],
-      "losses": "D0 converter rejects `for (key of iter.keys())` (for-of left must be a binding declaration), used by the Map/Set walk."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Flipped to run after D0 for-of assignment target support; probe output matches Node."
     },
     {
       "name": "picomatch",
@@ -8609,11 +8605,9 @@
         "4",
         "-1"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "do-while with break/continue unsupported in subset"
-      ],
-      "losses": "Load-time Err in required module semver/classes/semver.js: do-while with break/continue unsupported in subset."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Flipped to run after D0 do-while break/continue support; probe output matches Node."
     },
     {
       "name": "js-tokens",
@@ -8750,7 +8744,7 @@
       "probe_suffix": "\n;(function(){\nconst he = module.exports;\nconsole.log(he.encode('<div class=\"a\">Tom & Jerry</div>'));\nconsole.log(he.decode('&lt;p&gt;caf&eacute;&lt;/p&gt;'));\nconsole.log(he.escape('\"<>&\\''));\nconsole.log(he.unescape('&quot;&lt;&gt;&amp;&#39;'));\nconsole.log(he.version);\n\n})();\n",
       "expected_node_output": [
         "&#x3C;div class=&#x22;a&#x22;&#x3E;Tom &#x26; Jerry&#x3C;/div&#x3E;",
-        "<p>café</p>",
+        "<p>caf\u00e9</p>",
         "&quot;&lt;&gt;&amp;&#x27;",
         "\"<>&'",
         "1.2.0"
@@ -8804,14 +8798,14 @@
       "entry_bytes": 12711,
       "entry_sha256": "6052a80eac47e46bd4de17ae0095e0192c336d3d7c387d292ad2176ebfc53d04",
       "node_ext": "cjs",
-      "probe_suffix": "\n;(function(){\nconst p = module.exports;\nconsole.log(p.encode('mañana'));\nconsole.log(p.decode('maana-pta'));\nconsole.log(p.toASCII('mañana.com'));\nconsole.log(p.toUnicode('xn--maana-pta.com'));\nconsole.log(p.toASCII('例え.テスト'));\nconsole.log(p.toUnicode('xn--r8jz45g.xn--zckzah'));\nconsole.log(p.version);\n\n})();\n",
+      "probe_suffix": "\n;(function(){\nconst p = module.exports;\nconsole.log(p.encode('ma\u00f1ana'));\nconsole.log(p.decode('maana-pta'));\nconsole.log(p.toASCII('ma\u00f1ana.com'));\nconsole.log(p.toUnicode('xn--maana-pta.com'));\nconsole.log(p.toASCII('\u4f8b\u3048.\u30c6\u30b9\u30c8'));\nconsole.log(p.toUnicode('xn--r8jz45g.xn--zckzah'));\nconsole.log(p.version);\n\n})();\n",
       "expected_node_output": [
         "maana-pta",
-        "mañana",
+        "ma\u00f1ana",
         "xn--maana-pta.com",
-        "mañana.com",
+        "ma\u00f1ana.com",
         "xn--r8jz45g.xn--zckzah",
-        "例え.テスト",
+        "\u4f8b\u3048.\u30c6\u30b9\u30c8",
         "2.3.1"
       ],
       "expected_anagama": "run",
@@ -8898,8 +8892,8 @@
       "node_ext": "cjs",
       "probe_suffix": "\n;(function(){\nconst he = __lib;\nconsole.log(he.decode('&lt;p&gt;caf&eacute;&lt;/p&gt;'));\nconsole.log(he.decode('&#x1F600;'));\nconsole.log(he.decodeEntity('&amp;'));\nconsole.log(he.decode('a&amp;b', {level:'html5'}));\n})();\n",
       "expected_node_output": [
-        "<p>café</p>",
-        "😀",
+        "<p>caf\u00e9</p>",
+        "\ud83d\ude00",
         "&",
         "a&b"
       ],
@@ -8999,9 +8993,9 @@
       ],
       "expected_anagama": "err",
       "expected_err_substrings": [
-        "do-while with break/continue unsupported in subset"
+        "TypeError:  is not a function"
       ],
-      "losses": "q's async scheduling loop is a do-while with break/continue, which the D0 subset rejects; the probe never resolves."
+      "losses": "Do-while break/continue now parses; load reaches runtime TypeError during async scheduling (remaining parity gap)."
     },
     {
       "name": "filter-obj",
@@ -9030,7 +9024,7 @@
       "entry_bytes": 11559,
       "entry_sha256": "5f14f0efb563db7b23efaf394339a78bced6fd5ba649f049961a65476d928af5",
       "node_ext": "cjs",
-      "probe_suffix": "\nconsole.log(module.exports(\"hello\"));\nconsole.log(module.exports(\"hello\", \"secret\"));\nconsole.log(module.exports(\"日本語\"));\n",
+      "probe_suffix": "\nconsole.log(module.exports(\"hello\"));\nconsole.log(module.exports(\"hello\", \"secret\"));\nconsole.log(module.exports(\"\u65e5\u672c\u8a9e\"));\n",
       "expected_node_output": [
         "5d41402abc4b2a76b9719d911017c592",
         "bade63863c61ed0b3165806ecd6acefc",
