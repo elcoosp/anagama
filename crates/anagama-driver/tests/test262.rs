@@ -1350,6 +1350,42 @@ const D0_CASES: &[(&str, &str)] = &[
         "const a = 0 || \"x\" || \"y\";\nconst b = \"\" || 0 || 7;\nconst c = 1 && 2 && 3;\nconst d = 0 && 2;\nconsole.log(a + \"|\" + b + \"|\" + c + \"|\" + d);\n",
     ),
     (
+        "d0-optional-field",
+        "const o = {a: {b: 3}};\nconst n = null;\nconst u = undefined;\nconsole.log(o?.a?.b);\nconsole.log(o?.missing?.x);\nconsole.log(n?.a);\nconsole.log(u?.a?.b);\nconsole.log(JSON.stringify([n?.a, u?.b, o?.a?.b]));\n",
+    ),
+    (
+        "d0-optional-computed",
+        "const o = {x: 1, y: 2};\nconst k = \"y\";\nconsole.log(o?.[k]);\nconsole.log(null?.[k]);\nlet calls = 0;\nfunction key() { calls = calls + 1; return \"x\"; }\nconst t = null;\nconsole.log(t?.[key()]);\nconsole.log(calls);\nconsole.log(o?.[key()]);\nconsole.log(calls);\n",
+    ),
+    (
+        "d0-optional-call-this",
+        "const o = {v: 41, m: function (x) { return this.v + x; }};\nconsole.log(o?.m(1));\nconsole.log(o?.m?.(2));\nconsole.log(o.m?.(3));\nconst n = null;\nconsole.log(n?.m?.(4));\nconst f = null;\nconsole.log(f?.(1));\nfunction add(a, b) { return a + b; }\nconsole.log(add?.(2, 3));\nconsole.log(o?.v);\n",
+    ),
+    (
+        "d0-optional-short-circuit",
+        "const n = null;\nfunction boom() { throw new Error(\"boom\"); }\nconsole.log(n?.b.c.d);\nconsole.log(n?.b());\nconsole.log(n?.[boom()]);\nconst o = {x: null};\ntry { console.log(o?.x.y); } catch (e) { console.log(e.name); }\nconst log = [];\nfunction side(v) { log.push(v); return v; }\nconst z = null;\nconst r = z?.[side(\"k\")](side(\"a\"));\nconsole.log(String(r));\nconsole.log(log.length);\nconsole.log(o?.x?.y);\n",
+    ),
+    (
+        "d0-optional-string-method",
+        "const s = \"route\";\nconsole.log(s?.startsWith(\"ro\"));\nconsole.log(s?.endsWith(\"zz\"));\nconst n = undefined;\nconsole.log(n?.startsWith(\"ro\"));\nconst f = s?.slice;\nconsole.log(typeof f);\n",
+    ),
+    (
+        "d0-optional-paren-call-spread",
+        "const o = {x: 7, m: function () { return this === o; }};\nconsole.log((o?.m)());\ntry { (null?.m)(); } catch (e) { console.log(e.name); }\nfunction add(a, b, c) { return a + b + c; }\nconst xs = [1, 2];\nconsole.log(add?.(...xs, 3));\nconsole.log(null?.(1));\n",
+    ),
+    (
+        "d0-nullish-coalesce",
+        "console.log(null ?? \"a\");\nconsole.log(undefined ?? \"b\");\nconsole.log(0 ?? \"c\");\nconsole.log(\"\" ?? \"d\");\nconsole.log(false ?? \"e\");\nconsole.log((0 / 0) ?? \"f\");\nconst a = null ?? 1 ?? 2;\nconst b = undefined ?? null ?? 3;\nconsole.log(a);\nconsole.log(b);\nconsole.log(String((null ?? undefined) ?? \"z\"));\n",
+    ),
+    (
+        "d0-nullish-single-eval",
+        "let calls = 0;\nfunction f(v) { calls = calls + 1; return v; }\nconsole.log(f(null) ?? f(\"x\"));\nconsole.log(calls);\ncalls = 0;\nconsole.log(f(0) ?? f(\"y\"));\nconsole.log(calls);\ncalls = 0;\nconsole.log(f(undefined) ?? f(false));\nconsole.log(calls);\n",
+    ),
+    (
+        "d0-optional-nullish-mix",
+        "const o = {a: {b: 0}};\nconsole.log(o?.a?.b ?? 9);\nconsole.log(o?.z?.b ?? 9);\nconst n = null;\nconsole.log(n?.a.b ?? 7);\nlet x = null;\nx ??= 5;\nconsole.log(x);\nx ??= 9;\nconsole.log(x);\n",
+    ),
+    (
         "d0-arr-lastindexof",
         "const a = [1, 2, 1, 3];\nconsole.log(a.lastIndexOf(1));\nconsole.log(a.lastIndexOf(1, 1));\nconsole.log(a.lastIndexOf(1, 0/0));\nconsole.log(a.lastIndexOf(9));\n",
     ),

@@ -137,6 +137,34 @@ pub fn emit_expr(e: &Expr) -> String {
             if *and { "&&" } else { "||" },
             emit_expr(right)
         ),
+        Expr::Nullish { left, right } => {
+            format!("({} ?? {})", emit_expr(left), emit_expr(right))
+        }
+        Expr::OptionalChain { base, steps } => {
+            let mut s = emit_expr(base);
+            for st in steps {
+                match st {
+                    anagama_syntax::ChainStep::Field { name, optional, .. } => {
+                        s.push_str(if *optional { "?." } else { "." });
+                        s.push_str(name);
+                    }
+                    anagama_syntax::ChainStep::Index {
+                        index, optional, ..
+                    } => {
+                        s.push_str(if *optional { "?.[" } else { "[" });
+                        s.push_str(&emit_expr(index));
+                        s.push(']');
+                    }
+                    anagama_syntax::ChainStep::Call { args, optional, .. } => {
+                        s.push_str(if *optional { "?.(" } else { "(" });
+                        let xs: Vec<String> = args.iter().map(emit_expr).collect();
+                        s.push_str(&xs.join(", "));
+                        s.push(')');
+                    }
+                }
+            }
+            s
+        }
         Expr::FnExpr {
             params,
             body,
@@ -372,7 +400,17 @@ pub fn contains_type_cast(m: &SyntaxModule) -> bool {
             Expr::ObjectLit(fs) => fs.iter().any(|(_, v)| expr(v)),
             Expr::ArrayLit(es) => es.iter().any(expr),
             Expr::Ternary(a, b, c) => expr(a) || expr(b) || expr(c),
-            Expr::Logical { left, right, .. } => expr(left) || expr(right),
+            Expr::Logical { left, right, .. } | Expr::Nullish { left, right } => {
+                expr(left) || expr(right)
+            }
+            Expr::OptionalChain { base, steps } => {
+                expr(base)
+                    || steps.iter().any(|st| match st {
+                        anagama_syntax::ChainStep::Field { .. } => false,
+                        anagama_syntax::ChainStep::Index { index, .. } => expr(index),
+                        anagama_syntax::ChainStep::Call { args, .. } => args.iter().any(expr),
+                    })
+            }
             Expr::Sequence(es) => es.iter().any(expr),
             Expr::FnExpr { body, .. } => body.iter().any(stmt),
             Expr::IncDec { .. } => false,

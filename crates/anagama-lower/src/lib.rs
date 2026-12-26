@@ -1277,7 +1277,7 @@ impl<'a> FnLower<'a> {
                     Ty::Union(vec![ta, tb])
                 }
             }
-            Expr::Logical { left, right, .. } => {
+            Expr::Logical { left, right, .. } | Expr::Nullish { left, right } => {
                 let tl = self.infer(env, left);
                 let tr = self.infer(env, right);
                 if tl == tr {
@@ -1286,6 +1286,7 @@ impl<'a> FnLower<'a> {
                     Ty::Union(vec![tl, tr])
                 }
             }
+            Expr::OptionalChain { .. } => Ty::Any,
             Expr::Spread(_) => Ty::Any,
             // Batch PU2: member inc/dec yields the element/field type.
             Expr::IncDecMember { obj, key, .. } => match key {
@@ -1985,6 +1986,12 @@ impl<'a> FnLower<'a> {
             Expr::Ternary(c, t, f) => self.lower_ternary(env, c, t, f, expected),
             Expr::Logical { and, left, right } => {
                 self.lower_logical(env, *and, left, right, expected)
+            }
+            Expr::Nullish { .. } => Err(
+                "nullish coalescing unsupported in sealed tier (D0 only)".into(),
+            ),
+            Expr::OptionalChain { .. } => {
+                Err("optional chaining unsupported in sealed tier (D0 only)".into())
             }
             Expr::Call(callee, args) => self.lower_call(env, callee, args),
             Expr::Member(obj, field) => {
@@ -5716,9 +5723,23 @@ pub fn scan_assigned(stmts: &[Stmt]) -> Vec<String> {
                 expr(b, out);
                 expr(c, out);
             }
-            Expr::Logical { left, right, .. } => {
+            Expr::Logical { left, right, .. } | Expr::Nullish { left, right } => {
                 expr(left, out);
                 expr(right, out);
+            }
+            Expr::OptionalChain { base, steps } => {
+                expr(base, out);
+                for st in steps {
+                    match st {
+                        anagama_syntax::ChainStep::Field { .. } => {}
+                        anagama_syntax::ChainStep::Index { index, .. } => expr(index, out),
+                        anagama_syntax::ChainStep::Call { args, .. } => {
+                            for a in args {
+                                expr(a, out);
+                            }
+                        }
+                    }
+                }
             }
             Expr::Sequence(es) => {
                 for e in es {
@@ -5873,9 +5894,25 @@ fn scan_undef_expr(e: &Expr, has_cp: &mut bool, calls: &mut BTreeSet<String>) {
             scan_undef_expr(a, has_cp, calls);
             scan_undef_expr(b, has_cp, calls);
         }
-        Expr::Logical { left, right, .. } => {
+        Expr::Logical { left, right, .. } | Expr::Nullish { left, right } => {
             scan_undef_expr(left, has_cp, calls);
             scan_undef_expr(right, has_cp, calls);
+        }
+        Expr::OptionalChain { base, steps } => {
+            scan_undef_expr(base, has_cp, calls);
+            for st in steps {
+                match st {
+                    anagama_syntax::ChainStep::Field { .. } => {}
+                    anagama_syntax::ChainStep::Index { index, .. } => {
+                        scan_undef_expr(index, has_cp, calls)
+                    }
+                    anagama_syntax::ChainStep::Call { args, .. } => {
+                        for a in args {
+                            scan_undef_expr(a, has_cp, calls);
+                        }
+                    }
+                }
+            }
         }
         Expr::FnExpr { body, defaults, .. } => {
             for d in defaults.iter().flatten() {
@@ -6012,9 +6049,10 @@ fn expr_maybe_undef(e: &Expr, fns: &BTreeSet<String>, names: &BTreeSet<String>) 
         Expr::Ternary(_, a, b) => {
             expr_maybe_undef(a, fns, names) || expr_maybe_undef(b, fns, names)
         }
-        Expr::Logical { left, right, .. } => {
+        Expr::Logical { left, right, .. } | Expr::Nullish { left, right } => {
             expr_maybe_undef(left, fns, names) || expr_maybe_undef(right, fns, names)
         }
+        Expr::OptionalChain { base, .. } => expr_maybe_undef(base, fns, names),
         Expr::TypeCast(a, _) => expr_maybe_undef(a, fns, names),
         _ => false,
     }
@@ -6106,9 +6144,25 @@ fn taint_scan_expr(
             taint_scan_expr(a, sigs, fns, names, param_fns, changed);
             taint_scan_expr(b, sigs, fns, names, param_fns, changed);
         }
-        Expr::Logical { left, right, .. } => {
+        Expr::Logical { left, right, .. } | Expr::Nullish { left, right } => {
             taint_scan_expr(left, sigs, fns, names, param_fns, changed);
             taint_scan_expr(right, sigs, fns, names, param_fns, changed);
+        }
+        Expr::OptionalChain { base, steps } => {
+            taint_scan_expr(base, sigs, fns, names, param_fns, changed);
+            for st in steps {
+                match st {
+                    anagama_syntax::ChainStep::Field { .. } => {}
+                    anagama_syntax::ChainStep::Index { index, .. } => {
+                        taint_scan_expr(index, sigs, fns, names, param_fns, changed)
+                    }
+                    anagama_syntax::ChainStep::Call { args, .. } => {
+                        for a in args {
+                            taint_scan_expr(a, sigs, fns, names, param_fns, changed);
+                        }
+                    }
+                }
+            }
         }
         Expr::FnExpr { body, defaults, .. } => {
             for d in defaults.iter().flatten() {
@@ -6764,9 +6818,23 @@ fn free_expr(e: &Expr, bound: &mut Vec<String>, free: &mut Vec<String>) {
             free_expr(b, bound, free);
             free_expr(c, bound, free);
         }
-        Expr::Logical { left, right, .. } => {
+        Expr::Logical { left, right, .. } | Expr::Nullish { left, right } => {
             free_expr(left, bound, free);
             free_expr(right, bound, free);
+        }
+        Expr::OptionalChain { base, steps } => {
+            free_expr(base, bound, free);
+            for st in steps {
+                match st {
+                    anagama_syntax::ChainStep::Field { .. } => {}
+                    anagama_syntax::ChainStep::Index { index, .. } => free_expr(index, bound, free),
+                    anagama_syntax::ChainStep::Call { args, .. } => {
+                        for a in args {
+                            free_expr(a, bound, free);
+                        }
+                    }
+                }
+            }
         }
         Expr::LogicalAssign { target, value, .. } | Expr::AssignVal(target, value) => {
             free_expr(target, bound, free);
@@ -6972,9 +7040,25 @@ fn captured_by_nested(params: &[String], body: &[Stmt]) -> BTreeSet<String> {
                 scan_expr(b, own, caps);
                 scan_expr(c, own, caps);
             }
-            Expr::Logical { left, right, .. } => {
+            Expr::Logical { left, right, .. } | Expr::Nullish { left, right } => {
                 scan_expr(left, own, caps);
                 scan_expr(right, own, caps);
+            }
+            Expr::OptionalChain { base, steps } => {
+                scan_expr(base, own, caps);
+                for st in steps {
+                    match st {
+                        anagama_syntax::ChainStep::Field { .. } => {}
+                        anagama_syntax::ChainStep::Index { index, .. } => {
+                            scan_expr(index, own, caps)
+                        }
+                        anagama_syntax::ChainStep::Call { args, .. } => {
+                            for a in args {
+                                scan_expr(a, own, caps);
+                            }
+                        }
+                    }
+                }
             }
             Expr::LogicalAssign { target, value, .. } | Expr::AssignVal(target, value) => {
                 scan_expr(target, own, caps);

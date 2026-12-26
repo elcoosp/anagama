@@ -129,6 +129,33 @@ pub enum MemberKey {
     Index(Box<Expr>),
 }
 
+/// One step of an optional chain (`a?.b`, `a?.[k]`, `a?.()`,
+/// plus the regular `.b` / `[k]` / `()` links that follow an
+/// optional link before the chain ends).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ChainStep {
+    /// `.name` / `?.name`. `keep_recv` preserves the receiver
+    /// below the property value for an immediately following call
+    /// (`obj?.m()` keeps `obj` as `this`).
+    Field {
+        name: String,
+        optional: bool,
+        keep_recv: bool,
+    },
+    /// `[idx]` / `?.[idx]`.
+    Index {
+        index: Box<Expr>,
+        optional: bool,
+        keep_recv: bool,
+    },
+    /// `(args)` / `?.(args)`.
+    Call {
+        args: Vec<Expr>,
+        optional: bool,
+        has_recv: bool,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Expr {
     Num(f64),
@@ -213,6 +240,19 @@ pub enum Expr {
         and: bool,
         left: Box<Expr>,
         right: Box<Expr>,
+    },
+    /// `left ?? right` (nullish coalescing): keeps `left` unless it
+    /// is null/undefined, otherwise evaluates `right`.
+    Nullish {
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
+    /// Optional chain `base?.a.b(...)`: a chain of member/index/call
+    /// steps where any `optional` step short-circuits the remaining
+    /// chain to `undefined` when its receiver is nullish.
+    OptionalChain {
+        base: Box<Expr>,
+        steps: Vec<ChainStep>,
     },
     /// Function expression / arrow: params (names only) + body statements.
     /// Concise arrow bodies become a synthetic single Return.
@@ -1817,6 +1857,15 @@ fn expr_has_tla(e: &Expr) -> bool {
             expr_has_tla(a) || expr_has_tla(b)
         }
         Expr::Logical { left, right, .. } => expr_has_tla(left) || expr_has_tla(right),
+        Expr::Nullish { left, right } => expr_has_tla(left) || expr_has_tla(right),
+        Expr::OptionalChain { base, steps } => {
+            expr_has_tla(base)
+                || steps.iter().any(|st| match st {
+                    ChainStep::Field { .. } => false,
+                    ChainStep::Index { index, .. } => expr_has_tla(index),
+                    ChainStep::Call { args, .. } => args.iter().any(expr_has_tla),
+                })
+        }
         Expr::LogicalAssign { target, value, .. } => expr_has_tla(target) || expr_has_tla(value),
         Expr::Ternary(a, b, c) => expr_has_tla(a) || expr_has_tla(b) || expr_has_tla(c),
         Expr::UnaryNeg(x)
@@ -1968,6 +2017,40 @@ fn replace_awaits_expr(e: &Expr, temp: &str, found: &mut Vec<Expr>) -> Expr {
             left: Box::new(replace_awaits_expr(left, temp, found)),
             right: Box::new(replace_awaits_expr(right, temp, found)),
         },
+        Expr::Nullish { left, right } => Expr::Nullish {
+            left: Box::new(replace_awaits_expr(left, temp, found)),
+            right: Box::new(replace_awaits_expr(right, temp, found)),
+        },
+        Expr::OptionalChain { base, steps } => Expr::OptionalChain {
+            base: Box::new(replace_awaits_expr(base, temp, found)),
+            steps: steps
+                .iter()
+                .map(|st| match st {
+                    ChainStep::Field { .. } => st.clone(),
+                    ChainStep::Index {
+                        index,
+                        optional,
+                        keep_recv,
+                    } => ChainStep::Index {
+                        index: Box::new(replace_awaits_expr(index, temp, found)),
+                        optional: *optional,
+                        keep_recv: *keep_recv,
+                    },
+                    ChainStep::Call {
+                        args,
+                        optional,
+                        has_recv,
+                    } => ChainStep::Call {
+                        args: args
+                            .iter()
+                            .map(|a| replace_awaits_expr(a, temp, found))
+                            .collect(),
+                        optional: *optional,
+                        has_recv: *has_recv,
+                    },
+                })
+                .collect(),
+        },
         other => other.clone(),
     }
 }
@@ -1997,6 +2080,17 @@ fn expr_await_in_branch(e: &Expr) -> bool {
         }
         Expr::Logical { left, right, .. } => {
             expr_contains_await(right) || expr_await_in_branch(left) || expr_await_in_branch(right)
+        }
+        Expr::Nullish { left, right } => {
+            expr_contains_await(right) || expr_await_in_branch(left) || expr_await_in_branch(right)
+        }
+        Expr::OptionalChain { base, steps } => {
+            expr_await_in_branch(base)
+                || steps.iter().any(|st| match st {
+                    ChainStep::Field { .. } => false,
+                    ChainStep::Index { index, .. } => expr_await_in_branch(index),
+                    ChainStep::Call { args, .. } => args.iter().any(expr_await_in_branch),
+                })
         }
         Expr::BinOp(_, a, b) => expr_await_in_branch(a) || expr_await_in_branch(b),
         Expr::UnaryNeg(x)
@@ -2795,6 +2889,22 @@ fn normalize_await_expr(
             out.push(Stmt {
                 id: ctx.id(),
                 kind: StmtKind::If { cond: l, then, els },
+            });
+        }
+        Expr::Nullish { left, right } => {
+            let l = normalize_await_child(ctx, *left, out, frame)?;
+            let mut then = Vec::new();
+            let mut els = Vec::new();
+            normalize_await_expr(ctx, *right, &mut then, result, frame)?;
+            els.push(assign_to(ctx, Expr::Ident(result.to_string()), l.clone()));
+            let cond = Expr::BinOp(
+                BinOpKind::LooseEq,
+                Box::new(l),
+                Box::new(Expr::Ident("null".to_string())),
+            );
+            out.push(Stmt {
+                id: ctx.id(),
+                kind: StmtKind::If { cond, then, els },
             });
         }
         Expr::BinOp(op, a, b) => {
@@ -9654,9 +9764,23 @@ fn rewrite_this_expr(e: &mut Expr, name: &str) {
             rewrite_this_expr(b, name);
             rewrite_this_expr(c, name);
         }
-        Expr::Logical { left, right, .. } => {
+        Expr::Logical { left, right, .. } | Expr::Nullish { left, right } => {
             rewrite_this_expr(left, name);
             rewrite_this_expr(right, name);
+        }
+        Expr::OptionalChain { base, steps } => {
+            rewrite_this_expr(base, name);
+            for st in steps.iter_mut() {
+                match st {
+                    ChainStep::Field { .. } => {}
+                    ChainStep::Index { index, .. } => rewrite_this_expr(index, name),
+                    ChainStep::Call { args, .. } => {
+                        for a in args.iter_mut() {
+                            rewrite_this_expr(a, name);
+                        }
+                    }
+                }
+            }
         }
         _ => {}
     }
@@ -9929,11 +10053,9 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
         }
         Expression::LogicalExpression(l) => match l.operator {
             LogicalOperator::And | LogicalOperator::Or => logical_chain(ctx, l),
-            LogicalOperator::Coalesce => {
-                ctx.err("?? unsupported in M1 subset");
-                None
-            }
+            LogicalOperator::Coalesce => nullish_chain(ctx, l),
         },
+        Expression::ChainExpression(c) => convert_chain_element(ctx, &c.expression),
         Expression::AwaitExpression(a) => {
             Some(Expr::Await(Box::new(convert_expr(ctx, &a.argument)?)))
         }
@@ -10961,6 +11083,123 @@ pub(crate) fn convert_concise(ctx: &mut Ctx, body: &ArrowFunctionBody<'_>) -> Op
 /// grapheme-splitter's long `cp === a || cp === b || ...` chains took
 /// 63 s to load) and every operand appears exactly ONCE, so `f() || 2`
 /// calls f once.
+fn nullish_chain(ctx: &mut Ctx, l: &LogicalExpression<'_>) -> Option<Expr> {
+    fn flatten<'a>(e: &'a Expression<'a>, out: &mut Vec<&'a Expression<'a>>) {
+        if let Expression::LogicalExpression(inner) = e
+            && inner.operator == LogicalOperator::Coalesce
+        {
+            flatten(&inner.left, out);
+            flatten(&inner.right, out);
+        } else {
+            out.push(e);
+        }
+    }
+    let mut operands: Vec<&Expression> = Vec::new();
+    flatten(&l.left, &mut operands);
+    flatten(&l.right, &mut operands);
+    let mut converted = Vec::with_capacity(operands.len());
+    for e in operands {
+        converted.push(convert_expr(ctx, e)?);
+    }
+    let mut acc = converted.pop()?;
+    while let Some(x) = converted.pop() {
+        acc = Expr::Nullish {
+            left: Box::new(x),
+            right: Box::new(acc),
+        };
+    }
+    Some(acc)
+}
+
+/// Convert the outer node of an oxc `ChainExpression` into our
+/// optional-chain form, folding the nested member/call links into a
+/// base plus an ordered step list.
+fn convert_chain_element(ctx: &mut Ctx, el: &ChainElement<'_>) -> Option<Expr> {
+    let (base, steps) = match el {
+        ChainElement::CallExpression(c) => chain_parts_call(ctx, c)?,
+        ChainElement::StaticMemberExpression(m) => chain_parts_static(ctx, m)?,
+        ChainElement::ComputedMemberExpression(m) => chain_parts_computed(ctx, m)?,
+        ChainElement::PrivateFieldExpression(_) => {
+            ctx.err("optional private field access unsupported");
+            return None;
+        }
+        ChainElement::TSNonNullExpression(_) => {
+            ctx.err("optional chain with non-null assertion unsupported");
+            return None;
+        }
+    };
+    Some(Expr::OptionalChain {
+        base: Box::new(base),
+        steps,
+    })
+}
+
+fn chain_parts_expr(ctx: &mut Ctx, e: &Expression<'_>) -> Option<(Expr, Vec<ChainStep>)> {
+    match e {
+        Expression::StaticMemberExpression(m) => chain_parts_static(ctx, m),
+        Expression::ComputedMemberExpression(m) => chain_parts_computed(ctx, m),
+        Expression::CallExpression(c) => chain_parts_call(ctx, c),
+        Expression::PrivateFieldExpression(_) => {
+            ctx.err("optional chain over private field unsupported");
+            None
+        }
+        other => Some((convert_expr(ctx, other)?, Vec::new())),
+    }
+}
+
+fn chain_parts_static<'a>(
+    ctx: &mut Ctx,
+    m: &'a StaticMemberExpression<'a>,
+) -> Option<(Expr, Vec<ChainStep>)> {
+    let (base, mut steps) = chain_parts_expr(ctx, &m.object)?;
+    steps.push(ChainStep::Field {
+        name: m.property.name.to_string(),
+        optional: m.optional,
+        keep_recv: false,
+    });
+    Some((base, steps))
+}
+
+fn chain_parts_computed<'a>(
+    ctx: &mut Ctx,
+    m: &'a ComputedMemberExpression<'a>,
+) -> Option<(Expr, Vec<ChainStep>)> {
+    let (base, mut steps) = chain_parts_expr(ctx, &m.object)?;
+    let idx = convert_expr(ctx, &m.expression)?;
+    steps.push(ChainStep::Index {
+        index: Box::new(idx),
+        optional: m.optional,
+        keep_recv: false,
+    });
+    Some((base, steps))
+}
+
+fn chain_parts_call<'a>(
+    ctx: &mut Ctx,
+    c: &'a CallExpression<'a>,
+) -> Option<(Expr, Vec<ChainStep>)> {
+    let has_recv = matches!(
+        &c.callee,
+        Expression::StaticMemberExpression(_)
+            | Expression::ComputedMemberExpression(_)
+            | Expression::PrivateFieldExpression(_)
+    );
+    let (base, mut steps) = chain_parts_expr(ctx, &c.callee)?;
+    if has_recv
+        && let Some(ChainStep::Field { keep_recv, .. } | ChainStep::Index { keep_recv, .. }) =
+            steps.last_mut()
+    {
+        *keep_recv = true;
+    }
+    let args = convert_call_args(ctx, &c.arguments)?;
+    steps.push(ChainStep::Call {
+        args,
+        optional: c.optional,
+        has_recv,
+    });
+    Some((base, steps))
+}
+
 fn logical_chain(ctx: &mut Ctx, l: &LogicalExpression<'_>) -> Option<Expr> {
     fn flatten<'a>(e: &'a Expression<'a>, op: LogicalOperator, out: &mut Vec<&'a Expression<'a>>) {
         if let Expression::LogicalExpression(inner) = e
