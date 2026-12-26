@@ -3115,11 +3115,12 @@
       "expected_node_output": [
         "hello fred!"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "SyntaxError: unsupported statement at span"
-      ],
-      "losses": "Load-time Err after Function-constructor coercion fix: lodash.template compiles a with-statement body, which the D0 converter rejects (unsupported statement)."
+      "expected_anagama": "diff",
+      "expected_err_substrings": [],
+      "losses": "Runs after D0 with/eval support but diverges: lodash template interpolation returns the object literal instead of rendering \"hello fred!\" (with-scope/eval binding remains incomplete).",
+      "expected_anagama_output": [
+        "{ user: 'fred' }"
+      ]
     },
     {
       "name": "lodash.result",

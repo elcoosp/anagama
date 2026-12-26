@@ -61,6 +61,19 @@ pub fn emit_expr(e: &Expr) -> String {
         Expr::UnaryNeg(x) => format!("(-{})", emit_expr(x)),
         Expr::UnaryPlus(x) => format!("(+{})", emit_expr(x)),
         Expr::UnaryNot(x) => format!("(!{})", emit_expr(x)),
+        Expr::WithRef { fallback, .. } => emit_expr(fallback),
+        Expr::WithUpdate {
+            target,
+            delta,
+            prefix,
+        } => {
+            let op = if *delta >= 0.0 { "++" } else { "--" };
+            if *prefix {
+                format!("{op}{}", emit_expr(target))
+            } else {
+                format!("{}{op}", emit_expr(target))
+            }
+        }
         Expr::IncDec {
             name,
             delta,
@@ -252,6 +265,11 @@ pub fn emit_stmts(stmts: &[Stmt], indent: usize, out: &mut String) {
     let pad = "  ".repeat(indent);
     for s in stmts {
         match &s.kind {
+            StmtKind::With { obj, body, .. } => {
+                out.push_str(&format!("{pad}with ({}) {{\n", emit_expr(obj)));
+                emit_stmts(body, indent + 1, out);
+                out.push_str(&format!("{pad}}}\n"));
+            }
             StmtKind::VarDecl { name, init, .. } => {
                 out.push_str(&format!("{pad}let {name} = {};\n", emit_expr(init)))
             }

@@ -284,6 +284,12 @@ pub enum ByteInst {
         shape: u32,
     },
     FieldGet(String),
+    /// ToObject for `with` entry: pop value; nullish throws catchable
+    /// TypeError; primitives box. Pushes the object view.
+    WithObject,
+    /// `with` environment HasBinding check: pop object, push Bool.
+    /// Honors prototype/proxy HasProperty and @@unscopables.
+    WithHas(String),
     FieldSet(String),
     FieldSetKeep(String),
     DeleteField(String),
@@ -296,6 +302,12 @@ pub enum ByteInst {
     /// with same-named caller locals/globals (reads; writes to
     /// seeded copies do not write back — documented subset).
     Eval,
+    /// Direct eval lexically inside one or more `with` bodies:
+    /// `withs` are the current frame's with-object local slots, applied
+    /// outermost-first as with environments around the eval source.
+    EvalWith {
+        withs: Vec<u32>,
+    },
     /// `require(spec)` (Batch FR): loads a CJS/relative module
     /// via the host, executes it with isolated globals, pushes
     /// its `module.exports`.
@@ -566,6 +578,9 @@ struct Lower {
     stmt_locs: Rc<std::collections::HashMap<u32, u32>>,
     /// `(bytecode pc, 1-based source line)` starts for this function.
     lines: Vec<(u32, u32)>,
+    /// Lexically enclosing `with` object locals (outermost first) for
+    /// direct eval scoping inside the body.
+    with_active: Vec<String>,
 }
 
 struct LoopCtx {
@@ -739,6 +754,7 @@ impl Lower {
                 StmtKind::Labeled { body, .. } => {
                     Self::collect_var_names(std::slice::from_ref(body.as_ref()), out)
                 }
+                StmtKind::With { body, .. } => Self::collect_var_names(body, out),
                 _ => {}
             }
         }
@@ -787,6 +803,12 @@ impl Lower {
                     Self::collect_locals(std::slice::from_ref(body.as_ref()), locals)
                 }
                 StmtKind::FnDecl { name, body, .. } => {
+                    if !locals.contains(name) {
+                        locals.push(name.clone());
+                    }
+                    Self::collect_locals(body, locals);
+                }
+                StmtKind::With { name, body, .. } => {
                     if !locals.contains(name) {
                         locals.push(name.clone());
                     }
@@ -973,6 +995,7 @@ impl Lower {
             source_spans: self.source_spans.clone(),
             stmt_locs: self.stmt_locs.clone(),
             lines: Vec::new(),
+            with_active: self.with_active.clone(),
         };
         if let Some(loc) = entry_loc {
             sub.record_line(loc.line);
@@ -1052,6 +1075,127 @@ impl Lower {
         captures
     }
 
+    fn emit_typeof_inner(&mut self, inner: &Expr) {
+        // `typeof exports` follows the CJS local alias, which can
+        // be reassigned to any value.
+        if let Expr::Ident(n) = inner
+            && n == "exports"
+            && self.global_slot("exports").is_none()
+            && !self.locals.iter().any(|x| x == n)
+            && !self.fn_index.contains_key("exports")
+        {
+            self.emit(ByteInst::LoadExports);
+            self.emit(ByteInst::Typeof);
+            return;
+        }
+        // typeof on a bare pseudo-global/builtin name is
+        // static: the converter keeps the load for names it
+        // considers defined (require, module, Math, ...),
+        // but most have no Ident lowering and would THROW a
+        // TDZ ReferenceError at the load (require in UMD
+        // guards). Locals/globals still load (real TDZ
+        // semantics); everything else answers statically.
+        if let Expr::Ident(n) = inner
+            && !self.locals.iter().any(|x| x == n)
+            && !self.declared.iter().any(|x| x == n)
+            && self.global_slot(n).is_none()
+            && !self.fn_index.contains_key(n)
+            && !(n == "arguments" && !self.in_arrow)
+        {
+            let s = match n.as_str() {
+                "module" | "exports" | "Math" | "JSON" | "console" | "process" | "global"
+                | "globalThis" | "crypto" | "Reflect" | "null" => Some("object"),
+                "undefined" => Some("undefined"),
+                "NaN" | "Infinity" => Some("number"),
+                "Number"
+                | "Array"
+                | "isFinite"
+                | "isNaN"
+                | "parseFloat"
+                | "parseInt"
+                | "encodeURIComponent"
+                | "decodeURIComponent"
+                | "encodeURI"
+                | "decodeURI"
+                | "String"
+                | "Object"
+                | "Error"
+                | "EvalError"
+                | "AggregateError"
+                | "TypeError"
+                | "RangeError"
+                | "SyntaxError"
+                | "ReferenceError"
+                | "URIError"
+                | "Boolean"
+                | "BigInt"
+                | "Promise"
+                | "queueMicrotask"
+                | "structuredClone"
+                | "Uint8Array"
+                | "Int8Array"
+                | "Uint8ClampedArray"
+                | "Int16Array"
+                | "Uint16Array"
+                | "Int32Array"
+                | "Uint32Array"
+                | "Float16Array"
+                | "Float32Array"
+                | "Float64Array"
+                | "BigInt64Array"
+                | "BigUint64Array"
+                | "DataView"
+                | "escape"
+                | "unescape"
+                | "setTimeout"
+                | "setImmediate"
+                | "clearImmediate"
+                | "clearTimeout"
+                | "setInterval"
+                | "clearInterval"
+                | "RegExp"
+                | "Buffer"
+                | "Map"
+                | "Set"
+                | "WeakMap"
+                | "WeakSet"
+                | "WeakRef"
+                | "Iterator"
+                | "FinalizationRegistry"
+                | "Function"
+                | "Date"
+                | "Symbol"
+                | "ArrayBuffer"
+                | "Proxy"
+                | "TextEncoder"
+                | "TextDecoder"
+                | "atob"
+                | "btoa"
+                | "AbortController"
+                | "AbortSignal"
+                | "EventTarget"
+                | "Event"
+                | "URL"
+                | "URLSearchParams"
+                | "eval"
+                | "require"
+                | "performance" => Some("function"),
+                _ => None,
+            };
+            if let Some(s) = s {
+                self.emit(ByteInst::ConstStr(s.to_string()));
+            } else {
+                self.emit(ByteInst::GlobalTypeof(n.clone()));
+            }
+            return;
+        }
+        if matches!(inner, Expr::WithRef { .. }) {
+            self.emit_with_read_expr(inner, true);
+        } else {
+            self.expr(inner);
+            self.emit(ByteInst::Typeof);
+        }
+    }
     fn is_unresolved_global(&self, n: &str) -> bool {
         !(n == "arguments" && !self.in_arrow)
             && self.global_slot(n).is_none()
@@ -1077,6 +1221,89 @@ impl Lower {
         } else {
             let i = self.local(n);
             self.emit(ByteInst::StoreLocal(i));
+        }
+    }
+    fn fresh_tmp(&mut self, tag: &str) -> u32 {
+        let name = format!("__{tag}_{}", self.tmp_seq);
+        self.tmp_seq += 1;
+        self.local(&name)
+    }
+    /// Compile a `with` lookup read: check the synthetic object local
+    /// first; on a miss evaluate the fallback (lexical or next with).
+    fn emit_with_read(&mut self, name: &str, obj: &str, fallback: &Expr, typeof_mode: bool) {
+        self.emit_load_ident(obj);
+        self.emit(ByteInst::WithHas(name.to_string()));
+        let jf = self.emit(ByteInst::JumpIfFalse(u32::MAX));
+        self.emit_load_ident(obj);
+        self.emit(ByteInst::FieldGet(name.to_string()));
+        if typeof_mode {
+            self.emit(ByteInst::Typeof);
+        }
+        let j = self.emit(ByteInst::Jump(u32::MAX));
+        let miss = self.code.len() as u32;
+        self.code[jf] = ByteInst::JumpIfFalse(miss);
+        if typeof_mode {
+            self.emit_typeof_inner(fallback);
+        } else {
+            self.expr(fallback);
+        }
+        let end = self.code.len() as u32;
+        self.code[j] = ByteInst::Jump(end);
+    }
+    fn emit_with_read_expr(&mut self, target: &Expr, typeof_mode: bool) {
+        match target {
+            Expr::WithRef {
+                name,
+                obj,
+                fallback,
+            } => self.emit_with_read(name, obj, fallback, typeof_mode),
+            other => {
+                if typeof_mode {
+                    self.emit_typeof_inner(other);
+                } else {
+                    self.expr(other);
+                }
+            }
+        }
+    }
+    /// Compile a `with` dynamic write of the value stored in `val_local`.
+    fn emit_with_store(&mut self, target: &Expr, val_local: u32) {
+        match target {
+            Expr::WithRef {
+                name,
+                obj,
+                fallback,
+            } => {
+                self.emit_load_ident(obj);
+                self.emit(ByteInst::WithHas(name.clone()));
+                let jf = self.emit(ByteInst::JumpIfFalse(u32::MAX));
+                self.emit_load_ident(obj);
+                self.emit(ByteInst::LoadLocal(val_local));
+                self.emit(ByteInst::FieldSet(name.clone()));
+                let j = self.emit(ByteInst::Jump(u32::MAX));
+                let miss = self.code.len() as u32;
+                self.code[jf] = ByteInst::JumpIfFalse(miss);
+                self.emit_with_store(fallback, val_local);
+                let end = self.code.len() as u32;
+                self.code[j] = ByteInst::Jump(end);
+            }
+            Expr::Ident(n) => {
+                self.emit(ByteInst::LoadLocal(val_local));
+                if n.as_str() == "exports"
+                    && self.global_slot("exports").is_none()
+                    && !self.locals.iter().any(|x| x == n)
+                    && !self.fn_index.contains_key("exports")
+                {
+                    self.emit(ByteInst::Dup);
+                    self.emit(ByteInst::StoreExportsAlias);
+                } else {
+                    self.emit_store_ident(n);
+                }
+            }
+            _ => {
+                self.errors
+                    .push("D0: with assignment target unsupported".into());
+            }
         }
     }
     fn emit_spread_args(&mut self, args: &[Expr]) {
@@ -1570,121 +1797,7 @@ impl Lower {
                 self.emit(ByteInst::BitNot);
             }
             Expr::Typeof(inner) => {
-                // `typeof exports` follows the CJS local alias, which can
-                // be reassigned to any value.
-                if let Expr::Ident(n) = &**inner
-                    && n == "exports"
-                    && self.global_slot("exports").is_none()
-                    && !self.locals.iter().any(|x| x == n)
-                    && !self.fn_index.contains_key("exports")
-                {
-                    self.emit(ByteInst::LoadExports);
-                    self.emit(ByteInst::Typeof);
-                    return;
-                }
-                // typeof on a bare pseudo-global/builtin name is
-                // static: the converter keeps the load for names it
-                // considers defined (require, module, Math, ...),
-                // but most have no Ident lowering and would THROW a
-                // TDZ ReferenceError at the load (require in UMD
-                // guards). Locals/globals still load (real TDZ
-                // semantics); everything else answers statically.
-                if let Expr::Ident(n) = &**inner
-                    && !self.locals.iter().any(|x| x == n)
-                    && !self.declared.iter().any(|x| x == n)
-                    && self.global_slot(n).is_none()
-                    && !self.fn_index.contains_key(n)
-                    && !(n == "arguments" && !self.in_arrow)
-                {
-                    let s = match n.as_str() {
-                        "module" | "exports" | "Math" | "JSON" | "console" | "process"
-                        | "global" | "globalThis" | "crypto" | "Reflect" | "null" => Some("object"),
-                        "undefined" => Some("undefined"),
-                        "NaN" | "Infinity" => Some("number"),
-                        "Number"
-                        | "Array"
-                        | "isFinite"
-                        | "isNaN"
-                        | "parseFloat"
-                        | "parseInt"
-                        | "encodeURIComponent"
-                        | "decodeURIComponent"
-                        | "encodeURI"
-                        | "decodeURI"
-                        | "String"
-                        | "Object"
-                        | "Error"
-                        | "EvalError"
-                        | "AggregateError"
-                        | "TypeError"
-                        | "RangeError"
-                        | "SyntaxError"
-                        | "ReferenceError"
-                        | "URIError"
-                        | "Boolean"
-                        | "BigInt"
-                        | "Promise"
-                        | "queueMicrotask"
-                        | "structuredClone"
-                        | "Uint8Array"
-                        | "Int8Array"
-                        | "Uint8ClampedArray"
-                        | "Int16Array"
-                        | "Uint16Array"
-                        | "Int32Array"
-                        | "Uint32Array"
-                        | "Float16Array"
-                        | "Float32Array"
-                        | "Float64Array"
-                        | "BigInt64Array"
-                        | "BigUint64Array"
-                        | "DataView"
-                        | "escape"
-                        | "unescape"
-                        | "setTimeout"
-                        | "setImmediate"
-                        | "clearImmediate"
-                        | "clearTimeout"
-                        | "setInterval"
-                        | "clearInterval"
-                        | "RegExp"
-                        | "Buffer"
-                        | "Map"
-                        | "Set"
-                        | "WeakMap"
-                        | "WeakSet"
-                        | "WeakRef"
-                        | "Iterator"
-                        | "FinalizationRegistry"
-                        | "Function"
-                        | "Date"
-                        | "Symbol"
-                        | "ArrayBuffer"
-                        | "Proxy"
-                        | "TextEncoder"
-                        | "TextDecoder"
-                        | "atob"
-                        | "btoa"
-                        | "AbortController"
-                        | "AbortSignal"
-                        | "EventTarget"
-                        | "Event"
-                        | "URL"
-                        | "URLSearchParams"
-                        | "eval"
-                        | "require"
-                        | "performance" => Some("function"),
-                        _ => None,
-                    };
-                    if let Some(s) = s {
-                        self.emit(ByteInst::ConstStr(s.to_string()));
-                    } else {
-                        self.emit(ByteInst::GlobalTypeof(n.clone()));
-                    }
-                    return;
-                }
-                self.expr(inner);
-                self.emit(ByteInst::Typeof);
+                self.emit_typeof_inner(inner);
             }
             Expr::TemplateString(inner) => {
                 self.expr(inner);
@@ -1878,6 +1991,13 @@ impl Lower {
                         self.emit(ByteInst::StoreLocal(i));
                     }
                 }
+                Expr::WithRef { .. } => {
+                    self.expr_named(value, None);
+                    let ti = self.fresh_tmp("with_val");
+                    self.emit(ByteInst::StoreLocalDecl(ti));
+                    self.emit_with_store(target, ti);
+                    self.emit(ByteInst::LoadLocal(ti));
+                }
                 Expr::Member(obj, f) => {
                     // Batch FR: `module.exports = v` (unshadowed
                     // `module`) stores into the exports slot.
@@ -2023,6 +2143,32 @@ impl Lower {
                         self.emit(ByteInst::AddDelta(*delta));
                         self.emit(ByteInst::StoreLocal(i));
                     }
+                }
+            }
+            Expr::WithRef {
+                name,
+                obj,
+                fallback,
+            } => {
+                self.emit_with_read(name, obj, fallback, false);
+            }
+            Expr::WithUpdate {
+                target,
+                delta,
+                prefix,
+            } => {
+                self.expr(target);
+                let oldi = self.fresh_tmp("with_old");
+                self.emit(ByteInst::StoreLocalDecl(oldi));
+                self.emit(ByteInst::LoadLocal(oldi));
+                self.emit(ByteInst::AddDelta(*delta));
+                let newi = self.fresh_tmp("with_new");
+                self.emit(ByteInst::StoreLocalDecl(newi));
+                self.emit_with_store(target, newi);
+                if *prefix {
+                    self.emit(ByteInst::LoadLocal(newi));
+                } else {
+                    self.emit(ByteInst::LoadLocal(oldi));
                 }
             }
             Expr::Call(callee, args) => {
@@ -2488,7 +2634,13 @@ impl Lower {
                             return;
                         }
                         self.expr(&args[0]);
-                        self.emit(ByteInst::Eval);
+                        if self.with_active.is_empty() {
+                            self.emit(ByteInst::Eval);
+                        } else {
+                            let names = self.with_active.clone();
+                            let withs = names.iter().map(|n| self.local(n)).collect();
+                            self.emit(ByteInst::EvalWith { withs });
+                        }
                         return;
                     }
                     if name == "Function" {
@@ -3182,6 +3334,7 @@ impl Lower {
                 StmtKind::Labeled { body, .. } => {
                     Self::collect_loop_decls(std::slice::from_ref(body.as_ref()), out)
                 }
+                StmtKind::With { body, .. } => Self::collect_loop_decls(body, out),
                 _ => {}
             }
         }
@@ -3390,6 +3543,12 @@ impl Lower {
                         let i = self.local(n);
                         self.emit(ByteInst::StoreLocal(i));
                     }
+                }
+                Expr::WithRef { .. } => {
+                    self.expr(value);
+                    let ti = self.fresh_tmp("with_val");
+                    self.emit(ByteInst::StoreLocalDecl(ti));
+                    self.emit_with_store(target, ti);
                 }
                 Expr::Member(obj, field) => {
                     // Batch FR: statement `module.exports = v`.
@@ -3620,6 +3779,15 @@ impl Lower {
                         }
                     }
                 }
+            }
+            StmtKind::With { obj, name, body } => {
+                self.expr(obj);
+                self.emit(ByteInst::WithObject);
+                let i = self.local(name);
+                self.emit(ByteInst::StoreLocalDecl(i));
+                self.with_active.push(name.clone());
+                self.stmts(body);
+                self.with_active.pop();
             }
             StmtKind::Block(ss) => self.stmts(ss),
             StmtKind::Throw(e) => {
@@ -3882,6 +4050,7 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
                 StmtKind::Labeled { body, .. } => {
                     collect_globals(std::slice::from_ref(body.as_ref()), globals, globals_var)
                 }
+                StmtKind::With { body, .. } => collect_globals(body, globals, globals_var),
                 _ => {}
             }
         }
@@ -3979,6 +4148,7 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
             source_spans: source_spans.clone(),
             stmt_locs: stmt_locs.clone(),
             lines: Vec::new(),
+            with_active: Vec::new(),
         };
         if let Some(loc) = source_decl_loc(&source_spans, name) {
             lo.record_line(loc.line);
@@ -4207,6 +4377,11 @@ fn free_vars(body: &[Stmt], params: &[String], fn_index: &HashMap<String, u32>) 
             Expr::Yield {
                 argument: Some(a), ..
             } => walk_expr(a, bound, free, fn_index),
+            Expr::WithRef { obj, fallback, .. } => {
+                use_name(obj, bound, free, fn_index);
+                walk_expr(fallback, bound, free, fn_index);
+            }
+            Expr::WithUpdate { target, .. } => walk_expr(target, bound, free, fn_index),
             _ => {}
         }
     }
@@ -4254,6 +4429,7 @@ fn free_vars(body: &[Stmt], params: &[String], fn_index: &HashMap<String, u32>) 
                             walk_expr(o, bound, free, fn_index);
                             walk_expr(i, bound, free, fn_index);
                         }
+                        Expr::WithRef { .. } => walk_expr(target, bound, free, fn_index),
                         _ => {}
                     }
                 }
@@ -4308,6 +4484,10 @@ fn free_vars(body: &[Stmt], params: &[String], fn_index: &HashMap<String, u32>) 
                 StmtKind::TryFinally { body, finalizer } => {
                     walk_stmts(body, bound, free, fn_index);
                     walk_stmts(finalizer, bound, free, fn_index);
+                }
+                StmtKind::With { obj, body, .. } => {
+                    walk_expr(obj, bound, free, fn_index);
+                    walk_stmts(body, bound, free, fn_index);
                 }
                 StmtKind::SharedInit { name, value } => {
                     walk_expr(value, bound, free, fn_index);
@@ -4460,6 +4640,8 @@ fn captured_names(body: &[Stmt], fn_index: &HashMap<String, u32>) -> Vec<String>
                     walk_expr(e, acc, fn_index);
                 }
             }
+            Expr::WithRef { fallback, .. } => walk_expr(fallback, acc, fn_index),
+            Expr::WithUpdate { target, .. } => walk_expr(target, acc, fn_index),
             _ => {}
         }
     }
@@ -4526,6 +4708,10 @@ fn captured_names(body: &[Stmt], fn_index: &HashMap<String, u32>) -> Vec<String>
                 StmtKind::TryFinally { body, finalizer } => {
                     walk_stmts(body, acc, fn_index);
                     walk_stmts(finalizer, acc, fn_index);
+                }
+                StmtKind::With { obj, body, .. } => {
+                    walk_expr(obj, acc, fn_index);
+                    walk_stmts(body, acc, fn_index);
                 }
                 _ => {}
             }
@@ -32214,6 +32400,37 @@ impl<'m> DynVm<'m> {
         )
     }
 
+    /// `with` object environment HasBinding: [[HasProperty]] first, then
+    /// @@unscopables can hide the binding (ES2026 9.1.1.2.1).
+    fn with_has_binding(&mut self, obj: &Value, name: &str) -> Result<bool, DynFlow> {
+        let has = match obj {
+            Value::Obj { .. } | Value::Arr(_) | Value::Fn(_) => {
+                self.in_op(&Value::Str(name.to_string()), obj)?
+            }
+            Value::ObjRt { .. } => !matches!(self.field_get_value(obj, name), Value::Void),
+            _ => {
+                return Err(
+                    self.throw_class_str("TypeError: Cannot use 'in' operator on non-object")
+                );
+            }
+        };
+        if !has {
+            return Ok(false);
+        }
+        let sc = self.symbol_ctor();
+        let wk = self.field_get_value(&sc, "unscopables");
+        if let Some(skey) = symbol_key(&wk) {
+            let unsc = self.get_method(obj, &skey)?.unwrap_or(Value::Void);
+            if Self::is_object_value(&unsc) {
+                let blocked = self.get_method(&unsc, name)?.unwrap_or(Value::Void);
+                if truthy(&blocked) {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
     fn in_op(&mut self, key: &Value, obj: &Value) -> Result<bool, DynFlow> {
         if self.proxy_state_of(obj).is_some() {
             return self.proxy_has(obj, key);
@@ -40962,10 +41179,27 @@ impl<'m> DynVm<'m> {
             .resize((tbase + tcount) as usize, None);
         let lbase = self.locations.len() as u32;
         self.locations.extend(dynm.locations.iter().cloned());
+        let shape_map: Vec<u32> = {
+            let mut shapes = self.shapes.borrow_mut();
+            dynm.shapes
+                .iter()
+                .map(|names| {
+                    if let Some(i) = shapes.iter().position(|s| s == names) {
+                        i as u32
+                    } else {
+                        shapes.push(names.clone());
+                        (shapes.len() - 1) as u32
+                    }
+                })
+                .collect()
+        };
         for inst in tmpl.code.iter_mut() {
             match inst {
                 ByteInst::TemplateObject { site } => *site += tbase,
                 ByteInst::SetLoc(i) => *i += lbase,
+                ByteInst::ObjectNew { shape } => {
+                    *shape = shape_map.get(*shape as usize).copied().unwrap_or(*shape);
+                }
                 _ => {}
             }
         }
@@ -42134,6 +42368,139 @@ impl<'m> DynVm<'m> {
             }
             v => v,
         }
+    }
+
+    /// Shared implementation for direct eval: compile the source
+    /// (expression first, then statements), rewrite unresolved globals
+    /// to the caller's locals/module globals, seed locals, and execute.
+    /// `with_objs` are lexically active `with` environments, applied as
+    /// nested with statements around the eval source.
+    fn exec_direct_eval(
+        &mut self,
+        src: String,
+        f: &DynFn,
+        locals: &[Value],
+        with_objs: &[Value],
+    ) -> Result<Value, DynFlow> {
+        let with_params: Vec<String> = (0..with_objs.len())
+            .map(|i| format!("__anagama_with_{i}"))
+            .collect();
+        let wrap = |inner: &str| -> String {
+            let mut body = inner.to_string();
+            for p in with_params.iter().rev() {
+                body = format!("with ({p}) {{ {body} }}");
+            }
+            body
+        };
+        let header = with_params.join(",");
+        let expr_src = format!(
+            "function __anagama_eval__({header}) {{ {} }}",
+            wrap(&format!("return ({src});"))
+        );
+        let stmt_src = format!("function __anagama_eval__({header}) {{ {} }}", wrap(&src));
+        let tmpl_res = match self.compile_runtime_fn(&expr_src, "__anagama_eval__") {
+            Ok(t) => Ok(t),
+            Err(_) => self.compile_runtime_fn(&stmt_src, "__anagama_eval__"),
+        };
+        let mut tmpl = tmpl_res?;
+        // Direct eval inherits the caller's strictness, and free
+        // identifiers resolve to the caller's locals and module bindings
+        // before the global object.
+        tmpl.strict = self.strict_code;
+        tmpl.runtime_global = true;
+        let caller_locals: Vec<(String, usize)> = f
+            .locals
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.clone(), i))
+            .collect();
+        let mut rewritten: Vec<ByteInst> = Vec::with_capacity(tmpl.code.len());
+        for inst in std::mem::take(&mut tmpl.code) {
+            let gname = match &inst {
+                ByteInst::GlobalGet(n) | ByteInst::GlobalSet(n) | ByteInst::GlobalTypeof(n) => {
+                    Some(n.clone())
+                }
+                _ => None,
+            };
+            if let Some(n) = gname {
+                if let Some(&(_, pos)) = caller_locals.iter().find(|(ln, _)| *ln == n) {
+                    let ti = match tmpl.locals.iter().position(|l| *l == n) {
+                        Some(i) => i,
+                        None => {
+                            tmpl.locals.push(n.clone());
+                            tmpl.locals.len() - 1
+                        }
+                    };
+                    let _ = pos;
+                    match &inst {
+                        ByteInst::GlobalGet(_) => {
+                            rewritten.push(ByteInst::LoadLocal(ti as u32));
+                        }
+                        ByteInst::GlobalSet(_) => {
+                            rewritten.push(ByteInst::StoreLocal(ti as u32));
+                        }
+                        _ => {
+                            rewritten.push(ByteInst::LoadLocal(ti as u32));
+                            rewritten.push(ByteInst::Typeof);
+                        }
+                    }
+                    continue;
+                }
+                if let Some(gi) = self.module.globals.iter().position(|g| *g == n) {
+                    match &inst {
+                        ByteInst::GlobalGet(_) => {
+                            rewritten.push(ByteInst::LoadGlobal(gi as u32));
+                        }
+                        ByteInst::GlobalSet(_) => {
+                            rewritten.push(ByteInst::StoreGlobal(gi as u32));
+                        }
+                        _ => {
+                            rewritten.push(ByteInst::LoadGlobal(gi as u32));
+                            rewritten.push(ByteInst::Typeof);
+                        }
+                    }
+                    continue;
+                }
+            }
+            rewritten.push(inst);
+        }
+        tmpl.code = rewritten;
+        // Seed same-named caller locals (reads; cell locals stay shared)
+        // and host globals.
+        let mut locals2: Vec<Value> = self.initial_locals(&tmpl);
+        for (i, name) in tmpl.locals.iter().enumerate() {
+            let gval = self
+                .module
+                .globals
+                .iter()
+                .position(|g| g == name)
+                .and_then(|gi| self.globals.get(gi))
+                .filter(|v| !matches!(v, Value::Tdz));
+            if let Some(v) = gval {
+                locals2[i] = v.clone();
+            } else if let Some(pos) = f.locals.iter().position(|n| n == name) {
+                locals2[i] = locals.get(pos).cloned().unwrap_or(Value::Void);
+            }
+        }
+        for (wi, wv) in with_objs.iter().enumerate() {
+            let name = format!("__anagama_with_{wi}");
+            if let Some(pos) = tmpl.locals.iter().position(|n| n == &name) {
+                locals2[pos] = wv.clone();
+            }
+        }
+        if std::env::var_os("ANAGAMA_DEBUG_EVAL").is_some() {
+            eprintln!(
+                "EVAL tmpl params {:?} locals {:?} code {:?} locals2 {:?}",
+                tmpl.params, tmpl.locals, tmpl.code, locals2
+            );
+        }
+        if self.depth > self.depth_limit {
+            return Err("D0 call depth exceeded".into());
+        }
+        self.depth += 1;
+        let r = self.exec_prepared(&tmpl, locals2, &[], None);
+        self.depth -= 1;
+        r
     }
 
     fn exec_prepared_inner(
@@ -44074,107 +44441,37 @@ impl<'m> DynVm<'m> {
                         continue;
                     };
                     let src = src_owned.clone();
-                    let expr_src = format!("function __anagama_eval__() {{ return ({}); }}", src);
-                    let stmt_src = format!("function __anagama_eval__() {{ {} }}", src);
-                    let tmpl_res = match self.compile_runtime_fn(&expr_src, "__anagama_eval__") {
-                        Ok(t) => Ok(t),
-                        Err(_) => self.compile_runtime_fn(&stmt_src, "__anagama_eval__"),
-                    };
-                    // Batch PAH3: catchable SyntaxErrors unwind locally.
-                    let mut tmpl = match tmpl_res {
-                        Ok(t) => t,
-                        Err(DynFlow::Throw(tv)) => {
-                            unwind(&mut handlers, &mut stack, &mut pc, tv)?;
-                            continue;
+                    match self.exec_direct_eval(src, f, &locals, &[]) {
+                        Ok(val) => stack.push(val),
+                        Err(DynFlow::Throw(val)) => {
+                            unwind(&mut handlers, &mut stack, &mut pc, val)?
                         }
                         Err(e) => return Err(e),
+                    }
+                }
+                ByteInst::EvalWith { withs } => {
+                    let v = stack.pop().ok_or("D0 stack underflow")?;
+                    let Value::Str(src_owned) = &v else {
+                        stack.push(v);
+                        continue;
                     };
-                    // Direct eval inherits the caller's strictness, and
-                    // free identifiers resolve to the caller's locals
-                    // and module bindings before the global object.
-                    tmpl.strict = self.strict_code;
-                    tmpl.runtime_global = true;
-                    let caller_locals: Vec<(String, usize)> = f
-                        .locals
-                        .iter()
-                        .enumerate()
-                        .map(|(i, n)| (n.clone(), i))
-                        .collect();
-                    let mut rewritten: Vec<ByteInst> = Vec::with_capacity(tmpl.code.len());
-                    for inst in std::mem::take(&mut tmpl.code) {
-                        let gname = match &inst {
-                            ByteInst::GlobalGet(n)
-                            | ByteInst::GlobalSet(n)
-                            | ByteInst::GlobalTypeof(n) => Some(n.clone()),
-                            _ => None,
+                    let src = src_owned.clone();
+                    let mut wvals: Vec<Value> = Vec::with_capacity(withs.len());
+                    for idx in &withs {
+                        let raw = locals
+                            .get(*idx as usize)
+                            .cloned()
+                            .ok_or("D0 local index out of bounds")?;
+                        let val = match raw {
+                            Value::Cell(c) => c.borrow().clone(),
+                            other => other,
                         };
-                        if let Some(n) = gname {
-                            if let Some(&(_, pos)) = caller_locals.iter().find(|(ln, _)| *ln == n) {
-                                let ti = match tmpl.locals.iter().position(|l| *l == n) {
-                                    Some(i) => i,
-                                    None => {
-                                        tmpl.locals.push(n.clone());
-                                        tmpl.locals.len() - 1
-                                    }
-                                };
-                                let _ = pos;
-                                match &inst {
-                                    ByteInst::GlobalGet(_) => {
-                                        rewritten.push(ByteInst::LoadLocal(ti as u32));
-                                    }
-                                    ByteInst::GlobalSet(_) => {
-                                        rewritten.push(ByteInst::StoreLocal(ti as u32));
-                                    }
-                                    _ => {
-                                        rewritten.push(ByteInst::LoadLocal(ti as u32));
-                                        rewritten.push(ByteInst::Typeof);
-                                    }
-                                }
-                                continue;
-                            }
-                            if let Some(gi) = self.module.globals.iter().position(|g| *g == n) {
-                                match &inst {
-                                    ByteInst::GlobalGet(_) => {
-                                        rewritten.push(ByteInst::LoadGlobal(gi as u32));
-                                    }
-                                    ByteInst::GlobalSet(_) => {
-                                        rewritten.push(ByteInst::StoreGlobal(gi as u32));
-                                    }
-                                    _ => {
-                                        rewritten.push(ByteInst::LoadGlobal(gi as u32));
-                                        rewritten.push(ByteInst::Typeof);
-                                    }
-                                }
-                                continue;
-                            }
-                        }
-                        rewritten.push(inst);
+                        wvals.push(val);
                     }
-                    tmpl.code = rewritten;
-                    // Seed same-named caller locals (reads; cell
-                    // locals stay shared) and host globals.
-                    let mut locals2: Vec<Value> = self.initial_locals(&tmpl);
-                    for (i, name) in tmpl.locals.iter().enumerate() {
-                        let gval = self
-                            .module
-                            .globals
-                            .iter()
-                            .position(|g| g == name)
-                            .and_then(|gi| self.globals.get(gi))
-                            .filter(|v| !matches!(v, Value::Tdz));
-                        if let Some(v) = gval {
-                            locals2[i] = v.clone();
-                        } else if let Some(pos) = f.locals.iter().position(|n| n == name) {
-                            locals2[i] = locals.get(pos).cloned().unwrap_or(Value::Void);
-                        }
+                    if std::env::var_os("ANAGAMA_DEBUG_EVAL").is_some() {
+                        eprintln!("EVALWITH src={src:?} withs={withs:?} wvals={wvals:?}");
                     }
-                    if self.depth > self.depth_limit {
-                        return Err("D0 call depth exceeded".into());
-                    }
-                    self.depth += 1;
-                    let r = self.exec_prepared(&tmpl, locals2, &[], None);
-                    self.depth -= 1;
-                    match r {
+                    match self.exec_direct_eval(src, f, &locals, &wvals) {
                         Ok(val) => stack.push(val),
                         Err(DynFlow::Throw(val)) => {
                             unwind(&mut handlers, &mut stack, &mut pc, val)?
@@ -48002,6 +48299,22 @@ impl<'m> DynVm<'m> {
                     }
                     sync_args_to_param!(arr, idx);
                     stack.push(val);
+                }
+                ByteInst::WithObject => {
+                    let v = stack.pop().ok_or("D0 stack underflow")?;
+                    match self.object_for_array(&v) {
+                        Ok(obj) => stack.push(obj),
+                        Err(DynFlow::Throw(tv)) => unwind(&mut handlers, &mut stack, &mut pc, tv)?,
+                        Err(e) => return Err(e),
+                    }
+                }
+                ByteInst::WithHas(name) => {
+                    let obj = stack.pop().ok_or("D0 stack underflow")?;
+                    match self.with_has_binding(&obj, &name) {
+                        Ok(b) => stack.push(Value::Bool(b)),
+                        Err(DynFlow::Throw(tv)) => unwind(&mut handlers, &mut stack, &mut pc, tv)?,
+                        Err(e) => return Err(e),
+                    }
                 }
                 ByteInst::FieldSet(name) => {
                     let val = stack.pop().ok_or("D0 stack underflow")?;
