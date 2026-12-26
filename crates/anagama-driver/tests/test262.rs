@@ -5189,6 +5189,122 @@ order.push('sync');
 console.log('start');
 "##,
     ),
+    (
+        "d0-subclass-builtin-array-map-set",
+        r##"class A extends Array {
+  constructor(...a) { super(...a); this.tag = "A"; }
+  sum() { return this.reduce((x, y) => x + y, 0); }
+}
+const a = new A(1, 2, 3);
+console.log(a instanceof A, a instanceof Array, Array.isArray(a), a.length, a.sum(), a.tag, Object.keys(a).join(","));
+a.push(4);
+console.log(a.length, a.join(","));
+class B extends A {}
+const b = new B(4, 5);
+console.log(b instanceof B, b instanceof A, b instanceof Array, b.sum(), b.tag);
+class M extends Map {
+  get total() { return [...this.values()].reduce((x, y) => x + y, 0); }
+}
+const m = new M([["a", 1], ["b", 2]]);
+console.log(m instanceof M, m instanceof Map, m.size, m.get("a"), m.total);
+m.set("c", 3);
+console.log(m.size, m.total, [...m.keys()].join(","));
+class S extends Set {}
+const s = new S([1, 2, 2, 3]);
+console.log(s instanceof S, s instanceof Set, s.size, s.has(2), [...s].join(","));
+console.log(Object.prototype.toString.call(a), Object.prototype.toString.call(m), Object.prototype.toString.call(s));
+console.log(Reflect.construct(Array, [1, 2], A) instanceof A, Array.isArray(Reflect.construct(Array, [1, 2], A)));
+"##,
+    ),
+    (
+        "d0-subclass-builtin-date-weak-regexp-string-error",
+        r##"class D extends Date {}
+const d = new D(0);
+console.log(d instanceof D, d instanceof Date, d.getTime(), typeof d.toISOString, Object.getPrototypeOf(d) === D.prototype);
+class W extends WeakMap {}
+const k = {};
+const w = new W([[k, 5]]);
+console.log(w instanceof W, w instanceof WeakMap, w.get(k));
+class WS extends WeakSet {}
+const ws = new WS([k]);
+console.log(ws instanceof WS, ws instanceof WeakSet, ws.has(k));
+class R extends RegExp {}
+const r = new R("a+", "g");
+console.log(r instanceof R, r instanceof RegExp, r.source, r.flags, r.test("caa"));
+class Str extends String {}
+const st = new Str("ab");
+console.log(st instanceof Str, st instanceof String, st.length, st[1], st.valueOf());
+class E extends TypeError { constructor(m) { super(m); this.name = "E"; } }
+const e = new E("bad");
+console.log(e instanceof E, e instanceof TypeError, e instanceof Error, e.name, e.message);
+"##,
+    ),
+    (
+        "d0-promise-subclass-species-basic",
+        r##"class MyPromise extends Promise {}
+const p = new MyPromise((r) => r(5));
+console.log(p instanceof MyPromise, p instanceof Promise, Object.getPrototypeOf(p) === MyPromise.prototype);
+console.log(Promise[Symbol.species] === Promise, MyPromise[Symbol.species] === MyPromise);
+const t = p.then((v) => { console.log("then", v); return v + 1; });
+const c = p.catch((e) => e);
+const f = p.finally(() => {});
+console.log(t instanceof MyPromise, c instanceof MyPromise, f instanceof MyPromise);
+console.log(t instanceof Promise, Object.getPrototypeOf(t) === MyPromise.prototype);
+t.then((v) => console.log("chained", v));
+Promise.resolve(1).then((v) => console.log("base", v));
+"##,
+    ),
+    (
+        "d0-promise-species-override",
+        r##"class Plain extends Promise {
+  static get [Symbol.species]() { return Promise; }
+}
+const pl = new Plain((r) => r(1));
+const pt = pl.then((v) => v);
+console.log("plain", pt instanceof Plain, pt instanceof Promise);
+class Basic extends Promise {}
+class Ret extends Promise {
+  static get [Symbol.species]() { return Basic; }
+}
+const rp = new Ret((r) => r(2));
+const rt = rp.then((v) => v);
+console.log("ret", rt instanceof Ret, rt instanceof Basic);
+rt.then((v) => console.log("value", v));
+class Bad extends Promise {}
+Object.defineProperty(Bad, Symbol.species, { value: 42 });
+try { new Bad((r) => r(1)).then((v) => v); } catch (e) { console.log("bad species", e.name); }
+"##,
+    ),
+    (
+        "d0-promise-subclass-statics",
+        r##"class Basic extends Promise {}
+Basic.resolve(4).then((v) => console.log("resolve", v, Basic.resolve(4) instanceof Basic));
+console.log("resolve type", Basic.resolve(4) instanceof Basic, Promise.resolve(4) instanceof Basic);
+console.log("all type", Basic.all([1]) instanceof Basic, Basic.race([1]) instanceof Basic);
+Basic.all([1, Promise.resolve(2)]).then((a) => console.log("all", a.join(","), Array.isArray(a)));
+Basic.reject("e").catch((e) => console.log("reject", e));
+Basic.allSettled([Promise.reject("x"), 1]).then((r) => console.log("settled", r.map((x) => x.status).join(",")));
+Basic.any([Promise.reject(1), Promise.resolve(8)]).then((v) => console.log("any", v));
+const { promise: wp, resolve: wr } = Basic.withResolvers();
+wr(9);
+console.log("wr type", wp instanceof Basic);
+wp.then((v) => console.log("wr", v));
+Basic.try((a, b) => a + b, 2, 3).then((v) => console.log("try", v, Basic.try(() => 1) instanceof Basic));
+"##,
+    ),
+    (
+        "d0-promise-subclass-transform",
+        r##"class MyPromise extends Promise {
+  constructor(exec) { super((res, rej) => exec((v) => res(v + 100), rej)); }
+}
+const p = new MyPromise((res) => res(1));
+console.log(p instanceof MyPromise);
+p.then((v) => { console.log("v", v); return v; }).then((w) => console.log("w", w));
+class Basic extends Promise {}
+const b = new Basic((r) => r(7));
+b.then((v) => console.log("basic", v, v instanceof Basic));
+"##,
+    ),
 ];
 
 type ModFile<'a> = (&'a str, &'a str);

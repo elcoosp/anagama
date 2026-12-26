@@ -5315,6 +5315,9 @@ pub struct DynVm<'m> {
     /// Promise states by monotonic promise id (Batch GQ;
     /// address keys collide after temporary promises die).
     promises: std::collections::HashMap<usize, PromiseState>,
+    /// Capability resolve/reject functions for promises created through a
+    /// species constructor (Promise subclass `then`/combinator results).
+    promise_caps: std::collections::HashMap<usize, (Value, Value)>,
     /// TLA module promises with dynamic imports waiting on their settlement.
     pending_tla_imports: std::collections::HashMap<usize, Vec<PendingImport>>,
     /// TLA promise key -> resolved module path (finalize on settlement).
@@ -10604,6 +10607,7 @@ impl<'m> DynVm<'m> {
             next_timer_seq: 1,
             timer_clock: 0,
             promises: std::collections::HashMap::new(),
+            promise_caps: std::collections::HashMap::new(),
             pending_tla_imports: std::collections::HashMap::new(),
             tla_modules: std::collections::HashMap::new(),
             module_waiters: std::collections::HashMap::new(),
@@ -13549,7 +13553,18 @@ impl<'m> DynVm<'m> {
         matches!(
             cl.func,
             u32::MAX | 0xFFFF_FF11 | 0xFFFF_FF90
-                ..=0xFFFF_FF95 | 0xFFFF_FFEB | 0xFFFF_FFEC | 0xFFFF_FF4F
+                ..=0xFFFF_FF95
+                    | 0xFFFF_FFEB
+                    | 0xFFFF_FFEC
+                    | 0xFFFF_FF4F
+                    | 0xFFFF_FFC8
+                    | 0xFFFF_FF00
+                    | 0xFFFF_FFC6
+                    | 0xFFFF_FF48
+                    | 0xFFFF_FF87
+                    | 0xFFFF_FFFD
+                    | 0xFFFF_FFFE
+                    | 0xFFFF_FF0A
         )
     }
 
@@ -13649,17 +13664,58 @@ impl<'m> DynVm<'m> {
         } else {
             None
         };
+        let target_proto = match nt_proto.clone() {
+            Some(pv) => pv,
+            None => match new_target {
+                Value::Fn(nt) => self.ensure_proto(nt),
+                _ => self.object_proto_value(),
+            },
+        };
         match cl.func {
-            0xFFFF_FF11 => return self.builtin_dispatch(0xFFFF_FF11, args),
+            0xFFFF_FF11 => {
+                let arr = self.builtin_dispatch(0xFFFF_FF11, args)?;
+                self.set_proto_link(&arr, target_proto);
+                return Ok(arr);
+            }
             u32::MAX => return Ok(self.object_call(args)),
-            0xFFFF_FF90..=0xFFFF_FF95 => return Ok(self.make_error(cl.func, args)),
-            0xFFFF_FFEB => return self.new_map(args.first()),
-            0xFFFF_FFEC => return self.new_set(args.first()),
+            0xFFFF_FF90..=0xFFFF_FF95 => {
+                let e = self.make_error(cl.func, args);
+                self.set_proto_link(&e, target_proto);
+                return Ok(e);
+            }
+            0xFFFF_FFEB => {
+                let v = self.new_map(args.first())?;
+                self.set_proto_link(&v, target_proto);
+                return Ok(v);
+            }
+            0xFFFF_FFEC => {
+                let v = self.new_set(args.first())?;
+                self.set_proto_link(&v, target_proto);
+                return Ok(v);
+            }
             0xFFFF_FEA4 => return Ok(self.new_abort_controller()),
             0xFFFF_FEA5 => return Err(self.throw_class_str("TypeError: Illegal constructor")),
             0xFFFF_FF4F => {
                 let ms = Self::date_ctor_ms(self, args);
-                return Ok(self.make_date(ms));
+                let v = self.make_date(ms);
+                self.set_proto_link(&v, target_proto);
+                return Ok(v);
+            }
+            0xFFFF_FFC8 => {
+                let p = self.new_promise_with_proto(target_proto);
+                let pk = self.promise_key(&p).unwrap_or(0);
+                let resolve = Self::fn_with_captures(0xFFFF_FFC9, vec![p.clone()]);
+                let reject = Self::fn_with_captures(0xFFFF_FFCA, vec![p.clone()]);
+                let exec_fn = args.first().cloned().unwrap_or(Value::Void);
+                self.executor_depth += 1;
+                let r = self.call_fn_value(&exec_fn, &[resolve, reject]);
+                self.executor_depth -= 1;
+                match r {
+                    Ok(_) => {}
+                    Err(DynFlow::Throw(v)) => self.reject_promise(pk, v),
+                    Err(e) => return Err(e),
+                }
+                return Ok(p);
             }
             _ => {}
         }
@@ -13672,14 +13728,22 @@ impl<'m> DynVm<'m> {
         if !Self::template_constructible(&tmpl) {
             return Err(self.throw_class_str("TypeError: function is not a constructor"));
         }
-        let proto = match nt_proto {
-            Some(pv) => pv,
-            None => match new_target {
-                Value::Fn(nt) => self.ensure_proto(nt),
-                _ => self.object_proto_value(),
-            },
+        let proto = target_proto;
+        let obj = if self.proto_is_array_brand(&proto) {
+            Value::Arr(Rc::new(RefCell::new(anagama_interp::ArrVal::new(
+                Vec::new(),
+            ))))
+        } else if self.proto_is_regexp_brand(&proto) {
+            let mut av = anagama_interp::ArrVal::new(vec![
+                Value::Str(String::new()),
+                Value::Str(String::new()),
+            ]);
+            av.set_prop("__anagama_regex", Value::Bool(true));
+            av.set_prop("lastIndex", Value::Num(0.0));
+            Value::Arr(Rc::new(RefCell::new(av)))
+        } else {
+            self.empty_obj()
         };
-        let obj = self.empty_obj();
         self.set_proto_link(&obj, proto);
         // Batch PAH53: Reflect.construct is a [[Construct]] too.
         self.mark_constructing(&obj, Value::Fn(cl.clone()));
@@ -14076,15 +14140,59 @@ impl<'m> DynVm<'m> {
         b[idx] = val;
     }
 
+    /// True when `proto` is `target` or inherits from it along the
+    /// explicit prototype links (builtin subclass construction).
+    fn proto_extends(&mut self, proto: &Value, target: &Value) -> bool {
+        let mut cur = proto.clone();
+        for _ in 0..32 {
+            if dyn_eq(&cur, target) {
+                return true;
+            }
+            match self.proto_link_of(&cur) {
+                Some(p) => cur = p,
+                None => return false,
+            }
+        }
+        false
+    }
+
+    /// True when a derived class prototype inherits Array.prototype,
+    /// RegExp.prototype and other Array-represented builtin brands.
+    fn proto_is_array_brand(&mut self, proto: &Value) -> bool {
+        let ctor = self.builtin_array();
+        let target = match &ctor {
+            Value::Fn(cl) => self.ensure_proto(cl),
+            _ => return false,
+        };
+        self.proto_extends(proto, &target)
+    }
+
+    fn proto_is_regexp_brand(&mut self, proto: &Value) -> bool {
+        let target = self.regexp_proto();
+        self.proto_extends(proto, &target)
+    }
+
+    /// True while `this` carries the construction marker armed for the
+    /// given builtin constructor code (desugared `super(...)`).
+    fn constructing_for(&self, this_v: &Value, code: u32) -> bool {
+        matches!(
+            self.field_get_value(this_v, CONSTRUCT_MARKER),
+            Value::Fn(c) if c.func == code
+        )
+    }
+
     /// Batch PAH53/54: tag the fresh instance with the constructor that is
     /// allowed to run while it is being constructed. Non-enumerable, so
     /// Object.keys/JSON inside the constructor do not see it; the class
     /// guard compares identity and consumes it.
     fn mark_constructing(&mut self, obj: &Value, ctor: Value) {
-        let Value::Obj { shape, fields } = obj else {
+        if let Value::Arr(a) = obj {
+            a.borrow_mut().set_prop(CONSTRUCT_MARKER, ctor);
+        } else if let Value::Obj { shape, fields } = obj {
+            self.obj_slot_set(shape, fields, CONSTRUCT_MARKER, ctor);
+        } else {
             return;
-        };
-        self.obj_slot_set(shape, fields, CONSTRUCT_MARKER, ctor);
+        }
         self.set_prop_attrs(
             obj,
             CONSTRUCT_MARKER,
@@ -14100,6 +14208,11 @@ impl<'m> DynVm<'m> {
     /// [[Delete]] (a constructor may have frozen `this`, and the marker
     /// is runtime bookkeeping, never user-visible after the call).
     fn remove_construct_marker(&mut self, obj: &Value) {
+        if let Value::Arr(a) = obj {
+            a.borrow_mut().props.retain(|(n, _)| n != CONSTRUCT_MARKER);
+            self.remove_prop_attrs(obj, CONSTRUCT_MARKER);
+            return;
+        }
         let Value::Obj { shape, fields } = obj else {
             return;
         };
@@ -14700,6 +14813,28 @@ impl<'m> DynVm<'m> {
         cl: &anagama_interp::ClosureVal,
         argv: &[Value],
     ) -> Result<Value, DynFlow> {
+        if cl.func == 0xFFFF_FD43 {
+            // Promise capability executor: store resolve/reject in the
+            // capture cell when both are callable.
+            let cell = cl.captures.borrow().first().cloned();
+            if let Some(Value::Arr(c)) = cell {
+                let res = argv.first().cloned().unwrap_or(Value::Void);
+                let rej = argv.get(1).cloned().unwrap_or(Value::Void);
+                if matches!(res, Value::Fn(_)) && matches!(rej, Value::Fn(_)) {
+                    let mut b = c.borrow_mut();
+                    while b.elems.len() < 3 {
+                        b.elems.push(Value::Void);
+                    }
+                    b.elems[0] = res;
+                    b.elems[1] = rej;
+                    b.elems[2] = Value::Bool(true);
+                }
+            }
+            return Ok(Value::Void);
+        }
+        if cl.func == 0xFFFF_FD42 {
+            return Ok(argv.first().cloned().unwrap_or(Value::Void));
+        }
         if matches!(cl.func, 0xFFFF_FD40 | 0xFFFF_FD41) {
             // %TypedArray%.from / %TypedArray%.of: the concrete
             // constructor arrives as `this` (argv[0]); all typed-array
@@ -18036,259 +18171,12 @@ impl<'m> DynVm<'m> {
                 }
                 return Ok(Value::Void);
             }
-            0xFFFF_FFD5 => {
-                let v = argv.first().cloned().unwrap_or(Value::Void);
-                if self
-                    .promise_key(&v)
-                    .map(|k| self.promises.contains_key(&k))
-                    .unwrap_or(false)
-                {
-                    return Ok(v);
-                }
-                let p = self.new_promise();
-                let k = self.promise_key(&p).unwrap();
-                // Batch PAH23: resolve (assimilates thenables), not a
-                // direct fulfil.
-                self.resolve_promise(k, v);
-                return Ok(p);
+            0xFFFF_FFD5 | 0xFFFF_FFD6 | 0xFFFF_FFD7 | 0xFFFF_FFD8 | 0xFFFF_FE52 | 0xFFFF_FE53 => {
+                return self.promise_static(code, None, argv);
             }
-            0xFFFF_FFD6 => {
-                let v = argv.first().cloned().unwrap_or(Value::Void);
-                let p = self.new_promise();
-                let k = self.promise_key(&p).unwrap();
-                self.settle_promise(k, false, v);
-                return Ok(p);
-            }
-            0xFFFF_FFD7 => {
-                // Promise.all(iterable)
-                let derived = self.new_promise();
-                let dk = self.promise_key(&derived).unwrap();
-                let Some(elems) = self.promise_elems_or_reject(argv.first(), "Promise.all", dk)?
-                else {
-                    return Ok(derived);
-                };
-                if elems.is_empty() {
-                    self.settle_promise(
-                        dk,
-                        true,
-                        Value::Arr(Rc::new(RefCell::new(anagama_interp::ArrVal::new(
-                            Vec::new(),
-                        )))),
-                    );
-                    return Ok(derived);
-                }
-                self.promise_all
-                    .insert(dk, (elems.len(), vec![Value::Void; elems.len()]));
-                for (i, el) in elems.iter().enumerate() {
-                    match self.promise_key(el) {
-                        Some(pk) if self.promises.contains_key(&pk) => {
-                            let step = Self::fn_with_captures(
-                                0xFFFF_FFD2,
-                                vec![derived.clone(), Value::Num(i as f64)],
-                            );
-                            let reaction = PromiseReaction {
-                                derived_key: dk,
-                                on_fulfilled: step.clone(),
-                                on_rejected: step,
-                            };
-                            let settled = {
-                                let st = self.promises.get_mut(&pk);
-                                match st {
-                                    Some(st) if st.status == 0 => {
-                                        st.reactions.push(reaction);
-                                        None
-                                    }
-                                    Some(st) => Some((st.status == 1, st.value.clone())),
-                                    None => None,
-                                }
-                            };
-                            if let Some((fulfilled, value)) = settled {
-                                self.microtasks.push_back(Job::AllStep {
-                                    derived_key: dk,
-                                    index: i,
-                                    value,
-                                    fulfilled,
-                                });
-                            }
-                        }
-                        _ => {
-                            self.microtasks.push_back(Job::AllStep {
-                                derived_key: dk,
-                                index: i,
-                                value: el.clone(),
-                                fulfilled: true,
-                            });
-                        }
-                    }
-                }
-                return Ok(derived);
-            }
-            0xFFFF_FFD8 => {
-                // Promise.race(iterable)
-                let derived = self.new_promise();
-                let dk = self.promise_key(&derived).unwrap();
-                let Some(elems) = self.promise_elems_or_reject(argv.first(), "Promise.race", dk)?
-                else {
-                    return Ok(derived);
-                };
-                for el in elems.iter() {
-                    match self.promise_key(el) {
-                        Some(pk) if self.promises.contains_key(&pk) => {
-                            let step = Self::fn_with_captures(0xFFFF_FFD3, vec![derived.clone()]);
-                            let reaction = PromiseReaction {
-                                derived_key: dk,
-                                on_fulfilled: step.clone(),
-                                on_rejected: step,
-                            };
-                            let settled = {
-                                let st = self.promises.get_mut(&pk);
-                                match st {
-                                    Some(st) if st.status == 0 => {
-                                        st.reactions.push(reaction);
-                                        None
-                                    }
-                                    Some(st) => Some((st.status == 1, st.value.clone())),
-                                    None => None,
-                                }
-                            };
-                            if let Some((fulfilled, value)) = settled {
-                                self.microtasks.push_back(Job::RaceStep {
-                                    derived_key: dk,
-                                    value,
-                                    fulfilled,
-                                });
-                            }
-                        }
-                        _ => {
-                            self.microtasks.push_back(Job::RaceStep {
-                                derived_key: dk,
-                                value: el.clone(),
-                                fulfilled: true,
-                            });
-                        }
-                    }
-                }
-                return Ok(derived);
-            }
-            0xFFFF_FE52 => {
-                // Promise.allSettled(iterable)
-                let derived = self.new_promise();
-                let dk = self.promise_key(&derived).unwrap();
-                let Some(elems) =
-                    self.promise_elems_or_reject(argv.first(), "Promise.allSettled", dk)?
-                else {
-                    return Ok(derived);
-                };
-                if elems.is_empty() {
-                    self.settle_promise(dk, true, Self::arr_value(Vec::new()));
-                    return Ok(derived);
-                }
-                self.promise_all_settled
-                    .insert(dk, (elems.len(), vec![Value::Void; elems.len()]));
-                for (i, el) in elems.iter().enumerate() {
-                    match self.promise_key(el) {
-                        Some(pk) if self.promises.contains_key(&pk) => {
-                            let step = Self::fn_with_captures(
-                                0xFFFF_FE46,
-                                vec![derived.clone(), Value::Num(i as f64)],
-                            );
-                            let reaction = PromiseReaction {
-                                derived_key: dk,
-                                on_fulfilled: step.clone(),
-                                on_rejected: step,
-                            };
-                            let settled = {
-                                let st = self.promises.get_mut(&pk);
-                                match st {
-                                    Some(st) if st.status == 0 => {
-                                        st.reactions.push(reaction);
-                                        None
-                                    }
-                                    Some(st) => Some((st.status == 1, st.value.clone())),
-                                    None => None,
-                                }
-                            };
-                            if let Some((fulfilled, value)) = settled {
-                                self.microtasks.push_back(Job::AllSettledStep {
-                                    derived_key: dk,
-                                    index: i,
-                                    value,
-                                    fulfilled,
-                                });
-                            }
-                        }
-                        _ => {
-                            self.microtasks.push_back(Job::AllSettledStep {
-                                derived_key: dk,
-                                index: i,
-                                value: el.clone(),
-                                fulfilled: true,
-                            });
-                        }
-                    }
-                }
-                return Ok(derived);
-            }
-            0xFFFF_FE53 => {
-                // Promise.any(iterable); rejects with an
-                // AggregateError-like Error once every input rejects
-                // (Node message "All promises were rejected").
-                let derived = self.new_promise();
-                let dk = self.promise_key(&derived).unwrap();
-                let Some(elems) = self.promise_elems_or_reject(argv.first(), "Promise.any", dk)?
-                else {
-                    return Ok(derived);
-                };
-                if elems.is_empty() {
-                    let err = self.make_aggregate_error(Vec::new());
-                    self.settle_promise(dk, false, err);
-                    return Ok(derived);
-                }
-                self.promise_any
-                    .insert(dk, (elems.len(), vec![Value::Void; elems.len()]));
-                for (i, el) in elems.iter().enumerate() {
-                    match self.promise_key(el) {
-                        Some(pk) if self.promises.contains_key(&pk) => {
-                            let step = Self::fn_with_captures(
-                                0xFFFF_FE47,
-                                vec![derived.clone(), Value::Num(i as f64)],
-                            );
-                            let reaction = PromiseReaction {
-                                derived_key: dk,
-                                on_fulfilled: step.clone(),
-                                on_rejected: step,
-                            };
-                            let settled = {
-                                let st = self.promises.get_mut(&pk);
-                                match st {
-                                    Some(st) if st.status == 0 => {
-                                        st.reactions.push(reaction);
-                                        None
-                                    }
-                                    Some(st) => Some((st.status == 1, st.value.clone())),
-                                    None => None,
-                                }
-                            };
-                            if let Some((fulfilled, value)) = settled {
-                                self.microtasks.push_back(Job::AnyStep {
-                                    derived_key: dk,
-                                    index: i,
-                                    value,
-                                    fulfilled,
-                                });
-                            }
-                        }
-                        _ => {
-                            self.microtasks.push_back(Job::AnyStep {
-                                derived_key: dk,
-                                index: i,
-                                value: el.clone(),
-                                fulfilled: true,
-                            });
-                        }
-                    }
-                }
-                return Ok(derived);
+            0xFFFF_FD42 => {
+                // Promise[@@species] getter: returns `this`.
+                return Ok(argv.first().cloned().unwrap_or(Value::Void));
             }
             0xFFFF_FFD2 | 0xFFFF_FFD3 | 0xFFFF_FFD4 | 0xFFFF_FFD9 | 0xFFFF_FEA0 => {
                 return Err(
@@ -18904,29 +18792,7 @@ impl<'m> DynVm<'m> {
                 }
                 return Ok(o);
             }
-            0xFFFF_FFCE => {
-                // Promise.withResolvers (Batch NJ).
-                let p = self.new_promise();
-                let resolve = Self::fn_with_captures(0xFFFF_FFC9, vec![p.clone()]);
-                let reject = Self::fn_with_captures(0xFFFF_FFCA, vec![p.clone()]);
-                let o = self.empty_obj();
-                let _ = self.dyn_field_set(&o, "promise", p);
-                let _ = self.dyn_field_set(&o, "resolve", resolve);
-                let _ = self.dyn_field_set(&o, "reject", reject);
-                return Ok(o);
-            }
-            0xFFFF_FFCF => {
-                // Promise.try(fn, ...args) (Batch NJ).
-                let p = self.new_promise();
-                let pk = self.promise_key(&p).unwrap_or(0);
-                let f = argv.first().cloned().unwrap_or(Value::Void);
-                match self.call_fn_value(&f, &argv[1..]) {
-                    Ok(v) => self.resolve_promise(pk, v),
-                    Err(DynFlow::Throw(v)) => self.reject_promise(pk, v),
-                    Err(e) => return Err(e),
-                }
-                return Ok(p);
-            }
+            0xFFFF_FFCE | 0xFFFF_FFCF => return self.promise_static(code, None, argv),
             0xFFFF_FFDD => {
                 // crypto.getRandomValues (Batch NT): fills a
                 // byte-tagged array in place, returns it.
@@ -24437,7 +24303,7 @@ impl<'m> DynVm<'m> {
         match self.promise_elems(v, name) {
             Ok(elems) => Ok(Some(elems)),
             Err(DynFlow::Throw(err)) => {
-                self.reject_promise(derived_key, err);
+                self.cap_reject(derived_key, err);
                 Ok(None)
             }
             Err(e) => Err(e),
@@ -26416,6 +26282,69 @@ impl<'m> DynVm<'m> {
         {
             st.push(wk);
         }
+    }
+
+    fn init_weakmap_in_place(
+        &mut self,
+        obj: &Value,
+        init: Option<&Value>,
+    ) -> Result<Value, DynFlow> {
+        let id = self.next_weakmap_id;
+        self.next_weakmap_id += 1;
+        let _ = self.dyn_field_set(obj, "__anagama_weakmap_id", Value::Num(id as f64));
+        self.weakmap_states.insert(id, Vec::new());
+        if let Some(init) = init
+            && !matches!(init, Value::Null | Value::Void)
+        {
+            let elems = self.iterable_elems(init)?;
+            for pair in &elems {
+                let Value::Arr(pa) = pair else {
+                    return Err(self
+                        .throw_class_str("TypeError: WeakMap initializer entries must be pairs"));
+                };
+                let pe = pa.borrow().elems.clone();
+                let k = pe.first().cloned().unwrap_or(Value::Void);
+                let v = pe.get(1).cloned().unwrap_or(Value::Void);
+                let ok_key = matches!(
+                    k,
+                    Value::Obj { .. } | Value::ObjRt { .. } | Value::Arr(_) | Value::Fn(_)
+                );
+                if !ok_key || self.is_registered_symbol(&k) {
+                    return Err(
+                        self.throw_class_str("TypeError: Invalid value used as weak map key")
+                    );
+                }
+                self.weakmap_insert(id, &k, v);
+            }
+        }
+        Ok(obj.clone())
+    }
+
+    fn init_weakset_in_place(
+        &mut self,
+        obj: &Value,
+        init: Option<&Value>,
+    ) -> Result<Value, DynFlow> {
+        let id = self.next_weakset_id;
+        self.next_weakset_id += 1;
+        let _ = self.dyn_field_set(obj, "__anagama_weakset_id", Value::Num(id as f64));
+        self.weakset_states.insert(id, Vec::new());
+        if let Some(init) = init
+            && !matches!(init, Value::Null | Value::Void)
+        {
+            let elems = self.iterable_elems(init)?;
+            for k in &elems {
+                let ok_key = matches!(
+                    k,
+                    Value::Obj { .. } | Value::ObjRt { .. } | Value::Arr(_) | Value::Fn(_)
+                );
+                if !ok_key || self.is_registered_symbol(k) {
+                    return Err(self.throw_class_str("TypeError: Invalid value used in weak set"));
+                }
+                self.weakset_insert(id, k);
+            }
+        }
+        Ok(obj.clone())
     }
 
     fn new_weakmap(&mut self) -> Value {
@@ -31410,9 +31339,122 @@ impl<'m> DynVm<'m> {
             a2.extend(args);
             return self.builtin_dispatch(0xFFFF_FF4E, &a2);
         }
+        if cl.func == 0xFFFF_FD42 {
+            return Ok(this_v);
+        }
         if cl.func >= 0xFFFF_FD00 {
             if matches!(cl.func, 0xFFFF_FFC9 | 0xFFFF_FFCA | 0xFFFF_FF08) {
                 return self.call_fn_value(&target, &args);
+            }
+            // `super(...)` from a derived builtin subclass: initialize
+            // the receiver in place instead of discarding the fresh
+            // builtin result. The receiver carries the armed marker.
+            if self.constructing_for(&this_v, cl.func) {
+                match cl.func {
+                    0xFFFF_FF11 => {
+                        if let Value::Arr(a) = &this_v {
+                            let elems: Vec<Value> = if args.len() == 1 {
+                                if let Value::Num(n) = &args[0] {
+                                    if !(*n >= 0.0 && *n == n.trunc() && *n <= 4_294_967_295.0) {
+                                        return Err(self
+                                            .throw_class_str("RangeError: Invalid array length"));
+                                    }
+                                    if *n > 1_000_000.0 {
+                                        return Err(self.throw_class_str(
+                                            "RangeError: Invalid array length (subset cap 1000000)",
+                                        ));
+                                    }
+                                    vec![Value::Hole; *n as usize]
+                                } else {
+                                    args.to_vec()
+                                }
+                            } else {
+                                args.to_vec()
+                            };
+                            a.borrow_mut().elems = elems;
+                            return Ok(this_v.clone());
+                        }
+                    }
+                    0xFFFF_FFEB => return self.init_map_in_place(&this_v, args.first()),
+                    0xFFFF_FFEC => return self.init_set_in_place(&this_v, args.first()),
+                    0xFFFF_FFFD => {
+                        return self.init_weakmap_in_place(&this_v, args.first());
+                    }
+                    0xFFFF_FFFE => {
+                        return self.init_weakset_in_place(&this_v, args.first());
+                    }
+                    0xFFFF_FF4F => {
+                        let ms = Self::date_ctor_ms(self, &args);
+                        let _ = self.dyn_field_set(&this_v, "__anagama_time", Value::Num(ms));
+                        return Ok(this_v.clone());
+                    }
+                    0xFFFF_FF00 => {
+                        let n = to_number_js(&args.first().cloned().unwrap_or(Value::Void));
+                        let _ = self.dyn_field_set(&this_v, "__anagama_number", Value::Num(n));
+                        return Ok(this_v.clone());
+                    }
+                    0xFFFF_FFC6 => {
+                        let b = truthy(&args.first().cloned().unwrap_or(Value::Void));
+                        let _ = self.dyn_field_set(&this_v, "__anagama_bool", Value::Bool(b));
+                        return Ok(this_v.clone());
+                    }
+                    0xFFFF_FF48 => {
+                        let s = match args.first() {
+                            Some(Value::Str(x)) => x.clone(),
+                            Some(other) => other.to_display(),
+                            None => String::new(),
+                        };
+                        let n = anagama_interp::utf16_len(&s);
+                        for i in 0..n {
+                            let ch = anagama_interp::utf16_char_at(&s, i).unwrap_or_default();
+                            let _ = self.dyn_field_set(
+                                &this_v,
+                                &i.to_string(),
+                                Value::Str(ch.to_string()),
+                            );
+                            self.set_prop_attrs(
+                                &this_v,
+                                &i.to_string(),
+                                PropAttrs {
+                                    writable: false,
+                                    enumerable: true,
+                                    configurable: false,
+                                },
+                            );
+                        }
+                        let _ = self.dyn_field_set(&this_v, "length", Value::Num(n as f64));
+                        self.set_prop_attrs(
+                            &this_v,
+                            "length",
+                            PropAttrs {
+                                writable: false,
+                                enumerable: false,
+                                configurable: false,
+                            },
+                        );
+                        return Ok(this_v.clone());
+                    }
+                    0xFFFF_FF87 => {
+                        let (pattern, flags) = Self::regexp_ctor_parts(&args);
+                        let built =
+                            anagama_interp::regex::normalize_flags(&flags).and_then(|flags| {
+                                anagama_interp::regex::compile(&pattern, &flags).map(|_| flags)
+                            });
+                        match built {
+                            Ok(flags) => {
+                                if let Value::Arr(a) = &this_v {
+                                    let mut ab = a.borrow_mut();
+                                    ab.elems = vec![Value::Str(pattern), Value::Str(flags)];
+                                    ab.set_prop("__anagama_regex", Value::Bool(true));
+                                    ab.set_prop("lastIndex", Value::Num(0.0));
+                                }
+                                return Ok(this_v.clone());
+                            }
+                            Err(e) => return Err(self.throw_class_str(&e)),
+                        }
+                    }
+                    _ => {}
+                }
             }
             // `super(...)` from a derived class desugars to
             // `Error.call(this, ...)`: initialize the instance being
@@ -31466,6 +31508,19 @@ impl<'m> DynVm<'m> {
                     }
                     return Ok(this_v);
                 }
+            }
+            if matches!(
+                cl.func,
+                0xFFFF_FFD5
+                    | 0xFFFF_FFD6
+                    | 0xFFFF_FFD7
+                    | 0xFFFF_FFD8
+                    | 0xFFFF_FE52
+                    | 0xFFFF_FE53
+                    | 0xFFFF_FFCE
+                    | 0xFFFF_FFCF
+            ) {
+                return self.promise_static(cl.func, Some(&this_v), &args);
             }
             let recv_prefixed = ((0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
                 || cl.func == 0xFFFF_F040)
@@ -31646,6 +31701,25 @@ impl<'m> DynVm<'m> {
             // revoke() closure: captures = [proxy holder].
             if let Some(p) = cl.captures.borrow().first().cloned() {
                 self.proxy_revoke(&p);
+            }
+            return Ok(Value::Void);
+        }
+        if cl.func == 0xFFFF_FD43 {
+            // Promise capability executor: store resolve/reject in the
+            // capture cell when both are callable.
+            let cell = cl.captures.borrow().first().cloned();
+            if let Some(Value::Arr(c)) = cell {
+                let res = argv.first().cloned().unwrap_or(Value::Void);
+                let rej = argv.get(1).cloned().unwrap_or(Value::Void);
+                if matches!(res, Value::Fn(_)) && matches!(rej, Value::Fn(_)) {
+                    let mut b = c.borrow_mut();
+                    while b.elems.len() < 3 {
+                        b.elems.push(Value::Void);
+                    }
+                    b.elems[0] = res;
+                    b.elems[1] = rej;
+                    b.elems[2] = Value::Bool(true);
+                }
             }
             return Ok(Value::Void);
         }
@@ -36100,16 +36174,13 @@ impl<'m> DynVm<'m> {
 
     /// Allocate a Map instance; init = array of [k, v] pairs or a
     /// Map to copy (Batch HE subset; strings/objects Err).
-    fn new_map(&mut self, init: Option<&Value>) -> Result<Value, DynFlow> {
-        let proto = self.map_proto();
-        let obj = self.empty_obj();
+    fn map_alloc(&mut self, obj: &Value) -> usize {
         let id = self.next_map_id;
         self.next_map_id += 1;
         self.side_ops_since_prune += 1;
-        self.set_proto_link(&obj, proto);
-        let _ = self.dyn_field_set(&obj, "__anagama_map_id", Value::Num(id as f64));
+        let _ = self.dyn_field_set(obj, "__anagama_map_id", Value::Num(id as f64));
         self.set_prop_attrs(
-            &obj,
+            obj,
             "__anagama_map_id",
             PropAttrs {
                 writable: true,
@@ -36118,6 +36189,10 @@ impl<'m> DynVm<'m> {
             },
         );
         self.map_states.insert(id, Vec::new());
+        id
+    }
+
+    fn map_fill(&mut self, id: usize, init: Option<&Value>) -> Result<(), DynFlow> {
         let pairs: Vec<(Value, Value)> = match init {
             None | Some(Value::Void) | Some(Value::Null) => Vec::new(),
             Some(Value::Arr(a)) => {
@@ -36161,21 +36236,33 @@ impl<'m> DynVm<'m> {
                 }
             }
         }
+        Ok(())
+    }
+
+    fn init_map_in_place(&mut self, obj: &Value, init: Option<&Value>) -> Result<Value, DynFlow> {
+        let id = self.map_alloc(obj);
+        self.map_fill(id, init)?;
+        Ok(obj.clone())
+    }
+
+    /// Allocate a Map instance; init = array of [k, v] pairs or a
+    /// Map to copy (Batch HE subset; strings/objects Err).
+    fn new_map(&mut self, init: Option<&Value>) -> Result<Value, DynFlow> {
+        let proto = self.map_proto();
+        let obj = self.empty_obj();
+        self.set_proto_link(&obj, proto);
+        let id = self.map_alloc(&obj);
+        self.map_fill(id, init)?;
         Ok(obj)
     }
 
-    /// Allocate a Set instance; init = array, string chars, a Set
-    /// to copy, or a Map (its keys) (Batch HE subset).
-    fn new_set(&mut self, init: Option<&Value>) -> Result<Value, DynFlow> {
-        let proto = self.set_proto();
-        let obj = self.empty_obj();
+    fn set_alloc(&mut self, obj: &Value) -> usize {
         let id = self.next_set_id;
         self.next_set_id += 1;
         self.side_ops_since_prune += 1;
-        self.set_proto_link(&obj, proto);
-        let _ = self.dyn_field_set(&obj, "__anagama_set_id", Value::Num(id as f64));
+        let _ = self.dyn_field_set(obj, "__anagama_set_id", Value::Num(id as f64));
         self.set_prop_attrs(
-            &obj,
+            obj,
             "__anagama_set_id",
             PropAttrs {
                 writable: true,
@@ -36184,6 +36271,10 @@ impl<'m> DynVm<'m> {
             },
         );
         self.set_states.insert(id, Vec::new());
+        id
+    }
+
+    fn set_fill(&mut self, id: usize, init: Option<&Value>) -> Result<(), DynFlow> {
         let vals: Vec<Value> = match init {
             None | Some(Value::Void) | Some(Value::Null) => Vec::new(),
             Some(Value::Arr(a)) => a.borrow().elems.clone(),
@@ -36209,6 +36300,23 @@ impl<'m> DynVm<'m> {
                 }
             }
         }
+        Ok(())
+    }
+
+    fn init_set_in_place(&mut self, obj: &Value, init: Option<&Value>) -> Result<Value, DynFlow> {
+        let id = self.set_alloc(obj);
+        self.set_fill(id, init)?;
+        Ok(obj.clone())
+    }
+
+    /// Allocate a Set instance; init = array, string chars, a Set
+    /// to copy, or a Map (its keys) (Batch HE subset).
+    fn new_set(&mut self, init: Option<&Value>) -> Result<Value, DynFlow> {
+        let proto = self.set_proto();
+        let obj = self.empty_obj();
+        self.set_proto_link(&obj, proto);
+        let id = self.set_alloc(&obj);
+        self.set_fill(id, init)?;
         Ok(obj)
     }
 
@@ -36335,7 +36443,7 @@ impl<'m> DynVm<'m> {
             // receiver prefix and their captures.
             if matches!(
                 cl.func,
-                URL_GET_CODE | URL_SET_CODE | 0xFFFF_FED7 | 0xFFFF_FED8 | 0xFFFF_FEDE
+                URL_GET_CODE | URL_SET_CODE | 0xFFFF_FED7 | 0xFFFF_FED8 | 0xFFFF_FEDE | 0xFFFF_FD42
             ) {
                 return self.call_fn_value_this(f, recv, args);
             }
@@ -36391,6 +36499,25 @@ impl<'m> DynVm<'m> {
         ] {
             let _ = self.dyn_field_set(&v, name, Self::sentinel_fn(code));
         }
+        // Promise[@@species] is an accessor returning `this`; subclasses
+        // inherit it through the class static descriptor copy.
+        let sc = self.symbol_ctor();
+        let sp = self.field_get_value(&sc, "species");
+        if let Some(key) = symbol_key(&sp) {
+            let mut av =
+                anagama_interp::ArrVal::new(vec![Self::sentinel_fn(0xFFFF_FD42), Value::Void]);
+            av.set_prop("__anagama_accessor", Value::Bool(true));
+            let _ = self.dyn_field_set(&v, &key, Value::Arr(Rc::new(RefCell::new(av))));
+            self.set_prop_attrs(
+                &v,
+                &key,
+                PropAttrs {
+                    writable: true,
+                    enumerable: false,
+                    configurable: true,
+                },
+            );
+        }
         self.closure_cache0.insert(0xFFFF_FFC8, v.clone());
         v
     }
@@ -36421,6 +36548,10 @@ impl<'m> DynVm<'m> {
     /// Allocate a pending promise object (monotonic id key).
     fn new_promise(&mut self) -> Value {
         let proto = self.promise_proto();
+        self.new_promise_with_proto(proto)
+    }
+
+    fn new_promise_with_proto(&mut self, proto: Value) -> Value {
         let obj = self.empty_obj();
         let id = self.next_promise_id;
         self.next_promise_id += 1;
@@ -36457,6 +36588,422 @@ impl<'m> DynVm<'m> {
             Some(Value::Num(n)) => Some(*n as usize),
             _ => None,
         }
+    }
+
+    /// SpeciesConstructor(O, %Promise%). Reads `constructor` and
+    /// `constructor[@@species]`; absent/null species returns the
+    /// intrinsic Promise constructor.
+    fn species_constructor(&mut self, obj: &Value) -> Result<Value, DynFlow> {
+        let ctor_val = self.reflect_get_value(
+            obj,
+            &Value::Str("constructor".to_string()),
+            Some(obj.clone()),
+        )?;
+        if matches!(ctor_val, Value::Void | Value::Tdz) {
+            return Ok(self.promise_ctor());
+        }
+        if !Self::is_object_value(&ctor_val) && !matches!(ctor_val, Value::Fn(_)) {
+            return Err(self.throw_class_str("TypeError: constructor is not an object"));
+        }
+        let sc = self.symbol_ctor();
+        let species_sym = self.field_get_value(&sc, "species");
+        let species = if matches!(species_sym, Value::Void | Value::Tdz) {
+            Value::Void
+        } else {
+            self.reflect_get_value(&ctor_val, &species_sym, Some(ctor_val.clone()))?
+        };
+        if matches!(species, Value::Void | Value::Tdz | Value::Null) {
+            return Ok(self.promise_ctor());
+        }
+        if !self.is_constructor_value(&species) {
+            return Err(self.throw_class_str("TypeError: species is not a constructor"));
+        }
+        Ok(species)
+    }
+
+    /// NewPromiseCapability(C). The intrinsic Promise takes the fast
+    /// path; any other constructor is called with a capturing executor
+    /// and must yield a promise object we can key.
+    fn promise_capability(&mut self, species: &Value) -> Result<(Value, usize), DynFlow> {
+        let intrinsic = self.promise_ctor();
+        if dyn_eq(species, &intrinsic) {
+            let p = self.new_promise();
+            let k = self.promise_key(&p).unwrap_or(0);
+            return Ok((p, k));
+        }
+        let cell = Self::arr_value(vec![Value::Void, Value::Void, Value::Bool(false)]);
+        let executor = Self::fn_with_captures(0xFFFF_FD43, vec![cell.clone()]);
+        let result = self.reflect_construct(species, &[executor], species)?;
+        let (resolve, reject, called) = match &cell {
+            Value::Arr(a) => {
+                let b = a.borrow();
+                (
+                    b.elems.first().cloned().unwrap_or(Value::Void),
+                    b.elems.get(1).cloned().unwrap_or(Value::Void),
+                    matches!(b.elems.get(2), Some(Value::Bool(true))),
+                )
+            }
+            _ => (Value::Void, Value::Void, false),
+        };
+        if !called || !matches!(resolve, Value::Fn(_)) || !matches!(reject, Value::Fn(_)) {
+            return Err(self
+                .throw_class_str("TypeError: Promise resolve or reject function is not callable"));
+        }
+        let Some(key) = self.promise_key(&result) else {
+            return Err(
+                "Err: promise species constructor did not return an Anagama promise object".into(),
+            );
+        };
+        self.promise_caps.insert(key, (resolve, reject));
+        Ok((result, key))
+    }
+
+    /// Settle a derived promise through its capability resolver when
+    /// the species constructor supplied one (wrapper transforms apply).
+    fn cap_resolve(&mut self, key: usize, value: Value) {
+        if let Some((res, _)) = self.promise_caps.get(&key).cloned() {
+            let _ = self.call_fn_value(&res, &[value]);
+            return;
+        }
+        self.resolve_promise(key, value);
+    }
+
+    fn cap_reject(&mut self, key: usize, reason: Value) {
+        if let Some((_, rej)) = self.promise_caps.get(&key).cloned() {
+            let _ = self.call_fn_value(&rej, &[reason]);
+            return;
+        }
+        self.reject_promise(key, reason);
+    }
+
+    fn cap_settle(&mut self, key: usize, fulfilled: bool, value: Value) {
+        if let Some((res, rej)) = self.promise_caps.get(&key).cloned() {
+            let f = if fulfilled { res } else { rej };
+            let _ = self.call_fn_value(&f, &[value]);
+            return;
+        }
+        self.settle_promise(key, fulfilled, value);
+    }
+
+    /// Promise constructor receiver for static methods: None or the
+    /// intrinsic Promise is the fast path; any user constructor goes
+    /// through NewPromiseCapability.
+    fn promise_derived(&mut self, recv: Option<&Value>) -> Result<(Value, usize), DynFlow> {
+        let intrinsic = self.promise_ctor();
+        match recv {
+            None => {
+                let p = self.new_promise();
+                let k = self.promise_key(&p).unwrap_or(0);
+                Ok((p, k))
+            }
+            Some(c) if dyn_eq(c, &intrinsic) => {
+                let p = self.new_promise();
+                let k = self.promise_key(&p).unwrap_or(0);
+                Ok((p, k))
+            }
+            Some(c) => {
+                if !self.is_constructor_value(c) {
+                    return Err(self.throw_class_str(
+                        "TypeError: Promise method called on incompatible receiver",
+                    ));
+                }
+                self.promise_capability(c)
+            }
+        }
+    }
+
+    /// Promise static methods with an explicit constructor receiver
+    /// (`Promise.resolve`, `MyPromise.all`, ...). `recv` None means the
+    /// intrinsic Promise fast path.
+    fn promise_static(
+        &mut self,
+        code: u32,
+        recv: Option<&Value>,
+        argv: &[Value],
+    ) -> Result<Value, DynFlow> {
+        let is_intrinsic_recv = match recv {
+            None => true,
+            Some(c) => dyn_eq(c, &self.promise_ctor()),
+        };
+        match code {
+            0xFFFF_FFD5 => {
+                let v = argv.first().cloned().unwrap_or(Value::Void);
+                if !is_intrinsic_recv {
+                    if self.promise_key(&v).is_some() {
+                        let xc = self.reflect_get_value(
+                            &v,
+                            &Value::Str("constructor".to_string()),
+                            Some(v.clone()),
+                        )?;
+                        if dyn_eq(&xc, recv.unwrap()) {
+                            return Ok(v);
+                        }
+                    }
+                    let (p, k) = self.promise_derived(recv)?;
+                    self.cap_resolve(k, v);
+                    return Ok(p);
+                }
+                if self
+                    .promise_key(&v)
+                    .map(|k| self.promises.contains_key(&k))
+                    .unwrap_or(false)
+                {
+                    return Ok(v);
+                }
+                let p = self.new_promise();
+                let k = self.promise_key(&p).unwrap();
+                self.resolve_promise(k, v);
+                return Ok(p);
+            }
+            0xFFFF_FFD6 => {
+                let v = argv.first().cloned().unwrap_or(Value::Void);
+                let (p, k) = self.promise_derived(recv)?;
+                self.cap_settle(k, false, v);
+                return Ok(p);
+            }
+            0xFFFF_FFD7 => {
+                let (derived, dk) = self.promise_derived(recv)?;
+                let Some(elems) = self.promise_elems_or_reject(argv.first(), "Promise.all", dk)?
+                else {
+                    return Ok(derived);
+                };
+                if elems.is_empty() {
+                    self.cap_settle(dk, true, Self::arr_value(Vec::new()));
+                    return Ok(derived);
+                }
+                self.promise_all
+                    .insert(dk, (elems.len(), vec![Value::Void; elems.len()]));
+                for (i, el) in elems.iter().enumerate() {
+                    match self.promise_key(el) {
+                        Some(pk) if self.promises.contains_key(&pk) => {
+                            let step = Self::fn_with_captures(
+                                0xFFFF_FFD2,
+                                vec![derived.clone(), Value::Num(i as f64)],
+                            );
+                            let reaction = PromiseReaction {
+                                derived_key: dk,
+                                on_fulfilled: step.clone(),
+                                on_rejected: step,
+                            };
+                            let settled = {
+                                let st = self.promises.get_mut(&pk);
+                                match st {
+                                    Some(st) if st.status == 0 => {
+                                        st.reactions.push(reaction);
+                                        None
+                                    }
+                                    Some(st) => Some((st.status == 1, st.value.clone())),
+                                    None => None,
+                                }
+                            };
+                            if let Some((fulfilled, value)) = settled {
+                                self.microtasks.push_back(Job::AllStep {
+                                    derived_key: dk,
+                                    index: i,
+                                    value,
+                                    fulfilled,
+                                });
+                            }
+                        }
+                        _ => {
+                            self.microtasks.push_back(Job::AllStep {
+                                derived_key: dk,
+                                index: i,
+                                value: el.clone(),
+                                fulfilled: true,
+                            });
+                        }
+                    }
+                }
+                return Ok(derived);
+            }
+            0xFFFF_FFD8 => {
+                let (derived, dk) = self.promise_derived(recv)?;
+                let Some(elems) = self.promise_elems_or_reject(argv.first(), "Promise.race", dk)?
+                else {
+                    return Ok(derived);
+                };
+                for el in elems.iter() {
+                    match self.promise_key(el) {
+                        Some(pk) if self.promises.contains_key(&pk) => {
+                            let step = Self::fn_with_captures(0xFFFF_FFD3, vec![derived.clone()]);
+                            let reaction = PromiseReaction {
+                                derived_key: dk,
+                                on_fulfilled: step.clone(),
+                                on_rejected: step,
+                            };
+                            let settled = {
+                                let st = self.promises.get_mut(&pk);
+                                match st {
+                                    Some(st) if st.status == 0 => {
+                                        st.reactions.push(reaction);
+                                        None
+                                    }
+                                    Some(st) => Some((st.status == 1, st.value.clone())),
+                                    None => None,
+                                }
+                            };
+                            if let Some((fulfilled, value)) = settled {
+                                self.microtasks.push_back(Job::RaceStep {
+                                    derived_key: dk,
+                                    value,
+                                    fulfilled,
+                                });
+                            }
+                        }
+                        _ => {
+                            self.microtasks.push_back(Job::RaceStep {
+                                derived_key: dk,
+                                value: el.clone(),
+                                fulfilled: true,
+                            });
+                        }
+                    }
+                }
+                return Ok(derived);
+            }
+            0xFFFF_FE52 => {
+                let (derived, dk) = self.promise_derived(recv)?;
+                let Some(elems) =
+                    self.promise_elems_or_reject(argv.first(), "Promise.allSettled", dk)?
+                else {
+                    return Ok(derived);
+                };
+                if elems.is_empty() {
+                    self.cap_settle(dk, true, Self::arr_value(Vec::new()));
+                    return Ok(derived);
+                }
+                self.promise_all_settled
+                    .insert(dk, (elems.len(), vec![Value::Void; elems.len()]));
+                for (i, el) in elems.iter().enumerate() {
+                    match self.promise_key(el) {
+                        Some(pk) if self.promises.contains_key(&pk) => {
+                            let step = Self::fn_with_captures(
+                                0xFFFF_FE46,
+                                vec![derived.clone(), Value::Num(i as f64)],
+                            );
+                            let reaction = PromiseReaction {
+                                derived_key: dk,
+                                on_fulfilled: step.clone(),
+                                on_rejected: step,
+                            };
+                            let settled = {
+                                let st = self.promises.get_mut(&pk);
+                                match st {
+                                    Some(st) if st.status == 0 => {
+                                        st.reactions.push(reaction);
+                                        None
+                                    }
+                                    Some(st) => Some((st.status == 1, st.value.clone())),
+                                    None => None,
+                                }
+                            };
+                            if let Some((fulfilled, value)) = settled {
+                                self.microtasks.push_back(Job::AllSettledStep {
+                                    derived_key: dk,
+                                    index: i,
+                                    value,
+                                    fulfilled,
+                                });
+                            }
+                        }
+                        _ => {
+                            self.microtasks.push_back(Job::AllSettledStep {
+                                derived_key: dk,
+                                index: i,
+                                value: el.clone(),
+                                fulfilled: true,
+                            });
+                        }
+                    }
+                }
+                return Ok(derived);
+            }
+            0xFFFF_FE53 => {
+                let (derived, dk) = self.promise_derived(recv)?;
+                let Some(elems) = self.promise_elems_or_reject(argv.first(), "Promise.any", dk)?
+                else {
+                    return Ok(derived);
+                };
+                if elems.is_empty() {
+                    let err = self.make_aggregate_error(Vec::new());
+                    self.cap_settle(dk, false, err);
+                    return Ok(derived);
+                }
+                self.promise_any
+                    .insert(dk, (elems.len(), vec![Value::Void; elems.len()]));
+                for (i, el) in elems.iter().enumerate() {
+                    match self.promise_key(el) {
+                        Some(pk) if self.promises.contains_key(&pk) => {
+                            let step = Self::fn_with_captures(
+                                0xFFFF_FE47,
+                                vec![derived.clone(), Value::Num(i as f64)],
+                            );
+                            let reaction = PromiseReaction {
+                                derived_key: dk,
+                                on_fulfilled: step.clone(),
+                                on_rejected: step,
+                            };
+                            let settled = {
+                                let st = self.promises.get_mut(&pk);
+                                match st {
+                                    Some(st) if st.status == 0 => {
+                                        st.reactions.push(reaction);
+                                        None
+                                    }
+                                    Some(st) => Some((st.status == 1, st.value.clone())),
+                                    None => None,
+                                }
+                            };
+                            if let Some((fulfilled, value)) = settled {
+                                self.microtasks.push_back(Job::AnyStep {
+                                    derived_key: dk,
+                                    index: i,
+                                    value,
+                                    fulfilled,
+                                });
+                            }
+                        }
+                        _ => {
+                            self.microtasks.push_back(Job::AnyStep {
+                                derived_key: dk,
+                                index: i,
+                                value: el.clone(),
+                                fulfilled: true,
+                            });
+                        }
+                    }
+                }
+                return Ok(derived);
+            }
+            0xFFFF_FFCE => {
+                let (p, k) = self.promise_derived(recv)?;
+                let (resolve, reject) = match self.promise_caps.get(&k).cloned() {
+                    Some((r, j)) => (r, j),
+                    None => (
+                        Self::fn_with_captures(0xFFFF_FFC9, vec![p.clone()]),
+                        Self::fn_with_captures(0xFFFF_FFCA, vec![p.clone()]),
+                    ),
+                };
+                let o = self.empty_obj();
+                let _ = self.dyn_field_set(&o, "promise", p);
+                let _ = self.dyn_field_set(&o, "resolve", resolve);
+                let _ = self.dyn_field_set(&o, "reject", reject);
+                return Ok(o);
+            }
+            0xFFFF_FFCF => {
+                let (p, pk) = self.promise_derived(recv)?;
+                let f = argv.first().cloned().unwrap_or(Value::Void);
+                match self.call_fn_value(&f, &argv[1..]) {
+                    Ok(v) => self.cap_resolve(pk, v),
+                    Err(DynFlow::Throw(v)) => self.cap_reject(pk, v),
+                    Err(e) => return Err(e),
+                }
+                return Ok(p);
+            }
+            _ => {}
+        }
+        Err(self.throw_class_str("TypeError: unknown Promise static"))
     }
 
     /// Settle a promise and enqueue reaction jobs.
@@ -36570,13 +37117,11 @@ impl<'m> DynVm<'m> {
         on_fulfilled: Value,
         on_rejected: Value,
     ) -> Result<Value, DynFlow> {
-        let derived = self.new_promise();
-        let Some(dk) = self.promise_key(&derived) else {
-            return Ok(derived);
-        };
         let Some(sk) = self.promise_key(source) else {
             return Err(self.throw_class_str("TypeError: then called on non-promise"));
         };
+        let species = self.species_constructor(source)?;
+        let (derived, dk) = self.promise_capability(&species)?;
         let on_fulfilled_c = on_fulfilled.clone();
         let on_rejected_c = on_rejected.clone();
         let reaction = PromiseReaction {
@@ -36867,13 +37412,13 @@ impl<'m> DynVm<'m> {
                                     }
                                 }
                                 Err(DynFlow::Throw(v)) => {
-                                    self.reject_promise(derived_key, v);
+                                    self.cap_reject(derived_key, v);
                                     return Ok(());
                                 }
                                 Err(e) => return Err(e),
                             }
                         }
-                        self.settle_promise(derived_key, fulfilled, arg);
+                        self.cap_settle(derived_key, fulfilled, arg);
                         return Ok(());
                     }
                     if cl.func == 0xFFFF_FEA3 {
@@ -36886,7 +37431,7 @@ impl<'m> DynVm<'m> {
                             .unwrap_or(derived_key);
                         let orig_fulfilled = matches!(caps.get(1), Some(Value::Bool(true)));
                         let orig = caps.get(2).cloned().unwrap_or(Value::Void);
-                        self.settle_promise(dk, orig_fulfilled, orig);
+                        self.cap_settle(dk, orig_fulfilled, orig);
                         return Ok(());
                     }
                     if cl.func == 0xFFFF_FEA0 {
@@ -36919,16 +37464,16 @@ impl<'m> DynVm<'m> {
                 // Pass-through sentinel (thenable adoption).
                 let is_pass = matches!(&cb, Value::Fn(cl) if cl.func == 0xFFFF_FFD4);
                 if is_pass || !matches!(cb, Value::Fn(_)) {
-                    self.settle_promise(derived_key, fulfilled, arg);
+                    self.cap_settle(derived_key, fulfilled, arg);
                     return Ok(());
                 }
                 match self.call_fn_value(&cb, &[arg]) {
                     Ok(v) => {
-                        self.resolve_promise(derived_key, v);
+                        self.cap_resolve(derived_key, v);
                         Ok(())
                     }
                     Err(DynFlow::Throw(v)) => {
-                        self.reject_promise(derived_key, v);
+                        self.cap_reject(derived_key, v);
                         Ok(())
                     }
                     Err(e) => Err(e),
@@ -37041,7 +37586,7 @@ impl<'m> DynVm<'m> {
                 fulfilled,
             } => {
                 if !fulfilled {
-                    self.settle_promise(derived_key, false, value);
+                    self.cap_settle(derived_key, false, value);
                     return Ok(());
                 }
                 let done = match self.promise_all.get_mut(&derived_key) {
@@ -37059,7 +37604,7 @@ impl<'m> DynVm<'m> {
                         .promise_all
                         .remove(&derived_key)
                         .unwrap_or((0, Vec::new()));
-                    self.settle_promise(
+                    self.cap_settle(
                         derived_key,
                         true,
                         Value::Arr(Rc::new(RefCell::new(anagama_interp::ArrVal::new(results)))),
@@ -37072,7 +37617,7 @@ impl<'m> DynVm<'m> {
                 value,
                 fulfilled,
             } => {
-                self.settle_promise(derived_key, fulfilled, value);
+                self.cap_settle(derived_key, fulfilled, value);
                 Ok(())
             }
             Job::AllSettledStep {
@@ -37104,7 +37649,7 @@ impl<'m> DynVm<'m> {
                         .promise_all_settled
                         .remove(&derived_key)
                         .unwrap_or((0, Vec::new()));
-                    self.settle_promise(derived_key, true, Self::arr_value(results));
+                    self.cap_settle(derived_key, true, Self::arr_value(results));
                 }
                 Ok(())
             }
@@ -37115,7 +37660,7 @@ impl<'m> DynVm<'m> {
                 fulfilled,
             } => {
                 if fulfilled {
-                    self.settle_promise(derived_key, true, value);
+                    self.cap_settle(derived_key, true, value);
                     return Ok(());
                 }
                 let done = match self.promise_any.get_mut(&derived_key) {
@@ -37134,7 +37679,7 @@ impl<'m> DynVm<'m> {
                         .remove(&derived_key)
                         .unwrap_or((0, Vec::new()));
                     let err = self.make_aggregate_error(reasons);
-                    self.settle_promise(derived_key, false, err);
+                    self.cap_settle(derived_key, false, err);
                 }
                 Ok(())
             }
@@ -42906,6 +43451,21 @@ impl<'m> DynVm<'m> {
                         Some(pv) => pv,
                         None => self.ensure_proto(cl),
                     };
+                    let obj = if self.proto_is_array_brand(&proto) {
+                        Value::Arr(Rc::new(RefCell::new(anagama_interp::ArrVal::new(
+                            Vec::new(),
+                        ))))
+                    } else if self.proto_is_regexp_brand(&proto) {
+                        let mut av = anagama_interp::ArrVal::new(vec![
+                            Value::Str(String::new()),
+                            Value::Str(String::new()),
+                        ]);
+                        av.set_prop("__anagama_regex", Value::Bool(true));
+                        av.set_prop("lastIndex", Value::Num(0.0));
+                        Value::Arr(Rc::new(RefCell::new(av)))
+                    } else {
+                        obj
+                    };
                     self.set_proto_link(&obj, proto);
                     // Batch PAH53: construction marker for the class
                     // constructor guard (removed after the call).
@@ -42977,6 +43537,27 @@ impl<'m> DynVm<'m> {
                         )?;
                         continue;
                     };
+                    if matches!(
+                        cl.func,
+                        0xFFFF_FFD5
+                            | 0xFFFF_FFD6
+                            | 0xFFFF_FFD7
+                            | 0xFFFF_FFD8
+                            | 0xFFFF_FE52
+                            | 0xFFFF_FE53
+                            | 0xFFFF_FFCE
+                            | 0xFFFF_FFCF
+                    ) {
+                        let r = self.promise_static(cl.func, Some(&recv), &argv);
+                        match r {
+                            Ok(v) => stack.push(v),
+                            Err(DynFlow::Throw(tv)) => {
+                                unwind(&mut handlers, &mut stack, &mut pc, tv)?
+                            }
+                            Err(e) => return Err(e),
+                        }
+                        continue;
+                    }
                     if cl.func >= 0xFFFF_FD00 {
                         // Batch HF: bind invocation (empty
                         // captures, recv = target, argv =
@@ -45432,6 +46013,9 @@ impl<'m> DynVm<'m> {
                                 let p = match cl.func {
                                     0xFFFF_FFEB => self.map_proto(),
                                     0xFFFF_FFEC => self.set_proto(),
+                                    0xFFFF_FF4F => self.date_proto(),
+                                    0xFFFF_FFFD => self.weakmap_proto(),
+                                    0xFFFF_FFFE => self.weakset_proto(),
                                     0xFFFF_FF48 => self.string_proto(),
                                     0xFFFF_FF87 => self.regexp_proto(),
                                     0xFFFF_FFC8 => self.promise_proto(),
