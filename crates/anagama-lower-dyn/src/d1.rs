@@ -20280,6 +20280,87 @@ two(true); two(false); field(true); field(false); causesub();
     }
 
     #[test]
+    fn d1_voidnum_str_capture_stays_explicit() {
+        // VoidNum x Str has no shared capture representation in D1
+        // (NumStr carries Num|Str, VoidNum Num|Void; a three-way
+        // Void|Num|Str pair would need new arms in every consumer).
+        // Keep the mixed-family error explicit rather than silently
+        // picking one side.
+        let tmpl = crate::DynFn {
+            name: "tmpl".into(),
+            params: vec![],
+            locals: vec!["x".into()],
+            cell_locals: vec![],
+            rest_index: None,
+            this_offset: 0,
+            non_constructible: true,
+            strict: true,
+            home_exports: None,
+            source: None,
+            generator: false,
+            async_fn: false,
+            runtime_global: false,
+            inferred_name: None,
+            code: vec![crate::ByteInst::ConstNum(1.0), crate::ByteInst::Return],
+        };
+        let main = crate::DynFn {
+            name: "main".into(),
+            params: vec![],
+            locals: vec![],
+            cell_locals: vec![],
+            rest_index: None,
+            this_offset: 0,
+            non_constructible: false,
+            strict: true,
+            home_exports: None,
+            source: None,
+            generator: false,
+            async_fn: false,
+            runtime_global: false,
+            inferred_name: None,
+            code: vec![
+                crate::ByteInst::ConstStr("a".into()),
+                crate::ByteInst::ConstNum(9.0),
+                crate::ByteInst::StrCall {
+                    method: "codePointAt".into(),
+                    argc: 1,
+                },
+                crate::ByteInst::MakeClosure {
+                    func: 1,
+                    ncaptures: 1,
+                },
+                crate::ByteInst::Pop,
+                crate::ByteInst::ConstStr("s".into()),
+                crate::ByteInst::MakeClosure {
+                    func: 1,
+                    ncaptures: 1,
+                },
+                crate::ByteInst::Pop,
+                crate::ByteInst::ConstNum(0.0),
+                crate::ByteInst::Return,
+            ],
+        };
+        let m = crate::DynModule {
+            functions: vec![main, tmpl],
+            globals: vec![],
+            globals_var: vec![],
+            shapes: vec![],
+            shape_kinds: Default::default(),
+            has_default_export: false,
+            default_export_named: false,
+            is_module: false,
+            has_tla: false,
+            module_path: None,
+            locations: vec![],
+        };
+        let e = lower_dyn_to_lir(&m).unwrap_err();
+        assert!(
+            e.contains("mixed closure capture kinds"),
+            "expected explicit mixed-family Err, got: {e}"
+        );
+    }
+
+    #[test]
     fn d1_delete_err_and_shift_mask() {
         // Delete has no D1 lowering (D0-only op) — explicit Err.
         let src = "function f() { const a = [1, 2]; delete a[0]; return a[0]; }\n";

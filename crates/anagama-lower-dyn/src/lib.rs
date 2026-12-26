@@ -10871,7 +10871,10 @@ impl<'m> DynVm<'m> {
             }
             let mut a2 = vec![this_arg.clone()];
             a2.extend(argv);
-            if matches!(cl.func, 0xFFFF_FE30 | 0xFFFF_FE0F) {
+            if matches!(
+                cl.func,
+                0xFFFF_FE30 | 0xFFFF_FE0F | 0xFFFF_FD40 | 0xFFFF_FD41
+            ) {
                 return self.dispatch_sentinel(cl, &a2);
             }
             return self.call_fn_value(f, &a2);
@@ -14014,6 +14017,10 @@ impl<'m> DynVm<'m> {
             let _ = self.dyn_field_set(&v, "valueOf", vo);
             let ts = self.sentinel_cached(0xFFFF_FFC5);
             let _ = self.dyn_field_set(&v, "toString", ts);
+            if cl.func == 0xFFFF_FF00 {
+                let tls = self.sentinel_cached(0xFFFF_FD3C);
+                let _ = self.dyn_field_set(&v, "toLocaleString", tls);
+            }
         }
         v
     }
@@ -14401,7 +14408,10 @@ impl<'m> DynVm<'m> {
             let mut a2 = vec![target.clone(), this_arg.clone()];
             a2.extend(preset.iter().cloned());
             a2.extend(argv.iter().cloned());
-            return if matches!(cl.func, 0xFFFF_FFDF | 0xFFFF_FE78 | 0xFFFF_FE76) {
+            return if matches!(
+                cl.func,
+                0xFFFF_FFDF | 0xFFFF_FE78 | 0xFFFF_FE76 | 0xFFFF_FD40 | 0xFFFF_FD41
+            ) {
                 self.dispatch_sentinel(cl, &a2)
             } else {
                 self.builtin_dispatch(cl.func, &a2)
@@ -14449,16 +14459,32 @@ impl<'m> DynVm<'m> {
         argv: &[Value],
     ) -> Result<Value, DynFlow> {
         if matches!(cl.func, 0xFFFF_FD40 | 0xFFFF_FD41) {
-            // TypedArray.from / TypedArray.of: the kind rides in
-            // capture[0] so one sentinel code serves every constructor.
-            let kind = cl
-                .captures
-                .borrow()
-                .first()
-                .map(|v| v.to_display())
-                .and_then(|s| TaKind::from_name(&s))
-                .unwrap_or(TaKind::Int8);
-            return self.ta_static(kind, argv, cl.func == 0xFFFF_FD41);
+            // %TypedArray%.from / %TypedArray%.of: the concrete
+            // constructor arrives as `this` (argv[0]); all typed-array
+            // constructors inherit these two methods from the shared
+            // %TypedArray% constructor.
+            let ctor = argv.first().cloned().unwrap_or(Value::Void);
+            let kind = match &ctor {
+                Value::Fn(f) => {
+                    if f.func == 0xFFFF_FD1D {
+                        return Err(DynFlow::Throw(self.make_error(
+                            0xFFFF_FF91,
+                            &[Value::Str(
+                                "Abstract class TypedArray not directly constructable".to_string(),
+                            )],
+                        )));
+                    }
+                    TaKind::from_ctor_code(f.func)
+                }
+                _ => None,
+            };
+            let Some(kind) = kind else {
+                return Err(self.throw_class_str(
+                    "TypeError: %TypedArray%.from called on a non-typed-array constructor",
+                ));
+            };
+            let rest: Vec<Value> = argv.get(1..).unwrap_or(&[]).to_vec();
+            return self.ta_static(kind, &rest, cl.func == 0xFFFF_FD41);
         }
         if cl.func == 0xFFFF_FED9 {
             let base = cl
@@ -19045,7 +19071,8 @@ impl<'m> DynVm<'m> {
                 let recv_prefixed = |fv: &Value| -> bool {
                     matches!(fv, Value::Fn(cl) if (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
                         || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
-                            || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func) || (0xFFFF_FD20..=0xFFFF_FD3B).contains(&cl.func)
+                            || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func) || (0xFFFF_FD20..=0xFFFF_FD3D).contains(&cl.func)
+                            || cl.func == 0xFFFF_FD40 || cl.func == 0xFFFF_FD41
                             || (0xFFFF_FD60..=0xFFFF_FD78).contains(&cl.func) || (0xFFFF_FD79..=0xFFFF_FD7C).contains(&cl.func)
                             || (0xFFFF_FE98..=0xFFFF_FE9B).contains(&cl.func)
                             || (0xFFFF_FEC1..=0xFFFF_FEC4).contains(&cl.func)
@@ -19075,8 +19102,15 @@ impl<'m> DynVm<'m> {
                         Value::Fn(cl) => cl.func,
                         _ => unreachable!(),
                     };
-                    if (matches!(code, 0xFFFF_FFDF | 0xFFFF_FE0F | 0xFFFF_FE30 | 0xFFFF_FE42)
-                        || (0xFFFF_FECD..=0xFFFF_FED0).contains(&code))
+                    if (matches!(
+                        code,
+                        0xFFFF_FFDF
+                            | 0xFFFF_FE0F
+                            | 0xFFFF_FE30
+                            | 0xFFFF_FE42
+                            | 0xFFFF_FD40
+                            | 0xFFFF_FD41
+                    ) || (0xFFFF_FECD..=0xFFFF_FED0).contains(&code))
                         && let Value::Fn(fcl) = &fv
                     {
                         return self.dispatch_sentinel(fcl, &a2[1..]);
@@ -19116,7 +19150,8 @@ impl<'m> DynVm<'m> {
                 let recv_prefixed = |fv: &Value| -> bool {
                     matches!(fv, Value::Fn(cl) if (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
                         || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
-                            || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func) || (0xFFFF_FD20..=0xFFFF_FD3B).contains(&cl.func)
+                            || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func) || (0xFFFF_FD20..=0xFFFF_FD3D).contains(&cl.func)
+                            || cl.func == 0xFFFF_FD40 || cl.func == 0xFFFF_FD41
                             || (0xFFFF_FD60..=0xFFFF_FD78).contains(&cl.func) || (0xFFFF_FD79..=0xFFFF_FD7C).contains(&cl.func)
                             || (0xFFFF_FE98..=0xFFFF_FE9B).contains(&cl.func)
                             || (0xFFFF_FEC1..=0xFFFF_FEC4).contains(&cl.func)
@@ -19146,8 +19181,15 @@ impl<'m> DynVm<'m> {
                         Value::Fn(cl) => cl.func,
                         _ => unreachable!(),
                     };
-                    if (matches!(code, 0xFFFF_FFDF | 0xFFFF_FE0F | 0xFFFF_FE30 | 0xFFFF_FE42)
-                        || (0xFFFF_FECD..=0xFFFF_FED0).contains(&code))
+                    if (matches!(
+                        code,
+                        0xFFFF_FFDF
+                            | 0xFFFF_FE0F
+                            | 0xFFFF_FE30
+                            | 0xFFFF_FE42
+                            | 0xFFFF_FD40
+                            | 0xFFFF_FD41
+                    ) || (0xFFFF_FECD..=0xFFFF_FED0).contains(&code))
                         && let Value::Fn(fcl) = &fv
                     {
                         return self.dispatch_sentinel(fcl, &a2);
@@ -19456,6 +19498,32 @@ impl<'m> DynVm<'m> {
                     std::cmp::Ordering::Equal => 0.0,
                     std::cmp::Ordering::Greater => 1.0,
                 }));
+            }
+            0xFFFF_FD3C => {
+                // Number.prototype.toLocaleString(locales, options).
+                let recv0 = argv.first().cloned().unwrap_or(Value::Void);
+                let recv = self.wrapper_primitive(&recv0).unwrap_or(recv0);
+                let Value::Num(n) = recv else {
+                    return Err(self.throw_class_str(
+                        "TypeError: Number.prototype.toLocaleString requires that 'this' be a Number",
+                    ));
+                };
+                let loc = argv.get(1);
+                let opts = argv.get(2);
+                return Ok(Value::Str(self.number_to_locale(n, loc, opts)?));
+            }
+            0xFFFF_FD3D => {
+                // BigInt.prototype.toLocaleString(locales, options):
+                // grouping with the same locale patterns as numbers.
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let Some(b) = self.bigint_this(&recv) else {
+                    return Err(self.throw_class_str(
+                        "TypeError: BigInt.prototype.toLocaleString requires that 'this' be a BigInt",
+                    ));
+                };
+                let loc = argv.get(1);
+                let opts = argv.get(2);
+                return Ok(Value::Str(self.bigint_to_locale(&b, loc, opts)?));
             }
             0xFFFF_FE21 => {
                 // Batch PAH11: Number.prototype.toPrecision.
@@ -19983,7 +20051,7 @@ impl<'m> DynVm<'m> {
                 return Err(DynFlow::Throw(self.make_error(
                     0xFFFF_FF91,
                     &[Value::Str(
-                        "Constructor %TypedArray% requires 'new'".to_string(),
+                        "Abstract class TypedArray not directly constructable".to_string(),
                     )],
                 )));
             }
@@ -20142,8 +20210,11 @@ impl<'m> DynVm<'m> {
         if let Some(v) = self.closure_cache0.get(&0xFFFF_FC00) {
             return v.clone();
         }
-        let m = self.empty_obj();
         let ctor = self.ta_shared_ctor();
+        let m = match &ctor {
+            Value::Fn(cl) => self.ensure_proto(cl),
+            _ => self.empty_obj(),
+        };
         let _ = self.dyn_field_set(&m, "constructor", ctor);
         for (name, code) in [
             ("buffer", 0xFFFF_FD7Cu32),
@@ -20206,6 +20277,10 @@ impl<'m> DynVm<'m> {
             return v.clone();
         }
         let v = Self::sentinel_fn(0xFFFF_FD1D);
+        let of = self.sentinel_cached(0xFFFF_FD41);
+        let from = self.sentinel_cached(0xFFFF_FD40);
+        let _ = self.dyn_field_set(&v, "of", of);
+        let _ = self.dyn_field_set(&v, "from", from);
         self.closure_cache0.insert(0xFFFF_FC01, v.clone());
         v
     }
@@ -20221,16 +20296,8 @@ impl<'m> DynVm<'m> {
         }
         let v = Self::sentinel_fn(code);
         let _ = self.dyn_field_set(&v, "BYTES_PER_ELEMENT", Value::Num(kind.bytes() as f64));
-        let _ = self.dyn_field_set(
-            &v,
-            "from",
-            Self::fn_with_captures(0xFFFF_FD40, vec![Value::Str(kind.name().to_string())]),
-        );
-        let _ = self.dyn_field_set(
-            &v,
-            "of",
-            Self::fn_with_captures(0xFFFF_FD41, vec![Value::Str(kind.name().to_string())]),
-        );
+        let shared = self.ta_shared_ctor();
+        self.set_proto_link(&v, shared);
         self.closure_cache0.insert(code, v.clone());
         v
     }
@@ -20649,7 +20716,11 @@ impl<'m> DynVm<'m> {
         n as usize
     }
 
-    fn locale_format_info(locales: Option<&Value>) -> (char, char, bool) {
+    /// Locale number pattern: (group separator, decimal separator,
+    /// Indian 2-2-3 grouping, minimumGroupingDigits). A subset of the
+    /// common CLDR locale patterns; unknown locales fall back to the
+    /// en-US pattern (Node's default locale on this host).
+    fn locale_format_info(locales: Option<&Value>) -> (char, char, bool, usize) {
         let loc = match locales {
             Some(Value::Str(s)) => s.clone(),
             Some(Value::Arr(a)) => match a.borrow().elems.first() {
@@ -20658,16 +20729,23 @@ impl<'m> DynVm<'m> {
             },
             _ => String::new(),
         };
-        let lang = loc
-            .split(['-', '_'])
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        match lang.as_str() {
-            "de" => ('.', ',', false),
-            "fr" => ('\u{202F}', ',', false),
-            "hi" => (',', '.', true),
-            _ => (',', '.', false),
+        let tag = loc.replace('_', "-").to_ascii_lowercase();
+        let lang = tag.split('-').next().unwrap_or("");
+        let region = tag.split('-').nth(1).unwrap_or("");
+        match (lang, region) {
+            ("de", "ch") => ('\'', '.', false, 1),
+            ("de", _) => ('.', ',', false, 1),
+            ("fr", "ca") => ('\u{00A0}', ',', false, 1),
+            ("fr", _) => ('\u{202F}', ',', false, 1),
+            ("hi", _) => (',', '.', true, 1),
+            ("es", _) | ("it", _) => ('.', ',', false, 2),
+            ("pt", "pt") => ('\u{00A0}', ',', false, 2),
+            ("pt", _) => ('.', ',', false, 1),
+            ("nl", _) => ('.', ',', false, 1),
+            ("ru", _) | ("sv", _) => ('\u{00A0}', ',', false, 1),
+            ("pl", _) => ('\u{00A0}', ',', false, 2),
+            ("tr", _) => ('.', ',', false, 1),
+            _ => (',', '.', false, 1),
         }
     }
 
@@ -20720,7 +20798,7 @@ impl<'m> DynVm<'m> {
         locales: Option<&Value>,
         options: Option<&Value>,
     ) -> Result<String, DynFlow> {
-        let (gsep, dsep, indian) = Self::locale_format_info(locales);
+        let (gsep, dsep, indian, min_group) = Self::locale_format_info(locales);
         let grouping = self.locale_use_grouping(options);
         if n.is_nan() {
             return Ok("NaN".to_string());
@@ -20743,7 +20821,7 @@ impl<'m> DynVm<'m> {
             Some((a, b)) => (a.to_string(), Some(b.to_string())),
             None => (s.clone(), None),
         };
-        let int = if grouping {
+        let int = if grouping && int_raw.len() >= 3 + min_group {
             Self::group_locale_digits(&int_raw, gsep, indian)
         } else {
             int_raw
@@ -20760,14 +20838,14 @@ impl<'m> DynVm<'m> {
         locales: Option<&Value>,
         options: Option<&Value>,
     ) -> Result<String, DynFlow> {
-        let (gsep, _, indian) = Self::locale_format_info(locales);
+        let (gsep, _, indian, min_group) = Self::locale_format_info(locales);
         let grouping = self.locale_use_grouping(options);
         let raw = b.to_string_radix(10);
         let (sign, digits) = match raw.strip_prefix('-') {
             Some(rest) => ("-", rest),
             None => ("", raw.as_str()),
         };
-        if grouping {
+        if grouping && digits.len() >= 3 + min_group {
             Ok(format!(
                 "{sign}{}",
                 Self::group_locale_digits(digits, gsep, indian)
@@ -21640,10 +21718,10 @@ impl<'m> DynVm<'m> {
         }
         let v = Self::sentinel_fn(0xFFFF_FFA9);
         let _ = self.dyn_field_set(&v, "BYTES_PER_ELEMENT", Value::Num(1.0));
-        let _ = self.dyn_field_set(&v, "from", Self::sentinel_fn(0xFFFF_FFDA));
-        let _ = self.dyn_field_set(&v, "of", Self::sentinel_fn(0xFFFF_FFDB));
         let _ = self.dyn_field_set(&v, "fromBase64", Self::sentinel_fn(0xFFFF_FE9C));
         let _ = self.dyn_field_set(&v, "fromHex", Self::sentinel_fn(0xFFFF_FE9D));
+        let shared = self.ta_shared_ctor();
+        self.set_proto_link(&v, shared);
         self.closure_cache0.insert(0xFFFF_FFA9, v.clone());
         v
     }
@@ -25686,9 +25764,10 @@ impl<'m> DynVm<'m> {
             Value::Fn(cl) => self.ensure_proto(cl),
             _ => unreachable!("bigint_ctor returns a sentinel Fn"),
         };
+        let tls = self.sentinel_cached(0xFFFF_FD3D);
+        let _ = self.dyn_field_set(&proto, "toLocaleString", tls);
         let ts = self.sentinel_cached(0xFFFF_FFC5);
-        let _ = self.dyn_field_set(&proto, "toString", ts.clone());
-        let _ = self.dyn_field_set(&proto, "toLocaleString", ts);
+        let _ = self.dyn_field_set(&proto, "toString", ts);
         let vo = self.sentinel_cached(0xFFFF_FF1E);
         let _ = self.dyn_field_set(&proto, "valueOf", vo);
         let sc = self.symbol_ctor();
@@ -26109,7 +26188,7 @@ impl<'m> DynVm<'m> {
             0xFFFF_FD1A => "BigInt64Array",
             0xFFFF_FD1B => "BigUint64Array",
             0xFFFF_FD1C => "Float16Array",
-            0xFFFF_FD1D => "%TypedArray%",
+            0xFFFF_FD1D => "TypedArray",
             0xFFFF_FD58 => "DataView",
             0xFFFF_FD60 => "getInt8",
             0xFFFF_FD61 => "getUint8",
@@ -26165,6 +26244,7 @@ impl<'m> DynVm<'m> {
             0xFFFF_FD36 => "toReversed",
             0xFFFF_FD37 => "toSpliced",
             0xFFFF_FD38 => "with",
+            0xFFFF_FD3C | 0xFFFF_FD3D => "toLocaleString",
             0xFFFF_FD40 => "from",
             0xFFFF_FD41 => "of",
             0xFFFF_FD50 => "getOwnPropertyDescriptors",
@@ -26338,6 +26418,7 @@ impl<'m> DynVm<'m> {
                     | "BigInt64Array"
                     | "BigUint64Array"
                     | "DataView"
+                    | "TypedArray"
                     | "Buffer"
                     | "Iterator"
                     | "WeakRef"
@@ -26443,8 +26524,8 @@ impl<'m> DynVm<'m> {
             | 0xFFFF_FD1A
             | 0xFFFF_FD1B
             | 0xFFFF_FD1C
-            | 0xFFFF_FD1D
             | 0xFFFF_FD58 => 3,
+            0xFFFF_FD1D => 0,
             0xFFFF_FD18 | 0xFFFF_FD19 | 0xFFFF_FD50 => 1,
             0xFFFF_FD20..=0xFFFF_FD22 => 2,
             0xFFFF_FD23 => 3,
@@ -30030,7 +30111,7 @@ impl<'m> DynVm<'m> {
             let recv_prefixed = (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
                 || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                 || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func)
-                || (0xFFFF_FD20..=0xFFFF_FD3B).contains(&cl.func)
+                || (0xFFFF_FD20..=0xFFFF_FD3D).contains(&cl.func)
                 || (0xFFFF_FD60..=0xFFFF_FD78).contains(&cl.func)
                 || (0xFFFF_FD79..=0xFFFF_FD7C).contains(&cl.func)
                 || (0xFFFF_FE98..=0xFFFF_FE9B).contains(&cl.func)
@@ -30061,7 +30142,12 @@ impl<'m> DynVm<'m> {
                 a2.extend(args);
                 return if matches!(
                     cl.func,
-                    0xFFFF_FFDF | 0xFFFF_FE0F | 0xFFFF_FE30 | 0xFFFF_FE42
+                    0xFFFF_FFDF
+                        | 0xFFFF_FE0F
+                        | 0xFFFF_FE30
+                        | 0xFFFF_FE42
+                        | 0xFFFF_FD40
+                        | 0xFFFF_FD41
                 ) || (0xFFFF_FECD..=0xFFFF_FED0).contains(&cl.func)
                 {
                     self.dispatch_sentinel(cl, &a2)
@@ -41097,6 +41183,21 @@ impl<'m> DynVm<'m> {
                         }
                         continue;
                     }
+                    if cl.func == 0xFFFF_FD1D {
+                        unwind(
+                            &mut handlers,
+                            &mut stack,
+                            &mut pc,
+                            self.make_error(
+                                0xFFFF_FF91,
+                                &[Value::Str(
+                                    "Abstract class TypedArray not directly constructable"
+                                        .to_string(),
+                                )],
+                            ),
+                        )?;
+                        continue;
+                    }
                     if let Some(kind) = TaKind::from_ctor_code(cl.func)
                         && kind != TaKind::Uint8
                     {
@@ -41366,7 +41467,9 @@ impl<'m> DynVm<'m> {
                             || cl.func == 0xFFFF_FF71
                             || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                             || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func)
-                            || (0xFFFF_FD20..=0xFFFF_FD3B).contains(&cl.func)
+                            || (0xFFFF_FD20..=0xFFFF_FD3D).contains(&cl.func)
+                            || cl.func == 0xFFFF_FD40
+                            || cl.func == 0xFFFF_FD41
                             || (0xFFFF_FD60..=0xFFFF_FD78).contains(&cl.func)
                             || (0xFFFF_FD79..=0xFFFF_FD7C).contains(&cl.func)
                             || (0xFFFF_FE98..=0xFFFF_FE9B).contains(&cl.func)
@@ -41428,7 +41531,12 @@ impl<'m> DynVm<'m> {
                             a2.extend(argv.iter().cloned());
                             if matches!(
                                 cl.func,
-                                0xFFFF_FFDF | 0xFFFF_FE0F | 0xFFFF_FE30 | 0xFFFF_FE42
+                                0xFFFF_FFDF
+                                    | 0xFFFF_FE0F
+                                    | 0xFFFF_FE30
+                                    | 0xFFFF_FE42
+                                    | 0xFFFF_FD40
+                                    | 0xFFFF_FD41
                             ) || (0xFFFF_FECD..=0xFFFF_FED0).contains(&cl.func)
                             {
                                 self.dispatch_sentinel(cl, &a2)
@@ -41538,7 +41646,9 @@ impl<'m> DynVm<'m> {
                             || cl.func == 0xFFFF_FF71
                             || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                             || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func)
-                            || (0xFFFF_FD20..=0xFFFF_FD3B).contains(&cl.func)
+                            || (0xFFFF_FD20..=0xFFFF_FD3D).contains(&cl.func)
+                            || cl.func == 0xFFFF_FD40
+                            || cl.func == 0xFFFF_FD41
                             || (0xFFFF_FD60..=0xFFFF_FD78).contains(&cl.func)
                             || (0xFFFF_FD79..=0xFFFF_FD7C).contains(&cl.func)
                             || (0xFFFF_FE98..=0xFFFF_FE9B).contains(&cl.func)
@@ -41597,7 +41707,12 @@ impl<'m> DynVm<'m> {
                             a2.extend(argv.iter().cloned());
                             if matches!(
                                 cl.func,
-                                0xFFFF_FFDF | 0xFFFF_FE0F | 0xFFFF_FE30 | 0xFFFF_FE42
+                                0xFFFF_FFDF
+                                    | 0xFFFF_FE0F
+                                    | 0xFFFF_FE30
+                                    | 0xFFFF_FE42
+                                    | 0xFFFF_FD40
+                                    | 0xFFFF_FD41
                             ) || (0xFFFF_FECD..=0xFFFF_FED0).contains(&cl.func)
                             {
                                 self.dispatch_sentinel(cl, &a2)
@@ -43741,6 +43856,10 @@ impl<'m> DynVm<'m> {
                         stack.push(Self::sentinel_fn(0xFFFF_FE21));
                         continue;
                     }
+                    if name == "toLocaleString" && matches!(obj, Value::Num(_)) {
+                        stack.push(self.sentinel_cached(0xFFFF_FD3C));
+                        continue;
+                    }
                     if name == "toString" && matches!(obj, Value::Num(_) | Value::Bool(_)) {
                         stack.push(Self::sentinel_fn(0xFFFF_FFC5));
                         continue;
@@ -43770,6 +43889,7 @@ impl<'m> DynVm<'m> {
                                     0xFFFF_FF48 => self.string_proto(),
                                     0xFFFF_FF87 => self.regexp_proto(),
                                     0xFFFF_FFC8 => self.promise_proto(),
+                                    0xFFFF_FE70 => self.bigint_proto_value(),
                                     0xFFFF_FFA9 => self.uint8_proto(),
                                     0xFFFF_FD58 => self.dataview_proto(),
                                     0xFFFF_FD1D => self.ta_shared_proto(),

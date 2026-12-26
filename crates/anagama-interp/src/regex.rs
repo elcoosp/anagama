@@ -3296,7 +3296,7 @@ pub fn host_replace(
 // reports no match (the bound is a recorded subset edge, not a hang).
 
 const BT_STEP_BUDGET: usize = 1_000_000;
-const BT_MAX_REPEAT: u32 = 10_000;
+const BT_MAX_REPEAT: u32 = 100_000;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum BtLook {
@@ -4826,8 +4826,11 @@ impl<'a> BtParser<'a> {
                 expr: Some(Box::new(chars)),
             });
         }
+        // Node rejects multi-code-point strings (or property-of-strings
+        // classes) under class negation, but allows single-code-point
+        // \q alternatives because they are ordinary set members.
         let has_strings = toks.iter().any(|t| match t {
-            VTok::Strings(_) => true,
+            VTok::Strings(alts) => alts.iter().any(|a| a.len() != 1),
             VTok::Set(cl) => !cl.seqs.is_empty() || !cl.raw_seqs.is_empty(),
             _ => false,
         });
@@ -6498,5 +6501,29 @@ mod tests {
         assert!(compile("[\\&]", "u").is_err());
         assert!(compile("\\cA", "u").is_ok());
         assert!(compile("\\d\\w\\s", "u").is_ok());
+    }
+
+    #[test]
+    fn backtracking_repeat_bound_and_v_negated_single_char_q() {
+        // Bounds above the backtracking expansion limit surface as an
+        // explicit SyntaxError (Node accepts the pattern: recorded
+        // divergence, pinned here so the bound stays visible).
+        let e = match compile("a{100001}(?=b)", "") {
+            Err(e) => e,
+            Ok(_) => panic!("repeat above the backtracking limit must Err"),
+        };
+        assert!(
+            e.contains("repeat exceeds the backtracking limit"),
+            "unexpected error: {e}"
+        );
+        assert!(compile("a{2,1}", "").is_err());
+        // Negated v-class with single-code-point \q alternatives is
+        // valid: matches every single code point except 'a'.
+        assert!(compile("[^\\q{a}]", "v").is_ok());
+        assert!(compile("[^[\\q{a}]]", "v").is_ok());
+        assert!(compile("[^\\q{ab}]", "v").is_err());
+        assert!(compile("[^\\p{Basic_Emoji}]", "v").is_err());
+        assert!(!host_test("[^\\q{a}]", "v", "a").unwrap());
+        assert!(host_test("[^\\q{a}]", "v", "b").unwrap());
     }
 }
