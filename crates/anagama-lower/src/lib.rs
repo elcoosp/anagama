@@ -849,6 +849,8 @@ impl<'a> FnLower<'a> {
             Expr::Hole => Ty::Any,
             // Batch PAH: template substitution infers Str.
             Expr::TemplateString(_) => Ty::Str,
+            Expr::WithRef { fallback, .. } => self.infer(env, fallback),
+            Expr::WithUpdate { target, .. } => self.infer(env, target),
             Expr::Await(_) => Ty::Any,
             Expr::Num(_) => Ty::Num,
             // BigInt has no sealed-tier representation (D0 only).
@@ -1535,6 +1537,9 @@ impl<'a> FnLower<'a> {
         expected: Option<&Ty>,
     ) -> Result<u32, String> {
         match e {
+            Expr::WithRef { .. } | Expr::WithUpdate { .. } => {
+                Err("with statement unsupported in sealed tier (use D0)".into())
+            }
             Expr::Await(_) => {
                 Err("await unsupported in sealed tier (async desugars to Promise chains, D0 only, Batch GS)".into())
             }
@@ -5010,6 +5015,9 @@ impl<'a> FnLower<'a> {
 
     fn lower_stmt(&mut self, env: &mut Env, s: &Stmt) -> Result<Flow, String> {
         match &s.kind {
+            StmtKind::With { .. } => {
+                Err("with statement unsupported in sealed tier (use D0)".into())
+            }
             StmtKind::ForIn { .. } => {
                 Err("for-in unsupported in sealed tier (use D0 or an index loop)".into())
             }
@@ -5806,6 +5814,8 @@ pub fn scan_assigned(stmts: &[Stmt]) -> Vec<String> {
 /// calls (so the return summary closes over the call graph).
 fn scan_undef_expr(e: &Expr, has_cp: &mut bool, calls: &mut BTreeSet<String>) {
     match e {
+        Expr::WithRef { fallback, .. } => scan_undef_expr(fallback, has_cp, calls),
+        Expr::WithUpdate { target, .. } => scan_undef_expr(target, has_cp, calls),
         Expr::Call(callee, args) => {
             if matches!(&**callee, Expr::Member(_, m) if m == "codePointAt") {
                 *has_cp = true;
@@ -5905,6 +5915,10 @@ fn scan_undef_expr(e: &Expr, has_cp: &mut bool, calls: &mut BTreeSet<String>) {
 fn scan_undef_stmts(stmts: &[Stmt], has_cp: &mut bool, calls: &mut BTreeSet<String>) {
     for s in stmts {
         match &s.kind {
+            StmtKind::With { obj, body, .. } => {
+                scan_undef_expr(obj, has_cp, calls);
+                scan_undef_stmts(body, has_cp, calls);
+            }
             StmtKind::VarDecl { init, .. } => scan_undef_expr(init, has_cp, calls),
             StmtKind::Assign { target, value } => {
                 scan_undef_expr(target, has_cp, calls);
@@ -6030,6 +6044,12 @@ fn taint_scan_expr(
     changed: &mut bool,
 ) {
     match e {
+        Expr::WithRef { fallback, .. } => {
+            taint_scan_expr(fallback, sigs, fns, names, param_fns, changed)
+        }
+        Expr::WithUpdate { target, .. } => {
+            taint_scan_expr(target, sigs, fns, names, param_fns, changed)
+        }
         Expr::Call(callee, args) => {
             if let Expr::Ident(g) = &**callee
                 && let Some((ptys, _)) = sigs.get(g)
@@ -6145,6 +6165,10 @@ fn taint_scan_stmts(
 ) {
     for s in stmts {
         match &s.kind {
+            StmtKind::With { obj, body, .. } => {
+                taint_scan_expr(obj, sigs, fns, names, param_fns, changed);
+                taint_scan_stmts(body, sigs, fns, names, param_fns, changed);
+            }
             StmtKind::VarDecl { name, init, .. } => {
                 if expr_maybe_undef(init, fns, names) && names.insert(name.clone()) {
                     *changed = true;
@@ -6710,6 +6734,11 @@ fn free_name(name: &str, bound: &[String], free: &mut Vec<String>) {
 /// contribute their own transitive free list.
 fn free_expr(e: &Expr, bound: &mut Vec<String>, free: &mut Vec<String>) {
     match e {
+        Expr::WithRef { obj, fallback, .. } => {
+            free_name(obj, bound, free);
+            free_expr(fallback, bound, free);
+        }
+        Expr::WithUpdate { target, .. } => free_expr(target, bound, free),
         Expr::Ident(n) => free_name(n, bound, free),
         Expr::Num(_)
         | Expr::BigInt(_)
@@ -6794,6 +6823,13 @@ fn free_expr(e: &Expr, bound: &mut Vec<String>, free: &mut Vec<String>) {
 fn free_stmts(stmts: &[Stmt], bound: &mut Vec<String>, free: &mut Vec<String>) {
     for s in stmts {
         match &s.kind {
+            StmtKind::With { obj, name, body } => {
+                free_expr(obj, bound, free);
+                let n = bound.len();
+                bound.push(name.clone());
+                free_stmts(body, bound, free);
+                bound.truncate(n);
+            }
             StmtKind::VarDecl { name, init, .. } => {
                 free_expr(init, bound, free);
                 if !bound.iter().any(|b| b == name) {
@@ -6983,12 +7019,23 @@ fn captured_by_nested(params: &[String], body: &[Stmt]) -> BTreeSet<String> {
             Expr::Yield {
                 argument: Some(a), ..
             } => scan_expr(a, own, caps),
+            Expr::WithRef { obj, fallback, .. } => {
+                if !own.iter().any(|o| o == obj) {
+                    caps.insert(obj.clone());
+                }
+                scan_expr(fallback, own, caps);
+            }
+            Expr::WithUpdate { target, .. } => scan_expr(target, own, caps),
             _ => {}
         }
     }
     fn scan_stmts(stmts: &[Stmt], own: &[String], caps: &mut BTreeSet<String>) {
         for s in stmts {
             match &s.kind {
+                StmtKind::With { obj, body, .. } => {
+                    scan_expr(obj, own, caps);
+                    scan_stmts(body, own, caps);
+                }
                 StmtKind::VarDecl { init, .. } => scan_expr(init, own, caps),
                 StmtKind::Assign { target, value } => {
                     scan_expr(target, own, caps);

@@ -8,6 +8,7 @@ use oxc_parser::Parser;
 use oxc_semantic::SemanticBuilder;
 use oxc_span::{GetSpan, SourceType};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fmt::Write as _;
 
 /// Encode an oxc string literal value into the internal JS string
@@ -241,6 +242,23 @@ pub enum Expr {
     /// Async function expression kept with its `await`s (async-frame
     /// lowering): wraps the [`Expr::FnExpr`] the converter built.
     AsyncFnExpr(Box<Expr>),
+    /// Identifier lookup inside a `with` body (D0): check `obj` (a
+    /// synthetic local holding the ToObject with-binding) for `name`
+    /// first, otherwise evaluate `fallback` (a lexical reference or the
+    /// next enclosing with lookup). Serves as both a read and an
+    /// assignment target.
+    WithRef {
+        name: String,
+        obj: String,
+        fallback: Box<Expr>,
+    },
+    /// `x++` / `--x` inside a `with` body over a dynamic [`Expr::WithRef`]
+    /// target (single-eval read/update/write).
+    WithUpdate {
+        target: Box<Expr>,
+        delta: f64,
+        prefix: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -337,6 +355,15 @@ pub enum StmtKind {
     TryFinally {
         body: Vec<Stmt>,
         finalizer: Vec<Stmt>,
+    },
+    /// `with (obj) body` (D0, sloppy mode only). `name` is a synthetic
+    /// local holding the ToObject view of `obj`; identifier references
+    /// converted inside the body carry [`Expr::WithRef`] chains against
+    /// it. Strict-mode code rejects the syntax before conversion.
+    With {
+        obj: Expr,
+        name: String,
+        body: Vec<Stmt>,
     },
 }
 
@@ -578,6 +605,15 @@ struct Ctx {
     /// Enclosing source function names (innermost last), for attributing
     /// call sites to the frame that contains them.
     fn_ctx: Vec<String>,
+    /// Active `with` environments (innermost last): (synthetic object
+    /// local, lexical-scope depth at entry). Identifier conversions check
+    /// these before resolving outer bindings.
+    with_stack: Vec<(String, usize)>,
+    /// Binding metadata keyed by unique local name: (declaring scope
+    /// depth, lexical binding that shadows an enclosing `with`). `var`
+    /// bindings live in the variable environment outside a `with`
+    /// object, so they are marked non-lexical here.
+    binding_info: HashMap<String, (usize, bool)>,
 }
 
 /// Class element context for `super` desugar (Batch PAH51): the local
@@ -805,7 +841,92 @@ impl Ctx {
         if let Some(cur) = self.scopes.last_mut() {
             cur.push((name.to_string(), unique.clone()));
         }
+        let depth = self.scopes.len().saturating_sub(1);
+        self.binding_info
+            .entry(unique.clone())
+            .or_insert((depth, true));
         unique
+    }
+    /// Mark a declared binding as `var`/function-scoped: a `with` object
+    /// on the scope chain shadows it (the binding lives in the variable
+    /// environment outside the with environment).
+    fn mark_var(&mut self, unique: &str) {
+        if let Some(info) = self.binding_info.get_mut(unique) {
+            info.1 = false;
+        }
+    }
+    /// Build a dynamic lookup chain for `name` when `with` scopes are
+    /// active and no lexical binding introduced inside those with bodies
+    /// shadows them. `for_read` maps live ESM imports to their namespace
+    /// member expression; assignment targets use the plain binding.
+    fn with_lookup(&self, name: &str, for_read: bool) -> Option<Expr> {
+        if self.with_stack.is_empty() {
+            return None;
+        }
+        let found = self.scopes.iter().enumerate().rev().find_map(|(i, s)| {
+            s.iter()
+                .find(|(orig, _)| orig == name)
+                .map(|(_, unique)| (i, unique.clone()))
+        });
+        let mut objs: Vec<String> = Vec::new();
+        for (obj, depth) in self.with_stack.iter().rev() {
+            if let Some((scope_idx, unique)) = &found {
+                let (decl_depth, lexical) = self
+                    .binding_info
+                    .get(unique)
+                    .copied()
+                    .unwrap_or((*scope_idx, true));
+                if lexical && decl_depth >= *depth {
+                    break;
+                }
+            }
+            objs.push(obj.clone());
+        }
+        if objs.is_empty() {
+            return None;
+        }
+        let fallback = match &found {
+            Some((_, unique)) if for_read => {
+                if let Some((tmp, field)) = self.live_import(unique) {
+                    match field {
+                        Some(f) => Expr::Member(Box::new(Expr::Ident(tmp)), f.clone()),
+                        None => Expr::Ident(tmp),
+                    }
+                } else {
+                    Expr::Ident(unique.clone())
+                }
+            }
+            Some((_, unique)) => Expr::Ident(unique.clone()),
+            None => Expr::Ident(name.to_string()),
+        };
+        let mut expr = fallback;
+        for obj in objs.iter().rev() {
+            expr = Expr::WithRef {
+                name: name.to_string(),
+                obj: obj.clone(),
+                fallback: Box::new(expr),
+            };
+        }
+        Some(expr)
+    }
+    /// Resolve an identifier or assignment target, honoring active
+    /// `with` scopes before lexical resolution.
+    fn resolve_ident(&self, name: &str, for_read: bool) -> Expr {
+        if let Some(e) = self.with_lookup(name, for_read) {
+            return e;
+        }
+        if for_read {
+            let unique = self.resolve(name);
+            if let Some((tmp, field)) = self.live_import(&unique) {
+                return match field {
+                    Some(f) => Expr::Member(Box::new(Expr::Ident(tmp)), f.clone()),
+                    None => Expr::Ident(tmp),
+                };
+            }
+            Expr::Ident(unique)
+        } else {
+            Expr::Ident(self.resolve(name))
+        }
     }
 }
 
@@ -1400,6 +1521,8 @@ fn parse_source_with_type_opts(
         module_path: module_path.clone(),
         source_spans: SourceSpanTable::default(),
         fn_ctx: Vec::new(),
+        with_stack: Vec::new(),
+        binding_info: HashMap::new(),
     };
     for d in &ret.diagnostics {
         ctx.err(format!("parse: {d}"));
@@ -1792,6 +1915,7 @@ fn stmts_have_tla(stmts: &[Stmt]) -> bool {
         StmtKind::TryFinally { body, finalizer } => {
             stmts_have_tla(body) || stmts_have_tla(finalizer)
         }
+        StmtKind::With { obj, body, .. } => expr_has_tla(obj) || stmts_have_tla(body),
         StmtKind::FnDecl { .. }
         | StmtKind::Break
         | StmtKind::Continue
@@ -1842,6 +1966,8 @@ fn expr_has_tla(e: &Expr) -> bool {
         Expr::Sequence(es) | Expr::ArrayLit(es) => es.iter().any(expr_has_tla),
         Expr::ObjectLit(fields) => fields.iter().any(|(_, v)| expr_has_tla(v)),
         Expr::Yield { argument, .. } => argument.as_ref().is_some_and(|a| expr_has_tla(a)),
+        Expr::WithRef { fallback, .. } => expr_has_tla(fallback),
+        Expr::WithUpdate { target, .. } => expr_has_tla(target),
         Expr::IncDec { .. } => false,
     }
 }
@@ -4804,9 +4930,13 @@ fn predeclare_fn_decls(ctx: &mut Ctx, stmts: &[Statement<'_>]) {
 /// (which resolves globals before locals).
 fn predeclare_var_decls(ctx: &mut Ctx, stmts: &[Statement<'_>]) {
     fn declare_decl(ctx: &mut Ctx, v: &oxc_ast::ast::VariableDeclaration<'_>) {
+        let is_var = v.kind == VariableDeclarationKind::Var;
         for d in v.declarations.iter() {
             if let BindingPattern::BindingIdentifier(id) = &d.id {
-                ctx.declare(&id.name);
+                let unique = ctx.declare(&id.name);
+                if is_var {
+                    ctx.mark_var(&unique);
+                }
             }
         }
     }
@@ -7477,6 +7607,23 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
     ctx.source_spans.statements.push((id, loc));
     let kind = match s {
         Statement::BlockStatement(b) => StmtKind::Block(convert_block(ctx, b)),
+        Statement::WithStatement(w) => {
+            if ctx.strict {
+                ctx.err("with statement is not allowed in strict mode");
+                return None;
+            }
+            let obj = convert_expr(ctx, &w.object)?;
+            let uid = ctx.id();
+            let obj_local = format!("__with_obj_{uid}");
+            ctx.with_stack.push((obj_local.clone(), ctx.scopes.len()));
+            let body = stmt_as_block(ctx, &w.body);
+            ctx.with_stack.pop();
+            StmtKind::With {
+                obj,
+                name: obj_local,
+                body,
+            }
+        }
         Statement::ExpressionStatement(e) => {
             if let Expression::AssignmentExpression(a) = &e.expression {
                 if is_super_target(&a.left) {
@@ -7495,7 +7642,7 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                 };
                 let target = match &a.left {
                     AssignmentTarget::AssignmentTargetIdentifier(id) => {
-                        Expr::Ident(ctx.resolve(&id.name))
+                        ctx.resolve_ident(&id.name, false)
                     }
                     AssignmentTarget::StaticMemberExpression(m) => Expr::Member(
                         Box::new(convert_expr(ctx, &m.object)?),
@@ -7732,6 +7879,7 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
             }
             // Multiple declarators desugar to a block of VarDecls;
             // a missing initializer is `undefined` (Batch FT).
+            let is_var_decl = v.kind == VariableDeclarationKind::Var;
             let mut stmts: Vec<Stmt> = Vec::new();
             for d in v.declarations.iter() {
                 let name = match &d.id {
@@ -7751,6 +7899,9 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                 // shadowed name in the init resolves to the new
                 // binding (TDZ slot, as before).
                 let name = ctx.declare(&name);
+                if is_var_decl {
+                    ctx.mark_var(&name);
+                }
                 // An anonymous class initializer takes the binding's
                 // source name as its inferred `name` (Node: `var C =
                 // class {}` gives C.name === "C") - Batch PAH59.
@@ -7761,13 +7912,29 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                     Some(e) => convert_expr(ctx, e)?,
                     None => Expr::Ident("undefined".to_string()),
                 };
+                // `var` inside a `with` body lives in the variable
+                // environment under the with object: its initializer
+                // resolves like an assignment (Node writes obj.x when
+                // present), and an uninitialized declaration is a no-op.
+                if is_var_decl && let Some(target) = ctx.with_lookup(&orig_name, false) {
+                    if d.init.is_some() {
+                        stmts.push(Stmt {
+                            id: ctx.id(),
+                            kind: StmtKind::Assign {
+                                target,
+                                value: init,
+                            },
+                        });
+                    }
+                    continue;
+                }
                 stmts.push(Stmt {
                     id: ctx.id(),
                     kind: StmtKind::VarDecl {
                         name,
                         ty,
                         init,
-                        is_var: v.kind == VariableDeclarationKind::Var,
+                        is_var: is_var_decl,
                     },
                 });
             }
@@ -9857,17 +10024,7 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
             Some(Expr::Call(Box::new(tag), args))
         }
         Expression::BooleanLiteral(b) => Some(Expr::Bool(b.value)),
-        Expression::Identifier(id) => {
-            let unique = ctx.resolve(&id.name);
-            if let Some((tmp, field)) = ctx.live_import(&unique) {
-                Some(match field {
-                    Some(f) => Expr::Member(Box::new(Expr::Ident(tmp)), f),
-                    None => Expr::Ident(tmp),
-                })
-            } else {
-                Some(Expr::Ident(unique))
-            }
-        }
+        Expression::Identifier(id) => Some(ctx.resolve_ident(&id.name, true)),
         Expression::NullLiteral(_) => Some(Expr::Ident("null".to_string())),
         Expression::ThisExpression(_) => Some(Expr::Ident("this".to_string())),
         Expression::NewExpression(c) => {
@@ -10028,7 +10185,7 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                         "NaN",
                         "Infinity",
                     ];
-                    if !ctx.is_declared(raw) {
+                    if !ctx.is_declared(raw) && ctx.with_lookup(raw, true).is_none() {
                         if ctx.fn_decls.iter().any(|f| f == raw) {
                             return Some(Expr::Str("function".to_string()));
                         }
@@ -10089,11 +10246,19 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
             let prefix = u.prefix;
             match &u.argument {
                 oxc_ast::ast::SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => {
-                    Some(Expr::IncDec {
-                        name: ctx.resolve(&id.name),
-                        delta,
-                        prefix,
-                    })
+                    if let Some(target) = ctx.with_lookup(&id.name, false) {
+                        Some(Expr::WithUpdate {
+                            target: Box::new(target),
+                            delta,
+                            prefix,
+                        })
+                    } else {
+                        Some(Expr::IncDec {
+                            name: ctx.resolve(&id.name),
+                            delta,
+                            prefix,
+                        })
+                    }
                 }
                 oxc_ast::ast::SimpleAssignmentTarget::StaticMemberExpression(m) => {
                     if matches!(m.object, Expression::Super(_)) {
@@ -10150,7 +10315,7 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
             };
             let target = match &a.left {
                 AssignmentTarget::AssignmentTargetIdentifier(id) => {
-                    Expr::Ident(ctx.resolve(&id.name))
+                    ctx.resolve_ident(&id.name, false)
                 }
                 AssignmentTarget::StaticMemberExpression(m) => Expr::Member(
                     Box::new(convert_expr(ctx, &m.object)?),
@@ -11277,18 +11442,10 @@ mod tests {
     }
 
     #[test]
-    fn with_statement_is_explicit_error() {
-        // `with` is a SyntaxError in strict/module code (Node
-        // .mjs rejects it too); the converter Errs explicitly
-        // rather than executing it (Batch FO).
+    fn with_statement_converts_in_sloppy_mode() {
         let out = parse_source("const o = {a: 3};\nwith (o) { console.log(a); }\n");
-        assert!(
-            out.errors
-                .iter()
-                .any(|e| e.contains("unsupported statement")),
-            "{:?}",
-            out.errors
-        );
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        assert!(format!("{:?}", out.module).contains("With"));
     }
 
     #[test]
