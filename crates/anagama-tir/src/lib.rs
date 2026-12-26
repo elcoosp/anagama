@@ -1744,6 +1744,8 @@ mod tests {
     fn validate_rejects_ssa_violations() {
         let base = |blocks: Vec<Block>, value_count: u32| Module {
             shapes: vec![],
+            file: None,
+            is_module: false,
             functions: vec![Function {
                 name: "main".into(),
                 params: vec![],
@@ -1954,6 +1956,8 @@ mod tests {
         }
         Module {
             shapes: vec![],
+            file: None,
+            is_module: false,
             functions: vec![Function {
                 name: "main".into(),
                 params: vec![],

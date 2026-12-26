@@ -5717,20 +5717,7 @@ fn inspect_ident(name: &str) -> bool {
 }
 
 fn inspect_quote(s: &str) -> String {
-    let mut out = String::from("'");
-    for c in s.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '\'' => out.push_str("\\'"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\x{:02x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('\'');
-    out
+    util_inspect_quote(s)
 }
 
 fn path_arg(argv: &[Value], i: usize) -> Result<String, String> {
@@ -15141,7 +15128,7 @@ impl<'m> DynVm<'m> {
                 }
                 return Self::builtin_call(0xFFFF_FF30, argv).map_err(|e| self.throw_class_str(&e));
             }
-            0xFFFF_FE70 => {
+            0xFFFF_F050 => {
                 let mut streams: Vec<Value> = argv.to_vec();
                 let mut cb = Value::Void;
                 if matches!(streams.last(), Some(Value::Fn(_))) {
@@ -15189,7 +15176,7 @@ impl<'m> DynVm<'m> {
                 }
                 return Ok(streams.last().cloned().unwrap_or(Value::Void));
             }
-            0xFFFF_FE71 => {
+            0xFFFF_F051 => {
                 let st_v = argv.first().cloned().unwrap_or(Value::Void);
                 let cb = argv.get(1).cloned().unwrap_or(Value::Void);
                 let Some(k) = Self::obj_key(&st_v) else {
@@ -15209,7 +15196,7 @@ impl<'m> DynVm<'m> {
             0xFFFF_FF97 => {
                 return Ok(Value::Str(self.util_format(argv)));
             }
-            0xFFFF_FE61 => {
+            0xFFFF_F041 => {
                 let v = argv.first().cloned().unwrap_or(Value::Void);
                 let depth = match argv.get(1) {
                     Some(Value::Obj { shape, fields }) => {
@@ -15227,11 +15214,11 @@ impl<'m> DynVm<'m> {
                 };
                 return Ok(Value::Str(self.util_inspect_value(&v, depth)));
             }
-            0xFFFF_FE62..=0xFFFF_FE6F => {
+            0xFFFF_F042..=0xFFFF_F04F => {
                 let v = argv.first().cloned().unwrap_or(Value::Void);
                 return Ok(Value::Bool(self.util_type_predicate(code, &v)));
             }
-            0xFFFF_FE72 => {
+            0xFFFF_F052 => {
                 let em = argv.first().cloned().unwrap_or(Value::Void);
                 let ty = match argv.get(1) {
                     Some(Value::Str(s)) => s.clone(),
@@ -15652,10 +15639,10 @@ impl<'m> DynVm<'m> {
                     .push_back(Job::Call(cb, vec![err_v, stat_v]));
                 return Ok(Value::Void);
             }
-            0xFFFF_FE73 | 0xFFFF_FE78 | 0xFFFF_FE7B | 0xFFFF_FE87 => {
+            0xFFFF_F053 | 0xFFFF_F058 | 0xFFFF_F05B | 0xFFFF_F067 => {
                 // writeFileSync / appendFileSync / promises.writeFile / appendFile
-                let is_append = code == 0xFFFF_FE78 || code == 0xFFFF_FE87;
-                let promise = code == 0xFFFF_FE7B || code == 0xFFFF_FE87;
+                let is_append = code == 0xFFFF_F058 || code == 0xFFFF_F067;
+                let promise = code == 0xFFFF_F05B || code == 0xFFFF_F067;
                 let path = match argv.first() {
                     Some(Value::Str(s)) => s.clone(),
                     _ => {
@@ -15708,12 +15695,12 @@ impl<'m> DynVm<'m> {
                     }
                 };
             }
-            0xFFFF_FE74 | 0xFFFF_FE7E => {
+            0xFFFF_F054 | 0xFFFF_F05E => {
                 // mkdirSync / fs.promises.mkdir
                 let path = match argv.first() {
                     Some(Value::Str(s)) => s.clone(),
                     _ => {
-                        return if code == 0xFFFF_FE7E {
+                        return if code == 0xFFFF_F05E {
                             Ok(self.rejected_promise("TypeError: path must be a string"))
                         } else {
                             Err(self.throw_class_str("TypeError: path must be a string"))
@@ -15727,14 +15714,14 @@ impl<'m> DynVm<'m> {
                 };
                 return match res {
                     Ok(()) => {
-                        if code == 0xFFFF_FE7E {
+                        if code == 0xFFFF_F05E {
                             Ok(self.resolved_promise(Value::Void))
                         } else {
                             Ok(Value::Void)
                         }
                     }
                     Err(msg) => {
-                        if code == 0xFFFF_FE7E {
+                        if code == 0xFFFF_F05E {
                             Ok(self.rejected_promise(&msg))
                         } else {
                             Err(self.throw_class_str(&format!("Error: {msg}")))
@@ -15742,12 +15729,12 @@ impl<'m> DynVm<'m> {
                     }
                 };
             }
-            0xFFFF_FE75 | 0xFFFF_FE7D => {
+            0xFFFF_F055 | 0xFFFF_F05D => {
                 // readdirSync / fs.promises.readdir
                 let path = match argv.first() {
                     Some(Value::Str(s)) => s.clone(),
                     _ => {
-                        return if code == 0xFFFF_FE7D {
+                        return if code == 0xFFFF_F05D {
                             Ok(self.rejected_promise("TypeError: path must be a string"))
                         } else {
                             Err(self.throw_class_str("TypeError: path must be a string"))
@@ -15757,14 +15744,14 @@ impl<'m> DynVm<'m> {
                 let res = self.fs_readdir_value(&path);
                 return match res {
                     Ok(v) => {
-                        if code == 0xFFFF_FE7D {
+                        if code == 0xFFFF_F05D {
                             Ok(self.resolved_promise(v))
                         } else {
                             Ok(v)
                         }
                     }
                     Err(msg) => {
-                        if code == 0xFFFF_FE7D {
+                        if code == 0xFFFF_F05D {
                             Ok(self.rejected_promise(&msg))
                         } else {
                             Err(self.throw_class_str(&format!("Error: {msg}")))
@@ -15772,9 +15759,9 @@ impl<'m> DynVm<'m> {
                     }
                 };
             }
-            0xFFFF_FE76 | 0xFFFF_FE77 | 0xFFFF_FE7F | 0xFFFF_FE80 => {
+            0xFFFF_F056 | 0xFFFF_F057 | 0xFFFF_F05F | 0xFFFF_F060 => {
                 // unlinkSync / rmSync / promises.rm / promises.unlink
-                let promise = matches!(code, 0xFFFF_FE7F | 0xFFFF_FE80);
+                let promise = matches!(code, 0xFFFF_F05F | 0xFFFF_F060);
                 let path = match argv.first() {
                     Some(Value::Str(s)) => s.clone(),
                     _ => {
@@ -15814,9 +15801,9 @@ impl<'m> DynVm<'m> {
                     }
                 };
             }
-            0xFFFF_FE79 | 0xFFFF_FE81 => {
+            0xFFFF_F059 | 0xFFFF_F061 => {
                 // accessSync / fs.promises.access
-                let promise = code == 0xFFFF_FE81;
+                let promise = code == 0xFFFF_F061;
                 let path = match argv.first() {
                     Some(Value::Str(s)) => s.clone(),
                     _ => {
@@ -15845,9 +15832,9 @@ impl<'m> DynVm<'m> {
                     self.throw_class_str(&format!("Error: no such file or directory: {path}"))
                 );
             }
-            0xFFFF_FE82 | 0xFFFF_FE83 | 0xFFFF_FE84 | 0xFFFF_FE86 => {
+            0xFFFF_F062 | 0xFFFF_F063 | 0xFFFF_F064 | 0xFFFF_F066 => {
                 // renameSync / copyFileSync / promises.rename / copyFile
-                let promise = matches!(code, 0xFFFF_FE84 | 0xFFFF_FE86);
+                let promise = matches!(code, 0xFFFF_F064 | 0xFFFF_F066);
                 let (from, to) = match (argv.first(), argv.get(1)) {
                     (Some(Value::Str(a)), Some(Value::Str(b))) => (a.clone(), b.clone()),
                     _ => {
@@ -15865,7 +15852,7 @@ impl<'m> DynVm<'m> {
                         .ok_or_else(|| "fs unavailable (no host bound)".to_string())?;
                     let content = host.read_file(&from)?;
                     host.write_file(&to, &content)?;
-                    if code == 0xFFFF_FE82 || code == 0xFFFF_FE84 {
+                    if code == 0xFFFF_F062 || code == 0xFFFF_F064 {
                         host.remove_file(&from)?;
                     }
                     Ok(())
@@ -15887,13 +15874,13 @@ impl<'m> DynVm<'m> {
                     }
                 };
             }
-            0xFFFF_FE7A | 0xFFFF_FE7C => {
+            0xFFFF_F05A | 0xFFFF_F05C => {
                 // fs.promises.readFile / stat
                 let path = match argv.first() {
                     Some(Value::Str(s)) => s.clone(),
                     _ => return Ok(self.rejected_promise("TypeError: path must be a string")),
                 };
-                let res = if code == 0xFFFF_FE7A {
+                let res = if code == 0xFFFF_F05A {
                     let enc = self.fs_encoding_opt(argv.get(1));
                     self.fs_read_result(&path, enc.as_deref())
                 } else {
@@ -15904,7 +15891,7 @@ impl<'m> DynVm<'m> {
                     Err(msg) => Ok(self.rejected_promise(&msg)),
                 };
             }
-            0xFFFF_FE85 => {
+            0xFFFF_F065 => {
                 // fs.createReadStream(path): single-chunk Readable of file bytes.
                 let path = match argv.first() {
                     Some(Value::Str(s)) => s.clone(),
@@ -19502,7 +19489,7 @@ impl<'m> DynVm<'m> {
                 // reached via builtin_dispatch; reinsert thisArg
                 // (Batch HF `hop.call(obj, key)` composition).
                 let recv_prefixed = |fv: &Value| -> bool {
-                    matches!(fv, Value::Fn(cl) if (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func) || cl.func == 0xFFFF_FE60
+                    matches!(fv, Value::Fn(cl) if (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func) || cl.func == 0xFFFF_F040
                         || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                             || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func) || (0xFFFF_FD20..=0xFFFF_FD3B).contains(&cl.func)
                             || (0xFFFF_FD60..=0xFFFF_FD78).contains(&cl.func) || (0xFFFF_FD79..=0xFFFF_FD7C).contains(&cl.func)
@@ -19573,7 +19560,7 @@ impl<'m> DynVm<'m> {
                 // reached via builtin_dispatch; reinsert thisArg
                 // (Batch HF `hop.call(obj, key)` composition).
                 let recv_prefixed = |fv: &Value| -> bool {
-                    matches!(fv, Value::Fn(cl) if (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func) || cl.func == 0xFFFF_FE60
+                    matches!(fv, Value::Fn(cl) if (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func) || cl.func == 0xFFFF_F040
                         || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                             || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func) || (0xFFFF_FD20..=0xFFFF_FD3B).contains(&cl.func)
                             || (0xFFFF_FD60..=0xFFFF_FD78).contains(&cl.func) || (0xFFFF_FD79..=0xFFFF_FD7C).contains(&cl.func)
@@ -23175,23 +23162,23 @@ impl<'m> DynVm<'m> {
     /// Minimal `os` module shim (Batch PAH10): platform() plus
     /// EOL; other members read undefined (subset recorded).
     fn builtin_os(&mut self) -> Value {
-        if let Some(v) = self.closure_cache0.get(&0xFFFF_FE90) {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_F070) {
             return v.clone();
         }
         let m = self.empty_obj();
         for (name, code) in [
             ("platform", 0xFFFF_FE20u32),
-            ("arch", 0xFFFF_FE88),
-            ("type", 0xFFFF_FE89),
-            ("homedir", 0xFFFF_FE8A),
-            ("tmpdir", 0xFFFF_FE8B),
-            ("endianness", 0xFFFF_FE8C),
+            ("arch", 0xFFFF_F068),
+            ("type", 0xFFFF_F069),
+            ("homedir", 0xFFFF_F06A),
+            ("tmpdir", 0xFFFF_F06B),
+            ("endianness", 0xFFFF_F06C),
         ] {
             let _ = self.dyn_field_set(&m, name, Self::sentinel_fn(code));
         }
         let eol = if cfg!(windows) { "\r\n" } else { "\n" };
         let _ = self.dyn_field_set(&m, "EOL", Value::Str(eol.into()));
-        self.closure_cache0.insert(0xFFFF_FE90, m.clone());
+        self.closure_cache0.insert(0xFFFF_F070, m.clone());
         m
     }
 
@@ -23211,7 +23198,7 @@ impl<'m> DynVm<'m> {
             ("parse", 0xFFFF_FF59),
             ("format", 0xFFFF_FF5A),
             ("relative", 0xFFFF_FF5B),
-            ("toNamespacedPath", 0xFFFF_FE8E),
+            ("toNamespacedPath", 0xFFFF_F06E),
         ] {
             let _ = self.dyn_field_set(&m, name, Self::sentinel_fn(code));
         }
@@ -23230,23 +23217,23 @@ impl<'m> DynVm<'m> {
         let m = self.empty_obj();
         let _ = self.dyn_field_set(&m, "inherits", Self::sentinel_fn(0xFFFF_FF60));
         let _ = self.dyn_field_set(&m, "format", Self::sentinel_fn(0xFFFF_FF97));
-        let _ = self.dyn_field_set(&m, "inspect", Self::sentinel_fn(0xFFFF_FE61));
+        let _ = self.dyn_field_set(&m, "inspect", Self::sentinel_fn(0xFFFF_F041));
         let types = self.empty_obj();
         for (name, code) in [
-            ("isDate", 0xFFFF_FE62u32),
-            ("isRegExp", 0xFFFF_FE63),
-            ("isMap", 0xFFFF_FE64),
-            ("isSet", 0xFFFF_FE65),
-            ("isPromise", 0xFFFF_FE66),
-            ("isUint8Array", 0xFFFF_FE67),
-            ("isArrayBuffer", 0xFFFF_FE68),
-            ("isNativeError", 0xFFFF_FE69),
-            ("isBoxedPrimitive", 0xFFFF_FE6A),
-            ("isArgumentsObject", 0xFFFF_FE6B),
-            ("isTypedArray", 0xFFFF_FE6C),
-            ("isWeakMap", 0xFFFF_FE6D),
-            ("isWeakSet", 0xFFFF_FE6E),
-            ("isAnyArrayBuffer", 0xFFFF_FE6F),
+            ("isDate", 0xFFFF_F042u32),
+            ("isRegExp", 0xFFFF_F043),
+            ("isMap", 0xFFFF_F044),
+            ("isSet", 0xFFFF_F045),
+            ("isPromise", 0xFFFF_F046),
+            ("isUint8Array", 0xFFFF_F047),
+            ("isArrayBuffer", 0xFFFF_F048),
+            ("isNativeError", 0xFFFF_F049),
+            ("isBoxedPrimitive", 0xFFFF_F04A),
+            ("isArgumentsObject", 0xFFFF_F04B),
+            ("isTypedArray", 0xFFFF_F04C),
+            ("isWeakMap", 0xFFFF_F04D),
+            ("isWeakSet", 0xFFFF_F04E),
+            ("isAnyArrayBuffer", 0xFFFF_F04F),
         ] {
             let _ = self.dyn_field_set(&types, name, Self::sentinel_fn(code));
         }
@@ -23302,12 +23289,12 @@ impl<'m> DynVm<'m> {
             ("removeAllListeners", 0xFFFF_FF66),
             ("listenerCount", 0xFFFF_FF67),
             ("listeners", 0xFFFF_FF68),
-            ("eventNames", 0xFFFF_FE60),
+            ("eventNames", 0xFFFF_F040),
         ] {
             let _ = self.dyn_field_set(&proto, name, Self::sentinel_fn(code));
         }
         let ctor_val = self.closure_cache0.get(&0xFFFF_FF61).unwrap().clone();
-        let _ = self.dyn_field_set(&ctor_val, "listenerCount", Self::sentinel_fn(0xFFFF_FE72));
+        let _ = self.dyn_field_set(&ctor_val, "listenerCount", Self::sentinel_fn(0xFFFF_F052));
         let _ = self.dyn_field_set(&ctor_val, "EventEmitter", ctor_val.clone());
         let _ = self.dyn_field_set(&ctor_val, "default", ctor_val.clone());
         self.closure_cache0.insert(0xFFFF_FF15, ctor_val.clone());
@@ -23424,7 +23411,7 @@ impl<'m> DynVm<'m> {
                     anagama_interp::ArrVal::new(fns),
                 ))))
             }
-            0xFFFF_FE60 => {
+            0xFFFF_F040 => {
                 let names: Vec<String> = self
                     .emitter_listeners
                     .get(&key)
@@ -24386,7 +24373,7 @@ impl<'m> DynVm<'m> {
             ("removeAllListeners", 0xFFFF_FF66),
             ("listenerCount", 0xFFFF_FF67),
             ("listeners", 0xFFFF_FF68),
-            ("eventNames", 0xFFFF_FE60),
+            ("eventNames", 0xFFFF_F040),
         ] {
             let _ = self.dyn_field_set(&proto, name, Self::sentinel_fn(mcode));
         }
@@ -24438,8 +24425,8 @@ impl<'m> DynVm<'m> {
         let readable = self.closure_cache0.get(&0xFFFF_FFE0).unwrap().clone();
         let _ = self.dyn_field_set(&readable, "from", Self::sentinel_fn(0xFFFF_FFE6));
         let _ = self.dyn_field_set(&m, "Stream", readable);
-        let _ = self.dyn_field_set(&m, "pipeline", Self::sentinel_fn(0xFFFF_FE70));
-        let _ = self.dyn_field_set(&m, "finished", Self::sentinel_fn(0xFFFF_FE71));
+        let _ = self.dyn_field_set(&m, "pipeline", Self::sentinel_fn(0xFFFF_F050));
+        let _ = self.dyn_field_set(&m, "finished", Self::sentinel_fn(0xFFFF_F051));
         self.closure_cache0.insert(0xFFFF_FF1A, m.clone());
         m
     }
@@ -24629,32 +24616,32 @@ impl<'m> DynVm<'m> {
         let _ = self.dyn_field_set(&m, "statSync", Self::sentinel_fn(0xFFFF_FF5D));
         let _ = self.dyn_field_set(&m, "stat", Self::sentinel_fn(0xFFFF_FF5E));
         for (name, code) in [
-            ("writeFileSync", 0xFFFF_FE73u32),
-            ("mkdirSync", 0xFFFF_FE74),
-            ("readdirSync", 0xFFFF_FE75),
-            ("unlinkSync", 0xFFFF_FE76),
-            ("rmSync", 0xFFFF_FE77),
-            ("appendFileSync", 0xFFFF_FE78),
-            ("accessSync", 0xFFFF_FE79),
-            ("renameSync", 0xFFFF_FE82),
-            ("copyFileSync", 0xFFFF_FE83),
-            ("createReadStream", 0xFFFF_FE85),
+            ("writeFileSync", 0xFFFF_F053u32),
+            ("mkdirSync", 0xFFFF_F054),
+            ("readdirSync", 0xFFFF_F055),
+            ("unlinkSync", 0xFFFF_F056),
+            ("rmSync", 0xFFFF_F057),
+            ("appendFileSync", 0xFFFF_F058),
+            ("accessSync", 0xFFFF_F059),
+            ("renameSync", 0xFFFF_F062),
+            ("copyFileSync", 0xFFFF_F063),
+            ("createReadStream", 0xFFFF_F065),
         ] {
             let _ = self.dyn_field_set(&m, name, Self::sentinel_fn(code));
         }
         let promises = self.empty_obj();
         for (name, code) in [
-            ("readFile", 0xFFFF_FE7Au32),
-            ("writeFile", 0xFFFF_FE7B),
-            ("stat", 0xFFFF_FE7C),
-            ("readdir", 0xFFFF_FE7D),
-            ("mkdir", 0xFFFF_FE7E),
-            ("rm", 0xFFFF_FE7F),
-            ("unlink", 0xFFFF_FE80),
-            ("access", 0xFFFF_FE81),
-            ("rename", 0xFFFF_FE84),
-            ("copyFile", 0xFFFF_FE86),
-            ("appendFile", 0xFFFF_FE87),
+            ("readFile", 0xFFFF_F05Au32),
+            ("writeFile", 0xFFFF_F05B),
+            ("stat", 0xFFFF_F05C),
+            ("readdir", 0xFFFF_F05D),
+            ("mkdir", 0xFFFF_F05E),
+            ("rm", 0xFFFF_F05F),
+            ("unlink", 0xFFFF_F060),
+            ("access", 0xFFFF_F061),
+            ("rename", 0xFFFF_F064),
+            ("copyFile", 0xFFFF_F066),
+            ("appendFile", 0xFFFF_F067),
         ] {
             let _ = self.dyn_field_set(&promises, name, Self::sentinel_fn(code));
         }
@@ -27621,16 +27608,16 @@ impl<'m> DynVm<'m> {
     /// Q13: util.types.* predicate subset (Node-compared cases).
     fn util_type_predicate(&self, code: u32, v: &Value) -> bool {
         match code {
-            0xFFFF_FE62 => {
+            0xFFFF_F042 => {
                 matches!(v, Value::Obj { shape, .. } if self.shape_names(shape.get()).iter().any(|n| n == "__anagama_time"))
             }
-            0xFFFF_FE63 => {
+            0xFFFF_F043 => {
                 matches!(v, Value::Arr(a) if matches!(a.borrow().prop("__anagama_regex"), Some(Value::Bool(true))))
             }
-            0xFFFF_FE64 => self.coll_key(v, "__anagama_map_id").is_some(),
-            0xFFFF_FE65 => self.coll_key(v, "__anagama_set_id").is_some(),
-            0xFFFF_FE66 => self.promise_key(v).is_some(),
-            0xFFFF_FE67 | 0xFFFF_FE6C => match v {
+            0xFFFF_F044 => self.coll_key(v, "__anagama_map_id").is_some(),
+            0xFFFF_F045 => self.coll_key(v, "__anagama_set_id").is_some(),
+            0xFFFF_F046 => self.promise_key(v).is_some(),
+            0xFFFF_F047 | 0xFFFF_F04C => match v {
                 Value::Arr(a) => {
                     let b = a.borrow();
                     matches!(b.prop("__anagama_uint8array"), Some(Value::Bool(true)))
@@ -27638,11 +27625,11 @@ impl<'m> DynVm<'m> {
                 }
                 _ => false,
             },
-            0xFFFF_FE68 | 0xFFFF_FE6F => {
+            0xFFFF_F048 | 0xFFFF_F04F => {
                 matches!(v, Value::Arr(a) if matches!(a.borrow().prop("__anagama_arraybuffer"), Some(Value::Bool(true))))
             }
-            0xFFFF_FE69 => self.is_native_error_value(v),
-            0xFFFF_FE6A => match v {
+            0xFFFF_F049 => self.is_native_error_value(v),
+            0xFFFF_F04A => match v {
                 Value::Obj { shape, fields } => {
                     let names = self.shape_names(shape.get());
                     let core: Vec<usize> = (0..names.len())
@@ -27664,9 +27651,9 @@ impl<'m> DynVm<'m> {
                 }
                 _ => false,
             },
-            0xFFFF_FE6B => matches!(v, Value::Arr(a) if a.borrow().prop("callee").is_some()),
-            0xFFFF_FE6D => self.coll_key(v, "__anagama_weakmap_id").is_some(),
-            0xFFFF_FE6E => self.coll_key(v, "__anagama_weakset_id").is_some(),
+            0xFFFF_F04B => matches!(v, Value::Arr(a) if a.borrow().prop("callee").is_some()),
+            0xFFFF_F04D => self.coll_key(v, "__anagama_weakmap_id").is_some(),
+            0xFFFF_F04E => self.coll_key(v, "__anagama_weakset_id").is_some(),
             _ => false,
         }
     }
@@ -27962,7 +27949,7 @@ impl<'m> DynVm<'m> {
                 }
                 .to_string(),
             ),
-            0xFFFF_FE88 => Value::Str(
+            0xFFFF_F068 => Value::Str(
                 match std::env::consts::ARCH {
                     "aarch64" => "arm64",
                     "x86_64" => "x64",
@@ -27971,7 +27958,7 @@ impl<'m> DynVm<'m> {
                 }
                 .to_string(),
             ),
-            0xFFFF_FE89 => Value::Str(
+            0xFFFF_F069 => Value::Str(
                 match std::env::consts::OS {
                     "macos" => "Darwin",
                     "linux" => "Linux",
@@ -27980,12 +27967,12 @@ impl<'m> DynVm<'m> {
                 }
                 .to_string(),
             ),
-            0xFFFF_FE8A => Value::Str(
+            0xFFFF_F06A => Value::Str(
                 std::env::var("HOME")
                     .or_else(|_| std::env::var("USERPROFILE"))
                     .unwrap_or_default(),
             ),
-            0xFFFF_FE8B => {
+            0xFFFF_F06B => {
                 let raw = std::env::var("TMPDIR")
                     .or_else(|_| std::env::var("TEMP"))
                     .or_else(|_| std::env::var("TMP"))
@@ -27997,7 +27984,7 @@ impl<'m> DynVm<'m> {
                 };
                 Value::Str(trimmed)
             }
-            0xFFFF_FE8C => Value::Str(
+            0xFFFF_F06C => Value::Str(
                 if cfg!(target_endian = "little") {
                     "LE"
                 } else {
@@ -28005,7 +27992,7 @@ impl<'m> DynVm<'m> {
                 }
                 .to_string(),
             ),
-            0xFFFF_FE8E => Value::Str(path_arg(argv, 0)?),
+            0xFFFF_F06E => Value::Str(path_arg(argv, 0)?),
             // Batch PAH24: Array/String @@iterator factory - the value
             // is already iterable by the engine's own machinery, so the
             // iterator is the receiver itself (subset: no .next object).
@@ -31165,7 +31152,7 @@ impl<'m> DynVm<'m> {
                 return Ok(self.error_call_with_this(&this_v, cl.func, &args));
             }
             let recv_prefixed = ((0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
-                || cl.func == 0xFFFF_FE60)
+                || cl.func == 0xFFFF_F040)
                 || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                 || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func)
                 || (0xFFFF_FD20..=0xFFFF_FD3B).contains(&cl.func)
@@ -42545,7 +42532,7 @@ impl<'m> DynVm<'m> {
                             continue;
                         }
                         let r = if ((0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
-                            || cl.func == 0xFFFF_FE60)
+                            || cl.func == 0xFFFF_F040)
                             || cl.func == 0xFFFF_FF70
                             || cl.func == 0xFFFF_FF71
                             || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
@@ -42718,7 +42705,7 @@ impl<'m> DynVm<'m> {
                             continue;
                         }
                         let r = if ((0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
-                            || cl.func == 0xFFFF_FE60)
+                            || cl.func == 0xFFFF_F040)
                             || cl.func == 0xFFFF_FF70
                             || cl.func == 0xFFFF_FF71
                             || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)

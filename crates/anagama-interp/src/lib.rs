@@ -6270,6 +6270,8 @@ mod fuzz_tests {
         }
         Module {
             shapes: vec![],
+            file: None,
+            is_module: false,
             functions: vec![Function {
                 name: "main".into(),
                 params: vec![],
@@ -6505,6 +6507,8 @@ mod fuzz_tests {
             );
             let m = Module {
                 shapes: shapes.clone(),
+                file: None,
+                is_module: false,
                 functions: vec![Function {
                     name: "main".into(),
                     params: vec![],
