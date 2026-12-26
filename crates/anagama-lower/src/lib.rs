@@ -379,10 +379,6 @@ struct FnLower<'a> {
     /// PAH55: value ids that may hold the codePointAt undefined sentinel
     /// (`undefined` in JS, NaN in the sealed F64 op, Void in T0).
     undef_vals: BTreeSet<u32>,
-    /// Materialized runtime flag per tainted value id (lazy, cached).
-    undef_flags: BTreeMap<u32, u32>,
-    /// PAH56: cached `ConstNum(undef_marker())` value id.
-    marker_id: Option<u32>,
     /// Functions whose Num return may carry the sentinel (syntactic
     /// summary over the call graph).
     undef_fns: &'a BTreeSet<String>,
@@ -2708,14 +2704,10 @@ impl<'a> FnLower<'a> {
         }
     }
 
-    /// PAH56: `ConstNum(undef_marker())`, emitted once per function.
+    /// PAH56: `ConstNum(undef_marker())` in the current block (fresh SSA
+    /// value so every use is defined where it is used).
     fn marker_const(&mut self) -> u32 {
-        if let Some(v) = self.marker_id {
-            return v;
-        }
-        let v = self.emit(Op::ConstNum(anagama_tir::undef_marker()), true);
-        self.marker_id = Some(v);
-        v
+        self.emit(Op::ConstNum(anagama_tir::undef_marker()), true)
     }
 
     /// PAH61: runtime `undefined` test for a slot-typed value (`Any` or a
@@ -2846,13 +2838,8 @@ impl<'a> FnLower<'a> {
         if !self.undef_vals.contains(&id) {
             return None;
         }
-        if let Some(f) = self.undef_flags.get(&id) {
-            return Some(*f);
-        }
         let m = self.marker_const();
-        let f = self.emit(Op::SameBits(id, m), true);
-        self.undef_flags.insert(id, f);
-        Some(f)
+        Some(self.emit(Op::SameBits(id, m), true))
     }
 
     /// PAH55: JS display text for a possibly-undefined number (shared by
@@ -4814,8 +4801,6 @@ impl<'a> FnLower<'a> {
             ret_ty: ret_summary.clone(),
             loops: Vec::new(),
             undef_vals: BTreeSet::new(),
-            undef_flags: BTreeMap::new(),
-            marker_id: None,
             undef_fns: self.undef_fns,
             slots: 0,
             slot_stack: Vec::new(),
@@ -6961,8 +6946,6 @@ fn top_fn_ret_summary(
         ret_ty: Ty::Any,
         loops: Vec::new(),
         undef_vals: BTreeSet::new(),
-        undef_flags: BTreeMap::new(),
-        marker_id: None,
         undef_fns,
         slots: 0,
         slot_stack: Vec::new(),
@@ -7019,8 +7002,6 @@ fn lower_function(
         ret_ty: ret_ty.clone(),
         loops: Vec::new(),
         undef_vals: BTreeSet::new(),
-        undef_flags: BTreeMap::new(),
-        marker_id: None,
         undef_fns,
         slots: 0,
         slot_stack: Vec::new(),

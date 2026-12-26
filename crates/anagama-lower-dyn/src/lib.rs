@@ -53244,4 +53244,218 @@ mod fuzz_security_tests {
             assert!(outcome.is_ok(), "seed {seed}: parser panicked on {src:?}");
         }
     }
+
+    fn gen_control_flow_program(rng: &mut FuzzRng) -> String {
+        let bound = 1 + rng.below(4);
+        let k = rng.below(bound + 1);
+        let vars = ["i".to_string(), "acc".to_string()];
+        let e0 = gen_expr(rng, 2, &[]);
+        let e1 = gen_expr(rng, 2, &vars);
+        let body = match rng.below(8) {
+            0 => "acc = acc + i;".to_string(),
+            1 => format!("acc = acc + ({e1});"),
+            2 => format!("if (i === {k}) {{ continue; }} acc = acc + ({e1});"),
+            3 => format!("if (i === {k}) {{ break; }} acc = acc + ({e1});"),
+            4 => format!(
+                "try {{ acc = acc + ({e1}); if (i === {k}) {{ throw i; }} }} catch (err) {{ acc = acc - 1; }} finally {{ acc = acc + 1; }}"
+            ),
+            5 => format!("acc = ({e1}) ? acc + 1 : acc - 1;"),
+            6 => format!("acc = acc + (i % 2 === 0 ? ({e1}) : i);"),
+            _ => format!("acc = acc + (({e1}) | 0) + Math.trunc(i / 2);"),
+        };
+        match rng.below(5) {
+            0 => format!(
+                "let acc = {e0};\nfor (let i = 0; i < {bound}; i++) {{\n  {body}\n}}\nconsole.log(acc);\n"
+            ),
+            1 => format!(
+                "let acc = {e0};\nlet i = 0;\nwhile (i < {bound}) {{\n  i = i + 1;\n  {body}\n}}\nconsole.log(acc);\n"
+            ),
+            2 => format!(
+                "let s = 0;\nouter: for (let i = 0; i < {bound}; i++) {{\n  for (let j = 0; j < {bound}; j++) {{\n    if (j === {k}) {{ continue outer; }}\n    if (i === {bound} - 1 && j === {bound} - 1) {{ break outer; }}\n    s = s + i + j;\n  }}\n  s = s + 1;\n}}\nconsole.log(s);\n"
+            ),
+            3 => format!(
+                "function f(n) {{ if (n <= 0) {{ return 0; }} return n + f(n - 1); }}\nlet acc = {e0};\nfor (let i = 0; i < {bound}; i++) {{ acc = acc + f(i); }}\nconsole.log(acc);\n"
+            ),
+            _ => format!(
+                "let acc = {e0};\nlet i = 0;\ndo {{\n  i = i + 1;\n  acc = acc + ({e1});\n}} while (i < {bound});\nconsole.log(acc);\n"
+            ),
+        }
+    }
+
+    fn gen_async_program(rng: &mut FuzzRng) -> String {
+        let bound = 1 + rng.below(4);
+        let k = rng.below(bound + 1);
+        let vars = ["i".to_string(), "s".to_string()];
+        let e0 = gen_expr(rng, 2, &vars);
+        let body = match rng.below(4) {
+            0 => format!("s = s + ({e0});"),
+            1 => format!("s = s + i; if (i === {k}) {{ await Promise.resolve(i); continue; }}"),
+            2 => format!(
+                "try {{ s = s + ({e0}); if (i === {k}) {{ throw new Error(\"x\"); }} }} catch (e) {{ s = s - 1; }} finally {{ s = s + 1; }}"
+            ),
+            _ => format!("s = ({e0}) ? s + 1 : s - 1;"),
+        };
+        match rng.below(5) {
+            0 => format!(
+                "async function f() {{ let s = 0; for (let i = 0; i < {bound}; i++) {{ await 0; {body} }} return s; }}\nf().then(v => console.log(v));\nconsole.log(\"sync\");\n"
+            ),
+            1 => format!(
+                "async function f() {{ let s = 0; let i = 0; while (i < {bound}) {{ i = i + 1; {body} await Promise.resolve(); }} return s; }}\nf().then(v => console.log(v));\n"
+            ),
+            2 => format!(
+                "async function f() {{ let s = 0; try {{ s = s + ({e0}); await Promise.reject(new Error(\"r\")); }} catch (e) {{ s = s + e.message.length; }} finally {{ await 0; s = s + 1; }} return s; }}\nf().then(v => console.log(v));\n"
+            ),
+            3 => format!(
+                "Promise.resolve({bound}).then(v => v + 1).then(v => console.log(v));\nqueueMicrotask(() => console.log(\"q\"));\nPromise.all([Promise.resolve(1), 2]).then(a => console.log(a.join(\",\")));\nconsole.log(\"sync\");\n"
+            ),
+            _ => format!(
+                "async function f() {{ let s = 0; outer: for (let i = 0; i < {bound}; i++) {{ await 0; for (let j = 0; j < {bound}; j++) {{ if (j === {k}) {{ continue outer; }} if (i === {bound} - 1 && j === {bound} - 1) {{ break outer; }} s = s + i + j; }} }} return s; }}\nf().then(v => console.log(v));\n"
+            ),
+        }
+    }
+
+    fn js_string_literal(s: &str) -> String {
+        let mut out = String::from("\"");
+        for c in s.chars() {
+            match c {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+        out
+    }
+
+    fn run_d0_and_d1(src: &str, label: &str) {
+        let outcome = anagama_syntax::parse_source(src);
+        let hard = parse_hard_errors(&outcome);
+        assert!(
+            hard.is_empty(),
+            "{label}: generated program failed parse: {hard:?}\n{src}"
+        );
+        let d0 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if let Ok(m) = lower_dyn(&outcome.module) {
+                let mut vm = DynVm::new(&m);
+                let _ = vm.call("main", &[]);
+            }
+        }));
+        assert!(d0.is_ok(), "{label}: D0 panicked\n{src}");
+        let d1 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if let Ok(m) = lower_dyn(&outcome.module)
+                && let Ok(lir) = crate::d1::lower_dyn_to_lir(&m)
+            {
+                anagama_lir::validate(&lir)
+                    .unwrap_or_else(|e| panic!("{label}: D1 emitted invalid LIR: {e:?}"));
+                let mut vm = anagama_lir::RefVm::new(&lir).with_step_limit(1000);
+                let _ = vm.call("main", &[]);
+            }
+        }));
+        assert!(d1.is_ok(), "{label}: D1 panicked\n{src}");
+    }
+
+    #[test]
+    fn fuzz_control_flow_programs_d0_d1_no_panic() {
+        for seed in 0..200u64 {
+            let mut rng = FuzzRng::new(seed ^ 0xC0F1);
+            let src = gen_control_flow_program(&mut rng);
+            run_d0_and_d1(&src, &format!("seed {seed}"));
+        }
+    }
+
+    #[test]
+    fn fuzz_control_flow_d0_d1_output_parity() {
+        for seed in 0..120u64 {
+            let mut rng = FuzzRng::new(seed ^ 0x9A17);
+            let src = gen_control_flow_program(&mut rng);
+            let outcome = anagama_syntax::parse_source(&src);
+            let hard = parse_hard_errors(&outcome);
+            assert!(
+                hard.is_empty(),
+                "seed {seed}: parse failed: {hard:?}\n{src}"
+            );
+            let Ok(m) = lower_dyn(&outcome.module) else {
+                continue;
+            };
+            let mut d0 = DynVm::new(&m);
+            let r0 = d0.call("main", &[]);
+            let Ok(lir) = crate::d1::lower_dyn_to_lir(&m) else {
+                continue;
+            };
+            anagama_lir::validate(&lir)
+                .unwrap_or_else(|e| panic!("seed {seed}: D1 emitted invalid LIR: {e:?}"));
+            let mut d1 = anagama_lir::RefVm::new(&lir).with_step_limit(1000);
+            let r1 = d1.call("main", &[]);
+            assert_eq!(
+                r0.is_ok(),
+                r1.is_ok(),
+                "seed {seed}: D0/D1 completion mismatch\n{src}\nD0={r0:?}\nD1={r1:?}"
+            );
+            assert_eq!(
+                d0.output, d1.output,
+                "seed {seed}: D0/D1 output mismatch\n{src}\nD0={:?}\nD1={:?}",
+                d0.output, d1.output
+            );
+        }
+    }
+
+    #[test]
+    fn fuzz_async_microtask_programs_d0_d1_no_panic() {
+        for seed in 0..160u64 {
+            let mut rng = FuzzRng::new(seed ^ 0xA5A5);
+            let src = gen_async_program(&mut rng);
+            run_d0_and_d1(&src, &format!("seed {seed}"));
+        }
+    }
+
+    #[test]
+    fn fuzz_d0_d1_json_parse_inputs_no_panic() {
+        const SEEDS: &[&str] = &[
+            "{\"a\":1,\"b\":\"x\"}",
+            "{\"a\":1e999,\"b\":\"\"}",
+            "[1,2,3]",
+            "{\"a\":\"\\uD83D\\uDCA5\"}",
+            "\"hello\"",
+            "123",
+            "{\"a\":01}",
+            "{\"a\":1e}",
+            "{\"a\":-0,\"b\":\"\\u0000\"}",
+            "{\"a\":true,\"b\":null}",
+        ];
+        const CHARS: &[char] = &[
+            '{', '}', '[', ']', '"', ':', ',', '\\', 'u', '0', '1', '9', 'e', '.', '-', '+', ' ',
+            '\n', '\0', 'é', '💥',
+        ];
+        for seed in 0..200u64 {
+            let mut rng = FuzzRng::new(seed ^ 0x1504);
+            let mut chars: Vec<char> = SEEDS[(seed as usize) % SEEDS.len()].chars().collect();
+            for _ in 0..rng.below(5) {
+                match rng.below(3) {
+                    0 => {
+                        let at = rng.below(chars.len() as u32 + 1) as usize;
+                        chars.insert(at, CHARS[rng.below(CHARS.len() as u32) as usize]);
+                    }
+                    1 if !chars.is_empty() => {
+                        let at = rng.below(chars.len() as u32) as usize;
+                        chars.remove(at);
+                    }
+                    _ if !chars.is_empty() => {
+                        let at = rng.below(chars.len() as u32) as usize;
+                        chars[at] = CHARS[rng.below(CHARS.len() as u32) as usize];
+                    }
+                    _ => {}
+                }
+            }
+            let json: String = chars.into_iter().collect();
+            let src = format!(
+                "try {{ const v = JSON.parse({}); console.log(typeof v); }} catch (e) {{ console.log(\"threw\"); }}\n",
+                js_string_literal(&json)
+            );
+            run_d0_and_d1(&src, &format!("json seed {seed} ({json:?})"));
+        }
+    }
 }

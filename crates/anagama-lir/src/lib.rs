@@ -2420,59 +2420,15 @@ pub fn validate(m: &LirModule) -> Result<(), Vec<String>> {
                     }
                     _ => {}
                 }
-                let uses: Vec<u32> = match inst.op {
-                    op::CONST_NUM
-                    | op::CONST_INT
-                    | op::CONST_STR
-                    | op::ALLOC_OBJ
-                    | op::ALLOC_ARR
-                    | op::NOP => vec![],
-                    op::CONST_FN => vec![],
-                    op::JSON_STRINGIFY_OBJ => vec![inst.a],
-                    op::JSON_ESCAPE_STR => vec![inst.a],
-                    op::LOAD_GLOBAL => vec![],
-                    op::STORE_GLOBAL => vec![inst.a],
-                    op::CALL_INDIRECT => {
-                        let (ok, start, cnt) = arg_pool_span(inst, f.arg_pool.len());
-                        if !ok {
-                            errs.push(format!(
-                                "{} bb{bi}: indirect call arg pool out of range",
-                                f.name
-                            ));
-                            vec![inst.a]
-                        } else {
-                            let mut v = f.arg_pool[start..start + cnt].to_vec();
-                            v.push(inst.a);
-                            v
+                match inst_uses(f, inst) {
+                    Ok(uses) => {
+                        for u in uses {
+                            if (u as usize) >= f.value_count as usize {
+                                errs.push(format!("{} bb{bi}: use v{u} out of range", f.name));
+                            }
                         }
                     }
-                    op::HOST_CALL | op::HOST_IO => {
-                        let (ok, start, cnt) = arg_pool_span(inst, f.arg_pool.len());
-                        if !ok {
-                            errs.push(format!(
-                                "{} bb{bi}: host call arg pool out of range",
-                                f.name
-                            ));
-                            vec![]
-                        } else {
-                            f.arg_pool[start..start + cnt].to_vec()
-                        }
-                    }
-                    op::CALL => {
-                        let (ok, start, cnt) = arg_pool_span(inst, f.arg_pool.len());
-                        if !ok {
-                            errs.push(format!("{} bb{bi}: call arg pool out of range", f.name));
-                            vec![]
-                        } else {
-                            f.arg_pool[start..start + cnt].to_vec()
-                        }
-                    }
-                    _ => vec![inst.a, inst.b, inst.c],
-                };
-                for u in uses {
-                    if (u as usize) >= f.value_count as usize {
-                        errs.push(format!("{} bb{bi}: use v{u} out of range", f.name));
-                    }
+                    Err(msg) => errs.push(format!("{} bb{bi}: {msg}", f.name)),
                 }
             }
             let check_branch = |block: usize, args: &[u32], errs: &mut Vec<String>| {
@@ -2519,8 +2475,251 @@ pub fn validate(m: &LirModule) -> Result<(), Vec<String>> {
                 }
             }
         }
+        errs.extend(check_lir_ssa(f));
     }
     if errs.is_empty() { Ok(()) } else { Err(errs) }
+}
+
+fn inst_uses(f: &LirFunction, inst: &Inst) -> Result<Vec<u32>, &'static str> {
+    Ok(match inst.op {
+        op::CONST_NUM
+        | op::CONST_INT
+        | op::CONST_STR
+        | op::ALLOC_OBJ
+        | op::ALLOC_ARR
+        | op::NOP
+        | op::CONST_FN
+        | op::LOAD_GLOBAL => vec![],
+        op::JSON_STRINGIFY_OBJ | op::JSON_ESCAPE_STR | op::STORE_GLOBAL => vec![inst.a],
+        op::CALL_INDIRECT => {
+            let (ok, start, cnt) = arg_pool_span(inst, f.arg_pool.len());
+            if !ok {
+                return Err("indirect call arg pool out of range");
+            }
+            let mut v = f.arg_pool[start..start + cnt].to_vec();
+            v.push(inst.a);
+            v
+        }
+        op::HOST_CALL | op::HOST_IO => {
+            let (ok, start, cnt) = arg_pool_span(inst, f.arg_pool.len());
+            if !ok {
+                return Err("host call arg pool out of range");
+            }
+            f.arg_pool[start..start + cnt].to_vec()
+        }
+        op::CALL => {
+            let (ok, start, cnt) = arg_pool_span(inst, f.arg_pool.len());
+            if !ok {
+                return Err("call arg pool out of range");
+            }
+            f.arg_pool[start..start + cnt].to_vec()
+        }
+        _ => vec![inst.a, inst.b, inst.c],
+    })
+}
+
+fn lterm_successors(term: &LTerm, n: usize) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut push = |b: usize| {
+        if b < n {
+            out.push(b);
+        }
+    };
+    match term {
+        LTerm::Branch { block, .. } => push(*block),
+        LTerm::CondBranch {
+            then_block,
+            else_block,
+            ..
+        } => {
+            push(*then_block);
+            push(*else_block);
+        }
+        LTerm::Return(_) => {}
+    }
+    out
+}
+
+fn lterm_uses(term: &LTerm) -> Vec<u32> {
+    match term {
+        LTerm::Return(Some(id)) => vec![*id],
+        LTerm::Branch { args, .. } => args.clone(),
+        LTerm::CondBranch {
+            cond,
+            then_args,
+            else_args,
+            ..
+        } => {
+            let mut out = vec![*cond];
+            out.extend_from_slice(then_args);
+            out.extend_from_slice(else_args);
+            out
+        }
+        LTerm::Return(None) => Vec::new(),
+    }
+}
+
+/// SSA def-before-use: every value is defined once (function param, block
+/// param, or instruction dst) and every use is dominated by its definition.
+/// Unreachable blocks are exempt from dominance but still require a single
+/// in-range definition.
+fn check_lir_ssa(f: &LirFunction) -> Vec<String> {
+    let mut errs = Vec::new();
+    if f.blocks.is_empty() {
+        return errs;
+    }
+    let vc = f.value_count as usize;
+    let n = f.blocks.len();
+    let succs: Vec<Vec<usize>> = f
+        .blocks
+        .iter()
+        .map(|b| lterm_successors(&b.term, n))
+        .collect();
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (b, ss) in succs.iter().enumerate() {
+        for &s in ss {
+            preds[s].push(b);
+        }
+    }
+    let mut reachable = vec![false; n];
+    reachable[0] = true;
+    let mut stack = vec![0usize];
+    while let Some(b) = stack.pop() {
+        for &s in &succs[b] {
+            if !reachable[s] {
+                reachable[s] = true;
+                stack.push(s);
+            }
+        }
+    }
+    let mut dom = vec![vec![false; n]; n];
+    for b in 0..n {
+        if reachable[b] {
+            dom[b].copy_from_slice(&reachable);
+        }
+    }
+    if reachable[0] {
+        dom[0] = vec![false; n];
+        dom[0][0] = true;
+    }
+    loop {
+        let mut changed = false;
+        for b in 1..n {
+            if !reachable[b] {
+                continue;
+            }
+            let mut newset: Option<Vec<bool>> = None;
+            for &p in &preds[b] {
+                if !reachable[p] {
+                    continue;
+                }
+                match &mut newset {
+                    None => newset = Some(dom[p].clone()),
+                    Some(acc) => {
+                        for x in 0..n {
+                            acc[x] = acc[x] && dom[p][x];
+                        }
+                    }
+                }
+            }
+            let mut newset = newset.unwrap_or_else(|| vec![false; n]);
+            newset[b] = true;
+            if newset != dom[b] {
+                dom[b] = newset;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut def_count = vec![0u32; vc];
+    let mut def_blocks: Vec<Vec<usize>> = vec![Vec::new(); vc];
+    for id in 0..(f.params.len() as u32).min(f.value_count) {
+        def_count[id as usize] += 1;
+        def_blocks[id as usize].push(0);
+    }
+    for (bi, b) in f.blocks.iter().enumerate() {
+        for id in &b.param_ids {
+            if (*id as usize) < vc {
+                def_count[*id as usize] += 1;
+                def_blocks[*id as usize].push(bi);
+            }
+        }
+        for inst in &b.insts {
+            if inst.dst != NO_DST && (inst.dst as usize) < vc {
+                def_count[inst.dst as usize] += 1;
+                def_blocks[inst.dst as usize].push(bi);
+            }
+        }
+    }
+    for (id, &count) in def_count.iter().enumerate() {
+        if count > 1 {
+            errs.push(format!(
+                "{}: value v{id} defined {count} times (SSA)",
+                f.name
+            ));
+        }
+    }
+    for (bi, b) in f.blocks.iter().enumerate() {
+        let mut avail = vec![false; vc];
+        if reachable[bi] {
+            for id in 0..(f.params.len() as u32).min(f.value_count) {
+                avail[id as usize] = true;
+            }
+            for (d, dominated) in dom[bi].iter().enumerate() {
+                if d == bi || !*dominated {
+                    continue;
+                }
+                for (id, blocks) in def_blocks.iter().enumerate() {
+                    if blocks.contains(&d) && def_count[id] == 1 {
+                        avail[id] = true;
+                    }
+                }
+            }
+        } else {
+            for (id, blocks) in def_blocks.iter().enumerate() {
+                if !blocks.is_empty() && def_count[id] == 1 {
+                    avail[id] = true;
+                }
+            }
+        }
+        for id in &b.param_ids {
+            if (*id as usize) < vc {
+                avail[*id as usize] = true;
+            }
+        }
+        for inst in &b.insts {
+            if let Ok(uses) = inst_uses(f, inst) {
+                for u in uses {
+                    if (u as usize) >= vc {
+                        continue;
+                    }
+                    if !avail[u as usize] {
+                        errs.push(format!(
+                            "{} bb{bi}: use of v{u} before its definition",
+                            f.name
+                        ));
+                    }
+                }
+            }
+            if inst.dst != NO_DST && (inst.dst as usize) < vc {
+                avail[inst.dst as usize] = true;
+            }
+        }
+        for u in lterm_uses(&b.term) {
+            if (u as usize) >= vc {
+                continue;
+            }
+            if !avail[u as usize] {
+                errs.push(format!(
+                    "{} bb{bi}: terminator uses v{u} before its definition",
+                    f.name
+                ));
+            }
+        }
+    }
+    errs
 }
 
 // ---------- reference interpreter over LIR ----------
@@ -2540,6 +2739,7 @@ pub struct RefVm<'m> {
     pub output: Vec<String>,
     line: String,
     depth: usize,
+    step_limit: u64,
 }
 
 fn fbits(v: f64) -> i64 {
@@ -2582,7 +2782,14 @@ impl<'m> RefVm<'m> {
             line: String::new(),
             depth: 0,
             host: None,
+            step_limit: 200_000_000,
         }
+    }
+
+    /// Cap block-step count (deterministic bounded fuzzing).
+    pub fn with_step_limit(mut self, limit: u64) -> Self {
+        self.step_limit = limit;
+        self
     }
 
     pub fn with_host(mut self, host: Box<dyn anagama_host::Host>) -> Self {
@@ -2639,7 +2846,7 @@ impl<'m> RefVm<'m> {
         let mut steps: u64 = 0;
         loop {
             steps += 1;
-            if steps > 200_000_000 {
+            if steps > self.step_limit {
                 return Err("step limit".into());
             }
             let block = f.blocks[bi].clone();
@@ -4999,6 +5206,249 @@ mod fuzz_tests {
             assert!(
                 outcome.is_ok(),
                 "seed {seed}: RefVm panicked on validated LIR"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_rejects_ssa_violations() {
+        let m = empty_module(
+            vec![block(
+                vec![
+                    Inst::new(op::CONST_NUM, LTy::F64, 0, 0, 0, 0, 0, 0),
+                    Inst::new(op::CONST_NUM, LTy::F64, 0, 0, 0, 0, 0, 0),
+                ],
+                LTerm::Return(Some(0)),
+            )],
+            2,
+            vec![],
+        );
+        let errs = validate(&m).unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.contains("defined 2 times")),
+            "{errs:?}"
+        );
+
+        let m = empty_module(
+            vec![block(
+                vec![Inst::new(op::ADD_F, LTy::F64, 0, 1, 0, 0, 0, 0)],
+                LTerm::Return(Some(0)),
+            )],
+            2,
+            vec![],
+        );
+        let errs = validate(&m).unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.contains("before its definition")),
+            "{errs:?}"
+        );
+
+        let m = LirModule {
+            shapes: vec![],
+            functions: vec![LirFunction {
+                name: "main".into(),
+                params: vec![],
+                ret: LTy::F64,
+                blocks: vec![
+                    LBlock {
+                        param_tys: vec![],
+                        param_ids: vec![],
+                        insts: vec![
+                            Inst::new(op::CONST_NUM, LTy::F64, 0, 0, 0, 0, 0, 0),
+                            Inst::new(op::CONST_NUM, LTy::F64, 1, 0, 0, 0, 0, 0),
+                        ],
+                        term: LTerm::CondBranch {
+                            cond: 0,
+                            then_block: 1,
+                            then_args: vec![],
+                            else_block: 2,
+                            else_args: vec![],
+                        },
+                    },
+                    LBlock {
+                        param_tys: vec![],
+                        param_ids: vec![],
+                        insts: vec![],
+                        term: LTerm::Return(Some(2)),
+                    },
+                    LBlock {
+                        param_tys: vec![],
+                        param_ids: vec![],
+                        insts: vec![Inst::new(op::CONST_NUM, LTy::F64, 2, 0, 0, 0, 0, 0)],
+                        term: LTerm::Return(Some(2)),
+                    },
+                ],
+                consts: vec![1.0],
+                strings: vec![],
+                arg_pool: vec![],
+                value_count: 3,
+            }],
+        };
+        let errs = validate(&m).unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.contains("v2 before its definition")),
+            "{errs:?}"
+        );
+    }
+
+    fn lir_emit(
+        insts: &mut Vec<Inst>,
+        avail: &mut Vec<u32>,
+        next: &mut u32,
+        opc: u8,
+        imm: i64,
+        aux: u32,
+    ) -> u32 {
+        let d = *next;
+        *next += 1;
+        let a = avail.first().copied().unwrap_or(0);
+        let b = avail.get(1).copied().unwrap_or(a);
+        let c = avail.last().copied().unwrap_or(a);
+        insts.push(Inst::new(opc, LTy::F64, d, a, b, c, imm, aux));
+        avail.push(d);
+        d
+    }
+
+    fn random_ssa_loop_module(rng: &mut FuzzRng) -> LirModule {
+        let consts = vec![0.5, 1.5, 2.5, 3.5];
+        let mut next = 0u32;
+        let mut entry_insts = Vec::new();
+        let mut entry_avail = Vec::new();
+        let c0 = lir_emit(
+            &mut entry_insts,
+            &mut entry_avail,
+            &mut next,
+            op::CONST_NUM,
+            0,
+            0,
+        );
+        lir_emit(
+            &mut entry_insts,
+            &mut entry_avail,
+            &mut next,
+            op::CONST_NUM,
+            1,
+            0,
+        );
+        for _ in 0..1 + rng.below(2) {
+            let (opc, imm) = match rng.below(5) {
+                0 => (op::ADD_F, 0),
+                1 => (op::SUB_F, 0),
+                2 => (op::MUL_F, 0),
+                3 => (op::NEG_F, 0),
+                _ => (op::CMP_F, i64::from(rng.below(6))),
+            };
+            lir_emit(&mut entry_insts, &mut entry_avail, &mut next, opc, imm, 0);
+        }
+        let arg = lir_emit(
+            &mut entry_insts,
+            &mut entry_avail,
+            &mut next,
+            op::CONST_NUM,
+            2,
+            0,
+        );
+        let body_param = next;
+        next += 1;
+        let exit_param = next;
+        next += 1;
+        let mut body_insts = Vec::new();
+        let mut body_avail = entry_avail.clone();
+        body_avail.push(body_param);
+        for _ in 0..1 + rng.below(2) {
+            const OPS: &[u8] = &[op::ADD_F, op::SUB_F, op::MUL_F, op::NEG_F, op::TO_INT_F];
+            let opc = OPS[rng.below(OPS.len() as u32) as usize];
+            lir_emit(&mut body_insts, &mut body_avail, &mut next, opc, 0, 0);
+        }
+        let body_cond = lir_emit(
+            &mut body_insts,
+            &mut body_avail,
+            &mut next,
+            op::CMP_F,
+            i64::from(rng.below(6)),
+            0,
+        );
+        let body_val = lir_emit(
+            &mut body_insts,
+            &mut body_avail,
+            &mut next,
+            op::CONST_NUM,
+            3,
+            0,
+        );
+        let mut exit_insts = Vec::new();
+        let mut exit_avail = entry_avail.clone();
+        exit_avail.push(exit_param);
+        for _ in 0..1 + rng.below(2) {
+            const OPS: &[u8] = &[op::ADD_F, op::SUB_F, op::MUL_F, op::COPY];
+            let opc = OPS[rng.below(OPS.len() as u32) as usize];
+            lir_emit(&mut exit_insts, &mut exit_avail, &mut next, opc, 0, 0);
+        }
+        let exit_out = lir_emit(&mut exit_insts, &mut exit_avail, &mut next, op::COPY, 0, 0);
+        LirModule {
+            shapes: vec![],
+            functions: vec![LirFunction {
+                name: "main".into(),
+                params: vec![],
+                ret: LTy::F64,
+                blocks: vec![
+                    LBlock {
+                        param_tys: vec![],
+                        param_ids: vec![],
+                        insts: entry_insts,
+                        term: LTerm::CondBranch {
+                            cond: c0,
+                            then_block: 1,
+                            then_args: vec![c0],
+                            else_block: 2,
+                            else_args: vec![arg],
+                        },
+                    },
+                    LBlock {
+                        param_tys: vec![LTy::F64],
+                        param_ids: vec![body_param],
+                        insts: body_insts,
+                        term: LTerm::CondBranch {
+                            cond: body_cond,
+                            then_block: 1,
+                            then_args: vec![body_cond],
+                            else_block: 2,
+                            else_args: vec![body_val],
+                        },
+                    },
+                    LBlock {
+                        param_tys: vec![LTy::F64],
+                        param_ids: vec![exit_param],
+                        insts: exit_insts,
+                        term: LTerm::Return(Some(exit_out)),
+                    },
+                ],
+                consts,
+                strings: vec![],
+                arg_pool: vec![],
+                value_count: next,
+            }],
+        }
+    }
+
+    #[test]
+    fn fuzz_ssa_loop_modules_execute_with_bounded_steps() {
+        for seed in 0..400u64 {
+            let mut rng = FuzzRng::new(seed ^ 0x1006);
+            let m = random_ssa_loop_module(&mut rng);
+            validate(&m).unwrap_or_else(|e| {
+                panic!(
+                    "seed {seed}: generated SSA loop rejected: {e:?}\n{}",
+                    m.to_text()
+                )
+            });
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut vm = RefVm::new(&m).with_step_limit(128);
+                let _ = vm.call("main", &[]);
+            }));
+            assert!(
+                outcome.is_ok(),
+                "seed {seed}: RefVm panicked on validated SSA loop"
             );
         }
     }

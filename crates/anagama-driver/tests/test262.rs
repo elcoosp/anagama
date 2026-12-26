@@ -5006,3 +5006,116 @@ fn q14_d0_deep_json_parse_is_bounded() {
         .expect("deep JSON must throw, not abort");
     assert_eq!(vm.output, vec!["threw".to_string()]);
 }
+
+/// Q14: deterministic loops, control flow and async/microtask fuzz smoke.
+/// Bounded programs execute on D0 and, where D1 supports them, lower to LIR
+/// that must pass the validator and execute without panicking.
+#[test]
+fn q14_control_flow_async_fuzz_smoke() {
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0
+        }
+        fn below(&mut self, n: u32) -> u32 {
+            (self.next() >> 33) as u32 % n
+        }
+    }
+    fn expr(rng: &mut Lcg) -> &'static str {
+        const E: &[&str] = &[
+            "acc + i",
+            "acc - 1",
+            "(i | 0)",
+            "String(i).length",
+            "Number.isFinite(acc) ? 1 : 0",
+            "JSON.stringify({v: acc}).length",
+            "typeof acc === \"number\" ? i : -i",
+            "Math.max(acc, i)",
+        ];
+        E[rng.below(E.len() as u32) as usize]
+    }
+    fn run(src: &str, label: &str) {
+        let outcome = anagama_syntax::parse_source(src);
+        let hard: Vec<_> = outcome
+            .errors
+            .iter()
+            .filter(|e| !e.contains("ADR-30"))
+            .collect();
+        assert!(hard.is_empty(), "{label}: parse {hard:?}\n{src}");
+        let d0 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if let Ok(m) = anagama_lower_dyn::lower_dyn(&outcome.module) {
+                let mut vm = anagama_lower_dyn::DynVm::new(&m);
+                let _ = vm.call("main", &[]);
+            }
+        }));
+        assert!(d0.is_ok(), "{label}: D0 panicked\n{src}");
+        let d1 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if let Ok(m) = anagama_lower_dyn::lower_dyn(&outcome.module)
+                && let Ok(lir) = anagama_lower_dyn::d1::lower_dyn_to_lir(&m)
+            {
+                anagama_lir::validate(&lir)
+                    .unwrap_or_else(|e| panic!("{label}: D1 invalid LIR {e:?}"));
+                let mut vm = anagama_lir::RefVm::new(&lir).with_step_limit(2000);
+                let _ = vm.call("main", &[]);
+            }
+        }));
+        assert!(d1.is_ok(), "{label}: D1 panicked\n{src}");
+    }
+    let mut rng = Lcg(0x51F0_CF10_0A5E_0007);
+    for case in 0..32u32 {
+        let bound = 1 + rng.below(4);
+        let k = rng.below(bound + 1);
+        let e = expr(&mut rng);
+        let body = match rng.below(5) {
+            0 => format!("acc = acc + ({e});"),
+            1 => format!("if (i === {k}) {{ continue; }} acc = acc + ({e});"),
+            2 => format!("if (i === {k}) {{ break; }} acc = acc + ({e});"),
+            3 => format!(
+                "try {{ acc = acc + ({e}); if (i === {k}) {{ throw i; }} }} catch (err) {{ acc = acc - 1; }} finally {{ acc = acc + 1; }}"
+            ),
+            _ => format!("acc = ({e}) || acc;"),
+        };
+        let src = match case % 4 {
+            0 => format!(
+                "let acc = 1;\nfor (let i = 0; i < {bound}; i++) {{\n  {body}\n}}\nconsole.log(acc);\n"
+            ),
+            1 => format!(
+                "let acc = 2;\nlet i = 0;\nwhile (i < {bound}) {{\n  i = i + 1;\n  {body}\n}}\nconsole.log(acc);\n"
+            ),
+            2 => format!(
+                "let s = 0;\nouter: for (let i = 0; i < {bound}; i++) {{\n  for (let j = 0; j < {bound}; j++) {{\n    if (j === {k}) {{ continue outer; }}\n    if (i === {bound} - 1 && j === {bound} - 1) {{ break outer; }}\n    s = s + i + j;\n  }}\n  s = s + 1;\n}}\nconsole.log(s);\n"
+            ),
+            _ => format!(
+                "function f(n) {{ if (n <= 0) {{ return 0; }} return n + f(n - 1); }}\nlet acc = 1;\nfor (let i = 0; i < {bound}; i++) {{ acc = acc + f(i); }}\nconsole.log(acc);\n"
+            ),
+        };
+        run(&src, &format!("loop case {case}"));
+    }
+    for case in 0..24u32 {
+        let bound = 1 + rng.below(4);
+        let k = rng.below(bound + 1);
+        let e = expr(&mut rng);
+        let src = match case % 5 {
+            0 => format!(
+                "async function f() {{ let acc = 0; for (let i = 0; i < {bound}; i++) {{ await 0; acc = acc + ({e}); }} return acc; }}\nf().then(v => console.log(v));\nconsole.log(\"sync\");\n"
+            ),
+            1 => format!(
+                "async function f() {{ let acc = 0; let i = 0; while (i < {bound}) {{ i = i + 1; if (i === {k}) {{ await Promise.resolve(i); continue; }} acc = acc + ({e}); }} return acc; }}\nf().then(v => console.log(v));\n"
+            ),
+            2 => format!(
+                "async function f() {{ let acc = 0; try {{ acc = acc + ({e}); await Promise.reject(new Error(\"r\")); }} catch (e) {{ acc = acc + e.message.length; }} finally {{ await 0; acc = acc + 1; }} return acc; }}\nf().then(v => console.log(v));\n"
+            ),
+            3 => format!(
+                "Promise.resolve({bound}).then(v => v + 1).then(v => console.log(v));\nqueueMicrotask(() => console.log(\"q\"));\nPromise.all([Promise.resolve(1), 2]).then(a => console.log(a.join(\",\")));\nconsole.log(\"sync\");\n"
+            ),
+            _ => format!(
+                "async function f() {{ let acc = 0; outer: for (let i = 0; i < {bound}; i++) {{ await 0; for (let j = 0; j < {bound}; j++) {{ if (j === {k}) {{ continue outer; }} acc = acc + i + j; }} }} return acc; }}\nf().then(v => console.log(v));\n"
+            ),
+        };
+        run(&src, &format!("async case {case}"));
+    }
+}

@@ -880,8 +880,213 @@ pub fn validate(m: &Module) -> Result<(), Vec<String>> {
                 }
             }
         }
+        errs.extend(check_ssa(f));
     }
     if errs.is_empty() { Ok(()) } else { Err(errs) }
+}
+
+fn term_successors(term: &Terminator, n: usize) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut push = |b: usize| {
+        if b < n {
+            out.push(b);
+        }
+    };
+    match term {
+        Terminator::Branch(t) => push(t.block),
+        Terminator::CondBranch { then, els, .. } => {
+            push(then.block);
+            push(els.block);
+        }
+        Terminator::JumpFinally { target, .. } => push(*target),
+        Terminator::EndFinally { normal, .. } => push(*normal),
+        Terminator::Return(_) | Terminator::Throw(_) => {}
+    }
+    out
+}
+
+fn term_uses(term: &Terminator) -> Vec<u32> {
+    match term {
+        Terminator::Return(Some(id)) | Terminator::Throw(Some(id)) => vec![*id],
+        Terminator::Branch(t) => t.args.clone(),
+        Terminator::CondBranch { cond, then, els } => {
+            let mut out = vec![*cond];
+            out.extend_from_slice(&then.args);
+            out.extend_from_slice(&els.args);
+            out
+        }
+        Terminator::Return(None)
+        | Terminator::Throw(None)
+        | Terminator::JumpFinally { .. }
+        | Terminator::EndFinally { .. } => Vec::new(),
+    }
+}
+
+/// SSA def-before-use: every value is defined once (function param, block
+/// param, or instruction dst) and every use is dominated by its definition.
+/// Unreachable blocks are exempt from dominance but still require a single
+/// in-range definition.
+fn check_ssa(f: &Function) -> Vec<String> {
+    let mut errs = Vec::new();
+    if f.blocks.is_empty() {
+        return errs;
+    }
+    let vc = f.value_count as usize;
+    let n = f.blocks.len();
+    let succs: Vec<Vec<usize>> = f
+        .blocks
+        .iter()
+        .map(|b| term_successors(&b.term, n))
+        .collect();
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (b, ss) in succs.iter().enumerate() {
+        for &s in ss {
+            preds[s].push(b);
+        }
+    }
+    let mut reachable = vec![false; n];
+    reachable[0] = true;
+    let mut stack = vec![0usize];
+    while let Some(b) = stack.pop() {
+        for &s in &succs[b] {
+            if !reachable[s] {
+                reachable[s] = true;
+                stack.push(s);
+            }
+        }
+    }
+    let mut dom = vec![vec![false; n]; n];
+    for b in 0..n {
+        if reachable[b] {
+            dom[b].copy_from_slice(&reachable);
+        }
+    }
+    if reachable[0] {
+        dom[0] = vec![false; n];
+        dom[0][0] = true;
+    }
+    loop {
+        let mut changed = false;
+        for b in 1..n {
+            if !reachable[b] {
+                continue;
+            }
+            let mut newset: Option<Vec<bool>> = None;
+            for &p in &preds[b] {
+                if !reachable[p] {
+                    continue;
+                }
+                match &mut newset {
+                    None => newset = Some(dom[p].clone()),
+                    Some(acc) => {
+                        for x in 0..n {
+                            acc[x] = acc[x] && dom[p][x];
+                        }
+                    }
+                }
+            }
+            let mut newset = newset.unwrap_or_else(|| vec![false; n]);
+            newset[b] = true;
+            if newset != dom[b] {
+                dom[b] = newset;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut def_count = vec![0u32; vc];
+    let mut def_blocks: Vec<Vec<usize>> = vec![Vec::new(); vc];
+    for id in 0..(f.params.len() as u32).min(f.value_count) {
+        def_count[id as usize] += 1;
+        def_blocks[id as usize].push(0);
+    }
+    for (bi, b) in f.blocks.iter().enumerate() {
+        for id in &b.param_ids {
+            if (*id as usize) < vc {
+                def_count[*id as usize] += 1;
+                def_blocks[*id as usize].push(bi);
+            }
+        }
+        for inst in &b.insts {
+            if let Some(d) = inst.dst
+                && (d as usize) < vc
+            {
+                def_count[d as usize] += 1;
+                def_blocks[d as usize].push(bi);
+            }
+        }
+    }
+    for (id, &count) in def_count.iter().enumerate() {
+        if count > 1 {
+            errs.push(format!(
+                "{}: value v{id} defined {count} times (SSA)",
+                f.name
+            ));
+        }
+    }
+    for (bi, b) in f.blocks.iter().enumerate() {
+        let mut avail = vec![false; vc];
+        if reachable[bi] {
+            for id in 0..(f.params.len() as u32).min(f.value_count) {
+                avail[id as usize] = true;
+            }
+            for (d, dominated) in dom[bi].iter().enumerate() {
+                if d == bi || !*dominated {
+                    continue;
+                }
+                for (id, blocks) in def_blocks.iter().enumerate() {
+                    if blocks.contains(&d) && def_count[id] == 1 {
+                        avail[id] = true;
+                    }
+                }
+            }
+        } else {
+            for (id, blocks) in def_blocks.iter().enumerate() {
+                if !blocks.is_empty() && def_count[id] == 1 {
+                    avail[id] = true;
+                }
+            }
+        }
+        for id in &b.param_ids {
+            if (*id as usize) < vc {
+                avail[*id as usize] = true;
+            }
+        }
+        for inst in &b.insts {
+            let mut used = Vec::new();
+            collect_used(&inst.op, &mut used);
+            for id in used {
+                if (id as usize) >= vc {
+                    continue;
+                }
+                if !avail[id as usize] {
+                    errs.push(format!(
+                        "{} bb{bi}: use of v{id} before its definition",
+                        f.name
+                    ));
+                }
+            }
+            if let Some(d) = inst.dst
+                && (d as usize) < vc
+            {
+                avail[d as usize] = true;
+            }
+        }
+        for id in term_uses(&b.term) {
+            if (id as usize) >= vc {
+                continue;
+            }
+            if !avail[id as usize] {
+                errs.push(format!(
+                    "{} bb{bi}: terminator uses v{id} before its definition",
+                    f.name
+                ));
+            }
+        }
+    }
+    errs
 }
 
 /// Batch OQ: numeric-predicate codes (strict Number.* forms).
@@ -1484,6 +1689,282 @@ mod tests {
             if validate(&m).is_ok() {
                 assert_invariants(&m);
             }
+        }
+    }
+
+    #[test]
+    fn validate_rejects_ssa_violations() {
+        let base = |blocks: Vec<Block>, value_count: u32| Module {
+            shapes: vec![],
+            functions: vec![Function {
+                name: "main".into(),
+                params: vec![],
+                ret: Ty::Num,
+                blocks,
+                value_count,
+                slots: 0,
+                rest: None,
+            }],
+        };
+
+        let m = base(
+            vec![Block {
+                params: vec![],
+                param_ids: vec![],
+                insts: vec![
+                    Inst {
+                        dst: Some(0),
+                        op: Op::ConstNum(1.0),
+                    },
+                    Inst {
+                        dst: Some(0),
+                        op: Op::ConstNum(2.0),
+                    },
+                ],
+                term: Terminator::Return(Some(0)),
+            }],
+            1,
+        );
+        let errs = validate(&m).unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.contains("defined 2 times")),
+            "{errs:?}"
+        );
+
+        let m = base(
+            vec![Block {
+                params: vec![],
+                param_ids: vec![],
+                insts: vec![Inst {
+                    dst: Some(0),
+                    op: Op::ConstNum(1.0),
+                }],
+                term: Terminator::Return(Some(1)),
+            }],
+            2,
+        );
+        let errs = validate(&m).unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.contains("before its definition")),
+            "{errs:?}"
+        );
+
+        let m = base(
+            vec![
+                Block {
+                    params: vec![],
+                    param_ids: vec![],
+                    insts: vec![Inst {
+                        dst: Some(0),
+                        op: Op::ConstBool(true),
+                    }],
+                    term: Terminator::CondBranch {
+                        cond: 0,
+                        then: BranchTarget {
+                            block: 1,
+                            args: vec![],
+                        },
+                        els: BranchTarget {
+                            block: 2,
+                            args: vec![],
+                        },
+                    },
+                },
+                Block {
+                    params: vec![],
+                    param_ids: vec![],
+                    insts: vec![Inst {
+                        dst: Some(1),
+                        op: Op::ConstNum(3.0),
+                    }],
+                    term: Terminator::Branch(BranchTarget {
+                        block: 3,
+                        args: vec![],
+                    }),
+                },
+                Block {
+                    params: vec![],
+                    param_ids: vec![],
+                    insts: vec![Inst {
+                        dst: None,
+                        op: Op::Print {
+                            value: 1,
+                            newline: false,
+                        },
+                    }],
+                    term: Terminator::Return(None),
+                },
+                Block {
+                    params: vec![],
+                    param_ids: vec![],
+                    insts: vec![],
+                    term: Terminator::Return(None),
+                },
+            ],
+            2,
+        );
+        let errs = validate(&m).unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("use of v1 before its definition")),
+            "{errs:?}"
+        );
+    }
+
+    fn ssa_fresh(next: &mut u32) -> u32 {
+        let id = *next;
+        *next += 1;
+        id
+    }
+
+    fn ssa_emit(insts: &mut Vec<Inst>, avail: &mut Vec<u32>, next: &mut u32, op: Op) -> u32 {
+        let d = ssa_fresh(next);
+        insts.push(Inst { dst: Some(d), op });
+        avail.push(d);
+        d
+    }
+
+    fn ssa_safe_op(rng: &mut FuzzRng, avail: &[u32]) -> Op {
+        if avail.is_empty() {
+            return match rng.below(3) {
+                0 => Op::ConstNum(f64::from(rng.below(9)) - 4.0),
+                1 => Op::ConstStr("s".into()),
+                _ => Op::ConstBool(rng.coin()),
+            };
+        }
+        let pick = |r: &mut FuzzRng| avail[r.below(avail.len() as u32) as usize];
+        match rng.below(8) {
+            0 => Op::BinOp(BinOp::Add, pick(rng), pick(rng)),
+            1 => Op::Cmp(CmpOp::Lt, pick(rng), pick(rng)),
+            2 => Op::ConstNum(f64::from(rng.below(9)) - 4.0),
+            3 => Op::ConstBool(rng.coin()),
+            4 => Op::Guard {
+                kind: "any".into(),
+                value: pick(rng),
+            },
+            5 => Op::Print {
+                value: pick(rng),
+                newline: rng.coin(),
+            },
+            6 => Op::ArrayNew {
+                values: vec![pick(rng)],
+            },
+            _ => Op::ArrayGet {
+                arr: pick(rng),
+                idx: pick(rng),
+            },
+        }
+    }
+
+    fn random_ssa_loop_module(rng: &mut FuzzRng) -> Module {
+        let mut next = 0u32;
+        let mut entry_insts = Vec::new();
+        let mut entry_avail = Vec::new();
+        for _ in 0..1 + rng.below(3) {
+            let op = ssa_safe_op(rng, &entry_avail);
+            ssa_emit(&mut entry_insts, &mut entry_avail, &mut next, op);
+        }
+        let cond = ssa_emit(
+            &mut entry_insts,
+            &mut entry_avail,
+            &mut next,
+            Op::ConstBool(true),
+        );
+        let exit_val = ssa_emit(
+            &mut entry_insts,
+            &mut entry_avail,
+            &mut next,
+            Op::ConstNum(1.0),
+        );
+        let body_param = ssa_fresh(&mut next);
+        let exit_param = ssa_fresh(&mut next);
+        let mut body_insts = Vec::new();
+        let mut body_avail = entry_avail.clone();
+        body_avail.push(body_param);
+        for _ in 0..1 + rng.below(2) {
+            let op = ssa_safe_op(rng, &body_avail);
+            ssa_emit(&mut body_insts, &mut body_avail, &mut next, op);
+        }
+        let body_cond = ssa_emit(
+            &mut body_insts,
+            &mut body_avail,
+            &mut next,
+            Op::ConstBool(rng.coin()),
+        );
+        let body_val = ssa_emit(
+            &mut body_insts,
+            &mut body_avail,
+            &mut next,
+            Op::ConstNum(2.0),
+        );
+        let mut exit_insts = Vec::new();
+        let mut exit_avail = entry_avail.clone();
+        exit_avail.push(exit_param);
+        for _ in 0..rng.below(2) {
+            let op = ssa_safe_op(rng, &exit_avail);
+            ssa_emit(&mut exit_insts, &mut exit_avail, &mut next, op);
+        }
+        Module {
+            shapes: vec![],
+            functions: vec![Function {
+                name: "main".into(),
+                params: vec![],
+                ret: Ty::Num,
+                blocks: vec![
+                    Block {
+                        params: vec![],
+                        param_ids: vec![],
+                        insts: entry_insts,
+                        term: Terminator::CondBranch {
+                            cond,
+                            then: BranchTarget {
+                                block: 1,
+                                args: vec![cond],
+                            },
+                            els: BranchTarget {
+                                block: 2,
+                                args: vec![exit_val],
+                            },
+                        },
+                    },
+                    Block {
+                        params: vec![Ty::Bool],
+                        param_ids: vec![body_param],
+                        insts: body_insts,
+                        term: Terminator::CondBranch {
+                            cond: body_cond,
+                            then: BranchTarget {
+                                block: 1,
+                                args: vec![body_cond],
+                            },
+                            els: BranchTarget {
+                                block: 2,
+                                args: vec![body_val],
+                            },
+                        },
+                    },
+                    Block {
+                        params: vec![Ty::Num],
+                        param_ids: vec![exit_param],
+                        insts: exit_insts,
+                        term: Terminator::Return(Some(exit_param)),
+                    },
+                ],
+                value_count: next,
+                slots: 0,
+                rest: None,
+            }],
+        }
+    }
+
+    #[test]
+    fn fuzz_ssa_loop_modules_validate_and_keep_invariants() {
+        for seed in 0..400u64 {
+            let mut rng = FuzzRng::new(seed ^ 0x1005);
+            let m = random_ssa_loop_module(&mut rng);
+            validate(&m)
+                .unwrap_or_else(|e| panic!("seed {seed}: generated SSA loop rejected: {e:?}"));
+            assert_invariants(&m);
         }
     }
 }
