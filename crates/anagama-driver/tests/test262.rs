@@ -5225,6 +5225,127 @@ order.push('sync');
 console.log('start');
 "##,
     ),
+    (
+        "d0-q15-branded-primitive-methods",
+        r##"function show(label, thunk) { try { console.log(label + ':' + String(thunk())); } catch (e) { console.log(label + ':THROW:' + e.name); } }
+const num = new Number(7);
+const str = new String('ab');
+const bool = new Boolean(true);
+const sym = Object(Symbol('s'));
+show('numVO', () => Number.prototype.valueOf.call(num));
+show('numTS', () => Number.prototype.toString.call(num));
+show('numTS16', () => Number.prototype.toString.call(255, 16));
+show('strVO', () => String.prototype.valueOf.call(str));
+show('strTS', () => String.prototype.toString.call(str));
+show('boolVO', () => Boolean.prototype.valueOf.call(bool));
+show('boolTS', () => Boolean.prototype.toString.call(bool));
+show('primNumVO', () => Number.prototype.valueOf.call(5));
+show('primStrTS', () => String.prototype.toString.call('z'));
+show('primBoolVO', () => Boolean.prototype.valueOf.call(false));
+show('symVO', () => Symbol.prototype.valueOf.call(sym));
+show('bigVO', () => BigInt.prototype.valueOf.call(Object(9n)));
+show('bigTS', () => BigInt.prototype.toString.call(255n, 16));
+show('strVO-num', () => String.prototype.valueOf.call(num));
+show('strVO-bool', () => String.prototype.valueOf.call(bool));
+show('strVO-sym', () => String.prototype.valueOf.call(sym));
+show('numVO-str', () => Number.prototype.valueOf.call(str));
+show('numTS-str', () => Number.prototype.toString.call(str));
+show('numTS-bool', () => Number.prototype.toString.call(bool, 16));
+show('boolVO-num', () => Boolean.prototype.valueOf.call(num));
+show('strTS-num', () => String.prototype.toString.call(num));
+show('boolTS-str', () => Boolean.prototype.toString.call(str));
+show('symVO-num', () => Symbol.prototype.valueOf.call(num));
+show('symVO-big', () => Symbol.prototype.valueOf.call(1n));
+show('bigVO-sym', () => BigInt.prototype.valueOf.call(Symbol('x')));
+show('symTS-num', () => Symbol.prototype.toString.call(num));
+show('identNum', () => (5).toString === Number.prototype.toString);
+show('identStr', () => 'x'.toString === String.prototype.toString);
+show('identBool', () => true.toString === Boolean.prototype.toString);
+show('nameTS', () => Number.prototype.toString.name + ':' + Number.prototype.toString.length);
+"##,
+    ),
+    (
+        "d0-q15-date-proto-first-class",
+        r##"function show(label, thunk) { try { console.log(label + ':' + String(thunk())); } catch (e) { console.log(label + ':THROW:' + e.name); } }
+console.log(typeof Date.prototype.getDay);
+console.log('getDay' in Date.prototype);
+console.log(Object.prototype.hasOwnProperty.call(Date.prototype, 'getDay'));
+console.log(Date.prototype.getDay.call(new Date(86400000)));
+console.log(Date.prototype.getFullYear.call(new Date(0)));
+const desc = Object.getOwnPropertyDescriptor(Date.prototype, 'getDay');
+console.log(typeof desc.value, desc.writable, desc.configurable);
+show('nondate', () => Date.prototype.getDay.call({}));
+show('number', () => Date.prototype.getTime.call(0));
+show('protofake', () => Date.prototype.getDay.call(Object.create(Date.prototype)));
+show('string', () => Date.prototype.getUTCFullYear.call('2020'));
+console.log(Date.prototype.getTime.call(new Date(1234)));
+console.log(typeof Date.prototype.toISOString);
+console.log(Date.prototype.getDay.name + ':' + Date.prototype.getDay.length);
+"##,
+    ),
+    (
+        "d0-q15-typedarray-tostringtag",
+        r##"function show(label, thunk) { try { console.log(label + ':' + String(thunk())); } catch (e) { console.log(label + ':THROW:' + e.name); } }
+const u8 = new Uint8Array(2);
+const f64 = new Float64Array(1);
+const buf = Buffer.from('a');
+const taProto = Object.getPrototypeOf(Object.getPrototypeOf(u8));
+const desc = Object.getOwnPropertyDescriptor(taProto, Symbol.toStringTag);
+console.log(typeof desc.get, desc.set, desc.configurable);
+console.log(Symbol.toStringTag in u8, u8[Symbol.toStringTag], f64[Symbol.toStringTag], buf[Symbol.toStringTag]);
+console.log(desc.get.call(u8), desc.get.call(f64), desc.get.call(buf));
+show('generic', () => desc.get.call({}));
+show('number', () => desc.get.call(5));
+show('non-typed', () => desc.get.call(new ArrayBuffer(8)));
+console.log(Object.prototype.toString.call(u8), Object.prototype.toString.call(buf));
+console.log(desc.get.name);
+"##,
+    ),
+    (
+        "d0-q15-map-set-live-iterators",
+        r##"const m = new Map([['a', 1], ['b', 2], ['c', 3]]);
+const it = m.keys();
+console.log(it.next().value);
+m.delete('a');
+m.set('d', 4);
+console.log(JSON.stringify([it.next(), it.next(), it.next(), it.next()]));
+const m2 = new Map([['x', 1]]);
+const it2 = m2.keys();
+console.log(JSON.stringify([it2.next(), it2.next()]));
+m2.set('y', 2);
+console.log(JSON.stringify(it2.next()));
+const m3 = new Map([['a', 1], ['b', 2]]);
+const it3 = m3.entries();
+it3.next();
+m3.clear();
+m3.set('z', 9);
+console.log(JSON.stringify([it3.next(), it3.next()]));
+const m4 = new Map([['a', 1], ['b', 2]]);
+const it4 = m4.values();
+it4.next();
+m4.delete('b');
+m4.set('b', 20);
+m4.set('c', 3);
+console.log(JSON.stringify([it4.next(), it4.next(), it4.next()]));
+const s = new Set([1, 2, 3]);
+const si = s.values();
+console.log(si.next().value);
+s.delete(1);
+s.add(4);
+console.log(JSON.stringify([si.next(), si.next(), si.next()]));
+const s2 = new Set([1]);
+const si2 = s2.entries();
+console.log(JSON.stringify(si2.next().value));
+s2.add(2);
+console.log(JSON.stringify([si2.next(), si2.next(), si2.next()]));
+const live = new Map([['k', 1]]);
+const spread = [...live.keys()];
+live.set('after', 2);
+console.log(spread.join(','), [...live.keys()].join(','));
+const from = Array.from(new Map([[1, 'a'], [2, 'b']]).values());
+console.log(from.join(','));
+"##,
+    ),
 ];
 
 const D0_BUILTIN_CASES: &[(&str, &str)] = &[
