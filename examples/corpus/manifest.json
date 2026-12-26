@@ -5520,11 +5520,55 @@
         "extraArg:true",
         "stringObj:ERR:TypeError:Expected a `string`, got `object`"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "unsupported destructuring"
-      ],
-      "losses": "Load-time Err: unsupported destructuring binding pattern in the ESM entry (const {httpOnly = true} = options); scouted round 25."
+      "expected_anagama": "diff",
+      "expected_err_substrings": [],
+      "losses": "Runs after D0 syntax support but output still diverges from Node in probing.",
+      "expected_anagama_output": [
+        "reqType:object",
+        "fnType:function",
+        "http:true",
+        "https:true",
+        "upperHTTP:true",
+        "mixedHttps:true",
+        "ftp-default:false",
+        "ftp-any:true",
+        "mailto-default:false",
+        "mailto-any:true",
+        "data-any:true",
+        "protoRel:false",
+        "absPath:false",
+        "relPath:false",
+        "dotRel:false",
+        "dotdotRel:false",
+        "empty:false",
+        "missing:ERR:TypeError:Expected a `string`, got `undefined`",
+        "undef:ERR:TypeError:Expected a `string`, got `undefined`",
+        "nullarg:ERR:TypeError:Expected a `string`, got `object`",
+        "number:ERR:TypeError:Expected a `string`, got `number`",
+        "bool:ERR:TypeError:Expected a `string`, got `boolean`",
+        "obj:ERR:TypeError:Expected a `string`, got `object`",
+        "arr:ERR:TypeError:Expected a `string`, got `object`",
+        "winBackslash:false",
+        "winFwdDefault:false",
+        "winFwdAny:true",
+        "scheme1:false",
+        "scheme1Any:true",
+        "digitScheme:false",
+        "httpNoSlashes:true",
+        "httpsNoSlashesAny:true",
+        "plusSchemeAny:true",
+        "plusSchemeDefault:false",
+        "dotSchemeAny:true",
+        "colonSpace:false",
+        "leadingSpace:false",
+        "optsEmpty:true",
+        "optsHttpOnly0:true",
+        "optsHttpOnlyTrue:false",
+        "optsNull:ERR:TypeError:Cannot destructure null or undefined",
+        "optsUndef:false",
+        "extraArg:true",
+        "stringObj:ERR:TypeError:Expected a `string`, got `object`"
+      ]
     },
     {
       "name": "is-falsey",
@@ -7781,11 +7825,9 @@
         "false",
         "true"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "unsupported parameter pattern in isStream"
-      ],
-      "losses": "ESM named exports; default-parameter object destructuring ({checkOpen = true} = {}) is an unsupported parameter pattern."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Flipped to run after D0 syntax/feature support; probe output matches Node."
     },
     {
       "name": "pify",
@@ -7907,11 +7949,9 @@
         "\"hello\\n  world\"",
         "\"a\\n  b\""
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "unsupported destructuring binding pattern"
-      ],
-      "losses": "Destructuring binding with default (`const { escapeSpecialCharacters = ... } = options`) is outside the M1 subset; explicit parse Err."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Flipped to run after D0 syntax/feature support; probe output matches Node."
     },
     {
       "name": "json-stringify-safe",
@@ -8223,11 +8263,9 @@
         "{\"A\":\"1\",\"B\":\"two\",\"C\":\"three\"}",
         "hello world"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "unsupported binding pattern in variable declarator"
-      ],
-      "losses": "Converter rejects destructuring variable declarators in the bundled dist/index.cjs."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Flipped to run after D0 syntax/feature support; probe output matches Node."
     },
     {
       "name": "fastest-levenshtein",
@@ -8259,11 +8297,9 @@
         "true",
         "\"\\u001b[1m\\u001b[34mhi\\u001b[22m\\u001b[39m\""
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "unsupported assignment target"
-      ],
-      "losses": "Converter rejects object destructuring assignment target in index.js."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Flipped to run after D0 syntax/feature support; probe output matches Node."
     },
     {
       "name": "min-indent",
@@ -8586,7 +8622,7 @@
       ],
       "expected_anagama": "err",
       "expected_err_substrings": [
-        "unsupported parameter pattern in function expression"
+        "TypeError: test called on incompatible receiver"
       ],
       "losses": "D0 converter rejects destructured/default parameter patterns in lib/picomatch.js."
     },
@@ -8860,12 +8896,9 @@
         "1.02 kB",
         "2 KiB"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "unsupported parameter pattern in filesize",
-        "unsupported parameter pattern in partial"
-      ],
-      "losses": "D0 converter rejects filesize/partial parameter patterns, so the entry never lowers."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Flipped to run after D0 syntax/feature support; probe output matches Node."
     },
     {
       "name": "through",
