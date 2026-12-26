@@ -6,7 +6,7 @@
 //! Authority is an unforgeable host object handed to the VM once
 //! (ADR-44 pattern) — never ambient global state consulted per-opcode.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Metadata returned by `Host::stat` (Batch MJ, fs.stat subset).
@@ -28,6 +28,21 @@ pub trait Host {
     /// support inherit an explicit Err.
     fn stat(&mut self, _path: &str) -> Result<StatInfo, String> {
         Err("stat unsupported by host".into())
+    }
+    fn write_file(&mut self, _path: &str, _content: &str) -> Result<(), String> {
+        Err("write_file unsupported by host".into())
+    }
+    fn remove_file(&mut self, _path: &str) -> Result<(), String> {
+        Err("remove_file unsupported by host".into())
+    }
+    fn mkdir(&mut self, _path: &str, _recursive: bool) -> Result<(), String> {
+        Err("mkdir unsupported by host".into())
+    }
+    fn remove_dir_all(&mut self, _path: &str) -> Result<(), String> {
+        Err("remove_dir_all unsupported by host".into())
+    }
+    fn read_dir(&mut self, _path: &str) -> Result<Vec<String>, String> {
+        Err("read_dir unsupported by host".into())
     }
     fn print(&mut self, text: &str);
 }
@@ -123,6 +138,47 @@ impl Host for RealHost {
             is_dir: md.is_dir(),
         })
     }
+    fn write_file(&mut self, path: &str, content: &str) -> Result<(), String> {
+        if !self.caps.allows(path) {
+            return Err(format!("capability denied: write {path}"));
+        }
+        std::fs::write(path, content).map_err(|e| format!("write {path}: {e}"))
+    }
+    fn remove_file(&mut self, path: &str) -> Result<(), String> {
+        if !self.caps.allows(path) {
+            return Err(format!("capability denied: remove {path}"));
+        }
+        std::fs::remove_file(path).map_err(|e| format!("remove {path}: {e}"))
+    }
+    fn mkdir(&mut self, path: &str, recursive: bool) -> Result<(), String> {
+        if !self.caps.allows(path) {
+            return Err(format!("capability denied: mkdir {path}"));
+        }
+        let r = if recursive {
+            std::fs::create_dir_all(path)
+        } else {
+            std::fs::create_dir(path)
+        };
+        r.map_err(|e| format!("mkdir {path}: {e}"))
+    }
+    fn remove_dir_all(&mut self, path: &str) -> Result<(), String> {
+        if !self.caps.allows(path) {
+            return Err(format!("capability denied: remove {path}"));
+        }
+        std::fs::remove_dir_all(path).map_err(|e| format!("remove {path}: {e}"))
+    }
+    fn read_dir(&mut self, path: &str) -> Result<Vec<String>, String> {
+        if !self.caps.allows(path) {
+            return Err(format!("capability denied: readdir {path}"));
+        }
+        let mut names = Vec::new();
+        for ent in std::fs::read_dir(path).map_err(|e| format!("readdir {path}: {e}"))? {
+            let ent = ent.map_err(|e| format!("readdir {path}: {e}"))?;
+            names.push(ent.file_name().to_string_lossy().to_string());
+        }
+        names.sort();
+        Ok(names)
+    }
     fn print(&mut self, text: &str) {
         println!("{text}");
     }
@@ -136,6 +192,7 @@ pub struct SimHost {
     rng_state: u64,
     clock_ms: i64,
     pub files: BTreeMap<String, String>,
+    pub dirs: BTreeSet<String>,
     pub out: Vec<String>,
     pub calls: Vec<String>,
 }
@@ -147,6 +204,7 @@ impl SimHost {
             rng_state: seed ^ 0x2545_F491_4F6C_DD1D,
             clock_ms: 1_700_000_000_000,
             files: BTreeMap::new(),
+            dirs: BTreeSet::new(),
             out: Vec::new(),
             calls: Vec::new(),
         }
@@ -187,6 +245,16 @@ impl Host for SimHost {
         if !self.caps.allows(path) {
             return Err(format!("capability denied: stat {path}"));
         }
+        if self.dirs.contains(path) {
+            return Ok(StatInfo {
+                mode: 0o40755,
+                uid: 0,
+                gid: 0,
+                size: 0,
+                is_file: false,
+                is_dir: true,
+            });
+        }
         match self.files.get(path) {
             Some(content) => Ok(StatInfo {
                 mode: 0o100644,
@@ -198,6 +266,61 @@ impl Host for SimHost {
             }),
             None => Err(format!("no such file: {path}")),
         }
+    }
+    fn write_file(&mut self, path: &str, content: &str) -> Result<(), String> {
+        self.calls.push(format!("write_file:{path}"));
+        if !self.caps.allows(path) {
+            return Err(format!("capability denied: write {path}"));
+        }
+        self.files.insert(path.to_string(), content.to_string());
+        Ok(())
+    }
+    fn remove_file(&mut self, path: &str) -> Result<(), String> {
+        self.calls.push(format!("remove_file:{path}"));
+        if !self.caps.allows(path) {
+            return Err(format!("capability denied: remove {path}"));
+        }
+        self.files
+            .remove(path)
+            .map(|_| ())
+            .ok_or_else(|| format!("no such file: {path}"))
+    }
+    fn mkdir(&mut self, path: &str, _recursive: bool) -> Result<(), String> {
+        self.calls.push(format!("mkdir:{path}"));
+        if !self.caps.allows(path) {
+            return Err(format!("capability denied: mkdir {path}"));
+        }
+        self.dirs.insert(path.to_string());
+        Ok(())
+    }
+    fn remove_dir_all(&mut self, path: &str) -> Result<(), String> {
+        self.calls.push(format!("remove_dir_all:{path}"));
+        if !self.caps.allows(path) {
+            return Err(format!("capability denied: remove {path}"));
+        }
+        let prefix = format!("{path}/");
+        self.files
+            .retain(|k, _| k != path && !k.starts_with(&prefix));
+        self.dirs.retain(|d| d != path && !d.starts_with(&prefix));
+        Ok(())
+    }
+    fn read_dir(&mut self, path: &str) -> Result<Vec<String>, String> {
+        self.calls.push(format!("read_dir:{path}"));
+        if !self.caps.allows(path) {
+            return Err(format!("capability denied: readdir {path}"));
+        }
+        let prefix = format!("{path}/");
+        let mut names: BTreeSet<String> = BTreeSet::new();
+        for k in self.files.keys().filter_map(|k| k.strip_prefix(&prefix)) {
+            names.insert(k.split('/').next().unwrap_or("").to_string());
+        }
+        for d in self.dirs.iter().filter_map(|d| d.strip_prefix(&prefix)) {
+            names.insert(d.split('/').next().unwrap_or("").to_string());
+        }
+        if names.is_empty() {
+            return Err(format!("no such directory: {path}"));
+        }
+        Ok(names.into_iter().collect())
     }
     fn print(&mut self, text: &str) {
         self.out.push(text.to_string());

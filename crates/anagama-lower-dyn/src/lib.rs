@@ -3834,6 +3834,32 @@ fn posix_normalize(p: &str) -> String {
     out
 }
 
+fn inspect_ident(name: &str) -> bool {
+    let mut cs = name.chars();
+    match cs.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' || c == '$' => {}
+        _ => return false,
+    }
+    cs.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+}
+
+fn inspect_quote(s: &str) -> String {
+    let mut out = String::from("'");
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\x{:02x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('\'');
+    out
+}
+
 fn path_arg(argv: &[Value], i: usize) -> Result<String, String> {
     match argv.get(i) {
         Some(Value::Str(s)) => Ok(s.clone()),
@@ -5609,6 +5635,16 @@ enum Job {
     StreamPump {
         key: usize,
     },
+    /// Q13: pipeline completion poll (calls cb once the tail stream ends).
+    PipelinePoll {
+        keys: Vec<usize>,
+        cb: Value,
+    },
+    /// Q13: stream.finished completion poll.
+    FinishedPoll {
+        key: usize,
+        cb: Value,
+    },
     /// Batch PAH23: NewPromiseResolveThenableJob (thenable assimilation).
     Thenable {
         key: usize,
@@ -5644,6 +5680,7 @@ struct TimerState {
 #[derive(Debug, Clone)]
 struct StreamState {
     obj: Value,
+    kind: u32,
     chunks: std::collections::VecDeque<Value>,
     flowing: bool,
     ended: bool,
@@ -7848,6 +7885,108 @@ impl<'m> DynVm<'m> {
 
     fn builtin_dispatch(&mut self, code: u32, argv: &[Value]) -> Result<Value, DynFlow> {
         match code {
+            0xFFFF_FE70 => {
+                let mut streams: Vec<Value> = argv.to_vec();
+                let mut cb = Value::Void;
+                if matches!(streams.last(), Some(Value::Fn(_))) {
+                    cb = streams.pop().unwrap();
+                }
+                if streams.len() == 1
+                    && let Value::Arr(a) = &streams[0]
+                {
+                    let elems = a.borrow().elems.clone();
+                    streams = elems;
+                }
+                if streams.len() < 2 {
+                    return Err(
+                        self.throw_class_str("TypeError: pipeline requires at least two streams")
+                    );
+                }
+                let mut keys: Vec<usize> = Vec::new();
+                for st_v in &streams {
+                    let Some(k) = Self::obj_key(st_v) else {
+                        return Err(
+                            self.throw_class_str("TypeError: pipeline arguments must be streams")
+                        );
+                    };
+                    if !self.stream_states.contains_key(&k) {
+                        return Err(
+                            self.throw_class_str("TypeError: pipeline arguments must be streams")
+                        );
+                    }
+                    keys.push(k);
+                }
+                for (i, k) in keys.iter().enumerate() {
+                    let dest = streams.get(i + 1).cloned();
+                    if let Some(st) = self.stream_states.get_mut(k) {
+                        st.flowing = true;
+                        if dest.is_some() {
+                            st.dest = dest;
+                        }
+                    }
+                }
+                for k in &keys {
+                    self.microtasks.push_back(Job::StreamPump { key: *k });
+                }
+                if matches!(cb, Value::Fn(_)) {
+                    self.microtasks.push_back(Job::PipelinePoll { keys, cb });
+                }
+                return Ok(streams.last().cloned().unwrap_or(Value::Void));
+            }
+            0xFFFF_FE71 => {
+                let st_v = argv.first().cloned().unwrap_or(Value::Void);
+                let cb = argv.get(1).cloned().unwrap_or(Value::Void);
+                let Some(k) = Self::obj_key(&st_v) else {
+                    return Err(self.throw_class_str("TypeError: finished expects a stream"));
+                };
+                if !self.stream_states.contains_key(&k) {
+                    return Err(self.throw_class_str("TypeError: finished expects a stream"));
+                }
+                if !matches!(cb, Value::Fn(_)) {
+                    return Err(
+                        self.throw_class_str("TypeError: finished callback must be a function")
+                    );
+                }
+                self.microtasks.push_back(Job::FinishedPoll { key: k, cb });
+                return Ok(Value::Void);
+            }
+            0xFFFF_FF97 => {
+                return Ok(Value::Str(self.util_format(argv)));
+            }
+            0xFFFF_FE61 => {
+                let v = argv.first().cloned().unwrap_or(Value::Void);
+                let depth = match argv.get(1) {
+                    Some(Value::Obj { shape, fields }) => {
+                        let names = self.shape_names(shape.get());
+                        match names.iter().position(|n| n == "depth") {
+                            Some(i) => match fields.borrow().get(i) {
+                                Some(Value::Num(n)) => *n as i64,
+                                Some(Value::Null) => 100,
+                                _ => 2,
+                            },
+                            None => 2,
+                        }
+                    }
+                    _ => 2,
+                };
+                return Ok(Value::Str(self.inspect_value(&v, depth)));
+            }
+            0xFFFF_FE62..=0xFFFF_FE6F => {
+                let v = argv.first().cloned().unwrap_or(Value::Void);
+                return Ok(Value::Bool(self.util_type_predicate(code, &v)));
+            }
+            0xFFFF_FE72 => {
+                let em = argv.first().cloned().unwrap_or(Value::Void);
+                let ty = match argv.get(1) {
+                    Some(Value::Str(s)) => s.clone(),
+                    _ => String::new(),
+                };
+                let n = Self::obj_key(&em)
+                    .and_then(|k| self.emitter_listeners.get(&k))
+                    .map(|l| l.iter().filter(|(t, _, _, _)| *t == ty).count())
+                    .unwrap_or(0);
+                return Ok(Value::Num(n as f64));
+            }
             0xFFFF_FFC3 => {
                 // Object.prototype.toString with shape access
                 // (Batch HZ String-wrapper detection), plus Batch PX
@@ -8170,6 +8309,279 @@ impl<'m> DynVm<'m> {
                 self.microtasks
                     .push_back(Job::Call(cb, vec![err_v, stat_v]));
                 return Ok(Value::Void);
+            }
+            0xFFFF_FE73 | 0xFFFF_FE78 | 0xFFFF_FE7B | 0xFFFF_FE87 => {
+                // writeFileSync / appendFileSync / promises.writeFile / appendFile
+                let is_append = code == 0xFFFF_FE78 || code == 0xFFFF_FE87;
+                let promise = code == 0xFFFF_FE7B || code == 0xFFFF_FE87;
+                let path = match argv.first() {
+                    Some(Value::Str(s)) => s.clone(),
+                    _ => {
+                        return if promise {
+                            Ok(self.rejected_promise("TypeError: path must be a string"))
+                        } else {
+                            Err(self.throw_class_str("TypeError: path must be a string"))
+                        };
+                    }
+                };
+                let data_v = argv.get(1).cloned().unwrap_or(Value::Void);
+                let enc = self.fs_encoding_opt(argv.get(2));
+                let text = match self.fs_data_text(&data_v, enc.as_deref()) {
+                    Ok(t) => t,
+                    Err(msg) => {
+                        return if promise {
+                            Ok(self.rejected_promise(&msg))
+                        } else {
+                            Err(self.throw_class_str(&msg))
+                        };
+                    }
+                };
+                let full = if is_append {
+                    let prev = match self.host.as_mut() {
+                        Some(h) => h.read_file(&path).unwrap_or_default(),
+                        None => String::new(),
+                    };
+                    format!("{prev}{text}")
+                } else {
+                    text
+                };
+                let res = match self.host.as_mut() {
+                    Some(h) => h.write_file(&path, &full),
+                    None => Err("fs unavailable (no host bound)".to_string()),
+                };
+                return match res {
+                    Ok(()) => {
+                        if promise {
+                            Ok(self.resolved_promise(Value::Void))
+                        } else {
+                            Ok(Value::Void)
+                        }
+                    }
+                    Err(msg) => {
+                        if promise {
+                            Ok(self.rejected_promise(&msg))
+                        } else {
+                            Err(self.throw_class_str(&format!("Error: {msg}")))
+                        }
+                    }
+                };
+            }
+            0xFFFF_FE74 | 0xFFFF_FE7E => {
+                // mkdirSync / fs.promises.mkdir
+                let path = match argv.first() {
+                    Some(Value::Str(s)) => s.clone(),
+                    _ => {
+                        return if code == 0xFFFF_FE7E {
+                            Ok(self.rejected_promise("TypeError: path must be a string"))
+                        } else {
+                            Err(self.throw_class_str("TypeError: path must be a string"))
+                        };
+                    }
+                };
+                let recursive = self.fs_flag_opt(argv.get(1), "recursive");
+                let res = match self.host.as_mut() {
+                    Some(h) => h.mkdir(&path, recursive),
+                    None => Err("fs unavailable (no host bound)".to_string()),
+                };
+                return match res {
+                    Ok(()) => {
+                        if code == 0xFFFF_FE7E {
+                            Ok(self.resolved_promise(Value::Void))
+                        } else {
+                            Ok(Value::Void)
+                        }
+                    }
+                    Err(msg) => {
+                        if code == 0xFFFF_FE7E {
+                            Ok(self.rejected_promise(&msg))
+                        } else {
+                            Err(self.throw_class_str(&format!("Error: {msg}")))
+                        }
+                    }
+                };
+            }
+            0xFFFF_FE75 | 0xFFFF_FE7D => {
+                // readdirSync / fs.promises.readdir
+                let path = match argv.first() {
+                    Some(Value::Str(s)) => s.clone(),
+                    _ => {
+                        return if code == 0xFFFF_FE7D {
+                            Ok(self.rejected_promise("TypeError: path must be a string"))
+                        } else {
+                            Err(self.throw_class_str("TypeError: path must be a string"))
+                        };
+                    }
+                };
+                let res = self.fs_readdir_value(&path);
+                return match res {
+                    Ok(v) => {
+                        if code == 0xFFFF_FE7D {
+                            Ok(self.resolved_promise(v))
+                        } else {
+                            Ok(v)
+                        }
+                    }
+                    Err(msg) => {
+                        if code == 0xFFFF_FE7D {
+                            Ok(self.rejected_promise(&msg))
+                        } else {
+                            Err(self.throw_class_str(&format!("Error: {msg}")))
+                        }
+                    }
+                };
+            }
+            0xFFFF_FE76 | 0xFFFF_FE77 | 0xFFFF_FE7F | 0xFFFF_FE80 => {
+                // unlinkSync / rmSync / promises.rm / promises.unlink
+                let promise = matches!(code, 0xFFFF_FE7F | 0xFFFF_FE80);
+                let path = match argv.first() {
+                    Some(Value::Str(s)) => s.clone(),
+                    _ => {
+                        return if promise {
+                            Ok(self.rejected_promise("TypeError: path must be a string"))
+                        } else {
+                            Err(self.throw_class_str("TypeError: path must be a string"))
+                        };
+                    }
+                };
+                let recursive = self.fs_flag_opt(argv.get(1), "recursive");
+                let res = match self.host.as_mut() {
+                    Some(h) => {
+                        let is_dir = h.stat(&path).map(|s| s.is_dir).unwrap_or(false);
+                        if is_dir && recursive {
+                            h.remove_dir_all(&path)
+                        } else {
+                            h.remove_file(&path)
+                        }
+                    }
+                    None => Err("fs unavailable (no host bound)".to_string()),
+                };
+                return match res {
+                    Ok(()) => {
+                        if promise {
+                            Ok(self.resolved_promise(Value::Void))
+                        } else {
+                            Ok(Value::Void)
+                        }
+                    }
+                    Err(msg) => {
+                        if promise {
+                            Ok(self.rejected_promise(&msg))
+                        } else {
+                            Err(self.throw_class_str(&format!("Error: {msg}")))
+                        }
+                    }
+                };
+            }
+            0xFFFF_FE79 | 0xFFFF_FE81 => {
+                // accessSync / fs.promises.access
+                let promise = code == 0xFFFF_FE81;
+                let path = match argv.first() {
+                    Some(Value::Str(s)) => s.clone(),
+                    _ => {
+                        return if promise {
+                            Ok(self.rejected_promise("TypeError: path must be a string"))
+                        } else {
+                            Err(self.throw_class_str("TypeError: path must be a string"))
+                        };
+                    }
+                };
+                let ok = match self.host.as_mut() {
+                    Some(h) => h.stat(&path).is_ok() || h.read_file(&path).is_ok(),
+                    None => false,
+                };
+                if promise {
+                    return if ok {
+                        Ok(self.resolved_promise(Value::Void))
+                    } else {
+                        Ok(self.rejected_promise(&format!("no such file or directory: {path}")))
+                    };
+                }
+                if ok {
+                    return Ok(Value::Void);
+                }
+                return Err(
+                    self.throw_class_str(&format!("Error: no such file or directory: {path}"))
+                );
+            }
+            0xFFFF_FE82 | 0xFFFF_FE83 | 0xFFFF_FE84 | 0xFFFF_FE86 => {
+                // renameSync / copyFileSync / promises.rename / copyFile
+                let promise = matches!(code, 0xFFFF_FE84 | 0xFFFF_FE86);
+                let (from, to) = match (argv.first(), argv.get(1)) {
+                    (Some(Value::Str(a)), Some(Value::Str(b))) => (a.clone(), b.clone()),
+                    _ => {
+                        return if promise {
+                            Ok(self.rejected_promise("TypeError: paths must be strings"))
+                        } else {
+                            Err(self.throw_class_str("TypeError: paths must be strings"))
+                        };
+                    }
+                };
+                let res = (|| -> Result<(), String> {
+                    let host = self
+                        .host
+                        .as_mut()
+                        .ok_or_else(|| "fs unavailable (no host bound)".to_string())?;
+                    let content = host.read_file(&from)?;
+                    host.write_file(&to, &content)?;
+                    if code == 0xFFFF_FE82 || code == 0xFFFF_FE84 {
+                        host.remove_file(&from)?;
+                    }
+                    Ok(())
+                })();
+                return match res {
+                    Ok(()) => {
+                        if promise {
+                            Ok(self.resolved_promise(Value::Void))
+                        } else {
+                            Ok(Value::Void)
+                        }
+                    }
+                    Err(msg) => {
+                        if promise {
+                            Ok(self.rejected_promise(&msg))
+                        } else {
+                            Err(self.throw_class_str(&format!("Error: {msg}")))
+                        }
+                    }
+                };
+            }
+            0xFFFF_FE7A | 0xFFFF_FE7C => {
+                // fs.promises.readFile / stat
+                let path = match argv.first() {
+                    Some(Value::Str(s)) => s.clone(),
+                    _ => return Ok(self.rejected_promise("TypeError: path must be a string")),
+                };
+                let res = if code == 0xFFFF_FE7A {
+                    let enc = self.fs_encoding_opt(argv.get(1));
+                    self.fs_read_result(&path, enc.as_deref())
+                } else {
+                    self.fs_stat_or_error(&path)
+                };
+                return match res {
+                    Ok(v) => Ok(self.resolved_promise(v)),
+                    Err(msg) => Ok(self.rejected_promise(&msg)),
+                };
+            }
+            0xFFFF_FE85 => {
+                // fs.createReadStream(path): single-chunk Readable of file bytes.
+                let path = match argv.first() {
+                    Some(Value::Str(s)) => s.clone(),
+                    _ => return Err(self.throw_class_str("TypeError: path must be a string")),
+                };
+                let res = self.fs_read_result(&path, None);
+                let bytes = match res {
+                    Ok(v) => Self::byte_bytes(&v).unwrap_or_default(),
+                    Err(msg) => return Err(self.throw_class_str(&format!("Error: {msg}"))),
+                };
+                let chunk = self.make_buffer(&bytes);
+                let inst = self.new_stream(0xFFFF_FFE0);
+                if let Some(k) = Self::obj_key(&inst)
+                    && let Some(st) = self.stream_states.get_mut(&k)
+                {
+                    st.chunks.push_back(chunk);
+                    st.ended = true;
+                }
+                return Ok(inst);
             }
             0xFFFF_FF1F => {
                 // Stats.isFile() (Batch MJ).
@@ -9903,27 +10315,26 @@ impl<'m> DynVm<'m> {
                 };
             }
             0xFFFF_FFC1 => {
-                // fs.readFileSync(path) — Buffer of host text.
+                // fs.readFileSync(path[, encoding]) — Buffer or string.
                 let path = match argv.first() {
                     Some(Value::Str(s)) => s.clone(),
                     _ => return Err(self.throw_class_str("TypeError: path must be a string")),
                 };
-                let host = self
-                    .host
-                    .as_mut()
-                    .ok_or_else(|| DynFlow::Error("fs unavailable (no host bound)".into()))?;
-                let text = host.read_file(&path)?;
-                let bytes = text.into_bytes();
-                return Ok(self.make_buffer(&bytes));
+                let enc = self.fs_encoding_opt(argv.get(1));
+                let res = self.fs_read_result(&path, enc.as_deref());
+                return match res {
+                    Ok(v) => Ok(v),
+                    Err(msg) => Err(self.throw_class_str(&format!("Error: {msg}"))),
+                };
             }
             0xFFFF_FFC2 => {
-                // fs.existsSync(path)
+                // fs.existsSync(path): file or directory.
                 let path = match argv.first() {
                     Some(Value::Str(s)) => s.clone(),
                     _ => return Ok(Value::Bool(false)),
                 };
                 let ok = match self.host.as_mut() {
-                    Some(h) => h.read_file(&path).is_ok(),
+                    Some(h) => h.read_file(&path).is_ok() || h.stat(&path).is_ok(),
                     None => false,
                 };
                 return Ok(Value::Bool(ok));
@@ -10772,7 +11183,7 @@ impl<'m> DynVm<'m> {
                 // reached via builtin_dispatch; reinsert thisArg
                 // (Batch HF `hop.call(obj, key)` composition).
                 let recv_prefixed = |fv: &Value| -> bool {
-                    matches!(fv, Value::Fn(cl) if (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
+                    matches!(fv, Value::Fn(cl) if (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func) || cl.func == 0xFFFF_FE60
                         || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                             || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func)
                             || cl.func == 0xFFFF_FFDF || cl.func == 0xFFFF_FE11 || cl.func == 0xFFFF_FE13 || cl.func == 0xFFFF_FE14
@@ -10820,7 +11231,7 @@ impl<'m> DynVm<'m> {
                 // reached via builtin_dispatch; reinsert thisArg
                 // (Batch HF `hop.call(obj, key)` composition).
                 let recv_prefixed = |fv: &Value| -> bool {
-                    matches!(fv, Value::Fn(cl) if (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
+                    matches!(fv, Value::Fn(cl) if (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func) || cl.func == 0xFFFF_FE60
                         || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                             || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func)
                             || cl.func == 0xFFFF_FFDF || cl.func == 0xFFFF_FE11 || cl.func == 0xFFFF_FE13 || cl.func == 0xFFFF_FE14
@@ -11274,7 +11685,7 @@ impl<'m> DynVm<'m> {
                 let inst = self.new_emitter();
                 return Ok(inst);
             }
-            0xFFFF_FF62..=0xFFFF_FF68 => {
+            0xFFFF_FF62..=0xFFFF_FF68 | 0xFFFF_FE60 => {
                 return self.emitter_method(code, argv);
             }
             _ => {}
@@ -11745,9 +12156,23 @@ impl<'m> DynVm<'m> {
     /// Minimal `os` module shim (Batch PAH10): platform() plus
     /// EOL; other members read undefined (subset recorded).
     fn builtin_os(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FE90) {
+            return v.clone();
+        }
         let m = self.empty_obj();
-        let _ = self.dyn_field_set(&m, "platform", Self::sentinel_fn(0xFFFF_FE20));
-        let _ = self.dyn_field_set(&m, "EOL", Value::Str("\n".into()));
+        for (name, code) in [
+            ("platform", 0xFFFF_FE20u32),
+            ("arch", 0xFFFF_FE88),
+            ("type", 0xFFFF_FE89),
+            ("homedir", 0xFFFF_FE8A),
+            ("tmpdir", 0xFFFF_FE8B),
+            ("endianness", 0xFFFF_FE8C),
+        ] {
+            let _ = self.dyn_field_set(&m, name, Self::sentinel_fn(code));
+        }
+        let eol = if cfg!(windows) { "\r\n" } else { "\n" };
+        let _ = self.dyn_field_set(&m, "EOL", Value::Str(eol.into()));
+        self.closure_cache0.insert(0xFFFF_FE90, m.clone());
         m
     }
 
@@ -11767,6 +12192,7 @@ impl<'m> DynVm<'m> {
             ("parse", 0xFFFF_FF59),
             ("format", 0xFFFF_FF5A),
             ("relative", 0xFFFF_FF5B),
+            ("toNamespacedPath", 0xFFFF_FE8E),
         ] {
             let _ = self.dyn_field_set(&m, name, Self::sentinel_fn(code));
         }
@@ -11785,6 +12211,27 @@ impl<'m> DynVm<'m> {
         let m = self.empty_obj();
         let _ = self.dyn_field_set(&m, "inherits", Self::sentinel_fn(0xFFFF_FF60));
         let _ = self.dyn_field_set(&m, "format", Self::sentinel_fn(0xFFFF_FF97));
+        let _ = self.dyn_field_set(&m, "inspect", Self::sentinel_fn(0xFFFF_FE61));
+        let types = self.empty_obj();
+        for (name, code) in [
+            ("isDate", 0xFFFF_FE62u32),
+            ("isRegExp", 0xFFFF_FE63),
+            ("isMap", 0xFFFF_FE64),
+            ("isSet", 0xFFFF_FE65),
+            ("isPromise", 0xFFFF_FE66),
+            ("isUint8Array", 0xFFFF_FE67),
+            ("isArrayBuffer", 0xFFFF_FE68),
+            ("isNativeError", 0xFFFF_FE69),
+            ("isBoxedPrimitive", 0xFFFF_FE6A),
+            ("isArgumentsObject", 0xFFFF_FE6B),
+            ("isTypedArray", 0xFFFF_FE6C),
+            ("isWeakMap", 0xFFFF_FE6D),
+            ("isWeakSet", 0xFFFF_FE6E),
+            ("isAnyArrayBuffer", 0xFFFF_FE6F),
+        ] {
+            let _ = self.dyn_field_set(&types, name, Self::sentinel_fn(code));
+        }
+        let _ = self.dyn_field_set(&m, "types", types);
         self.closure_cache0.insert(0xFFFF_FF14, m.clone());
         m
     }
@@ -11838,10 +12285,12 @@ impl<'m> DynVm<'m> {
             ("removeAllListeners", 0xFFFF_FF66),
             ("listenerCount", 0xFFFF_FF67),
             ("listeners", 0xFFFF_FF68),
+            ("eventNames", 0xFFFF_FE60),
         ] {
             let _ = self.dyn_field_set(&proto, name, Self::sentinel_fn(code));
         }
         let ctor_val = self.closure_cache0.get(&0xFFFF_FF61).unwrap().clone();
+        let _ = self.dyn_field_set(&ctor_val, "listenerCount", Self::sentinel_fn(0xFFFF_FE72));
         let _ = self.dyn_field_set(&ctor_val, "EventEmitter", ctor_val.clone());
         let _ = self.dyn_field_set(&ctor_val, "default", ctor_val.clone());
         self.closure_cache0.insert(0xFFFF_FF15, ctor_val.clone());
@@ -11895,6 +12344,20 @@ impl<'m> DynVm<'m> {
                     .map(|(_, orig, cb, once)| (orig.clone(), cb.clone(), *once))
                     .collect();
                 if matching.is_empty() {
+                    if ty == "error" {
+                        let val = argv.get(2).cloned().unwrap_or(Value::Void);
+                        if self.is_native_error_value(&val) {
+                            return Err(DynFlow::Throw(val));
+                        }
+                        let msg = format!("Unhandled error. ({})", self.inspect_value(&val, 2));
+                        let err = self.make_error(0xFFFF_FF90, &[Value::Str(msg)]);
+                        let _ = self.dyn_field_set(
+                            &err,
+                            "code",
+                            Value::Str("ERR_UNHANDLED_ERROR".to_string()),
+                        );
+                        return Err(DynFlow::Throw(err));
+                    }
                     return Ok(Value::Bool(false));
                 }
                 if matching.iter().any(|(_, _, once)| *once)
@@ -11953,6 +12416,22 @@ impl<'m> DynVm<'m> {
                 Ok(Value::Arr(Rc::new(RefCell::new(
                     anagama_interp::ArrVal::new(fns),
                 ))))
+            }
+            0xFFFF_FE60 => {
+                let names: Vec<String> = self
+                    .emitter_listeners
+                    .get(&key)
+                    .map(|l| {
+                        let mut out: Vec<String> = Vec::new();
+                        for (t, _, _, _) in l {
+                            if !out.contains(t) {
+                                out.push(t.clone());
+                            }
+                        }
+                        out
+                    })
+                    .unwrap_or_default();
+                Ok(Self::arr_value(names.into_iter().map(Value::Str).collect()))
             }
             _ => Err(format!("D0: unknown emitter method code {code:#x}").into()),
         }
@@ -12136,6 +12615,7 @@ impl<'m> DynVm<'m> {
             ("removeAllListeners", 0xFFFF_FF66),
             ("listenerCount", 0xFFFF_FF67),
             ("listeners", 0xFFFF_FF68),
+            ("eventNames", 0xFFFF_FE60),
         ] {
             let _ = self.dyn_field_set(&proto, name, Self::sentinel_fn(mcode));
         }
@@ -12154,6 +12634,7 @@ impl<'m> DynVm<'m> {
                 k,
                 StreamState {
                     obj: inst.clone(),
+                    kind: code,
                     chunks: std::collections::VecDeque::new(),
                     flowing: false,
                     ended: false,
@@ -12185,6 +12666,8 @@ impl<'m> DynVm<'m> {
         let readable = self.closure_cache0.get(&0xFFFF_FFE0).unwrap().clone();
         let _ = self.dyn_field_set(&readable, "from", Self::sentinel_fn(0xFFFF_FFE6));
         let _ = self.dyn_field_set(&m, "Stream", readable);
+        let _ = self.dyn_field_set(&m, "pipeline", Self::sentinel_fn(0xFFFF_FE70));
+        let _ = self.dyn_field_set(&m, "finished", Self::sentinel_fn(0xFFFF_FE71));
         self.closure_cache0.insert(0xFFFF_FF1A, m.clone());
         m
     }
@@ -12247,6 +12730,97 @@ impl<'m> DynVm<'m> {
         m
     }
 
+    /// Q13 fs: encoding option (string or {encoding}) subset.
+    fn fs_encoding_opt(&self, v: Option<&Value>) -> Option<String> {
+        match v {
+            Some(Value::Str(s)) => Some(s.clone()),
+            Some(Value::Obj { shape, fields }) => {
+                let names = self.shape_names(shape.get());
+                let i = names.iter().position(|n| n == "encoding")?;
+                match fields.borrow().get(i) {
+                    Some(Value::Str(s)) => Some(s.clone()),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Q13 fs: recursive flag from options object.
+    fn fs_flag_opt(&self, v: Option<&Value>, key: &str) -> bool {
+        if let Some(Value::Obj { shape, fields }) = v {
+            let names = self.shape_names(shape.get());
+            if let Some(i) = names.iter().position(|n| n == key) {
+                return matches!(fields.borrow().get(i), Some(Value::Bool(true)));
+            }
+        }
+        false
+    }
+
+    /// Q13 fs: encode write data (string/Buffer) to host text.
+    fn fs_data_text(&self, v: &Value, enc: Option<&str>) -> Result<String, String> {
+        match v {
+            Value::Str(s) => {
+                let e = enc.unwrap_or("utf8");
+                let bytes = encode_bytes(s, e)?;
+                Ok(String::from_utf8_lossy(&bytes).to_string())
+            }
+            Value::Arr(_) => {
+                let bytes = Self::byte_bytes(v)
+                    .ok_or_else(|| "TypeError: fs data must be a string or Buffer".to_string())?;
+                Ok(String::from_utf8_lossy(&bytes).to_string())
+            }
+            other => Ok(other.to_display()),
+        }
+    }
+
+    fn fs_read_result(&mut self, path: &str, enc: Option<&str>) -> Result<Value, String> {
+        let host = self
+            .host
+            .as_mut()
+            .ok_or_else(|| "fs unavailable (no host bound)".to_string())?;
+        let text = host.read_file(path)?;
+        match enc {
+            None | Some("buffer") => Ok(self.make_buffer(text.as_bytes())),
+            Some(e) => Ok(Value::Str(decode_bytes(text.as_bytes(), e)?)),
+        }
+    }
+
+    fn fs_stat_or_error(&mut self, path: &str) -> Result<Value, String> {
+        match self.fs_stat_value(path) {
+            Ok(v) => Ok(v),
+            Err(DynFlow::Error(msg)) => Err(msg),
+            Err(DynFlow::Throw(_)) => Err(format!("stat {path}: error")),
+        }
+    }
+
+    fn resolved_promise(&mut self, value: Value) -> Value {
+        let p = self.new_promise();
+        if let Some(k) = self.promise_key(&p) {
+            self.resolve_promise(k, value);
+        }
+        p
+    }
+
+    fn rejected_promise(&mut self, msg: &str) -> Value {
+        let p = self.new_promise();
+        let err = self.make_error(0xFFFF_FF90, &[Value::Str(msg.to_string())]);
+        if let Some(k) = self.promise_key(&p) {
+            self.reject_promise(k, err);
+        }
+        p
+    }
+
+    /// Q13 fs: readdir -> string array.
+    fn fs_readdir_value(&mut self, path: &str) -> Result<Value, String> {
+        let host = self
+            .host
+            .as_mut()
+            .ok_or_else(|| "fs unavailable (no host bound)".to_string())?;
+        let names = host.read_dir(path)?;
+        Ok(Self::arr_value(names.into_iter().map(Value::Str).collect()))
+    }
+
     /// Build a Stats value from host metadata (Batch MJ).
     fn fs_stat_value(&mut self, path: &str) -> Result<Value, DynFlow> {
         let host = self
@@ -12282,6 +12856,50 @@ impl<'m> DynVm<'m> {
         // Batch MJ: statSync/stat via host.stat.
         let _ = self.dyn_field_set(&m, "statSync", Self::sentinel_fn(0xFFFF_FF5D));
         let _ = self.dyn_field_set(&m, "stat", Self::sentinel_fn(0xFFFF_FF5E));
+        for (name, code) in [
+            ("writeFileSync", 0xFFFF_FE73u32),
+            ("mkdirSync", 0xFFFF_FE74),
+            ("readdirSync", 0xFFFF_FE75),
+            ("unlinkSync", 0xFFFF_FE76),
+            ("rmSync", 0xFFFF_FE77),
+            ("appendFileSync", 0xFFFF_FE78),
+            ("accessSync", 0xFFFF_FE79),
+            ("renameSync", 0xFFFF_FE82),
+            ("copyFileSync", 0xFFFF_FE83),
+            ("createReadStream", 0xFFFF_FE85),
+        ] {
+            let _ = self.dyn_field_set(&m, name, Self::sentinel_fn(code));
+        }
+        let promises = self.empty_obj();
+        for (name, code) in [
+            ("readFile", 0xFFFF_FE7Au32),
+            ("writeFile", 0xFFFF_FE7B),
+            ("stat", 0xFFFF_FE7C),
+            ("readdir", 0xFFFF_FE7D),
+            ("mkdir", 0xFFFF_FE7E),
+            ("rm", 0xFFFF_FE7F),
+            ("unlink", 0xFFFF_FE80),
+            ("access", 0xFFFF_FE81),
+            ("rename", 0xFFFF_FE84),
+            ("copyFile", 0xFFFF_FE86),
+            ("appendFile", 0xFFFF_FE87),
+        ] {
+            let _ = self.dyn_field_set(&promises, name, Self::sentinel_fn(code));
+        }
+        let _ = self.dyn_field_set(&m, "promises", promises);
+        let constants = self.empty_obj();
+        for (name, val) in [
+            ("F_OK", 0.0),
+            ("R_OK", 4.0),
+            ("W_OK", 2.0),
+            ("X_OK", 1.0),
+            ("COPYFILE_EXCL", 1.0),
+            ("COPYFILE_FICLONE", 2.0),
+            ("COPYFILE_FICLONE_FORCE", 4.0),
+        ] {
+            let _ = self.dyn_field_set(&constants, name, Value::Num(val));
+        }
+        let _ = self.dyn_field_set(&m, "constants", constants);
         self.closure_cache0.insert(0xFFFF_FF19, m.clone());
         m
     }
@@ -12807,7 +13425,7 @@ impl<'m> DynVm<'m> {
                 | Job::RaceStep { value, .. }
                 | Job::AllSettledStep { value, .. }
                 | Job::AnyStep { value, .. } => work.push(value.clone()),
-                Job::StreamPump { .. } => {}
+                Job::StreamPump { .. } | Job::PipelinePoll { .. } | Job::FinishedPoll { .. } => {}
                 Job::Thenable { thenable, then, .. } => {
                     work.push(thenable.clone());
                     work.push(then.clone());
@@ -13440,15 +14058,417 @@ impl<'m> DynVm<'m> {
         m
     }
 
+    /// Is this value an Error-family object? (Q13 util.types/events)
+    fn is_native_error_value(&self, v: &Value) -> bool {
+        let Value::Obj { shape, fields } = v else {
+            return false;
+        };
+        let names = self.shape_names(shape.get());
+        let get = |want: &str| -> Option<String> {
+            let i = names.iter().position(|n| n == want)?;
+            match fields.borrow().get(i) {
+                Some(Value::Str(s)) => Some(s.clone()),
+                _ => None,
+            }
+        };
+        if get("message").is_none() {
+            return false;
+        }
+        matches!(
+            get("name").as_deref(),
+            Some(
+                "Error"
+                    | "TypeError"
+                    | "RangeError"
+                    | "SyntaxError"
+                    | "ReferenceError"
+                    | "URIError"
+                    | "AggregateError"
+            )
+        )
+    }
+
+    /// Q13: util.types.* predicate subset (Node-compared cases).
+    fn util_type_predicate(&self, code: u32, v: &Value) -> bool {
+        match code {
+            0xFFFF_FE62 => {
+                matches!(v, Value::Obj { shape, .. } if self.shape_names(shape.get()).iter().any(|n| n == "__anagama_time"))
+            }
+            0xFFFF_FE63 => {
+                matches!(v, Value::Arr(a) if matches!(a.borrow().prop("__anagama_regex"), Some(Value::Bool(true))))
+            }
+            0xFFFF_FE64 => self.coll_key(v, "__anagama_map_id").is_some(),
+            0xFFFF_FE65 => self.coll_key(v, "__anagama_set_id").is_some(),
+            0xFFFF_FE66 => self.promise_key(v).is_some(),
+            0xFFFF_FE67 | 0xFFFF_FE6C => match v {
+                Value::Arr(a) => {
+                    let b = a.borrow();
+                    matches!(b.prop("__anagama_uint8array"), Some(Value::Bool(true)))
+                        || matches!(b.prop("__anagama_buffer"), Some(Value::Bool(true)))
+                }
+                _ => false,
+            },
+            0xFFFF_FE68 | 0xFFFF_FE6F => {
+                matches!(v, Value::Arr(a) if matches!(a.borrow().prop("__anagama_arraybuffer"), Some(Value::Bool(true))))
+            }
+            0xFFFF_FE69 => self.is_native_error_value(v),
+            0xFFFF_FE6A => match v {
+                Value::Obj { shape, fields } => {
+                    let names = self.shape_names(shape.get());
+                    let core: Vec<usize> = (0..names.len())
+                        .filter(|&i| !names[i].starts_with("__sym_"))
+                        .collect();
+                    let is_num_bool = core.len() == 1
+                        && matches!(
+                            names[core[0]].as_str(),
+                            "__anagama_number" | "__anagama_bool"
+                        );
+                    let is_str = !core.is_empty()
+                        && names[core[core.len() - 1]] == "length"
+                        && (0..core.len() - 1).all(|j| names[core[j]] == j.to_string())
+                        && matches!(
+                            fields.borrow().get(core[core.len() - 1]),
+                            Some(Value::Num(n)) if *n == (core.len() - 1) as f64
+                        );
+                    is_num_bool || is_str
+                }
+                _ => false,
+            },
+            0xFFFF_FE6B => matches!(v, Value::Arr(a) if a.borrow().prop("callee").is_some()),
+            0xFFFF_FE6D => self.coll_key(v, "__anagama_weakmap_id").is_some(),
+            0xFFFF_FE6E => self.coll_key(v, "__anagama_weakset_id").is_some(),
+            _ => false,
+        }
+    }
+
+    /// Q13: util.inspect subset. Matches Node's single-quote strings,
+    /// bracket spacing, depth default 2 and special-value forms for the
+    /// shapes common packages log. Non-compact line wrapping beyond 72
+    /// columns is not modeled.
+    fn inspect_value(&self, v: &Value, depth: i64) -> String {
+        if let Some(desc) = symbol_desc(v) {
+            return format!("Symbol({desc})");
+        }
+        match v {
+            Value::Str(s) => inspect_quote(s),
+            Value::Num(n) => {
+                if *n == 0.0 && n.is_sign_negative() {
+                    "-0".to_string()
+                } else {
+                    anagama_interp::js_num_to_string(*n)
+                }
+            }
+            Value::Bool(b) => b.to_string(),
+            Value::Null => "null".to_string(),
+            Value::Void | Value::Tdz | Value::Hole => "undefined".to_string(),
+            Value::Fn(cl) => {
+                let name = self
+                    .tmpl_by_idx(cl.func)
+                    .map(|t| t.name.clone())
+                    .unwrap_or_default();
+                if name.is_empty() || name.starts_with("__anagama") {
+                    "[Function (anonymous)]".to_string()
+                } else {
+                    format!("[Function: {name}]")
+                }
+            }
+            Value::Arr(a) => {
+                if let Some(bytes) = Self::byte_bytes(v) {
+                    let hex: Vec<String> = bytes.iter().map(|b| format!("{b:02x}")).collect();
+                    return format!("<Buffer {}>", hex.join(" "));
+                }
+                if let Some((pat, flags)) = Self::regex_of(v) {
+                    return format!("/{pat}/{flags}");
+                }
+                let elems = a.borrow().elems.clone();
+                if elems.is_empty() {
+                    return "[]".to_string();
+                }
+                let parts: Vec<String> = elems
+                    .iter()
+                    .map(|e| {
+                        if depth <= 0 && matches!(e, Value::Obj { .. } | Value::Arr(_)) {
+                            match e {
+                                Value::Arr(_) => "[Array]".to_string(),
+                                _ => "[Object]".to_string(),
+                            }
+                        } else {
+                            self.inspect_value(e, depth - 1)
+                        }
+                    })
+                    .collect();
+                format!("[ {} ]", parts.join(", "))
+            }
+            Value::Obj { shape, fields } => {
+                let names = self.shape_names(shape.get());
+                if names.len() == 1
+                    && names[0] == "__anagama_time"
+                    && let Some(Value::Num(ms)) = fields.borrow().first()
+                {
+                    return Self::date_iso(*ms);
+                }
+                if names.len() == 1
+                    && names[0] == "__anagama_number"
+                    && let Some(Value::Num(n)) = fields.borrow().first()
+                {
+                    return format!("[Number: {}]", Value::Num(*n).to_display());
+                }
+                if names.len() == 1
+                    && names[0] == "__anagama_bool"
+                    && let Some(Value::Bool(b)) = fields.borrow().first()
+                {
+                    return format!("[Boolean: {b}]");
+                }
+                if self.is_native_error_value(v) {
+                    let get = |want: &str| -> String {
+                        let i = names.iter().position(|n| n == want);
+                        match i.and_then(|i| fields.borrow().get(i).cloned()) {
+                            Some(Value::Str(s)) => s,
+                            _ => String::new(),
+                        }
+                    };
+                    let msg = get("message");
+                    return format!("{}: {}", get("name"), msg);
+                }
+                if let Some(id) = self.coll_key(v, "__anagama_map_id") {
+                    let entries = self.map_states.get(&id).cloned().unwrap_or_default();
+                    if entries.is_empty() {
+                        return "Map(0) {}".to_string();
+                    }
+                    let parts: Vec<String> = entries
+                        .iter()
+                        .map(|(k, val)| {
+                            format!(
+                                "{} => {}",
+                                self.inspect_value(k, depth - 1),
+                                self.inspect_value(val, depth - 1)
+                            )
+                        })
+                        .collect();
+                    return format!("Map({}) {{ {} }}", entries.len(), parts.join(", "));
+                }
+                if let Some(id) = self.coll_key(v, "__anagama_set_id") {
+                    let entries = self.set_states.get(&id).cloned().unwrap_or_default();
+                    if entries.is_empty() {
+                        return "Set(0) {}".to_string();
+                    }
+                    let parts: Vec<String> = entries
+                        .iter()
+                        .map(|x| self.inspect_value(x, depth - 1))
+                        .collect();
+                    return format!("Set({}) {{ {} }}", entries.len(), parts.join(", "));
+                }
+                if let Some(id) = self.promise_key(v) {
+                    let inner = self
+                        .promises
+                        .get(&id)
+                        .map(|st| match st.status {
+                            0 => "<pending>".to_string(),
+                            1 => self.inspect_value(&st.value, depth - 1),
+                            _ => format!("<rejected> {}", self.inspect_value(&st.value, depth - 1)),
+                        })
+                        .unwrap_or_else(|| "<pending>".to_string());
+                    return format!("Promise {{ {inner} }}");
+                }
+                let mut parts: Vec<String> = Vec::new();
+                for (i, name) in names.iter().enumerate() {
+                    if name.starts_with("__anagama")
+                        || name.starts_with("__sym_")
+                        || name == "__promise_id"
+                    {
+                        continue;
+                    }
+                    let val = fields.borrow().get(i).cloned().unwrap_or(Value::Void);
+                    let shown = if depth <= 0 && matches!(&val, Value::Obj { .. } | Value::Arr(_)) {
+                        match &val {
+                            Value::Arr(_) => "[Array]".to_string(),
+                            _ => "[Object]".to_string(),
+                        }
+                    } else {
+                        self.inspect_value(&val, depth - 1)
+                    };
+                    let key = if inspect_ident(name) {
+                        name.clone()
+                    } else {
+                        inspect_quote(name)
+                    };
+                    parts.push(format!("{key}: {shown}"));
+                }
+                if parts.is_empty() {
+                    "{}".to_string()
+                } else {
+                    format!("{{ {} }}", parts.join(", "))
+                }
+            }
+            Value::ObjRt { .. } => "[Object]".to_string(),
+            Value::Cell(c) => self.inspect_value(&c.borrow().clone(), depth),
+        }
+    }
+
+    /// Q13: util.format subset with Node placeholder semantics.
+    fn util_format(&mut self, argv: &[Value]) -> String {
+        if argv.is_empty() {
+            return String::new();
+        }
+        let Value::Str(fmt) = &argv[0] else {
+            return argv
+                .iter()
+                .map(|v| self.inspect_value(v, 2))
+                .collect::<Vec<_>>()
+                .join(" ");
+        };
+        let mut out = String::new();
+        let mut argi = 1usize;
+        let mut chars = fmt.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '%' {
+                match chars.next() {
+                    Some('s') => {
+                        if argi < argv.len() {
+                            let v = &argv[argi];
+                            match v {
+                                Value::Str(s) => out.push_str(s),
+                                other => out.push_str(&self.inspect_value(other, 2)),
+                            }
+                            argi += 1;
+                        } else {
+                            out.push_str("%s");
+                        }
+                    }
+                    Some('d') => {
+                        if argi < argv.len() {
+                            let n = to_number_js(&argv[argi]);
+                            out.push_str(&anagama_interp::js_num_to_string(n));
+                            argi += 1;
+                        } else {
+                            out.push_str("%d");
+                        }
+                    }
+                    Some('i') => {
+                        if argi < argv.len() {
+                            let n = match &argv[argi] {
+                                Value::Str(s) => parse_int_js(&Value::Str(s.clone()), 0.0),
+                                other => to_number_js(other).trunc(),
+                            };
+                            out.push_str(&anagama_interp::js_num_to_string(n));
+                            argi += 1;
+                        } else {
+                            out.push_str("%i");
+                        }
+                    }
+                    Some('f') => {
+                        if argi < argv.len() {
+                            let n = parse_float_js(&argv[argi]);
+                            out.push_str(&anagama_interp::js_num_to_string(n));
+                            argi += 1;
+                        } else {
+                            out.push_str("%f");
+                        }
+                    }
+                    Some('j') => {
+                        if argi < argv.len() {
+                            let v = argv[argi].clone();
+                            let rendered = match self.json_stringify_top(&v, "", &Value::Void) {
+                                Ok(Value::Str(s)) => s,
+                                Ok(Value::Void) => "undefined".to_string(),
+                                _ => "[Circular]".to_string(),
+                            };
+                            out.push_str(&rendered);
+                            argi += 1;
+                        } else {
+                            out.push_str("%j");
+                        }
+                    }
+                    Some('o' | 'O') => {
+                        if argi < argv.len() {
+                            out.push_str(&self.inspect_value(&argv[argi], 4));
+                            argi += 1;
+                        } else {
+                            out.push_str("%o");
+                        }
+                    }
+                    Some('c') => {
+                        if argi < argv.len() {
+                            argi += 1;
+                        }
+                    }
+                    Some('%') => out.push('%'),
+                    Some(other) => {
+                        out.push('%');
+                        out.push(other);
+                    }
+                    None => out.push('%'),
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        for extra in argv.iter().skip(argi) {
+            out.push(' ');
+            out.push_str(&self.inspect_value(extra, 2));
+        }
+        out
+    }
+
     /// Sentinel builtin dispatch (Batch FR). Non-number args to
     /// Number.is* are false (no coercion, per JS); Math methods
     /// coerce via ToNumber.
     fn builtin_call(code: u32, argv: &[Value]) -> Result<Value, String> {
         let n0 = argv.first().map(to_number_js).unwrap_or(0.0);
         Ok(match code {
-            // Batch PAH10: minimal `os` shim (platform only; other
-            // properties read undefined).
-            0xFFFF_FE20 => Value::Str(std::env::consts::OS.to_string()),
+            // Q13: Node-compatible os identifiers + common env methods.
+            0xFFFF_FE20 => Value::Str(
+                match std::env::consts::OS {
+                    "macos" => "darwin",
+                    "windows" => "win32",
+                    other => other,
+                }
+                .to_string(),
+            ),
+            0xFFFF_FE88 => Value::Str(
+                match std::env::consts::ARCH {
+                    "aarch64" => "arm64",
+                    "x86_64" => "x64",
+                    "x86" => "ia32",
+                    other => other,
+                }
+                .to_string(),
+            ),
+            0xFFFF_FE89 => Value::Str(
+                match std::env::consts::OS {
+                    "macos" => "Darwin",
+                    "linux" => "Linux",
+                    "windows" => "Windows_NT",
+                    other => other,
+                }
+                .to_string(),
+            ),
+            0xFFFF_FE8A => Value::Str(
+                std::env::var("HOME")
+                    .or_else(|_| std::env::var("USERPROFILE"))
+                    .unwrap_or_default(),
+            ),
+            0xFFFF_FE8B => {
+                let raw = std::env::var("TMPDIR")
+                    .or_else(|_| std::env::var("TEMP"))
+                    .or_else(|_| std::env::var("TMP"))
+                    .unwrap_or_else(|_| "/tmp".to_string());
+                let trimmed = if raw.len() > 1 {
+                    raw.trim_end_matches('/').to_string()
+                } else {
+                    raw
+                };
+                Value::Str(trimmed)
+            }
+            0xFFFF_FE8C => Value::Str(
+                if cfg!(target_endian = "little") {
+                    "LE"
+                } else {
+                    "BE"
+                }
+                .to_string(),
+            ),
+            0xFFFF_FE8E => Value::Str(path_arg(argv, 0)?),
             // Batch PAH24: Array/String @@iterator factory - the value
             // is already iterable by the engine's own machinery, so the
             // iterator is the receiver itself (subset: no .next object).
@@ -14503,7 +15523,8 @@ impl<'m> DynVm<'m> {
             if matches!(cl.func, 0xFFFF_FFC9 | 0xFFFF_FFCA | 0xFFFF_FF08) {
                 return self.call_fn_value(&target, &args);
             }
-            let recv_prefixed = (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
+            let recv_prefixed = ((0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
+                || cl.func == 0xFFFF_FE60)
                 || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
                 || (0xFFFF_FFAA..=0xFFFF_FFAD).contains(&cl.func)
                 || cl.func == 0xFFFF_FFDF
@@ -16256,6 +17277,32 @@ impl<'m> DynVm<'m> {
                     Err(e) => Err(e),
                 }
             }
+            Job::PipelinePoll { keys, cb } => {
+                let done = keys
+                    .last()
+                    .and_then(|k| self.stream_states.get(k))
+                    .map(|st| st.ended_emitted)
+                    .unwrap_or(true);
+                if done {
+                    self.call_fn_value(&cb, &[Value::Void])?;
+                } else {
+                    self.microtasks.push_back(Job::PipelinePoll { keys, cb });
+                }
+                Ok(())
+            }
+            Job::FinishedPoll { key, cb } => {
+                let done = self
+                    .stream_states
+                    .get(&key)
+                    .map(|st| st.ended_emitted)
+                    .unwrap_or(true);
+                if done {
+                    self.call_fn_value(&cb, &[Value::Void])?;
+                } else {
+                    self.microtasks.push_back(Job::FinishedPoll { key, cb });
+                }
+                Ok(())
+            }
             Job::StreamPump { key } => {
                 // One chunk per job (Batch GR subset): emit data
                 // locally, forward to dest.write, requeue.
@@ -16263,7 +17310,7 @@ impl<'m> DynVm<'m> {
                     let Some(st) = self.stream_states.get_mut(&key) else {
                         return Ok(());
                     };
-                    if !st.flowing {
+                    if !st.flowing && st.kind != 0xFFFF_FFE1 {
                         return Ok(());
                     }
                     let chunk = st.chunks.pop_front();
@@ -16301,7 +17348,23 @@ impl<'m> DynVm<'m> {
                                 })
                                 .unwrap_or(true);
                             if !already {
-                                self.emit_local(&obj, "end", &[])?;
+                                let kind = self
+                                    .stream_states
+                                    .get(&key)
+                                    .map(|st| st.kind)
+                                    .unwrap_or(0xFFFF_FFE0);
+                                match kind {
+                                    0xFFFF_FFE1 => {
+                                        self.emit_local(&obj, "finish", &[])?;
+                                    }
+                                    0xFFFF_FFE2 | 0xFFFF_FFE3 | 0xFFFF_FFE5 => {
+                                        self.emit_local(&obj, "end", &[])?;
+                                        self.emit_local(&obj, "finish", &[])?;
+                                    }
+                                    _ => {
+                                        self.emit_local(&obj, "end", &[])?;
+                                    }
+                                }
                                 if let Some(d) = dest {
                                     let e = self.field_get_value(&d, "end");
                                     if let Value::Fn(ecl) = &e {
@@ -18722,7 +19785,8 @@ impl<'m> DynVm<'m> {
                             stack.push(r);
                             continue;
                         }
-                        let r = if (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
+                        let r = if ((0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
+                            || cl.func == 0xFFFF_FE60)
                             || cl.func == 0xFFFF_FF70
                             || cl.func == 0xFFFF_FF71
                             || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
@@ -18857,7 +19921,8 @@ impl<'m> DynVm<'m> {
                             stack.push(r);
                             continue;
                         }
-                        let r = if (0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
+                        let r = if ((0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
+                            || cl.func == 0xFFFF_FE60)
                             || cl.func == 0xFFFF_FF70
                             || cl.func == 0xFFFF_FF71
                             || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
