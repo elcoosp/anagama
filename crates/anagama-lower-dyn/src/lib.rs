@@ -4020,7 +4020,9 @@ fn free_vars(body: &[Stmt], params: &[String], fn_index: &HashMap<String, u32>) 
                     use_name(&n, bound, free, fn_index);
                 }
             }
-            Expr::GeneratorFnExpr(inner) => walk_expr(inner, bound, free, fn_index),
+            Expr::GeneratorFnExpr(inner) | Expr::AsyncFnExpr(inner) => {
+                walk_expr(inner, bound, free, fn_index)
+            }
             Expr::Yield {
                 argument: Some(a), ..
             } => walk_expr(a, bound, free, fn_index),
@@ -4213,7 +4215,9 @@ fn captured_names(body: &[Stmt], fn_index: &HashMap<String, u32>) -> Vec<String>
                 let f = fn_free_vars(body, params, defaults, fn_index);
                 add(acc, &f);
             }
-            Expr::GeneratorFnExpr(inner) => walk_expr(inner, acc, fn_index),
+            Expr::GeneratorFnExpr(inner) | Expr::AsyncFnExpr(inner) => {
+                walk_expr(inner, acc, fn_index)
+            }
             Expr::Yield {
                 argument: Some(a), ..
             } => walk_expr(a, acc, fn_index),
@@ -5322,6 +5326,14 @@ pub struct DynVm<'m> {
     next_promise_id: usize,
     /// Promise.all accumulators: derived key -> (remaining, results).
     promise_all: std::collections::HashMap<usize, (usize, Vec<Value>)>,
+    /// ESM `export *` bookkeeping per exports cell: exported name ->
+    /// source namespace identity keys. A name provided by more than one
+    /// star source is ambiguous and dropped from the namespace.
+    star_export_providers:
+        std::collections::HashMap<usize, std::collections::HashMap<String, Vec<usize>>>,
+    /// Exported names installed explicitly via `export {..} from` or
+    /// `export * as ns from`; a star export never shadows them.
+    explicit_module_exports: std::collections::HashMap<usize, std::collections::HashSet<String>>,
     /// Promise.allSettled accumulators: derived key ->
     /// (remaining, settled result objects).
     promise_all_settled: std::collections::HashMap<usize, (usize, Vec<Value>)>,
@@ -6926,9 +6938,18 @@ fn inspect_regex_source(pat: &str) -> String {
     }
     let mut out = String::with_capacity(pat.len());
     let mut backslashes = 0usize;
+    let mut in_class = false;
     for c in pat.chars() {
         match c {
-            '/' if backslashes.is_multiple_of(2) => out.push_str("\\/"),
+            '/' if backslashes.is_multiple_of(2) && !in_class => out.push_str("\\/"),
+            '[' if backslashes.is_multiple_of(2) => {
+                in_class = true;
+                out.push(c);
+            }
+            ']' if backslashes.is_multiple_of(2) => {
+                in_class = false;
+                out.push(c);
+            }
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\u{2028}' => out.push_str("\\u2028"),
@@ -8338,6 +8359,44 @@ fn set_regex_last_index(v: Option<&Value>, n: usize) {
     }
 }
 
+/// Callable @@name method on a value (String method protocol dispatch:
+/// `re[Symbol.replace](s, ...)`), if present.
+fn protocol_method(vm: &mut DynVm, v: &Value, name: &str) -> Option<Value> {
+    let sc = vm.symbol_ctor();
+    let sym = vm.field_get_value(&sc, name);
+    let sk = symbol_key(&sym)?;
+    let m = vm.field_get_value(v, &sk);
+    if matches!(m, Value::Fn(_)) {
+        Some(m)
+    } else {
+        None
+    }
+}
+
+fn call_protocol_method(
+    vm: &mut DynVm,
+    m: &Value,
+    recv: &Value,
+    args: &[Value],
+) -> Result<Value, String> {
+    match vm.call_fn_value_this(m, recv, args) {
+        Ok(v) => Ok(v),
+        Err(DynFlow::Throw(e)) => {
+            let name = match vm.field_get_value(&e, "name") {
+                Value::Str(s) => s,
+                _ => "Error".to_string(),
+            };
+            let msg = match vm.field_get_value(&e, "message") {
+                Value::Str(s) => s,
+                _ => String::new(),
+            };
+            Err(format!("{name}: {msg}"))
+        }
+        Err(DynFlow::Error(e)) => Err(e),
+        Err(_) => Err("Error: unexpected async flow in string method".into()),
+    }
+}
+
 fn str_method_value(
     vm: &mut DynVm,
     s: &str,
@@ -8347,8 +8406,22 @@ fn str_method_value(
     // Batch FT: String.match(regex) + explicit Err for regex
     // replace/search patterns (no silent display coercion).
     if method == "match" {
+        let recv0 = args.first().cloned().unwrap_or(Value::Void);
+        if let Some(m) = protocol_method(vm, &recv0, "match") {
+            return call_protocol_method(vm, &m, &recv0, &[Value::Str(s.to_string())]);
+        }
         let Some((pattern, flags)) = DynVm::regex_of(args.first().unwrap_or(&Value::Void)) else {
-            return Err("TypeError: String.match arg must be a RegExp (subset)".into());
+            // Non-RegExp argument: RegExp(arg) source (undefined -> "").
+            let src = match args.first() {
+                None | Some(Value::Void) => String::new(),
+                Some(Value::Str(x)) => x.clone(),
+                Some(other) => match vm.to_string_vm(other) {
+                    Ok(x) => x,
+                    Err(_) => return Err("Error: String.match argument coercion failed".into()),
+                },
+            };
+            let (v, _) = vm.regex_exec_value(&src, "", s, false, 0, true)?;
+            return Ok(v);
         };
         // Global match scans from 0 and resets lastIndex; a sticky
         // non-global match starts at lastIndex and advances it
@@ -8375,6 +8448,10 @@ fn str_method_value(
     // observed; each next() matches lazily and empty matches advance
     // one code point. The global flag is required.
     if method == "matchAll" {
+        let recv0 = args.first().cloned().unwrap_or(Value::Void);
+        if let Some(m) = protocol_method(vm, &recv0, "matchAll") {
+            return call_protocol_method(vm, &m, &recv0, &[Value::Str(s.to_string())]);
+        }
         let Some((pattern, flags)) = DynVm::regex_of(args.first().unwrap_or(&Value::Void)) else {
             return Err("TypeError: String.matchAll arg must be a RegExp (subset)".into());
         };
@@ -8389,6 +8466,10 @@ fn str_method_value(
     }
     // Batch JG: String.search(regexp|pattern-string) -> index.
     if method == "search" {
+        let recv0 = args.first().cloned().unwrap_or(Value::Void);
+        if let Some(m) = protocol_method(vm, &recv0, "search") {
+            return call_protocol_method(vm, &m, &recv0, &[Value::Str(s.to_string())]);
+        }
         let (pattern, flags) = match args.first() {
             Some(v) => match DynVm::regex_of(v) {
                 Some(rf) => rf,
@@ -8408,6 +8489,15 @@ fn str_method_value(
             Value::Arr(a) => a.borrow().prop("index").unwrap_or(Value::Num(0.0)),
             _ => Value::Num(-1.0),
         });
+    }
+    // Spec String.prototype.split: a callable @@split on the argument
+    // takes over (custom splitter objects).
+    if method == "split" {
+        let recv0 = args.first().cloned().unwrap_or(Value::Void);
+        if let Some(m) = protocol_method(vm, &recv0, "split") {
+            let limit = args.get(1).cloned().unwrap_or(Value::Void);
+            return call_protocol_method(vm, &m, &recv0, &[Value::Str(s.to_string()), limit]);
+        }
     }
     // Batch PAH48: String.split(RegExp) via the sticky split
     // algorithm; the limit is ToUint32 (regex separators only).
@@ -8430,6 +8520,13 @@ fn str_method_value(
         return Ok(Value::Arr(Rc::new(RefCell::new(
             anagama_interp::ArrVal::new(parts),
         ))));
+    }
+    if method == "replace" {
+        let recv0 = args.first().cloned().unwrap_or(Value::Void);
+        if let Some(m) = protocol_method(vm, &recv0, "replace") {
+            let repl = args.get(1).cloned().unwrap_or(Value::Void);
+            return call_protocol_method(vm, &m, &recv0, &[Value::Str(s.to_string()), repl]);
+        }
     }
     if matches!(method, "replace")
         && let Some((pattern, flags)) = args.first().and_then(DynVm::regex_of)
@@ -10513,6 +10610,8 @@ impl<'m> DynVm<'m> {
             deferred_imports: HashSet::new(),
             next_promise_id: 1,
             promise_all: std::collections::HashMap::new(),
+            star_export_providers: std::collections::HashMap::new(),
+            explicit_module_exports: std::collections::HashMap::new(),
             promise_all_settled: std::collections::HashMap::new(),
             promise_any: std::collections::HashMap::new(),
             from_async: std::collections::HashMap::new(),
@@ -11055,6 +11154,11 @@ impl<'m> DynVm<'m> {
                 // with numeric keys; Buffer as {type,data}.
                 // PAH48: views read the live backing window.
                 let elems: Vec<Value> = live_elems(v);
+                if elems.iter().any(|e| matches!(e, Value::BigInt(_))) {
+                    return Err(
+                        self.throw_class_str("TypeError: Do not know how to serialize a BigInt")
+                    );
+                }
                 let mut parts: Vec<String> = Vec::new();
                 if Self::buffer_bytes(v).is_some() {
                     let data: Vec<String> = elems.iter().map(|e| e.to_display()).collect();
@@ -11595,6 +11699,31 @@ impl<'m> DynVm<'m> {
         Ok(result)
     }
     fn dyn_delete_index(&mut self, obj: &Value, idx: &Value) -> Result<bool, DynFlow> {
+        if Self::ta_kind_of(obj).is_some() {
+            let n = match idx {
+                Value::Num(n) => Some(*n),
+                Value::Str(s) => {
+                    anagama_interp::array_index_of(&Value::Str(s.clone())).map(|i| i as f64)
+                }
+                _ => None,
+            };
+            if let Some(n) = n
+                && n >= 0.0
+                && n == n.trunc()
+            {
+                let len = if let Some(b) = Self::byte_bytes(obj) {
+                    b.len()
+                } else if let Value::Arr(a) = obj {
+                    a.borrow().elems.len()
+                } else {
+                    0
+                };
+                if (n as usize) < len {
+                    self.reject_mutation(format!("Cannot delete property '{}'", n as usize))?;
+                    return Ok(false);
+                }
+            }
+        }
         if self.proxy_state_of(obj).is_some() {
             let ok = self.proxy_delete(obj, idx)?;
             if !ok {
@@ -11741,9 +11870,41 @@ impl<'m> DynVm<'m> {
                 if let Some(id) = self.coll_key(v, "__anagama_set_id") {
                     return Ok(self.set_states.get(&id).cloned().unwrap_or_default());
                 }
-                Err(DynFlow::Error(
-                    "TypeError: value is not iterable".to_string(),
-                ))
+                // Arbitrary objects with @@iterator: drain through the
+                // standard protocol (spread, Promise.all, Array.from ...).
+                // A missing method keeps the non-iterable Error flow; a
+                // getter that throws propagates its Throw.
+                let Some(sym) = symbol_key(&self.iterator_symbol()) else {
+                    return Err(DynFlow::Error(
+                        "TypeError: value is not iterable".to_string(),
+                    ));
+                };
+                let method = self.get_method(v, &sym)?.unwrap_or(Value::Void);
+                if !matches!(method, Value::Fn(_)) {
+                    return Err(DynFlow::Error(
+                        "TypeError: value is not iterable".to_string(),
+                    ));
+                }
+                let it = self.call_fn_value_this(&method, v, &[])?;
+                let mut out = Vec::new();
+                loop {
+                    let next = self.field_get_value(&it, "next");
+                    if !matches!(next, Value::Fn(_)) {
+                        return Err(
+                            self.throw_class_str("TypeError: iterator next is not a function")
+                        );
+                    }
+                    let res = self.call_fn_value_this(&next, &it, &[])?;
+                    if !Self::is_object_value(&res) {
+                        return Err(
+                            self.throw_class_str("TypeError: iterator result is not an object")
+                        );
+                    }
+                    if truthy(&self.field_get_value(&res, "done")) {
+                        return Ok(out);
+                    }
+                    out.push(self.field_get_value(&res, "value"));
+                }
             }
         }
     }
@@ -14300,10 +14461,13 @@ impl<'m> DynVm<'m> {
                 None => Value::Void,
             })
             .collect();
-        Value::Obj {
+        let obj = Value::Obj {
             shape: Rc::new(Cell::new(shape_id)),
             fields: Rc::new(RefCell::new(fields)),
-        }
+        };
+        let np = self.null_proto();
+        self.set_proto_link(&obj, np);
+        obj
     }
 
     /// `indices.groups` object: one entry per named group, an
@@ -14328,10 +14492,13 @@ impl<'m> DynVm<'m> {
                 None => Value::Void,
             })
             .collect();
-        Value::Obj {
+        let obj = Value::Obj {
             shape: Rc::new(Cell::new(shape_id)),
             fields: Rc::new(RefCell::new(fields)),
-        }
+        };
+        let np = self.null_proto();
+        self.set_proto_link(&obj, np);
+        obj
     }
 
     /// Feed a String-method result into the stack. A JS error message
@@ -16357,6 +16524,20 @@ impl<'m> DynVm<'m> {
                 let name = self.property_key_name(&key)?;
                 if matches!(&target, Value::Arr(_)) && name == "length" {
                     return Ok(Value::Bool(false));
+                }
+                if Self::ta_kind_of(&target).is_some() {
+                    let len = if let Some(b) = Self::byte_bytes(&target) {
+                        b.len()
+                    } else if let Value::Arr(a) = &target {
+                        a.borrow().elems.len()
+                    } else {
+                        0
+                    };
+                    if anagama_interp::array_index_of(&Value::Str(name.clone()))
+                        .is_some_and(|i| i < len)
+                    {
+                        return Ok(Value::Bool(false));
+                    }
                 }
                 if self.own_prop_exists(&target, &name)
                     && !self.prop_attrs_of(&target, &name).configurable
@@ -19216,7 +19397,7 @@ impl<'m> DynVm<'m> {
                                         .unwrap_or(false)
                                 })
                                 .unwrap_or(false)
-                            || name == "length"
+                            || (name == "length" && Self::ta_kind_of(&recv).is_none())
                     }
                     // Batch HH: string indices + length are own.
                     Value::Str(s) => {
@@ -24220,28 +24401,29 @@ impl<'m> DynVm<'m> {
             }
             Err(e) => return Err(e),
         };
-        Ok(elems
-            .into_iter()
-            .map(|el| {
-                if self.promise_key(&el).is_some() {
-                    return el;
+        let mut out = Vec::with_capacity(elems.len());
+        for el in elems {
+            if self.promise_key(&el).is_some() {
+                out.push(el);
+                continue;
+            }
+            let then = match &el {
+                Value::Obj { .. } | Value::Arr(_) | Value::Fn(_) => {
+                    self.get_method(&el, "then")?.unwrap_or(Value::Void)
                 }
-                let then = match &el {
-                    Value::Obj { .. } | Value::Arr(_) | Value::Fn(_) => {
-                        self.field_get_value(&el, "then")
-                    }
-                    _ => Value::Void,
-                };
-                if matches!(then, Value::Fn(_)) {
-                    let p = self.new_promise();
-                    if let Some(k) = self.promise_key(&p) {
-                        self.resolve_promise(k, el);
-                    }
-                    return p;
+                _ => Value::Void,
+            };
+            if matches!(then, Value::Fn(_)) {
+                let p = self.new_promise();
+                if let Some(k) = self.promise_key(&p) {
+                    self.resolve_promise(k, el);
                 }
-                el
-            })
-            .collect())
+                out.push(p);
+            } else {
+                out.push(el);
+            }
+        }
+        Ok(out)
     }
 
     /// Drain a combinator input; a non-iterable rejects the derived
@@ -27391,6 +27573,9 @@ impl<'m> DynVm<'m> {
                 _ => None,
             })
         {
+            if n.starts_with("__class_") {
+                return Some("class {}".to_string());
+            }
             return Some(format!("class {n} {{}}"));
         }
         if cl.func == 0xFFFF_FF4E {
@@ -29806,6 +29991,9 @@ impl<'m> DynVm<'m> {
 
     #[allow(clippy::wrong_self_convention)]
     fn to_string_vm(&mut self, v: &Value) -> Result<String, DynFlow> {
+        if let Some((pat, flags)) = Self::regex_of(v) {
+            return Ok(format!("/{}/{}", inspect_regex_source(&pat), flags));
+        }
         let p = self.to_primitive(v, PrimHint::String)?;
         if symbol_direct(&p) {
             return Err(self.symbol_type_error("string"));
@@ -31232,6 +31420,53 @@ impl<'m> DynVm<'m> {
             if matches!(cl.func, 0xFFFF_FF90..=0xFFFF_FF95) {
                 return Ok(self.error_call_with_this(&this_v, cl.func, &args));
             }
+            if cl.func == 0xFFFF_FFC8 {
+                // `super(...)` from a derived Promise subclass: the
+                // desugar passes the instance being constructed as
+                // `this` with the construction marker armed to
+                // Promise. Turn it into a promise in place and run
+                // the executor instead of throwing the no-new error.
+                if Self::is_object_value(&this_v)
+                    && matches!(
+                        &self.field_get_value(&this_v, CONSTRUCT_MARKER),
+                        Value::Fn(c) if c.func == 0xFFFF_FFC8
+                    )
+                {
+                    let id = self.next_promise_id;
+                    self.next_promise_id += 1;
+                    self.side_ops_since_prune += 1;
+                    let _ = self.dyn_field_set(&this_v, "__promise_id", Value::Num(id as f64));
+                    self.set_prop_attrs(
+                        &this_v,
+                        "__promise_id",
+                        PropAttrs {
+                            writable: true,
+                            enumerable: false,
+                            configurable: true,
+                        },
+                    );
+                    self.promises.insert(
+                        id,
+                        PromiseState {
+                            status: 0,
+                            value: Value::Void,
+                            reactions: Vec::new(),
+                        },
+                    );
+                    let resolve = Self::fn_with_captures(0xFFFF_FFC9, vec![this_v.clone()]);
+                    let reject = Self::fn_with_captures(0xFFFF_FFCA, vec![this_v.clone()]);
+                    let exec_fn = args.first().cloned().unwrap_or(Value::Void);
+                    self.executor_depth += 1;
+                    let r = self.call_fn_value(&exec_fn, &[resolve, reject]);
+                    self.executor_depth -= 1;
+                    match r {
+                        Ok(_) => {}
+                        Err(DynFlow::Throw(v)) => self.reject_promise(id, v),
+                        Err(e) => return Err(e),
+                    }
+                    return Ok(this_v);
+                }
+            }
             let recv_prefixed = ((0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
                 || cl.func == 0xFFFF_F040)
                 || (0xFFFF_FFA0..=0xFFFF_FFA2).contains(&cl.func)
@@ -32247,6 +32482,21 @@ impl<'m> DynVm<'m> {
         if let Some(sk) = symbol_key(&self.iterator_symbol()) {
             let _ = self.dyn_field_set(&p, &sk, Self::sentinel_fn(0xFFFF_FE44));
         }
+        // Node: %GeneratorPrototype%[@@toStringTag] is "Generator".
+        let sc = self.symbol_ctor();
+        let tt = self.field_get_value(&sc, "toStringTag");
+        if let Some(tk) = symbol_key(&tt) {
+            let _ = self.dyn_field_set(&p, &tk, Value::Str("Generator".to_string()));
+            self.set_prop_attrs(
+                &p,
+                &tk,
+                PropAttrs {
+                    writable: false,
+                    enumerable: false,
+                    configurable: true,
+                },
+            );
+        }
         // PAH59: generators are Iterator instances in Node
         // (g() instanceof Iterator), so the generator prototype
         // inherits the helper methods too.
@@ -32288,6 +32538,15 @@ impl<'m> DynVm<'m> {
         );
         let obj = self.empty_obj();
         let _ = self.dyn_field_set(&obj, "__anagama_gen_id", Value::Num(id as f64));
+        self.set_prop_attrs(
+            &obj,
+            "__anagama_gen_id",
+            PropAttrs {
+                writable: true,
+                enumerable: false,
+                configurable: true,
+            },
+        );
         let proto = self.generator_proto();
         self.set_proto_link(&obj, proto);
         obj
@@ -32705,6 +32964,15 @@ impl<'m> DynVm<'m> {
         );
         let obj = self.empty_obj();
         let _ = self.dyn_field_set(&obj, "__anagama_agen_id", Value::Num(id as f64));
+        self.set_prop_attrs(
+            &obj,
+            "__anagama_agen_id",
+            PropAttrs {
+                writable: true,
+                enumerable: false,
+                configurable: true,
+            },
+        );
         let proto = self.async_generator_proto();
         self.set_proto_link(&obj, proto);
         obj
@@ -35840,6 +36108,15 @@ impl<'m> DynVm<'m> {
         self.side_ops_since_prune += 1;
         self.set_proto_link(&obj, proto);
         let _ = self.dyn_field_set(&obj, "__anagama_map_id", Value::Num(id as f64));
+        self.set_prop_attrs(
+            &obj,
+            "__anagama_map_id",
+            PropAttrs {
+                writable: true,
+                enumerable: false,
+                configurable: true,
+            },
+        );
         self.map_states.insert(id, Vec::new());
         let pairs: Vec<(Value, Value)> = match init {
             None | Some(Value::Void) | Some(Value::Null) => Vec::new(),
@@ -35859,29 +36136,19 @@ impl<'m> DynVm<'m> {
                 out
             }
             Some(other) => {
-                if let Some(items) = self.iter_drain(other)? {
-                    // A3/PAH49: Map(iterator) drains the iterator.
-                    let mut out = Vec::new();
-                    for e in &items {
-                        let Value::Arr(pa) = e else {
-                            return Err(self.throw_class_str(
-                                "TypeError: Map init entry is not a pair (subset)",
-                            ));
-                        };
-                        let pb = pa.borrow();
-                        let k = pb.elems.first().cloned().unwrap_or(Value::Void);
-                        let v = pb.elems.get(1).cloned().unwrap_or(Value::Void);
-                        out.push((k, v));
-                    }
-                    out
-                } else {
-                    let Some(src_id) = self.coll_key(other, "__anagama_map_id") else {
-                        return Err(self.throw_class_str(
-                            "TypeError: Map constructor expects an iterable of pairs (subset)",
-                        ));
+                let items = self.iterable_elems(other)?;
+                let mut out = Vec::new();
+                for e in &items {
+                    let Value::Arr(pa) = e else {
+                        return Err(self
+                            .throw_class_str("TypeError: Map init entry is not a pair (subset)"));
                     };
-                    self.map_states.get(&src_id).cloned().unwrap_or_default()
+                    let pb = pa.borrow();
+                    let k = pb.elems.first().cloned().unwrap_or(Value::Void);
+                    let v = pb.elems.get(1).cloned().unwrap_or(Value::Void);
+                    out.push((k, v));
                 }
+                out
             }
         };
         if let Some(entries) = self.map_states.get_mut(&id) {
@@ -35907,6 +36174,15 @@ impl<'m> DynVm<'m> {
         self.side_ops_since_prune += 1;
         self.set_proto_link(&obj, proto);
         let _ = self.dyn_field_set(&obj, "__anagama_set_id", Value::Num(id as f64));
+        self.set_prop_attrs(
+            &obj,
+            "__anagama_set_id",
+            PropAttrs {
+                writable: true,
+                enumerable: false,
+                configurable: true,
+            },
+        );
         self.set_states.insert(id, Vec::new());
         let vals: Vec<Value> = match init {
             None | Some(Value::Void) | Some(Value::Null) => Vec::new(),
@@ -35915,23 +36191,15 @@ impl<'m> DynVm<'m> {
                 .into_iter()
                 .map(Value::Str)
                 .collect(),
-            Some(other) => {
-                if let Some(items) = self.iter_drain(other)? {
-                    // A3/PAH49: Set(iterator) drains the iterator.
-                    items
-                } else if let Some(src_id) = self.coll_key(other, "__anagama_set_id") {
-                    self.set_states.get(&src_id).cloned().unwrap_or_default()
-                } else if let Some(src_id) = self.coll_key(other, "__anagama_map_id") {
-                    self.map_states
-                        .get(&src_id)
-                        .map(|es| es.iter().map(|(k, _)| k.clone()).collect())
-                        .unwrap_or_default()
-                } else {
+            Some(other) => match self.iterable_elems(other) {
+                Ok(items) => items,
+                Err(DynFlow::Throw(e)) => return Err(DynFlow::Throw(e)),
+                Err(_) => {
                     return Err(self.throw_class_str(
                         "TypeError: Set constructor expects an iterable (subset)",
                     ));
                 }
-            }
+            },
         };
         if let Some(st) = self.set_states.get_mut(&id) {
             for v in vals {
@@ -36159,6 +36427,15 @@ impl<'m> DynVm<'m> {
         self.side_ops_since_prune += 1;
         self.set_proto_link(&obj, proto);
         let _ = self.dyn_field_set(&obj, "__promise_id", Value::Num(id as f64));
+        self.set_prop_attrs(
+            &obj,
+            "__promise_id",
+            PropAttrs {
+                writable: true,
+                enumerable: false,
+                configurable: true,
+            },
+        );
         self.promises.insert(
             id,
             PromiseState {
@@ -36255,14 +36532,28 @@ impl<'m> DynVm<'m> {
             return;
         }
         if matches!(value, Value::Obj { .. } | Value::Arr(_) | Value::Fn(_)) {
-            let then = self.field_get_value(&value, "then");
-            if matches!(then, Value::Fn(_)) {
-                self.microtasks.push_back(Job::Thenable {
-                    key,
-                    thenable: value,
-                    then,
-                });
-                return;
+            match self.get_method(&value, "then") {
+                Ok(Some(then)) if matches!(then, Value::Fn(_)) => {
+                    self.microtasks.push_back(Job::Thenable {
+                        key,
+                        thenable: value,
+                        then,
+                    });
+                    return;
+                }
+                Ok(_) => {}
+                Err(DynFlow::Throw(tv)) => {
+                    self.reject_promise(key, tv);
+                    return;
+                }
+                Err(_) => {
+                    let e = self.make_error(
+                        0xFFFF_FF91,
+                        &[Value::Str("then property lookup failed".to_string())],
+                    );
+                    self.reject_promise(key, e);
+                    return;
+                }
             }
         }
         self.settle_promise(key, true, value);
@@ -37432,7 +37723,15 @@ impl<'m> DynVm<'m> {
         let mut av = anagama_interp::ArrVal::new(vec![getter, Value::Void]);
         av.set_prop("__anagama_accessor", Value::Bool(true));
         av.set_prop("__anagama_module_binding", Value::Bool(true));
-        let _ = self.dyn_field_set(target, name, Value::Arr(Rc::new(RefCell::new(av))));
+        let binding = Value::Arr(Rc::new(RefCell::new(av)));
+        // Overwrite an existing own slot directly: a live binding can
+        // be replaced by a later explicit export (or another export
+        // binding) even though the surface property is an accessor.
+        if let Value::Obj { shape, fields } = target {
+            self.obj_slot_set(shape, fields, name, binding);
+        } else {
+            let _ = self.dyn_field_set(target, name, binding);
+        }
         self.set_prop_attrs(
             target,
             name,
@@ -37440,6 +37739,30 @@ impl<'m> DynVm<'m> {
                 writable: true,
                 enumerable: true,
                 configurable: false,
+            },
+        );
+    }
+
+    /// Star-export binding: same as install_getter but configurable so
+    /// an ambiguous name can be dropped when a second `export *`
+    /// provides it.
+    fn install_star_getter(&mut self, target: &Value, name: &str, getter: Value) {
+        let mut av = anagama_interp::ArrVal::new(vec![getter, Value::Void]);
+        av.set_prop("__anagama_accessor", Value::Bool(true));
+        av.set_prop("__anagama_module_binding", Value::Bool(true));
+        let binding = Value::Arr(Rc::new(RefCell::new(av)));
+        if let Value::Obj { shape, fields } = target {
+            self.obj_slot_set(shape, fields, name, binding);
+        } else {
+            let _ = self.dyn_field_set(target, name, binding);
+        }
+        self.set_prop_attrs(
+            target,
+            name,
+            PropAttrs {
+                writable: true,
+                enumerable: true,
+                configurable: true,
             },
         );
     }
@@ -39214,10 +39537,10 @@ impl<'m> DynVm<'m> {
                 .get(stack.len().saturating_sub(argc as usize + 1))
                 .cloned()
             {
+                let is_ta =
+                    Self::ta_kind_of(&recv).is_some() && Self::buffer_bytes(&recv).is_none();
                 let m = self.field_get_value(&recv, &method);
-                if let Value::Fn(cl) = &m
-                    && (0xFFFF_FE82..=0xFFFF_FE8C).contains(&cl.func)
-                {
+                if !is_ta && matches!(m, Value::Fn(_)) {
                     let mut argv = Vec::new();
                     for _ in 0..argc {
                         argv.push(stack.pop().ok_or("D0 stack underflow")?);
@@ -41351,6 +41674,12 @@ impl<'m> DynVm<'m> {
                                 .map(|c| c.borrow().clone())
                                 && Self::is_object_value(&target)
                             {
+                                if let Some(i) = idx {
+                                    self.explicit_module_exports
+                                        .entry(i)
+                                        .or_default()
+                                        .insert(exported.clone());
+                                }
                                 let getter = self.forwarding_getter(ns, &imported);
                                 self.install_getter(&target, &exported, getter);
                             }
@@ -41372,12 +41701,51 @@ impl<'m> DynVm<'m> {
                                 .map(|c| c.borrow().clone())
                                 && Self::is_object_value(&target)
                             {
-                                for (k, _) in self.surface_entries(&ns)? {
-                                    if k == "default" {
+                                let idx = idx.expect("checked");
+                                let ns_key = Self::obj_key(&ns).unwrap_or(0);
+                                // Names declared locally (or explicitly
+                                // re-exported) win over `export *`.
+                                let local_explicit: Vec<String> = self
+                                    .pending_modules
+                                    .values()
+                                    .find(|pm| pm.exports_cell == idx)
+                                    .map(|pm| pm.named.iter().map(|(e, _)| e.clone()).collect())
+                                    .unwrap_or_default();
+                                let keys: Vec<String> = self
+                                    .surface_entries(&ns)?
+                                    .into_iter()
+                                    .map(|(k, _)| k)
+                                    .collect();
+                                for k in keys {
+                                    if k == "default"
+                                        || local_explicit.contains(&k)
+                                        || self
+                                            .explicit_module_exports
+                                            .get(&idx)
+                                            .is_some_and(|s| s.contains(&k))
+                                    {
                                         continue;
                                     }
-                                    let getter = self.forwarding_getter(ns.clone(), &k);
-                                    self.install_getter(&target, &k, getter);
+                                    let count = {
+                                        let providers = self
+                                            .star_export_providers
+                                            .entry(idx)
+                                            .or_default()
+                                            .entry(k.clone())
+                                            .or_default();
+                                        if !providers.contains(&ns_key) {
+                                            providers.push(ns_key);
+                                        }
+                                        providers.len()
+                                    };
+                                    if count == 1 {
+                                        let getter = self.forwarding_getter(ns.clone(), &k);
+                                        self.install_star_getter(&target, &k, getter);
+                                    } else {
+                                        // Ambiguous star export: excluded
+                                        // from the namespace (Node).
+                                        let _ = self.dyn_delete_field(&target, &k);
+                                    }
                                 }
                             }
                         }
@@ -41400,6 +41768,12 @@ impl<'m> DynVm<'m> {
                                 .map(|c| c.borrow().clone())
                                 && Self::is_object_value(&target)
                             {
+                                if let Some(i) = idx {
+                                    self.explicit_module_exports
+                                        .entry(i)
+                                        .or_default()
+                                        .insert(exported.clone());
+                                }
                                 let getter = self.identity_getter(ns, &exported);
                                 self.install_getter(&target, &exported, getter);
                             }
