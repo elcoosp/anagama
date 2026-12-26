@@ -4822,6 +4822,140 @@ fn d0_error_stack_source_positions_vs_node() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Normalize stack frame columns so a member-call site's column
+/// difference (D0 records the call expression start, Node the property
+/// start) does not hide frame-label/line parity.
+fn norm_stack_cols(s: &str) -> String {
+    let mut out = String::new();
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == ':' {
+            let mut j = i + 1;
+            while j < chars.len() && chars[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > i + 1 && j < chars.len() && chars[j] == ':' {
+                let mut k = j + 1;
+                while k < chars.len() && chars[k].is_ascii_digit() {
+                    k += 1;
+                }
+                if k > j + 1 {
+                    out.push_str(":L:C");
+                    i = k;
+                    continue;
+                }
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Q15: D0 `Error.stackTraceLimit` (numeric frame cap) and
+/// `Error.captureStackTrace` (own non-enumerable stack, optional
+/// constructor frame cut), compared against Node. Recorded limit: user
+/// frames only (Node's internal loader frames are stripped).
+#[test]
+fn d0_error_stack_limit_and_capture_vs_node() {
+    let Some(node_bin) = node_bin() else {
+        eprintln!("node unavailable: D0 stack limit/capture comparison skipped");
+        return;
+    };
+    let src = "function inner() { return new Error(\"deep\"); }\nfunction outer() { return inner(); }\nError.stackTraceLimit = 2;\nconsole.log(outer().stack);\nError.stackTraceLimit = 0;\nconsole.log(new Error(\"zero\").stack);\nError.stackTraceLimit = 10;\nconst o = {};\nError.captureStackTrace(o);\nconsole.log(o.stack.split(\"\\n\")[0]);\nconsole.log(typeof o.stack);\nfunction g() { const t = {}; Error.captureStackTrace(t); return t.stack; }\nconsole.log(g().split(\"\\n\").slice(0, 2).join(\"|\"));\nfunction ctor() { const t = {}; Error.captureStackTrace(t, ctor); return t.stack; }\nfunction caller() { return ctor(); }\nconsole.log(caller().split(\"\\n\").slice(0, 2).join(\"|\"));\n";
+    let dir = std::env::temp_dir().join(format!("anagama-d0-stackcap-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("stackcap.js");
+    std::fs::write(&f, src).unwrap();
+    let real = std::fs::canonicalize(&f).unwrap();
+    let outcome = anagama_syntax::parse_source_with_path_keep_await(src, &real);
+    let hard: Vec<_> = outcome
+        .errors
+        .iter()
+        .filter(|e| !e.contains("ADR-30"))
+        .collect();
+    assert!(hard.is_empty(), "parse {hard:?}");
+    let m = anagama_lower_dyn::lower_dyn(&outcome.module).unwrap();
+    let mut vm = anagama_lower_dyn::DynVm::new(&m);
+    vm.call("__anagama_toplevel__", &[]).unwrap();
+    let d0_out = vm.output.join("\n");
+
+    let run = Command::new(&node_bin).arg(&real).output().unwrap();
+    assert!(
+        run.status.success(),
+        "node {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let node_out = String::from_utf8_lossy(&run.stdout)
+        .lines()
+        .filter(|l| !l.contains("node:internal/"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(
+        norm_stack_cols(&d0_out),
+        norm_stack_cols(&node_out),
+        "node:\n{node_out}"
+    );
+    assert!(d0_out.contains("Error: zero"), "{d0_out}");
+    assert!(d0_out.contains("Error\nstring"), "{d0_out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Q15: T0 Error.stack frames (function names + source positions),
+/// Error.stackTraceLimit and Error.captureStackTrace, compared against
+/// Node. T0 with-source-path parsing is needed for file:line:column.
+#[test]
+fn t0_error_stack_frames_capture_vs_node() {
+    let Some(node_bin) = node_bin() else {
+        eprintln!("node unavailable: T0 stack comparison skipped");
+        return;
+    };
+    let src = "function inner(): number { const e = new Error(\"deep\"); console.log(e.stack); return 0; }\nfunction outer(): number { return inner(); }\nconst q: number = outer();\nError.stackTraceLimit = 2;\nfunction f(): number { const e = new Error(\"x\"); console.log(e.stack); return 0; }\nconst r: number = f();\nError.stackTraceLimit = 0;\nconsole.log(new Error(\"zero\").stack);\nError.stackTraceLimit = 10;\nconst o = { stack: \"\" };\nError.captureStackTrace(o);\nconst lines = o.stack.split(\"\\n\");\nconsole.log(lines[0]);\nconsole.log(lines[0] + \"|\" + lines[1]);\n";
+    let dir = std::env::temp_dir().join(format!("anagama-t0-stack-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("stack.ts");
+    std::fs::write(&f, src).unwrap();
+    let real = std::fs::canonicalize(&f).unwrap();
+    let outcome = anagama_syntax::parse_source_with_path_for_of(
+        src,
+        &real,
+        anagama_syntax::ForOfLowering::NativeProtocol,
+    );
+    let hard: Vec<_> = outcome
+        .errors
+        .iter()
+        .filter(|e| !e.contains("ADR-30"))
+        .collect();
+    assert!(hard.is_empty(), "parse {hard:?}");
+    let resolved = anagama_types::best_effort(src, &outcome.module);
+    let tir = anagama_lower::lower_module(&outcome.module, &resolved).unwrap();
+    let mut vm = anagama_interp::Vm::new(&tir);
+    vm.call("main", &[]).unwrap();
+    let t0_out = vm.output.join("\n");
+
+    let run = Command::new(&node_bin).arg(&real).output().unwrap();
+    assert!(
+        run.status.success(),
+        "node {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let node_out = String::from_utf8_lossy(&run.stdout)
+        .lines()
+        .filter(|l| !l.contains("node:internal/"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .replace("file://", "");
+    assert_eq!(
+        norm_stack_cols(&t0_out),
+        norm_stack_cols(&node_out),
+        "node:\n{node_out}"
+    );
+    assert!(t0_out.contains("Error: zero"), "{t0_out}");
+    assert!(t0_out.contains("Error|"), "{t0_out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Q14: deterministic structure-aware fuzz smoke for the parser, D0 and D1
 /// pipelines. Bounded source programs (no loops/recursion) are lowered and
 /// executed; malformed mutations only exercise the compile paths. Any panic

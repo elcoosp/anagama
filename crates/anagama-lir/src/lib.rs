@@ -1254,6 +1254,18 @@ fn lower_inst(
             // implements instanceof over real prototype links.
             return Err("Error instanceof is T0-only (run --tier t0; D0 for dynamic tiers)".into());
         }
+        T::SetLoc { .. } => {
+            // T0 call-frame source position; the sealed tiers have no
+            // Error.stack frames.
+        }
+        T::ErrorStack { .. }
+        | T::GetStackTraceLimit
+        | T::SetStackTraceLimit(_)
+        | T::CaptureStackTrace { .. } => {
+            return Err(
+                "Error.stack frames and captureStackTrace are T0-only (run --tier t0; D0/D1 for dynamic tiers)".into(),
+            );
+        }
         T::TypeOfDyn(x) => {
             let lx = a(idmap, *x);
             let bits = word64(em, tymap, lx);
