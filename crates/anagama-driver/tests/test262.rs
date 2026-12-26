@@ -5189,6 +5189,18 @@ order.push('sync');
 console.log('start');
 "##,
     ),
+    (
+        "d0-destructuring-object-rest-defaults",
+        "const { a, b: { c = 5 } = {}, ...rest } = { a: 1, b: { c: 3 }, d: 4, e: 5 };\nconsole.log(a, c, Object.keys(rest).join(\",\"));\n",
+    ),
+    (
+        "d0-destructuring-params-defaults",
+        "function f({ x = 1, y: [z = 2] = [] } = {}) { return x + z; }\nconsole.log(f(), f({ x: 3, y: [4] }));\n",
+    ),
+    (
+        "d0-destructuring-assignment",
+        "let a, b;\n({ a, b = 9 } = { a: 7 });\nconsole.log(a, b);\n",
+    ),
 ];
 
 type ModFile<'a> = (&'a str, &'a str);
