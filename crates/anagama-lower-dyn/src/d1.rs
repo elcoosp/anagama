@@ -74,10 +74,15 @@
 //! slots 5/6); `.stack` follows
 //! Node's accessor: the first access formats the then-current name/message
 //! and caches it, later accesses (after `e.name = ...`) return the cached
-//! text, and `e.stack = <string>` overwrites it. The text is Node's
-//! first line only (`Name: message`, or `Name` when the message is
-//! empty): D1 has no runtime call stack, so Node's `at ...` trace lines
-//! are intentionally not modeled (documented limit). `instanceof Error`
+//! text, and `e.stack = <string>` overwrites it. The text starts with
+//! Node's first line (`Name: message`, or `Name` when the message is
+//! empty), followed by `at` frames from a static call-chain snapshot:
+//! the current function's nearest preceding source position plus its
+//! unambiguous caller chain (capped at 10). Recursive or multi-caller
+//! functions stop the static chain where it would become ambiguous, so
+//! D1 frames are a compile-time approximation, not a runtime stack;
+//! `Error.stackTraceLimit` and `Error.captureStackTrace` remain D0/T0
+//! only (explicit Err). `instanceof Error`
 //! is true for every Error,
 //! `instanceof <class>` compares the class tag, so
 //! `new TypeError("t") instanceof TypeError` and `... instanceof Error`
@@ -89,9 +94,10 @@
 //! (`let C = Error; new C(...)`). Recorded gaps: non-string
 //! `.name`/`.message`/`.stack` stores (the slots reload as Str),
 //! `var`-declared constructor locals (the general union-local gap),
-//! the non-first lines of Node's multi-line stack trace (no runtime
-//! call stack in D1; first line matches Node), and `console.log(e)` not
-//! populating the stack cache (print uses the first line directly).
+//! ambiguous/recursive caller chains and `Error.stackTraceLimit` /
+//! `Error.captureStackTrace` (frames are a static unique-caller
+//! approximation), and `console.log(e)` not populating the stack cache
+//! (print uses the first line directly).
 //!
 //! Recorded gaps: exec splices no capture groups (its `index`/`input`
 //! are elements 1/2, not properties). A no-match exec is JS null; D1's
@@ -478,6 +484,58 @@ enum RowOrigin {
     Unknown,
 }
 
+/// Display label for a D1 stack frame (same rules as D0).
+fn d1_frame_label(f: &crate::DynFn) -> String {
+    if f.name == "__anagama_toplevel__" {
+        return "<anonymous>".to_string();
+    }
+    if f.name.starts_with("__closure_") {
+        if let Some(n) = f.inferred_name.as_deref().filter(|n| !n.is_empty()) {
+            return n.to_string();
+        }
+        if let Some(n) = f.source.as_deref().and_then(crate::inspect_source_fn_name) {
+            return n;
+        }
+        return "<anonymous>".to_string();
+    }
+    f.name.clone()
+}
+
+/// Static caller frames for `target_idx`: walk the call graph while the
+/// caller is unambiguous (unknown or recursive/ambiguous edges stop the
+/// chain). This is D1's compile-time substitute for a runtime stack.
+fn d1_static_callers(module: &crate::DynModule, target_idx: usize) -> Vec<(String, Option<u32>)> {
+    let mut callers: HashMap<usize, Vec<(usize, Option<u32>)>> = HashMap::new();
+    for (ci, c) in module.functions.iter().enumerate() {
+        let mut loc = None;
+        for inst in &c.code {
+            match inst {
+                ByteInst::SetLoc(i) => loc = Some(*i),
+                ByteInst::Call { func, .. } | ByteInst::CallSpread { func, .. } => {
+                    callers.entry(*func as usize).or_default().push((ci, loc));
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut chain = Vec::new();
+    let mut cur = target_idx;
+    let mut seen = std::collections::HashSet::new();
+    seen.insert(target_idx);
+    while let Some(cs) = callers.get(&cur) {
+        if cs.is_empty() {
+            break;
+        }
+        let first = cs[0].0;
+        if cs.iter().any(|(c, _)| *c != first) || !seen.insert(first) {
+            break;
+        }
+        chain.push((d1_frame_label(&module.functions[first]), cs[0].1));
+        cur = first;
+    }
+    chain
+}
+
 struct FnLower {
     consts: Vec<f64>,
     strings: Vec<String>,
@@ -695,6 +753,15 @@ struct FnLower {
     /// Local kinds seen at LoadCell (compared with the final map to
     /// detect a live binding whose kind later widened).
     cell_load_seen: HashMap<u32, Kind>,
+    /// Static source position state for Error.stack frames: current
+    /// function label, last SetLoc index seen, unique caller chain and
+    /// the module's resolved locations/path.
+    stack_fn_label: String,
+    stack_cur_loc: Option<u32>,
+    stack_callers: Vec<(String, Option<u32>)>,
+    stack_locations: Vec<crate::ResolvedLoc>,
+    stack_module_file: Option<String>,
+    stack_is_module: bool,
 }
 
 impl FnLower {
@@ -1009,6 +1076,43 @@ impl FnLower {
     /// then-current name/message and caches it (later stores do not
     /// change it), so the slot starts empty with flag 0. PAH61: every
     /// payload gets a tracking cell whose cause starts as undefined.
+    /// One formatted `    at ...` line for a frame with resolved loc.
+    fn stack_frame_line(&self, label: &str, loc: Option<u32>) -> String {
+        let mut label = label.to_string();
+        let loc = loc.and_then(|i| self.stack_locations.get(i as usize));
+        if label == "<anonymous>"
+            && !self.stack_is_module
+            && loc.and_then(|l| l.file.as_ref()).is_some()
+            && self.stack_module_file.is_some()
+        {
+            label = "Object.<anonymous>".to_string();
+        }
+        let mut out = format!("    at {label}");
+        if let Some(l) = loc
+            && let Some(file) = &l.file
+        {
+            out.push_str(&format!(" ({file}:{}:{})", l.line, l.column));
+        }
+        out
+    }
+    /// Static frame suffix appended to an Error's first line (capped at
+    /// V8's default 10 frames; unique-caller chain only).
+    fn static_stack_suffix(&self) -> String {
+        let mut out = String::new();
+        let mut shown = 0usize;
+        out.push('\n');
+        out.push_str(&self.stack_frame_line(&self.stack_fn_label, self.stack_cur_loc));
+        shown += 1;
+        for (label, loc) in &self.stack_callers {
+            if shown >= 10 {
+                break;
+            }
+            out.push('\n');
+            out.push_str(&self.stack_frame_line(label, *loc));
+            shown += 1;
+        }
+        out
+    }
     fn new_error_value(&mut self, name: u32, msg: u32, class: &str) -> u32 {
         let arr = self.fresh(op::ALLOC_ARR, LTy::Ptr, 0, 0, 0, 0, 8);
         let i0 = self.const_i(0);
@@ -1095,6 +1199,21 @@ impl FnLower {
             0,
             0,
         ));
+        // Slot 7 holds the static frame suffix for `.stack` (the head is
+        // still formatted lazily on first access).
+        let suffix_text = self.static_stack_suffix();
+        let suffix = self.const_str(&suffix_text);
+        let i7 = self.const_i(7);
+        self.emit(LInst::new(
+            op::STORE_ARR,
+            LTy::Void,
+            u32::MAX,
+            arr,
+            i7,
+            suffix,
+            0,
+            0,
+        ));
         let cell = self.error_cells.len();
         self.error_cells.push(ErrorCell {
             cause: Some(Kind::Void),
@@ -1143,7 +1262,10 @@ impl FnLower {
         // display_error splits blocks itself and leaves cur_block at its
         // join, so the cache stores are emitted there (do not overwrite
         // compute_b's term afterwards).
-        let text = self.display_error(ev)?;
+        let head_text = self.display_error(ev)?;
+        let i7 = self.const_i(7);
+        let suffix = self.fresh(op::LOAD_ARR, LTy::Ptr, ev, i7, 0, 0, 0);
+        let text = self.fresh(op::STR_CONCAT, LTy::Ptr, head_text, suffix, 0, 0, 0);
         let i3 = self.const_i(3);
         self.emit(LInst::new(
             op::STORE_ARR,
@@ -6131,6 +6253,19 @@ fn lower_fn_full(
         cur_pc: 0,
         unknown_loadcell: false,
         cell_load_seen: HashMap::new(),
+        stack_fn_label: d1_frame_label(f),
+        stack_cur_loc: None,
+        stack_callers: d1_static_callers(
+            module,
+            module
+                .functions
+                .iter()
+                .position(|g| std::ptr::eq(g, f))
+                .unwrap_or(0),
+        ),
+        stack_locations: module.locations.clone(),
+        stack_module_file: module.module_path.clone(),
+        stack_is_module: module.is_module,
     };
     // Cross-function global Error payloads: create a synthetic cell
     // per global so `.cause` reads in a loader fn have a known kind.
@@ -6298,7 +6433,9 @@ fn lower_fn_full(
             lo.cur_pc = pc;
             pc += 1;
             match inst {
-                ByteInst::SetLoc(_) => {}
+                ByteInst::SetLoc(i) => {
+                    lo.stack_cur_loc = Some(*i);
+                }
                 ByteInst::ConstNum(n) => {
                     let v = lo.const_f(*n);
                     lo.push(v);
@@ -14656,9 +14793,11 @@ mod tests {
     }
 
     #[test]
-    fn d1_error_stack_first_line_only() {
-        // The Error model has no call-stack trace: `.stack` is the
-        // Node-compatible first line only, explicitly documented.
+    fn d1_error_stack_frames() {
+        // D1 captures the static call frame (function label + source
+        // position) at Error construction: the first line stays
+        // `Name: message`, followed by `at` frames from the unique
+        // caller chain.
         let src = r#"function f() {
   try { throw new TypeError("boom"); } catch (e) {
     const lines = e.stack.split("\n");
@@ -14672,7 +14811,41 @@ mod tests {
 }
 f();
 "#;
-        d1_string_backends(src, "1\nTypeError: boom\nError\nError: msg\n");
+        d1_string_backends(
+            src,
+            "3\nTypeError: boom\nError\n    at f\n    at <anonymous>\nError: msg\n",
+        );
+    }
+
+    #[test]
+    fn d1_error_stack_source_positions() {
+        // D1 Error.stack frames carry the same Node-style
+        // `file:line:column` positions as D0 for a unique call chain.
+        let src = "function inner() { const e = new Error(\"deep\"); console.log(e.stack); }\nfunction outer() { inner(); }\nouter();\n";
+        let dir = std::env::temp_dir().join(format!("anagama-d1-stack-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("stack.js");
+        std::fs::write(&f, src).unwrap();
+        let real = std::fs::canonicalize(&f).unwrap();
+        let out = anagama_syntax::parse_source_with_path(src, &real);
+        let hard: Vec<_> = out
+            .errors
+            .iter()
+            .filter(|e| !e.contains("ADR-30"))
+            .collect();
+        assert!(hard.is_empty(), "parse {hard:?}");
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm = anagama_lir::RefVm::new(&lir);
+        vm.call("main", &[]).unwrap();
+        let p = real.display();
+        assert_eq!(
+            vm.output.join("\n"),
+            format!(
+                "Error: deep\n    at inner ({p}:1:30)\n    at outer ({p}:2:20)\n    at Object.<anonymous> ({p}:3:1)"
+            )
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -15438,7 +15611,7 @@ console.log(new D("d").name);
 "#;
         d1_string_backends(
             src,
-            "true\ntrue\nfalse\nTypeError\nt\nTypeError: t\nstring\nTypeError: t\nX: t\nX\ntrue\nfalse\ntrue\nError: x\nc\nTypeError\n",
+            "true\ntrue\nfalse\nTypeError\nt\nTypeError: t\nstring\nTypeError: t\n    at <anonymous>\nX: t\nX\ntrue\nfalse\ntrue\nError: x\nc\nTypeError\n",
         );
     }
 

@@ -408,6 +408,13 @@ struct FnLower<'a> {
     pending_fns: std::rc::Rc<std::cell::RefCell<Vec<(String, Function)>>>,
     /// Shared counter for unique nested function names.
     nested_seq: std::rc::Rc<std::cell::Cell<u32>>,
+    /// Source call sites recorded for the enclosing function, keyed by
+    /// callee label in source order (Error.stack frames).
+    call_sites: std::collections::HashMap<String, Vec<anagama_syntax::SourceLoc>>,
+    call_cursor: std::collections::HashMap<String, usize>,
+    /// Converter temps holding the `Error` builtin (`__tmp_obj_N`), so a
+    /// desugared `Error.stackTraceLimit = n` store is still recognized.
+    error_aliases: BTreeSet<String>,
 }
 
 enum Flow {
@@ -426,6 +433,32 @@ impl<'a> FnLower<'a> {
         let id = d.unwrap_or(u32::MAX);
         self.blocks[self.cur].insts.push(Inst { dst: d, op });
         if dst { id } else { u32::MAX }
+    }
+    /// Emit a call-like op preceded by the current source position, so
+    /// an Error captured inside the callee reports this call site.
+    fn emit_with_loc(&mut self, loc: Option<anagama_syntax::SourceLoc>, op: Op, dst: bool) -> u32 {
+        if let Some(l) = loc {
+            self.emit(
+                Op::SetLoc {
+                    line: l.line,
+                    column: l.column,
+                },
+                false,
+            );
+        }
+        self.emit(op, dst)
+    }
+    /// Consume the next recorded source call site for `callee`'s label.
+    fn note_call_site(&mut self, callee: &Expr) -> Option<anagama_syntax::SourceLoc> {
+        let label = match callee {
+            Expr::Ident(n) => n.as_str(),
+            Expr::Member(_, f) => f.as_str(),
+            _ => return None,
+        };
+        let i = *self.call_cursor.get(label).unwrap_or(&0);
+        let loc = *self.call_sites.get(label)?.get(i)?;
+        self.call_cursor.insert(label.to_string(), i + 1);
+        Some(loc)
     }
     fn new_block(&mut self, param_tys: Vec<Ty>) -> (usize, Vec<u32>) {
         let mut ids = Vec::new();
@@ -871,6 +904,13 @@ impl<'a> FnLower<'a> {
                 if let Expr::Ident(root) = &**o
                     && env_get(env, root).is_none()
                     && builtin_const(root, f).is_some()
+                {
+                    return Ty::Num;
+                }
+                if let Expr::Ident(root) = &**o
+                    && root == "Error"
+                    && env_get(env, root).is_none()
+                    && f == "stackTraceLimit"
                 {
                     return Ty::Num;
                 }
@@ -1754,6 +1794,24 @@ impl<'a> FnLower<'a> {
             }
             Expr::Delete(_) => Err("delete operator unsupported in sealed tier (D0 only)".into()),
             Expr::AssignVal(..) => {
+                // `Error.stackTraceLimit = n` (statement form lowers here).
+                if let Expr::AssignVal(t, v) = e
+                    && let Expr::Member(o, f) = &**t
+                    && f == "stackTraceLimit"
+                    && (matches!(&**o, Expr::Ident(n) if n == "Error")
+                        || matches!(&**o, Expr::Ident(n) if self.error_aliases.contains(n)))
+                    && env_get(env, "Error").is_none()
+                {
+                    let vty = self.infer(env, v);
+                    if vty != Ty::Num {
+                        return Err(format!(
+                            "Error.stackTraceLimit expects a number, got {vty:?}"
+                        ));
+                    }
+                    let val = self.lower_expr(env, v, Some(&Ty::Num))?;
+                    self.emit(Op::SetStackTraceLimit(val), false);
+                    return Ok(self.emit(Op::ConstNum(0.0), true));
+                }
                 // Batch FW: converter-synthesized
                 // `module.exports[.name] = ...` assignments are
                 // D0-module-surface only; sealed tier ignores
@@ -1873,6 +1931,7 @@ impl<'a> FnLower<'a> {
                 if !is_error_ctor(name) {
                     return Err("new expressions unsupported in sealed tier (D0 only)".into());
                 }
+                let error_loc = self.note_call_site(callee);
                 let msg = match args.first() {
                     Some(a) => self.lower_expr(env, a, Some(&Ty::Str))?,
                     None => self.emit(Op::ConstStr(String::new()), true),
@@ -1904,11 +1963,10 @@ impl<'a> FnLower<'a> {
                 };
                 let shape = self.error_shape(cause_ty);
                 let nm = self.emit(Op::ConstStr(name.clone()), true);
-                // Node's stack head is `Name: message` (no frame lines are
-                // available in TIR; the head is the expressible part).
-                let sep = self.emit(Op::ConstStr(": ".into()), true);
-                let head = self.emit(Op::BinOp(BinOp::Add, nm, sep), true);
-                let stack = self.emit(Op::BinOp(BinOp::Add, head, msg), true);
+                // T0 captures the runtime call stack (function names and
+                // source positions) at construction; the first line stays
+                // `Name: message`.
+                let stack = self.emit_with_loc(error_loc, Op::ErrorStack { name: nm, msg }, true);
                 Ok(self.emit(
                     Op::ObjectNew {
                         shape,
@@ -1936,6 +1994,13 @@ impl<'a> FnLower<'a> {
                     && let Some(v) = builtin_const(root, field)
                 {
                     return Ok(self.emit(Op::ConstNum(v), true));
+                }
+                if let Expr::Ident(root) = &**obj
+                    && root == "Error"
+                    && env_get(env, root).is_none()
+                    && field == "stackTraceLimit"
+                {
+                    return Ok(self.emit(Op::GetStackTraceLimit, true));
                 }
                 if field == "length" {
                     // JS: arrays/strings have length; objects read their
@@ -3496,6 +3561,48 @@ impl<'a> FnLower<'a> {
     }
 
     fn lower_call(&mut self, env: &mut Env, callee: &Expr, args: &[Expr]) -> Result<u32, String> {
+        let call_loc = self.note_call_site(callee);
+        // Error.captureStackTrace(target[, ctor]) (T0): the target must be
+        // a static object shape carrying a `stack` field.
+        if let Expr::Member(obj, m) = callee
+            && m == "captureStackTrace"
+            && matches!(&**obj, Expr::Ident(n) if n == "Error")
+            && env_get(env, "Error").is_none()
+        {
+            let Some(target) = args.first() else {
+                return Err("Error.captureStackTrace expects a target object".into());
+            };
+            if args.len() > 2 {
+                return Err("Error.captureStackTrace expects 1 or 2 args".into());
+            }
+            let Ty::Obj(sid) = self.infer(env, target) else {
+                return Err(
+                    "Error.captureStackTrace target must be a static object with a stack field"
+                        .into(),
+                );
+            };
+            let off = self
+                .sb
+                .shape(sid)
+                .offset("stack")
+                .ok_or("Error.captureStackTrace target has no stack field")?
+                as u32;
+            let tv = self.lower_expr(env, target, None)?;
+            let ctor = match args.get(1) {
+                Some(c) => Some(self.lower_expr(env, c, None)?),
+                None => None,
+            };
+            return Ok(self.emit_with_loc(
+                call_loc,
+                Op::CaptureStackTrace {
+                    target: tv,
+                    shape: sid,
+                    offset: off,
+                    ctor,
+                },
+                true,
+            ));
+        }
         // PAH52: T0-native iterator ops (emitted by the
         // ForOfLowering::NativeProtocol desugar). A user binding of the
         // same name takes precedence and lowers as an ordinary call.
@@ -4277,7 +4384,8 @@ impl<'a> FnLower<'a> {
                 for a in args {
                     vals.push(self.lower_expr(env, a, None)?);
                 }
-                return Ok(self.emit(
+                return Ok(self.emit_with_loc(
+                    call_loc,
                     Op::CallValue {
                         func: fv,
                         args: vals,
@@ -4317,7 +4425,8 @@ impl<'a> FnLower<'a> {
                 for a in args {
                     vals.push(self.lower_expr(env, a, None)?);
                 }
-                return Ok(self.emit(
+                return Ok(self.emit_with_loc(
+                    call_loc,
                     Op::CallValue {
                         func: fv,
                         args: vals,
@@ -4370,7 +4479,8 @@ impl<'a> FnLower<'a> {
             for a in args {
                 vals.push(self.lower_expr(env, a, None)?);
             }
-            return Ok(self.emit(
+            return Ok(self.emit_with_loc(
+                call_loc,
                 Op::CallValue {
                     func: f,
                     args: vals,
@@ -4549,7 +4659,8 @@ impl<'a> FnLower<'a> {
                     for a in args {
                         vals.push(self.lower_expr(env, a, None)?);
                     }
-                    return Ok(self.emit(
+                    return Ok(self.emit_with_loc(
+                        call_loc,
                         Op::CallValue {
                             func: f,
                             args: vals,
@@ -4589,7 +4700,8 @@ impl<'a> FnLower<'a> {
                 }
                 vals.push(v);
             }
-            let id = self.emit(
+            let id = self.emit_with_loc(
+                call_loc,
                 Op::Call {
                     func: name.clone(),
                     args: vals,
@@ -4615,7 +4727,8 @@ impl<'a> FnLower<'a> {
             for a in args {
                 vals.push(self.lower_expr(env, a, None)?);
             }
-            return Ok(self.emit(
+            return Ok(self.emit_with_loc(
+                call_loc,
                 Op::CallValue {
                     func: f,
                     args: vals,
@@ -4813,6 +4926,9 @@ impl<'a> FnLower<'a> {
             preboxed: BTreeSet::new(),
             pending_fns: self.pending_fns.clone(),
             nested_seq: self.nested_seq.clone(),
+            call_sites: std::collections::HashMap::new(),
+            call_cursor: std::collections::HashMap::new(),
+            error_aliases: BTreeSet::new(),
         };
         let mut env: Env = Vec::new();
         for (i, n) in params.iter().enumerate() {
@@ -4912,6 +5028,19 @@ impl<'a> FnLower<'a> {
                 init,
                 is_var,
             } => {
+                // The converter rewrites `Error.stackTraceLimit = n` target
+                // receivers into a `__tmp_obj_N` holding `Error`; keep a
+                // marker instead of lowering the bare identifier.
+                if let Expr::Ident(root) = init
+                    && root == "Error"
+                    && env_get(env, root).is_none()
+                    && name.starts_with("__tmp_obj_")
+                {
+                    let id = self.emit(Op::ConstNum(0.0), true);
+                    self.error_aliases.insert(name.clone());
+                    env_set(env, name, Ty::Any, id);
+                    return Ok(Flow::Falls);
+                }
                 let declared = ty.as_ref().map(|t| self.resolve(t));
                 let init_ty = self.infer(env, init);
                 let vty = match declared.clone() {
@@ -4985,6 +5114,22 @@ impl<'a> FnLower<'a> {
             }
             StmtKind::Assign { target, value } => {
                 match target {
+                    Expr::Member(obj, field)
+                        if field == "stackTraceLimit"
+                            && (matches!(&**obj, Expr::Ident(n) if n == "Error")
+                                || matches!(&**obj, Expr::Ident(n) if self.error_aliases.contains(n)))
+                            && env_get(env, "Error").is_none() =>
+                    {
+                        let vty = self.infer(env, value);
+                        if vty != Ty::Num {
+                            return Err(format!(
+                                "Error.stackTraceLimit expects a number, got {vty:?}"
+                            ));
+                        }
+                        let v = self.lower_expr(env, value, Some(&Ty::Num))?;
+                        self.emit(Op::SetStackTraceLimit(v), false);
+                        return Ok(Flow::Falls);
+                    }
                     Expr::Ident(name) => {
                         let (ty, _) = env_get(env, name)
                             .ok_or_else(|| format!("assign to unknown {name}"))?;
@@ -6331,6 +6476,8 @@ pub fn lower_module(
         Ok(TirModule {
             shapes: sb.shapes,
             functions,
+            file: syntax.module_path.clone(),
+            is_module: syntax.is_module,
         })
     } else {
         Err(errors)
@@ -6958,6 +7105,9 @@ fn top_fn_ret_summary(
         preboxed: BTreeSet::new(),
         pending_fns,
         nested_seq,
+        call_sites: std::collections::HashMap::new(),
+        call_cursor: std::collections::HashMap::new(),
+        error_aliases: BTreeSet::new(),
     };
     let outer: Env = Vec::new();
     lower.fn_ret_summary(&outer, &param_names, defaults, body, Some(param_tys))
@@ -7014,6 +7164,23 @@ fn lower_function(
         preboxed: BTreeSet::new(),
         pending_fns: pending_fns.clone(),
         nested_seq: nested_seq.clone(),
+        call_sites: {
+            let span_name = if name == "main" {
+                "__anagama_toplevel__"
+            } else {
+                name
+            };
+            let mut m: std::collections::HashMap<String, Vec<anagama_syntax::SourceLoc>> =
+                std::collections::HashMap::new();
+            for (caller, label, loc) in &syntax.source_spans.calls {
+                if caller == span_name {
+                    m.entry(label.clone()).or_default().push(*loc);
+                }
+            }
+            m
+        },
+        call_cursor: std::collections::HashMap::new(),
+        error_aliases: BTreeSet::new(),
     };
     let rest = if name == "main" {
         None

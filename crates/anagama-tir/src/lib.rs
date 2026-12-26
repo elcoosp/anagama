@@ -527,6 +527,32 @@ pub enum Op {
         obj: u32,
         idx: u32,
     },
+    /// T0-only: set the current source position (1-based line, UTF-16
+    /// column) of the innermost call frame for `Error.stack` frames. The
+    /// sealed LIR tier rejects it.
+    SetLoc {
+        line: u32,
+        column: u32,
+    },
+    /// T0-only: build the Error `.stack` text for constructor `name` and
+    /// message `msg` from the runtime call stack. The sealed LIR tier
+    /// rejects it.
+    ErrorStack {
+        name: u32,
+        msg: u32,
+    },
+    /// T0-only: read/write `Error.stackTraceLimit` (default 10).
+    GetStackTraceLimit,
+    SetStackTraceLimit(u32),
+    /// T0-only: `Error.captureStackTrace(target[, ctor])`: write the
+    /// captured stack text into the target's `stack` field (shape and
+    /// offset resolved at lower time), omitting frames through `ctor`.
+    CaptureStackTrace {
+        target: u32,
+        shape: u32,
+        offset: u32,
+        ctor: Option<u32>,
+    },
 }
 
 /// Dynamic-slot box kinds for [`Op::BoxDyn`].
@@ -652,6 +678,13 @@ pub struct Function {
 pub struct Module {
     pub shapes: Vec<Shape>,
     pub functions: Vec<Function>,
+    /// Entry module path when parsed from a file (Error.stack frame
+    /// positions); None for in-memory sources.
+    #[serde(default)]
+    pub file: Option<String>,
+    /// The source resolved as an ES module (top-level frame label).
+    #[serde(default)]
+    pub is_module: bool,
 }
 
 impl Module {
@@ -1294,6 +1327,15 @@ fn collect_used(op: &Op, out: &mut Vec<u32>) {
         Op::TryBegin { .. } | Op::TryEnd | Op::EnterFinally { .. } | Op::CatchValue => {}
         Op::SlotGet { .. } => {}
         Op::SlotSet { value, .. } | Op::FieldGetDyn { obj: value, .. } => out.push(*value),
+        Op::SetLoc { .. } | Op::GetStackTraceLimit => {}
+        Op::SetStackTraceLimit(v) => out.push(*v),
+        Op::ErrorStack { name, msg } => out.extend([*name, *msg]),
+        Op::CaptureStackTrace { target, ctor, .. } => {
+            out.push(*target);
+            if let Some(c) = ctor {
+                out.push(*c);
+            }
+        }
     }
 }
 
@@ -1513,6 +1555,8 @@ mod tests {
                 slots,
                 rest: rng.coin().then(|| rng.below(vc + 2) as usize),
             }],
+            file: None,
+            is_module: false,
         }
     }
 
@@ -1593,6 +1637,8 @@ mod tests {
                 slots: 0,
                 rest: None,
             }],
+            file: None,
+            is_module: false,
         };
         let errs = validate(&m).expect_err("out-of-bounds field set must be rejected");
         assert!(
@@ -1614,6 +1660,8 @@ mod tests {
                 slots: 0,
                 rest: None,
             }],
+            file: None,
+            is_module: false,
         };
         let block = |insts: Vec<Inst>, term: Terminator, param_ids: Vec<u32>| Block {
             params: vec![Ty::Num; param_ids.len()],

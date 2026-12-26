@@ -6990,7 +6990,7 @@ fn inspect_array_index(name: &str) -> Option<u32> {
 /// PAH57: recover a display name from a function's source slice when the
 /// template name is the synthetic `__closure_N` (function expressions and
 /// arrows). Arrows and anonymous expressions stay None -> `(anonymous)`.
-fn inspect_source_fn_name(src: &str) -> Option<String> {
+pub(crate) fn inspect_source_fn_name(src: &str) -> Option<String> {
     let s = src.trim_start();
     let s = s.strip_prefix("async ").unwrap_or(s);
     let rest = if let Some(r) = s.strip_prefix("function") {
@@ -19629,6 +19629,33 @@ impl<'m> DynVm<'m> {
                 let v = argv.first().cloned().unwrap_or(Value::Void);
                 return Ok(Value::Bool(self.is_error_object(&v)));
             }
+            0xFFFF_FEF2 => {
+                // Error.captureStackTrace(target[, ctor]): install an own
+                // non-enumerable `stack` on the target. Frames through
+                // `ctor` (when given a function) are omitted.
+                let target = argv.first().cloned().unwrap_or(Value::Void);
+                if !matches!(
+                    target,
+                    Value::Obj { .. } | Value::ObjRt { .. } | Value::Arr(_) | Value::Fn(_)
+                ) {
+                    return Err(self.throw_class_str(
+                        "TypeError: Error.captureStackTrace target must be an object",
+                    ));
+                }
+                let ctor_label = argv.get(1).and_then(|v| self.fn_display_name(v));
+                let name = match self.field_get_value(&target, "name") {
+                    Value::Void | Value::Tdz => "Error".to_string(),
+                    v => v.to_display(),
+                };
+                let msg = match self.field_get_value(&target, "message") {
+                    Value::Void | Value::Tdz => String::new(),
+                    v => v.to_display(),
+                };
+                let limit = self.stack_trace_limit();
+                let text = self.stack_string(&name, &msg, limit, ctor_label.as_deref());
+                self.set_hidden_field(&target, "stack", Value::Str(text));
+                return Ok(Value::Void);
+            }
             0xFFFF_FE54 => {
                 return self.make_aggregate_error_value(argv);
             }
@@ -23834,6 +23861,10 @@ impl<'m> DynVm<'m> {
             // other error constructors inherit it through their
             // function [[Prototype]] chain in Node).
             self.set_hidden_field(&v, "isError", Self::sentinel_fn(0xFFFF_FE9E));
+            // V8 statics: the frame cap (own, writable, enumerable) and
+            // Error.captureStackTrace(target[, ctor]).
+            let _ = self.dyn_field_set(&v, "stackTraceLimit", Value::Num(10.0));
+            self.set_hidden_field(&v, "captureStackTrace", Self::sentinel_fn(0xFFFF_FEF2));
         }
         self.closure_cache0.insert(code, v.clone());
         v
@@ -23858,7 +23889,7 @@ impl<'m> DynVm<'m> {
     /// Display label for a D0 frame. Named functions keep their name;
     /// anonymous templates fall back to the inferred/source name or
     /// `<anonymous>`, matching the existing stack placeholder.
-    fn stack_frame_label(f: &DynFn) -> String {
+    pub(crate) fn stack_frame_label(f: &DynFn) -> String {
         if f.name == "__anagama_toplevel__" {
             return "<anonymous>".to_string();
         }
@@ -23874,23 +23905,48 @@ impl<'m> DynVm<'m> {
         f.name.clone()
     }
 
+    /// V8 cap from the current `Error.stackTraceLimit` value (default
+    /// 10; non-positive/NaN yields zero frames, non-number keeps 10).
+    fn stack_trace_limit(&mut self) -> usize {
+        let ctor = self.error_ctor(0);
+        match self.field_get_value(&ctor, "stackTraceLimit") {
+            Value::Num(n) if n.is_nan() || n <= 0.0 => 0,
+            Value::Num(n) if n.is_infinite() => usize::MAX,
+            Value::Num(n) => n.trunc().min(usize::MAX as f64) as usize,
+            _ => 10,
+        }
+    }
+
     /// Stack head plus the captured JS call frames, innermost first,
-    /// capped at V8's default Error.stackTraceLimit (10). Frames with
-    /// a recorded source position from a known module path render like
-    /// Node: `at name (file:line:column)`. Sources parsed without a
-    /// path (library tests) keep the bare `at name` form. Node's
-    /// internal loader frames are still not modeled (recorded limit).
-    fn stack_string(&self, name: &str, msg: &str) -> String {
-        let head = if msg.is_empty() {
+    /// capped at `limit` (V8's Error.stackTraceLimit). `skip_ctor`
+    /// drops frames through the named constructor (captureStackTrace).
+    /// Frames with a recorded source position from a known module path
+    /// render like Node: `at name (file:line:column)`. Sources parsed
+    /// without a path (library tests) keep the bare `at name` form.
+    /// Node's internal loader frames are not modeled (recorded limit).
+    fn stack_string(&self, name: &str, msg: &str, limit: usize, skip_ctor: Option<&str>) -> String {
+        let head = if name.is_empty() {
+            msg.to_string()
+        } else if msg.is_empty() {
             name.to_string()
         } else {
             format!("{name}: {msg}")
         };
         if self.call_stack.is_empty() {
-            return format!("{head}\n    at <anonymous>");
+            return if limit == 0 {
+                head
+            } else {
+                format!("{head}\n    at <anonymous>")
+            };
+        }
+        let mut frames: Vec<&StackFrame> = self.call_stack.iter().rev().collect();
+        if let Some(cname) = skip_ctor
+            && let Some(pos) = frames.iter().position(|f| f.label == cname)
+        {
+            frames.drain(..=pos);
         }
         let mut out = head;
-        for frame in self.call_stack.iter().rev().take(10) {
+        for frame in frames.into_iter().take(limit) {
             let loc = frame.loc.and_then(|i| self.locations.get(i as usize));
             let mut label = frame.label.clone();
             if label == "<anonymous>"
@@ -23961,7 +24017,8 @@ impl<'m> DynVm<'m> {
                 self.set_hidden_field(obj, "cause", cause);
             }
         }
-        let stack = self.stack_string(name, &msg);
+        let limit = self.stack_trace_limit();
+        let stack = self.stack_string(name, &msg, limit, None);
         self.set_hidden_field(obj, "stack", Value::Str(stack.clone()));
         self.register_lazy_stack(obj, &stack);
         self.register_error_object(obj);
@@ -24015,6 +24072,8 @@ impl<'m> DynVm<'m> {
         } else {
             format!("{name}: {msg}")
         };
+        // Keep the frames captured at construction; only the first line
+        // follows the current name/message.
         let frames = init.find('\n').map(|i| &init[i..]).unwrap_or("");
         let out = format!("{head}{frames}");
         if let Value::Obj { shape, fields } = obj {
@@ -24180,7 +24239,8 @@ impl<'m> DynVm<'m> {
         self.set_proto_link(&obj, proto);
         self.set_hidden_field(&obj, "message", Value::Str(msg.clone()));
         self.set_hidden_field(&obj, "errors", Self::arr_value(errors));
-        let stack = self.stack_string("AggregateError", &msg);
+        let limit = self.stack_trace_limit();
+        let stack = self.stack_string("AggregateError", &msg, limit, None);
         self.set_hidden_field(&obj, "stack", Value::Str(stack.clone()));
         self.register_lazy_stack(&obj, &stack);
         self.register_error_object(&obj);

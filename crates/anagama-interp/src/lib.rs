@@ -1477,6 +1477,13 @@ fn resume_completion(
     }
 }
 
+/// One active T0 JS call frame for `Error.stack` capture.
+#[derive(Debug, Clone)]
+struct CallFrame {
+    label: String,
+    loc: Option<(u32, u32)>,
+}
+
 pub struct Vm<'m> {
     module: &'m Module,
     pub output: Vec<String>,
@@ -1502,6 +1509,10 @@ pub struct Vm<'m> {
     thrown: Option<Value>,
     /// Optional per-frame block-step budget for bounded fuzz runs.
     step_budget: Option<u64>,
+    /// Active JS call frames, outermost first.
+    call_stack: Vec<CallFrame>,
+    /// `Error.stackTraceLimit` (V8 default 10).
+    stack_trace_limit: f64,
 }
 
 impl<'m> Vm<'m> {
@@ -1522,6 +1533,8 @@ impl<'m> Vm<'m> {
             bound_fns: HashMap::new(),
             thrown: None,
             step_budget: None,
+            call_stack: Vec::new(),
+            stack_trace_limit: 10.0,
         }
         .with_rt()
     }
@@ -2680,7 +2693,29 @@ impl<'m> Vm<'m> {
         r
     }
 
+    fn frame_label(&self, f: &anagama_tir::Function) -> String {
+        if f.name == "main" || f.name.starts_with("__nested_") {
+            return "<anonymous>".to_string();
+        }
+        f.name.clone()
+    }
+
     fn exec_function(
+        &mut self,
+        f: &anagama_tir::Function,
+        args: &[Value],
+        rest_tail: Option<&[Value]>,
+    ) -> Result<Value, String> {
+        self.call_stack.push(CallFrame {
+            label: self.frame_label(f),
+            loc: None,
+        });
+        let r = self.exec_function_inner(f, args, rest_tail);
+        self.call_stack.pop();
+        r
+    }
+
+    fn exec_function_inner(
         &mut self,
         f: &anagama_tir::Function,
         args: &[Value],
@@ -2805,6 +2840,82 @@ impl<'m> Vm<'m> {
                     return Err(msg);
                 }
             }
+        }
+    }
+
+    /// Effective frame count from `Error.stackTraceLimit` (Node/V8:
+    /// truncate, non-positive or NaN yields zero frames).
+    fn stack_limit(&self) -> usize {
+        let n = self.stack_trace_limit;
+        if n.is_nan() || n <= 0.0 {
+            0
+        } else if n.is_infinite() {
+            self.call_stack.len()
+        } else {
+            let f = n.trunc();
+            if f >= usize::MAX as f64 {
+                self.call_stack.len()
+            } else {
+                f as usize
+            }
+        }
+    }
+
+    /// Format `head` plus up to `Error.stackTraceLimit` active frames,
+    /// innermost first, skipping frames through `ctor` when provided.
+    fn format_stack_text(&self, head: &str, ctor: Option<&str>) -> String {
+        let mut frames: Vec<&CallFrame> = self.call_stack.iter().rev().collect();
+        if let Some(cname) = ctor
+            && let Some(pos) = frames.iter().position(|f| f.label == cname)
+        {
+            frames.drain(..=pos);
+        }
+        let limit = self.stack_limit();
+        let mut out = head.to_string();
+        for (rendered, frame) in frames.into_iter().enumerate() {
+            if rendered >= limit {
+                break;
+            }
+            let mut label = frame.label.clone();
+            if label == "<anonymous>" && !self.module.is_module && self.module.file.is_some() {
+                label = "Object.<anonymous>".to_string();
+            }
+            out.push_str("\n    at ");
+            out.push_str(&label);
+            if let Some((line, column)) = frame.loc
+                && let Some(file) = &self.module.file
+            {
+                out.push_str(&format!(" ({file}:{line}:{column})"));
+            }
+        }
+        out
+    }
+
+    fn error_head(name: &str, msg: &str) -> String {
+        if msg.is_empty() {
+            name.to_string()
+        } else {
+            format!("{name}: {msg}")
+        }
+    }
+
+    /// Write a string into an object field (the `captureStackTrace`
+    /// target's `stack` slot).
+    fn set_obj_field(&mut self, target: &Value, offset: u32, val: Value) -> Result<(), String> {
+        match target {
+            Value::ObjRt { rref, .. } => {
+                self.rt_encode(*rref, offset, &val);
+                Ok(())
+            }
+            Value::Obj { fields, .. } => {
+                let mut f = fields.borrow_mut();
+                if (offset as usize) >= f.len() {
+                    return Err("captureStackTrace target field out of range".into());
+                }
+                f[offset as usize] = val;
+                Ok(())
+            }
+            _ => Err("Error.captureStackTrace on non-object".into()),
         }
     }
 
@@ -4345,6 +4456,86 @@ impl<'m> Vm<'m> {
                 };
                 set(r, vals);
             }
+            Op::SetLoc { line, column } => {
+                if let Some(frame) = self.call_stack.last_mut() {
+                    frame.loc = Some((*line, *column));
+                }
+            }
+            Op::ErrorStack { name, msg } => {
+                let name_v = vals[*name as usize].clone();
+                let msg_v = vals[*msg as usize].clone();
+                let nm = if matches!(name_v, Value::Void) {
+                    "Error".to_string()
+                } else {
+                    name_v.to_display()
+                };
+                let m = if matches!(msg_v, Value::Void) {
+                    String::new()
+                } else {
+                    msg_v.to_display()
+                };
+                let head = Self::error_head(&nm, &m);
+                let text = self.format_stack_text(&head, None);
+                set(Value::Str(text), vals);
+            }
+            Op::GetStackTraceLimit => {
+                set(Value::Num(self.stack_trace_limit), vals);
+            }
+            Op::SetStackTraceLimit(v) => {
+                let Value::Num(n) = vals[*v as usize] else {
+                    return Err("Error.stackTraceLimit expects a number".into());
+                };
+                self.stack_trace_limit = n;
+            }
+            Op::CaptureStackTrace {
+                target,
+                shape,
+                offset,
+                ctor,
+            } => {
+                let target_v = vals[*target as usize].clone();
+                // Head uses the target's current name/message fields when
+                // its static shape carries them (Node formats lazily).
+                let fields = self
+                    .module
+                    .shapes
+                    .get(*shape as usize)
+                    .map(|s| s.fields.clone())
+                    .unwrap_or_default();
+                let read_field = |name: &str| -> Option<Value> {
+                    let idx = fields.iter().position(|(n, _)| n == name)?;
+                    match &target_v {
+                        Value::Obj { fields: fl, .. } => fl.borrow().get(idx).cloned(),
+                        Value::ObjRt { rref, .. } => {
+                            Some(self.rt_decode(*rref, idx as u32, &fields[idx].1))
+                        }
+                        _ => None,
+                    }
+                };
+                let nm = match read_field("name") {
+                    Some(v) if !matches!(v, Value::Void) => {
+                        let s = v.to_display();
+                        if s.is_empty() { "Error".to_string() } else { s }
+                    }
+                    _ => "Error".to_string(),
+                };
+                let m = match read_field("message") {
+                    Some(v) if !matches!(v, Value::Void) => v.to_display(),
+                    _ => String::new(),
+                };
+                let head = Self::error_head(&nm, &m);
+                let ctor_name = ctor.map(|c| match &vals[c as usize] {
+                    Value::Fn(cl) => self
+                        .module
+                        .functions
+                        .get(cl.func as usize)
+                        .map(|f| self.frame_label(f))
+                        .unwrap_or_else(|| "<anonymous>".to_string()),
+                    _ => "<anonymous>".to_string(),
+                });
+                let text = self.format_stack_text(&head, ctor_name.as_deref());
+                self.set_obj_field(&target_v, *offset, Value::Str(text))?;
+            }
             Op::IsError(v) => {
                 // T0 builtin Error identity: the Error shape is the
                 // prototype stand-in (all Error constructors share it).
@@ -4880,6 +5071,8 @@ mod tests {
                 fields: vec![("v".into(), anagama_tir::Ty::Null)],
             }],
             functions: vec![],
+            file: None,
+            is_module: false,
         };
         let present = decode_json("{\"v\":null}", 0, &module).unwrap();
         let Value::Obj { fields, .. } = &present else {
@@ -5821,6 +6014,8 @@ mod fuzz_tests {
                 slots: 0,
                 rest: None,
             }],
+            file: None,
+            is_module: false,
         }
     }
 
