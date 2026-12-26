@@ -8,10 +8,12 @@
 //! Reports sanitize untrusted fields (package names, specifiers, paths,
 //! reasons) so a hostile package.json cannot forge extra output lines.
 
-use crate::types::{PromotionAttempt, TYPESCRIPT_VERSION, package_name, promotion_attempt_for};
+use crate::types::{
+    PromotionAttempt, TYPESCRIPT_VERSION, apply_external_types, package_name, promotion_attempt_for,
+};
 use crate::{Mode, Resolved, resolve, split_package_spec};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 /// Ladder class used in coverage reports. `S`/`G` are promoted rungs, `D`
@@ -142,7 +144,7 @@ pub fn attempt_promotion(r: &Resolved, types: &Path) -> PromotionOutcome {
             };
         }
     };
-    let outcome = anagama_syntax::parse_source(&src);
+    let mut outcome = anagama_syntax::parse_source(&src);
     let hard: Vec<&String> = outcome
         .errors
         .iter()
@@ -154,6 +156,15 @@ pub fn attempt_promotion(r: &Resolved, types: &Path) -> PromotionOutcome {
             reason: format!("parse: {}", hard[0]),
         };
     }
+    let applied = match apply_external_types(&mut outcome.module, types) {
+        Ok(a) => a,
+        Err(e) => {
+            return PromotionOutcome::StayDynamic {
+                code: StayCode::InvalidTypesConfig,
+                reason: e,
+            };
+        }
+    };
     let placements = anagama_seal::classify(&outcome.module);
     if placements
         .iter()
@@ -164,10 +175,20 @@ pub fn attempt_promotion(r: &Resolved, types: &Path) -> PromotionOutcome {
             .filter(|p| p.rung == anagama_seal::Rung::Dynamic)
             .map(|p| p.function.as_str())
             .collect();
+        let skipped: Vec<String> = applied
+            .skipped
+            .iter()
+            .map(|(n, why)| format!("{n}: {why}"))
+            .collect();
+        let suffix = if skipped.is_empty() {
+            String::new()
+        } else {
+            format!("; external declarations skipped [{}]", skipped.join(", "))
+        };
         return PromotionOutcome::StayDynamic {
             code: StayCode::DynamicFunctions,
             reason: format!(
-                "implicit types in entry (dynamic rung): {}",
+                "implicit types in entry (dynamic rung): {}{suffix}",
                 dyn_fns.join(",")
             ),
         };
@@ -209,6 +230,12 @@ pub struct CoverageEntry {
     pub executed: Option<PromotionOutcome>,
     /// Recorded decision for this route.
     pub decision: DecisionCode,
+    /// Distance from the requested root (0 for root routes).
+    pub depth: usize,
+    /// Package that pulled this route in during graph traversal.
+    pub via: Option<String>,
+    /// Dependency package names declared by this package.
+    pub dependencies: Vec<String>,
 }
 
 fn decision_for_attempt(
@@ -230,6 +257,79 @@ fn decision_for_attempt(
     }
 }
 
+fn evaluate_route(
+    spec: &str,
+    from_file: &Path,
+    mode: Mode,
+    custom_conditions: &[&str],
+) -> CoverageEntry {
+    match resolve(spec, from_file, mode, custom_conditions) {
+        Ok(r) => {
+            let (spec_pkg, subpath) = split_package_spec(spec);
+            let pkg = package_name(&r).or(Some(spec_pkg));
+            match promotion_attempt_for(&r, &subpath, mode, custom_conditions, TYPESCRIPT_VERSION) {
+                Ok(promotion) => {
+                    let types = match &promotion {
+                        PromotionAttempt::Ready { types } => Some(types.clone()),
+                        _ => None,
+                    };
+                    let executed = types.as_ref().map(|tp| attempt_promotion(&r, tp));
+                    let decision = decision_for_attempt(&promotion, &executed);
+                    CoverageEntry {
+                        spec: spec.to_string(),
+                        package: pkg,
+                        route: spec.to_string(),
+                        resolved: Some(r),
+                        error: None,
+                        types,
+                        promotion,
+                        executed,
+                        decision,
+                        depth: 0,
+                        via: None,
+                        dependencies: Vec::new(),
+                    }
+                }
+                Err(e) => {
+                    let path = match &e {
+                        crate::ResolveError::InvalidConfig { path, .. } => path.clone(),
+                        _ => r.path.clone(),
+                    };
+                    let msg = e.to_string();
+                    CoverageEntry {
+                        spec: spec.to_string(),
+                        package: pkg,
+                        route: spec.to_string(),
+                        resolved: Some(r),
+                        error: Some(msg.clone()),
+                        types: None,
+                        promotion: PromotionAttempt::InvalidConfig { path, msg },
+                        executed: None,
+                        decision: DecisionCode::StayDynamic(StayCode::InvalidTypesConfig),
+                        depth: 0,
+                        via: None,
+                        dependencies: Vec::new(),
+                    }
+                }
+            }
+        }
+        Err(e) => CoverageEntry {
+            spec: spec.to_string(),
+            package: None,
+            route: spec.to_string(),
+            resolved: None,
+            error: Some(e.to_string()),
+            types: None,
+            promotion: PromotionAttempt::NoTypes,
+            executed: None,
+            decision: DecisionCode::Unresolved,
+            depth: 0,
+            via: None,
+            dependencies: Vec::new(),
+        },
+    }
+}
+
 /// Resolve a list of specifiers, discover types per route/subpath, execute
 /// promotion attempts and record a coded decision for each route.
 pub fn coverage_report(
@@ -240,71 +340,334 @@ pub fn coverage_report(
 ) -> Vec<CoverageEntry> {
     specs
         .iter()
-        .map(
-            |spec| match resolve(spec, from_file, mode, custom_conditions) {
-                Ok(r) => {
-                    let (spec_pkg, subpath) = split_package_spec(spec);
-                    let pkg = package_name(&r).or(Some(spec_pkg));
-                    match promotion_attempt_for(
-                        &r,
-                        &subpath,
-                        mode,
-                        custom_conditions,
-                        TYPESCRIPT_VERSION,
-                    ) {
-                        Ok(promotion) => {
-                            let types = match &promotion {
-                                PromotionAttempt::Ready { types } => Some(types.clone()),
-                                _ => None,
-                            };
-                            let executed = types.as_ref().map(|tp| attempt_promotion(&r, tp));
-                            let decision = decision_for_attempt(&promotion, &executed);
-                            CoverageEntry {
-                                spec: (*spec).to_string(),
-                                package: pkg,
-                                route: (*spec).to_string(),
-                                resolved: Some(r),
-                                error: None,
-                                types,
-                                promotion,
-                                executed,
-                                decision,
+        .map(|spec| evaluate_route(spec, from_file, mode, custom_conditions))
+        .collect()
+}
+
+/// One dependency edge in the walked package graph.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GraphEdge {
+    pub from: String,
+    pub to: String,
+}
+
+/// Result of walking a route's transitive dependency graph.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CoverageGraph {
+    pub entries: Vec<CoverageEntry>,
+    /// Entry indices for the requested root specifiers.
+    pub roots: Vec<usize>,
+    pub edges: Vec<GraphEdge>,
+}
+
+fn package_key(r: &Resolved) -> PathBuf {
+    r.package_json.clone().unwrap_or_else(|| r.path.clone())
+}
+
+/// Runtime dependency names declared by a resolved package.
+/// `optionalDependencies` are included and flagged; malformed dependency
+/// metadata is an explicit `InvalidConfig` error.
+fn package_dependencies(entry: &CoverageEntry) -> Result<Vec<(String, bool)>, crate::ResolveError> {
+    let Some(r) = &entry.resolved else {
+        return Ok(Vec::new());
+    };
+    let Some(pj) = &r.package_json else {
+        return Ok(Vec::new());
+    };
+    let Some(v) = crate::read_json(pj) else {
+        return Err(crate::ResolveError::InvalidConfig {
+            path: pj.clone(),
+            msg: "unparsable package.json".into(),
+        });
+    };
+    let mut out: Vec<(String, bool)> = Vec::new();
+    for (field, optional) in [("dependencies", false), ("optionalDependencies", true)] {
+        let Some(val) = v.get(field) else {
+            continue;
+        };
+        let Some(map) = val.as_object() else {
+            return Err(crate::ResolveError::InvalidConfig {
+                path: pj.clone(),
+                msg: format!("{field} must be an object"),
+            });
+        };
+        for (name, req) in map {
+            if !req.is_string() {
+                return Err(crate::ResolveError::InvalidConfig {
+                    path: pj.clone(),
+                    msg: format!("{field}.{name} must be a string"),
+                });
+            }
+            if !out.iter().any(|(n, _)| n == name) {
+                out.push((name.clone(), optional));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn unresolved_entry(spec: &str, error: String) -> CoverageEntry {
+    CoverageEntry {
+        spec: spec.to_string(),
+        package: Some(spec.to_string()),
+        route: spec.to_string(),
+        resolved: None,
+        error: Some(error),
+        types: None,
+        promotion: PromotionAttempt::NoTypes,
+        executed: None,
+        decision: DecisionCode::Unresolved,
+        depth: 0,
+        via: None,
+        dependencies: Vec::new(),
+    }
+}
+
+struct PendingRoute {
+    spec: String,
+    from_file: PathBuf,
+    depth: usize,
+    via: Option<String>,
+    root: bool,
+}
+
+/// Resolve root specifiers, then walk each package's `dependencies` /
+/// `optionalDependencies` transitively. Cycles and shared deps are visited
+/// once; unresolved non-optional deps are recorded as `Unresolved` entries so
+/// graph propagation stays conservative.
+pub fn coverage_graph(
+    specs: &[&str],
+    from_file: &Path,
+    mode: Mode,
+    custom_conditions: &[&str],
+) -> CoverageGraph {
+    let mut graph = CoverageGraph {
+        entries: Vec::new(),
+        roots: Vec::new(),
+        edges: Vec::new(),
+    };
+    let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut unresolved_seen: BTreeSet<String> = BTreeSet::new();
+    let mut queue: VecDeque<PendingRoute> = specs
+        .iter()
+        .map(|spec| PendingRoute {
+            spec: (*spec).to_string(),
+            from_file: from_file.to_path_buf(),
+            depth: 0,
+            via: None,
+            root: true,
+        })
+        .collect();
+    while let Some(p) = queue.pop_front() {
+        let mut entry = evaluate_route(&p.spec, &p.from_file, mode, custom_conditions);
+        entry.depth = p.depth;
+        entry.via = p.via.clone();
+        if p.root
+            && let Some(r) = &entry.resolved
+        {
+            seen.insert(package_key(r));
+        }
+        match package_dependencies(&entry) {
+            Ok(deps) => {
+                entry.dependencies = deps.iter().map(|(n, _)| n.clone()).collect();
+                let idx = graph.entries.len();
+                graph.entries.push(entry);
+                if p.root {
+                    graph.roots.push(idx);
+                }
+                let Some(r) = &graph.entries[idx].resolved else {
+                    continue;
+                };
+                let from_path = r.path.clone();
+                let from_label = graph.entries[idx]
+                    .package
+                    .clone()
+                    .unwrap_or_else(|| p.spec.clone());
+                for (dep, optional) in deps {
+                    match resolve(&dep, &from_path, mode, custom_conditions) {
+                        Ok(r) => {
+                            let to = package_name(&r).unwrap_or_else(|| dep.clone());
+                            graph.edges.push(GraphEdge {
+                                from: from_label.clone(),
+                                to,
+                            });
+                            let key = package_key(&r);
+                            if seen.insert(key) {
+                                queue.push_back(PendingRoute {
+                                    spec: dep,
+                                    from_file: from_path.clone(),
+                                    depth: p.depth + 1,
+                                    via: Some(from_label.clone()),
+                                    root: false,
+                                });
                             }
                         }
                         Err(e) => {
-                            let path = match &e {
-                                crate::ResolveError::InvalidConfig { path, .. } => path.clone(),
-                                _ => r.path.clone(),
-                            };
-                            let msg = e.to_string();
-                            CoverageEntry {
-                                spec: (*spec).to_string(),
-                                package: pkg,
-                                route: (*spec).to_string(),
-                                resolved: Some(r),
-                                error: Some(msg.clone()),
-                                types: None,
-                                promotion: PromotionAttempt::InvalidConfig { path, msg },
-                                executed: None,
-                                decision: DecisionCode::StayDynamic(StayCode::InvalidTypesConfig),
+                            if optional {
+                                continue;
+                            }
+                            graph.edges.push(GraphEdge {
+                                from: from_label.clone(),
+                                to: dep.clone(),
+                            });
+                            if unresolved_seen.insert(dep.clone()) {
+                                let mut u = unresolved_entry(&dep, e.to_string());
+                                u.depth = p.depth + 1;
+                                u.via = Some(from_label.clone());
+                                graph.entries.push(u);
                             }
                         }
                     }
                 }
-                Err(e) => CoverageEntry {
-                    spec: (*spec).to_string(),
-                    package: None,
-                    route: (*spec).to_string(),
-                    resolved: None,
-                    error: Some(e.to_string()),
-                    types: None,
-                    promotion: PromotionAttempt::NoTypes,
-                    executed: None,
-                    decision: DecisionCode::Unresolved,
-                },
-            },
-        )
-        .collect()
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                let path = match &e {
+                    crate::ResolveError::InvalidConfig { path, .. } => path.clone(),
+                    _ => entry
+                        .resolved
+                        .as_ref()
+                        .map(|r| r.path.clone())
+                        .unwrap_or_default(),
+                };
+                entry.error = Some(msg.clone());
+                entry.types = None;
+                entry.promotion = PromotionAttempt::InvalidConfig { path, msg };
+                entry.executed = None;
+                entry.decision = DecisionCode::StayDynamic(StayCode::InvalidTypesConfig);
+                let idx = graph.entries.len();
+                graph.entries.push(entry);
+                if p.root {
+                    graph.roots.push(idx);
+                }
+            }
+        }
+    }
+    graph
+}
+
+/// Package-level propagated classification for a walked graph. `effective` is
+/// the lowest rung across the package and every transitively reachable
+/// dependency, so a promotion only propagates upward through the whole graph.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GraphPackageClass {
+    pub package: String,
+    pub own: Class,
+    pub effective: Class,
+    pub dependencies: Vec<(String, Class)>,
+}
+
+/// Compute per-package own and propagated (transitive-minimum) classes.
+pub fn classify_graph(graph: &CoverageGraph) -> Vec<GraphPackageClass> {
+    let mut own: BTreeMap<String, Class> = BTreeMap::new();
+    let mut deps_map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for e in &graph.entries {
+        let name = e.package.clone().unwrap_or_else(|| format!("<{}>", e.spec));
+        let c = e.decision.class();
+        own.entry(name.clone())
+            .and_modify(|old| {
+                if c.rank() < old.rank() {
+                    *old = c;
+                }
+            })
+            .or_insert(c);
+        deps_map.entry(name).or_default();
+    }
+    for edge in &graph.edges {
+        deps_map
+            .entry(edge.from.clone())
+            .or_default()
+            .insert(edge.to.clone());
+    }
+    let mut out = Vec::new();
+    for (name, own_class) in &own {
+        let mut effective = *own_class;
+        let mut stack = vec![name.clone()];
+        let mut visited = BTreeSet::new();
+        while let Some(cur) = stack.pop() {
+            if !visited.insert(cur.clone()) {
+                continue;
+            }
+            if let Some(c) = own.get(&cur) {
+                if c.rank() < effective.rank() {
+                    effective = *c;
+                }
+            } else if Class::Dynamic.rank() < effective.rank() {
+                effective = Class::Dynamic;
+            }
+            if let Some(ds) = deps_map.get(&cur) {
+                for d in ds {
+                    stack.push(d.clone());
+                }
+            }
+        }
+        let dependencies: Vec<(String, Class)> = deps_map
+            .get(name)
+            .map(|ds| {
+                ds.iter()
+                    .map(|d| (d.clone(), own.get(d).copied().unwrap_or(Class::Dynamic)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.push(GraphPackageClass {
+            package: name.clone(),
+            own: *own_class,
+            effective,
+            dependencies,
+        });
+    }
+    out
+}
+
+pub fn render_graph_classes(classes: &[GraphPackageClass]) -> String {
+    let mut s = String::from("anagama graph classification\n");
+    for c in classes {
+        let deps: Vec<String> = c
+            .dependencies
+            .iter()
+            .map(|(n, cl)| format!("{}={}", sanitize_field(n), cl.label()))
+            .collect();
+        s.push_str(&format!(
+            "{}: own={} effective={} deps={}\n",
+            sanitize_field(&c.package),
+            c.own.label(),
+            c.effective.label(),
+            deps.join(",")
+        ));
+    }
+    s
+}
+
+pub fn render_graph(graph: &CoverageGraph) -> String {
+    let mut s =
+        String::from("anagama dependency graph (promotion decisions recorded; compile-only)\n");
+    for (i, e) in graph.entries.iter().enumerate() {
+        let via = e
+            .via
+            .as_deref()
+            .map(sanitize_field)
+            .unwrap_or_else(|| "-".into());
+        let deps: Vec<String> = e.dependencies.iter().map(|d| sanitize_field(d)).collect();
+        let pkg = e.package.as_deref().map(sanitize_field).unwrap_or_default();
+        s.push_str(&format!(
+            "[{i}] depth={} via={} package={} route={} decision={} class={} deps={}\n",
+            e.depth,
+            via,
+            pkg,
+            sanitize_field(&e.route),
+            e.decision.as_str(),
+            e.decision.class().label(),
+            deps.join(",")
+        ));
+    }
+    for edge in &graph.edges {
+        s.push_str(&format!(
+            "edge {} -> {}\n",
+            sanitize_field(&edge.from),
+            sanitize_field(&edge.to)
+        ));
+    }
+    s
 }
 
 /// Escape control characters so untrusted fields stay on one report line.
@@ -586,7 +949,7 @@ mod promotion_tests {
         );
         t.w(
             "node_modules/pkg/index.d.ts",
-            "declare function dbl(x: number): number;",
+            "declare function other(x: number): number;",
         );
         let cov = coverage_report(&["pkg"], &t.from(), Mode::Require, &[]);
         match &cov[0].executed {
@@ -605,6 +968,54 @@ mod promotion_tests {
             text.contains("decision=stay-dynamic:dynamic-functions"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn external_declarations_promote_untyped_esm_entry() {
+        let t = Tree::new("promo3");
+        t.w(
+            "node_modules/pkg/package.json",
+            r#"{"name":"pkg","type":"module","main":"index.js","types":"index.d.ts"}"#,
+        );
+        t.w(
+            "node_modules/pkg/index.js",
+            "export function dbl(x) { return x * 2; }\n",
+        );
+        t.w(
+            "node_modules/pkg/index.d.ts",
+            "export declare function dbl(x: number): number;",
+        );
+        let cov = coverage_report(&["pkg"], &t.from(), Mode::Require, &[]);
+        assert_eq!(cov[0].decision, DecisionCode::PromotedG, "{:?}", cov[0]);
+        match &cov[0].executed {
+            Some(PromotionOutcome::Promoted { sealed_fns, .. }) => assert!(*sealed_fns >= 1),
+            other => panic!("expected Promoted, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn malformed_external_declaration_is_explicit() {
+        let t = Tree::new("promo4");
+        t.w(
+            "node_modules/pkg/package.json",
+            r#"{"name":"pkg","type":"module","main":"index.js","types":"index.d.ts"}"#,
+        );
+        t.w(
+            "node_modules/pkg/index.js",
+            "export function dbl(x) { return x * 2; }\n",
+        );
+        t.w(
+            "node_modules/pkg/index.d.ts",
+            "export declare function dbl(x: number): ;",
+        );
+        let cov = coverage_report(&["pkg"], &t.from(), Mode::Require, &[]);
+        match &cov[0].executed {
+            Some(PromotionOutcome::StayDynamic { code, reason }) => {
+                assert_eq!(*code, StayCode::InvalidTypesConfig);
+                assert!(reason.contains("malformed declaration"), "{reason}");
+            }
+            other => panic!("expected StayDynamic, got {other:?}"),
+        }
     }
 
     #[test]

@@ -15,8 +15,10 @@
 use crate::{
     Format, Mode, ResolveError, Resolved, active_conditions, is_file, read_json, resolve_target,
 };
+use anagama_syntax::{SyntaxModule, TyExpr};
 use serde_json::Value as Json;
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
 /// TypeScript version used for `typesVersions` range selection when the
@@ -673,6 +675,373 @@ pub fn package_name(r: &Resolved) -> Option<String> {
         .map(|n| n.to_string_lossy().into_owned())
 }
 
+/// A function signature extracted from an external `.d.ts` file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExternalFunction {
+    pub params: Vec<TyExpr>,
+    pub ret: TyExpr,
+}
+
+/// Supported declaration surface of a `.d.ts` file. Declarations that use
+/// unsupported type shapes are recorded in `skipped` rather than guessed.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ExternalTypes {
+    pub functions: BTreeMap<String, ExternalFunction>,
+    pub skipped: Vec<(String, String)>,
+}
+
+/// Record of which parsed module functions received external types.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AppliedExternalTypes {
+    pub functions: Vec<String>,
+    pub skipped: Vec<(String, String)>,
+}
+
+fn is_ident_start(c: char) -> bool {
+    c.is_ascii_alphabetic() || c == '_' || c == '$'
+}
+
+fn is_ident_continue(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || c == '$'
+}
+
+fn strip_ts_comments(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+            i += 2;
+            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                if chars[i] == '\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            i = (i + 2).min(chars.len());
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
+fn depth_delta(c: char, depth: &mut i32) {
+    match c {
+        '(' | '[' | '{' | '<' => *depth += 1,
+        ')' | ']' | '}' => *depth -= 1,
+        c if c == '>' && *depth > 0 => *depth -= 1,
+        _ => {}
+    }
+}
+
+fn split_top_level(s: &str, sep: char) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut cur = String::new();
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == sep && depth == 0 {
+            out.push(cur.trim().to_string());
+            cur.clear();
+            i += 1;
+            continue;
+        }
+        depth_delta(c, &mut depth);
+        cur.push(c);
+        i += 1;
+    }
+    out.push(cur.trim().to_string());
+    out
+}
+
+fn find_top_level_colon(s: &str) -> Option<usize> {
+    let mut depth = 0i32;
+    for (i, c) in s.char_indices() {
+        if c == ':' && depth == 0 {
+            return Some(i);
+        }
+        depth_delta(c, &mut depth);
+    }
+    None
+}
+
+fn has_top_level_arrow(s: &str) -> bool {
+    let chars: Vec<char> = s.chars().collect();
+    let mut depth = 0i32;
+    let mut i = 0;
+    while i + 1 < chars.len() {
+        let c = chars[i];
+        if depth == 0 && c == '=' && chars[i + 1] == '>' {
+            return true;
+        }
+        depth_delta(c, &mut depth);
+        i += 1;
+    }
+    false
+}
+
+fn parse_ts_type(raw: &str) -> Result<TyExpr, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err("unsupported type: empty".into());
+    }
+    if has_top_level_arrow(s) {
+        return Err(format!("unsupported type: {s}"));
+    }
+    let parts = split_top_level(s, '|');
+    if parts.len() > 1 {
+        let mut ts = Vec::with_capacity(parts.len());
+        for p in parts {
+            ts.push(parse_ts_type(&p)?);
+        }
+        return Ok(TyExpr::Union(ts));
+    }
+    if let Some(inner) = s.strip_prefix("readonly ").map(str::trim) {
+        return parse_ts_type(inner);
+    }
+    if let Some(inner) = s.strip_suffix("[]") {
+        return Ok(TyExpr::Arr(Box::new(parse_ts_type(inner)?)));
+    }
+    if let Some(inner) = s
+        .strip_prefix("Array<")
+        .or_else(|| s.strip_prefix("ReadonlyArray<"))
+        .and_then(|x| x.strip_suffix('>'))
+    {
+        return Ok(TyExpr::Arr(Box::new(parse_ts_type(inner)?)));
+    }
+    if s.starts_with('{') && s.ends_with('}') {
+        let inner = &s[1..s.len() - 1];
+        let mut fields = Vec::new();
+        for part in split_top_level(inner, ';') {
+            for f in split_top_level(&part, ',') {
+                let f = f.trim();
+                if f.is_empty() {
+                    continue;
+                }
+                let Some((name, ty)) = find_top_level_colon(f).map(|i| (&f[..i], &f[i + 1..]))
+                else {
+                    return Err(format!("unsupported type: {s}"));
+                };
+                let name = name.trim().trim_end_matches('?').trim().to_string();
+                if name.is_empty() {
+                    return Err(format!("unsupported type: {s}"));
+                }
+                fields.push((name, parse_ts_type(ty)?));
+            }
+        }
+        return Ok(TyExpr::Obj(fields));
+    }
+    if (s.starts_with('"') && s.ends_with('"') && s.len() >= 2)
+        || (s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2)
+    {
+        return Ok(TyExpr::Literal(s[1..s.len() - 1].to_string()));
+    }
+    match s {
+        "number" => Ok(TyExpr::Num),
+        "string" => Ok(TyExpr::Str),
+        "boolean" | "bool" => Ok(TyExpr::Bool),
+        "void" => Ok(TyExpr::Void),
+        "any" => Ok(TyExpr::Any),
+        _ => Err(format!("unsupported type: {s}")),
+    }
+}
+
+fn parse_signature(params_str: &str, ret_str: &str) -> Result<ExternalFunction, String> {
+    let mut params = Vec::new();
+    for part in split_top_level(params_str, ',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let Some(colon) = find_top_level_colon(part) else {
+            return Err("malformed declaration: parameter missing type".into());
+        };
+        let name = part[..colon].trim().trim_start_matches("...");
+        if name.is_empty() {
+            return Err("malformed declaration: parameter missing name".into());
+        }
+        if part[colon + 1..].trim().is_empty() {
+            return Err("malformed declaration: parameter missing type".into());
+        }
+        params.push(parse_ts_type(&part[colon + 1..])?);
+    }
+    if ret_str.trim().is_empty() {
+        return Err("malformed declaration: missing return type".into());
+    }
+    let ret = parse_ts_type(ret_str)?;
+    Ok(ExternalFunction { params, ret })
+}
+
+fn parse_after_function(
+    chars: &[char],
+    mut i: usize,
+    out: &mut ExternalTypes,
+) -> Result<usize, String> {
+    while i < chars.len() && chars[i].is_whitespace() {
+        i += 1;
+    }
+    let name_start = i;
+    while i < chars.len() && is_ident_continue(chars[i]) {
+        i += 1;
+    }
+    if name_start == i {
+        return Ok(i);
+    }
+    let name: String = chars[name_start..i].iter().collect();
+    while i < chars.len() && chars[i].is_whitespace() {
+        i += 1;
+    }
+    if i < chars.len() && chars[i] == '<' {
+        out.skipped
+            .push((name, "unsupported type: generic function".into()));
+        return Ok(i);
+    }
+    if i >= chars.len() || chars[i] != '(' {
+        return Ok(i);
+    }
+    let mut depth = 0i32;
+    let params_start = i + 1;
+    let mut params_end = None;
+    while i < chars.len() {
+        match chars[i] {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    params_end = Some(i);
+                    i += 1;
+                    break;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let Some(params_end) = params_end else {
+        return Err(format!(
+            "malformed declaration: unterminated parameter list for {name}"
+        ));
+    };
+    while i < chars.len() && chars[i].is_whitespace() {
+        i += 1;
+    }
+    if i >= chars.len() || chars[i] != ':' {
+        return Err(format!(
+            "malformed declaration: missing return type for {name}"
+        ));
+    }
+    i += 1;
+    let ret_start = i;
+    let mut depth = 0i32;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == ';' && depth == 0 {
+            break;
+        }
+        depth_delta(c, &mut depth);
+        i += 1;
+    }
+    let ret: String = chars[ret_start..i].iter().collect();
+    let params: String = chars[params_start..params_end].iter().collect();
+    match parse_signature(&params, &ret) {
+        Ok(f) => {
+            out.functions.insert(name, f);
+        }
+        Err(e) if e.starts_with("malformed declaration") => return Err(e),
+        Err(e) => out.skipped.push((name, e)),
+    }
+    Ok(i)
+}
+
+/// Parse the supported subset of a `.d.ts` declaration file: named
+/// `declare function`/`export declare function` signatures whose parameters
+/// and return types map onto the sealed `TyExpr` surface. Unsupported type
+/// shapes are reported in `skipped`; malformed declaration syntax is an
+/// explicit error.
+pub fn parse_declarations(text: &str) -> Result<ExternalTypes, String> {
+    let clean = strip_ts_comments(text);
+    let chars: Vec<char> = clean.chars().collect();
+    let mut out = ExternalTypes::default();
+    let mut i = 0;
+    while i < chars.len() {
+        if is_ident_start(chars[i]) {
+            let start = i;
+            while i < chars.len() && is_ident_continue(chars[i]) {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            if word == "function" {
+                i = parse_after_function(&chars, i, &mut out)?;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    Ok(out)
+}
+
+/// Apply external `.d.ts` declarations to untyped functions in `module`.
+/// Only functions with a matching declaration name and arity are filled, and
+/// only missing parameter/return annotations are supplied; existing syntax
+/// annotations always win.
+pub fn apply_external_types(
+    module: &mut SyntaxModule,
+    types_path: &Path,
+) -> Result<AppliedExternalTypes, String> {
+    let text = std::fs::read_to_string(types_path).map_err(|e| {
+        format!(
+            "unreadable external declarations {}: {e}",
+            types_path.display()
+        )
+    })?;
+    let parsed = parse_declarations(&text)?;
+    let mut applied = AppliedExternalTypes {
+        functions: Vec::new(),
+        skipped: parsed.skipped.clone(),
+    };
+    for f in &mut module.functions {
+        let needs_types = f.params.iter().any(|(_, t)| t.is_none()) || f.ret.is_none();
+        if !needs_types {
+            continue;
+        }
+        let Some(decl) = parsed.functions.get(&f.name) else {
+            continue;
+        };
+        if decl.params.len() != f.params.len() {
+            applied.skipped.push((
+                f.name.clone(),
+                format!(
+                    "arity mismatch: declaration has {} params, function has {}",
+                    decl.params.len(),
+                    f.params.len()
+                ),
+            ));
+            continue;
+        }
+        for ((_, pty), dty) in f.params.iter_mut().zip(decl.params.iter()) {
+            if pty.is_none() {
+                *pty = Some(dty.clone());
+            }
+        }
+        if f.ret.is_none() {
+            f.ret = Some(decl.ret.clone());
+        }
+        applied.functions.push(f.name.clone());
+    }
+    Ok(applied)
+}
+
 #[cfg(test)]
 mod types_tests {
     use super::*;
@@ -1031,5 +1400,89 @@ mod types_tests {
         assert!(matches!(e, ResolveError::InvalidConfig { .. }), "{e:?}");
         let a = promotion_attempt(&r);
         assert!(matches!(a, PromotionAttempt::InvalidConfig { .. }), "{a:?}");
+    }
+
+    #[test]
+    fn parse_declarations_supports_supported_shapes_and_skips_unsupported() {
+        let dts = r#"
+// leading comment
+export declare function dbl(x: number): number;
+declare function join(a: string, b?: string): string;
+export declare function list(xs: number[], o: { a: number; b: string }): string | number;
+export declare function later(p: Promise<number>): number;
+export declare function generic<T>(x: T): T;
+"#;
+        let parsed = parse_declarations(dts).unwrap();
+        assert_eq!(parsed.functions["dbl"].params, vec![TyExpr::Num]);
+        assert_eq!(parsed.functions["dbl"].ret, TyExpr::Num);
+        assert_eq!(
+            parsed.functions["join"].params,
+            vec![TyExpr::Str, TyExpr::Str]
+        );
+        let list = &parsed.functions["list"];
+        assert_eq!(list.params[0], TyExpr::Arr(Box::new(TyExpr::Num)));
+        assert!(matches!(&list.params[1], TyExpr::Obj(fields) if fields.len() == 2));
+        assert!(matches!(&list.ret, TyExpr::Union(ts) if ts.len() == 2));
+        assert!(!parsed.functions.contains_key("later"));
+        assert!(!parsed.functions.contains_key("generic"));
+        let skipped: Vec<&str> = parsed.skipped.iter().map(|(n, _)| n.as_str()).collect();
+        assert!(skipped.contains(&"later"), "{skipped:?}");
+        assert!(skipped.contains(&"generic"), "{skipped:?}");
+    }
+
+    #[test]
+    fn parse_declarations_malformed_shapes_are_explicit() {
+        let missing_ret = parse_declarations("declare function f(x: number);").unwrap_err();
+        assert!(
+            missing_ret.contains("malformed declaration"),
+            "{missing_ret}"
+        );
+        let unterminated = parse_declarations("declare function f(x: number: number;").unwrap_err();
+        assert!(
+            unterminated.contains("malformed declaration"),
+            "{unterminated}"
+        );
+    }
+
+    #[test]
+    fn apply_external_types_fills_missing_and_keeps_existing() {
+        let t = Tree::new("applytypes");
+        t.w(
+            "types.d.ts",
+            "declare function dbl(x: number): number;\ndeclare function keep(x: string): string;\n",
+        );
+        let src =
+            "function dbl(x) { return x * 2; }\nfunction keep(x: string): string { return x; }\n";
+        let mut outcome = anagama_syntax::parse_source(src);
+        let applied =
+            apply_external_types(&mut outcome.module, &t.root.join("types.d.ts")).unwrap();
+        assert_eq!(applied.functions, vec!["dbl"]);
+        let dbl = outcome
+            .module
+            .functions
+            .iter()
+            .find(|f| f.name == "dbl")
+            .unwrap();
+        assert_eq!(dbl.params[0].1, Some(TyExpr::Num));
+        assert_eq!(dbl.ret, Some(TyExpr::Num));
+        let keep = outcome
+            .module
+            .functions
+            .iter()
+            .find(|f| f.name == "keep")
+            .unwrap();
+        assert_eq!(keep.params[0].1, Some(TyExpr::Str));
+
+        let arity = Tree::new("applyarity");
+        arity.w(
+            "types.d.ts",
+            "declare function dbl(x: number, y: number): number;\n",
+        );
+        let mut outcome2 = anagama_syntax::parse_source("function dbl(x) { return x; }\n");
+        let applied2 =
+            apply_external_types(&mut outcome2.module, &arity.root.join("types.d.ts")).unwrap();
+        assert!(applied2.functions.is_empty());
+        assert_eq!(applied2.skipped.len(), 1);
+        assert!(applied2.skipped[0].1.contains("arity mismatch"));
     }
 }

@@ -2,9 +2,10 @@
 //! discovery, typesVersions and D->S promotion decision recording (ADR-51).
 
 use anagama_npm::{
-    Class, DecisionCode, Mode, PromotionAttempt, PromotionOutcome, StayCode, classify_packages,
-    coverage_report, discover_types_for, discover_types_with_version, render_classification,
-    render_coverage, resolve,
+    Class, DecisionCode, Mode, PromotionAttempt, PromotionOutcome, StayCode, classify_graph,
+    classify_packages, coverage_graph, coverage_report, discover_types_for,
+    discover_types_with_version, render_classification, render_coverage, render_graph,
+    render_graph_classes, resolve,
 };
 use std::path::PathBuf;
 
@@ -105,6 +106,7 @@ fn promotion_decisions_are_recorded_per_route_and_classified() {
         "sealed-pkg",
         "guarded-pkg",
         "untyped-pkg",
+        "untyped-dynamic-pkg",
         "json-pkg",
         "missing-pkg",
     ];
@@ -112,15 +114,16 @@ fn promotion_decisions_are_recorded_per_route_and_classified() {
     assert_eq!(cov.len(), specs.len());
     assert_eq!(cov[0].decision, DecisionCode::PromotedS);
     assert_eq!(cov[1].decision, DecisionCode::PromotedG);
+    assert_eq!(cov[2].decision, DecisionCode::PromotedG);
     assert_eq!(
-        cov[2].decision,
+        cov[3].decision,
         DecisionCode::StayDynamic(StayCode::DynamicFunctions)
     );
     assert_eq!(
-        cov[3].decision,
+        cov[4].decision,
         DecisionCode::NotPromotable(StayCode::JsonModule)
     );
-    assert_eq!(cov[4].decision, DecisionCode::Unresolved);
+    assert_eq!(cov[5].decision, DecisionCode::Unresolved);
 
     match &cov[0].executed {
         Some(PromotionOutcome::Promoted { class, .. }) => assert_eq!(*class, Class::Sealed),
@@ -135,13 +138,20 @@ fn promotion_decisions_are_recorded_per_route_and_classified() {
     let guarded = classes.iter().find(|c| c.package == "guarded-pkg").unwrap();
     assert_eq!(guarded.class(), Class::Guarded);
     let untyped = classes.iter().find(|c| c.package == "untyped-pkg").unwrap();
-    assert_eq!(untyped.class(), Class::Dynamic);
-    assert_eq!(untyped.tally.dynamic, 1);
+    assert_eq!(untyped.class(), Class::Guarded);
+    assert_eq!(untyped.tally.guarded, 1);
+    let untyped_dyn = classes
+        .iter()
+        .find(|c| c.package == "untyped-dynamic-pkg")
+        .unwrap();
+    assert_eq!(untyped_dyn.class(), Class::Dynamic);
+    assert_eq!(untyped_dyn.tally.dynamic, 1);
 
     let report = render_classification(&classes);
     assert!(report.contains("sealed-pkg: class=S"), "{report}");
     assert!(report.contains("guarded-pkg: class=G"), "{report}");
-    assert!(report.contains("untyped-pkg: class=D"), "{report}");
+    assert!(report.contains("untyped-pkg: class=G"), "{report}");
+    assert!(report.contains("untyped-dynamic-pkg: class=D"), "{report}");
 
     let text = render_coverage(&cov);
     assert!(
@@ -171,4 +181,160 @@ fn report_output_is_sanitized() {
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines.len(), 2, "{text}");
     let _ = PromotionAttempt::NoTypes;
+}
+
+#[test]
+fn graph_walks_transitive_dependencies_and_consumes_at_types() {
+    let from = from("graph");
+    let graph = coverage_graph(&["app-pkg"], &from, Mode::Require, &[]);
+    let entry = |name: &str| {
+        graph
+            .entries
+            .iter()
+            .find(|e| e.package.as_deref() == Some(name))
+            .unwrap_or_else(|| panic!("missing package {name}: {graph:?}"))
+    };
+
+    let app = entry("app-pkg");
+    assert_eq!(app.depth, 0);
+    assert_eq!(app.decision, DecisionCode::PromotedG);
+    assert_eq!(
+        app.dependencies,
+        vec!["mid-pkg", "cycle-pkg", "absent-optional"]
+    );
+
+    let mid = entry("mid-pkg");
+    assert_eq!(mid.depth, 1);
+    assert_eq!(mid.via.as_deref(), Some("app-pkg"));
+    assert_eq!(mid.decision, DecisionCode::PromotedG);
+    match &mid.promotion {
+        PromotionAttempt::Ready { types } => {
+            assert!(types.ends_with("@types/mid-pkg/index.d.ts"), "{types:?}");
+        }
+        other => panic!("expected @types declaration, got {other:?}"),
+    }
+
+    let leaf = entry("leaf-pkg");
+    assert_eq!(leaf.depth, 2);
+    assert_eq!(leaf.via.as_deref(), Some("mid-pkg"));
+    assert_eq!(leaf.decision, DecisionCode::PromotedG);
+
+    let cycle = entry("cycle-pkg");
+    assert_eq!(cycle.depth, 1);
+    assert_eq!(cycle.decision, DecisionCode::PromotedG);
+
+    // Cycles and diamonds visit each package once.
+    assert_eq!(
+        graph
+            .entries
+            .iter()
+            .filter(|e| e.package.as_deref() == Some("mid-pkg"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        graph
+            .entries
+            .iter()
+            .filter(|e| e.package.as_deref() == Some("leaf-pkg"))
+            .count(),
+        1
+    );
+    assert!(
+        graph
+            .edges
+            .iter()
+            .any(|e| e.from == "leaf-pkg" && e.to == "mid-pkg"),
+        "{:?}",
+        graph.edges
+    );
+    assert!(
+        graph
+            .edges
+            .iter()
+            .any(|e| e.from == "cycle-pkg" && e.to == "app-pkg"),
+        "{:?}",
+        graph.edges
+    );
+    // A missing optional dependency is tolerated, not an unresolved blocker.
+    assert!(!graph.entries.iter().any(|e| e.spec == "absent-optional"));
+
+    let classes = classify_graph(&graph);
+    let app_class = classes.iter().find(|c| c.package == "app-pkg").unwrap();
+    assert_eq!(app_class.own, Class::Guarded);
+    assert_eq!(app_class.effective, Class::Guarded);
+
+    let text = render_graph(&graph);
+    assert!(text.contains("package=app-pkg route=app-pkg"), "{text}");
+    assert!(text.contains("edge mid-pkg -> leaf-pkg"), "{text}");
+    assert!(
+        text.contains("deps=mid-pkg,cycle-pkg,absent-optional"),
+        "{text}"
+    );
+    let classes_text = render_graph_classes(&classes);
+    assert!(
+        classes_text.contains("app-pkg: own=G effective=G"),
+        "{classes_text}"
+    );
+}
+
+#[test]
+fn graph_propagates_guarded_and_unresolved_classes() {
+    let from = from("graph");
+    let graph = coverage_graph(&["guard-user", "broken-dep-pkg"], &from, Mode::Require, &[]);
+    let classes = classify_graph(&graph);
+    let class = |name: &str| {
+        classes
+            .iter()
+            .find(|c| c.package == name)
+            .unwrap_or_else(|| panic!("missing class {name}: {classes:?}"))
+    };
+
+    let guard = class("guard-pkg");
+    assert_eq!(guard.own, Class::Guarded);
+    let guard_user = class("guard-user");
+    assert_eq!(guard_user.own, Class::Sealed);
+    assert_eq!(guard_user.effective, Class::Guarded);
+
+    let broken = class("broken-dep-pkg");
+    assert_eq!(broken.own, Class::Guarded);
+    assert_eq!(broken.effective, Class::Dynamic);
+    let absent = graph
+        .entries
+        .iter()
+        .find(|e| e.spec == "absent-pkg")
+        .expect("unresolved dependency entry");
+    assert_eq!(absent.decision, DecisionCode::Unresolved);
+    assert_eq!(absent.via.as_deref(), Some("broken-dep-pkg"));
+    assert_eq!(absent.depth, 1);
+
+    let text = render_graph_classes(&classes);
+    assert!(text.contains("guard-user: own=S effective=G"), "{text}");
+    assert!(text.contains("broken-dep-pkg: own=G effective=D"), "{text}");
+}
+
+#[test]
+fn graph_malformed_dependency_config_is_explicit() {
+    let from = from("graph");
+    let graph = coverage_graph(&["bad-deps-pkg"], &from, Mode::Require, &[]);
+    assert_eq!(graph.entries.len(), 1);
+    let e = &graph.entries[0];
+    assert_eq!(
+        e.decision,
+        DecisionCode::StayDynamic(StayCode::InvalidTypesConfig)
+    );
+    assert!(
+        e.error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("dependencies must be an object"),
+        "{:?}",
+        e.error
+    );
+    assert!(matches!(
+        e.promotion,
+        PromotionAttempt::InvalidConfig { .. }
+    ));
+    assert!(e.executed.is_none());
+    assert!(e.dependencies.is_empty());
 }

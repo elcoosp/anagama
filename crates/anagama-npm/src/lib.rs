@@ -1076,11 +1076,13 @@ mod promote;
 mod types;
 
 pub use promote::{
-    Class, ClassTally, CoverageEntry, DecisionCode, PackageClass, PromotionDelta, PromotionOutcome,
-    StayCode, attempt_promotion, classify_packages, coverage_report, promotion_delta,
-    render_classification, render_coverage, render_delta, sanitize_field,
+    Class, ClassTally, CoverageEntry, CoverageGraph, DecisionCode, GraphEdge, GraphPackageClass,
+    PackageClass, PromotionDelta, PromotionOutcome, StayCode, attempt_promotion, classify_graph,
+    classify_packages, coverage_graph, coverage_report, promotion_delta, render_classification,
+    render_coverage, render_delta, render_graph, render_graph_classes, sanitize_field,
 };
 pub use types::{
-    PromotionAttempt, TYPESCRIPT_VERSION, discover_types, discover_types_for,
-    discover_types_with_version, package_name, promotion_attempt, promotion_attempt_for,
+    AppliedExternalTypes, ExternalFunction, ExternalTypes, PromotionAttempt, TYPESCRIPT_VERSION,
+    apply_external_types, discover_types, discover_types_for, discover_types_with_version,
+    package_name, parse_declarations, promotion_attempt, promotion_attempt_for,
 };
