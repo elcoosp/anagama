@@ -4802,34 +4802,9 @@
         "symbol-prim:false",
         "symbol-obj:false"
       ],
-      "expected_anagama": "diff",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
-      "losses": "Runs but diverges from Node in Corpus round 52: boxed primitive brand checks (String.prototype.valueOf / Number.prototype.toString) accept foreign wrappers; typed-array brand detection over boxed/TypedArray values is a D0 subset edge.",
-      "expected_anagama_output": [
-        "prim-x:true",
-        "prim-empty:true",
-        "prim-long:true",
-        "missing:false",
-        "noarg:false",
-        "num42:false",
-        "num0:false",
-        "booltrue:false",
-        "null:false",
-        "arr:false",
-        "emptyarr:false",
-        "obj:false",
-        "emptyobj:false",
-        "func:false",
-        "regexp:false",
-        "wrap-y:true",
-        "wrap-empty:true",
-        "wrap-num:true",
-        "objwrap-str:true",
-        "wrap-number-obj:true",
-        "wrap-bool-obj:true",
-        "symbol-prim:false",
-        "symbol-obj:false"
-      ]
+      "losses": "Flipped to run in D0 residual batch (boxed primitive brand checks, Date.prototype methods as first-class properties, typed-array @@toStringTag getter); probe output matches Node."
     },
     {
       "name": "is-boolean",
@@ -5053,35 +5028,9 @@
         "regexp:false",
         "date0:false"
       ],
-      "expected_anagama": "diff",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
-      "losses": "Runs but diverges from Node in Corpus round 52: boxed primitive brand checks (String.prototype.valueOf / Number.prototype.toString) accept foreign wrappers; typed-array brand detection over boxed/TypedArray values is a D0 subset edge.",
-      "expected_anagama_output": [
-        "typeof:function",
-        "uint8:false",
-        "int16:false",
-        "float64:false",
-        "uint8clamped:false",
-        "bigint64:false",
-        "buffer:false",
-        "arraybuffer:false",
-        "dataview:false",
-        "array:false",
-        "arraylike:false",
-        "object:false",
-        "emptystr:false",
-        "str:false",
-        "zero:false",
-        "num42:false",
-        "bool:false",
-        "null:false",
-        "undef:false",
-        "noarg:false",
-        "func:false",
-        "proto_fake:false",
-        "regexp:false",
-        "date0:false"
-      ]
+      "losses": "Flipped to run in D0 residual batch (boxed primitive brand checks, Date.prototype methods as first-class properties, typed-array @@toStringTag getter); probe output matches Node."
     },
     {
       "name": "is-date-object",
@@ -5116,11 +5065,9 @@
         "buffer:false",
         "getTime_result:0"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "base intrinsic for Date.prototype.getDay exists, but the property is not available."
-      ],
-      "losses": "Load-time Err: get-intrinsic looks up Date.prototype.getDay as a first-class property, which the D0 Date prototype does not expose."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Flipped to run in D0 residual batch (boxed primitive brand checks, Date.prototype methods as first-class properties, typed-array @@toStringTag getter); probe output matches Node."
     },
     {
       "name": "is-empty",
@@ -5515,49 +5462,9 @@
         "uint8:false",
         "boxed_valueOf:true"
       ],
-      "expected_anagama": "diff",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
-      "losses": "Runs but diverges from Node in Corpus round 52: boxed primitive brand checks (String.prototype.valueOf / Number.prototype.toString) accept foreign wrappers; typed-array brand detection over boxed/TypedArray values is a D0 subset edge.",
-      "expected_anagama_output": [
-        "typeof:function",
-        "num42:true",
-        "num0:true",
-        "num_negzero:true",
-        "num_nan:true",
-        "num_inf:true",
-        "num_neginf:true",
-        "num_float:true",
-        "num_max:true",
-        "boxed42:true",
-        "boxed0:true",
-        "boxed_nan:true",
-        "boxed_inf:true",
-        "obj42:true",
-        "empty:false",
-        "str42:false",
-        "noarg:false",
-        "undef:false",
-        "null:false",
-        "bool_true:false",
-        "bool_false:false",
-        "obj:false",
-        "obj_create_numproto:false",
-        "fake_tag:false",
-        "nullproto:false",
-        "array:false",
-        "array_num:false",
-        "func:false",
-        "regexp:false",
-        "date0:false",
-        "str_obj:true",
-        "bool_obj:true",
-        "bigint10:false",
-        "bigint0:false",
-        "symbol:false",
-        "buffer:false",
-        "uint8:false",
-        "boxed_valueOf:true"
-      ]
+      "losses": "Flipped to run in D0 residual batch (boxed primitive brand checks, Date.prototype methods as first-class properties, typed-array @@toStringTag getter); probe output matches Node."
     },
     {
       "name": "is-absolute-url",

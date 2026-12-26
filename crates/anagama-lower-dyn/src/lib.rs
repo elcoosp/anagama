@@ -4481,6 +4481,18 @@ struct ArrayIterSource {
     lazy: bool,
 }
 
+/// Live Map/Set backing source of an iterator object. Map and Set
+/// iterators are live: they read the backing entry list on every
+/// step, so deletions and additions between next() calls are
+/// observed (Node).
+#[derive(Clone, Copy)]
+enum LiveColl {
+    /// Map keys (kind 0), values (1), or entries (2).
+    Map { id: usize, kind: u8 },
+    /// Set values (kind 0) or entries (1).
+    Set { id: usize, kind: u8 },
+}
+
 /// Map/Set/Array iterator-object state (A3/PAH48). The iterator
 /// itself is an empty-shaped `Value::Obj` (so `Object.keys` is `[]`
 /// and `JSON.stringify` is `"{}"`); its cursor lives here, keyed by
@@ -4502,6 +4514,9 @@ struct IterState {
     /// flatMap) or the Iterator.from wrapper record; `None` for the
     /// native iterator flavors above.
     helper: Option<IterHelperSource>,
+    /// Live Map/Set source (D0 residual); `None` for snapshot
+    /// iterators and once a collection iterator has reported done.
+    live: Option<LiveColl>,
 }
 
 /// Lazy Iterator helper flavors (PAH59). `Wrap` is the object
@@ -14249,9 +14264,14 @@ impl<'m> DynVm<'m> {
         // shares the FFC5 primitive formatter. Accessors users install
         // here are reached from primitive receivers by FieldGet.
         if matches!(cl.func, 0xFFFF_FF00 | 0xFFFF_FF48 | 0xFFFF_FFC6) {
-            let vo = self.sentinel_cached(0xFFFF_FE77);
+            let (vo_code, ts_code) = match cl.func {
+                0xFFFF_FF00 => (0xFFFF_FE17u32, 0xFFFF_FE18),
+                0xFFFF_FF48 => (0xFFFF_FE19, 0xFFFF_FE1A),
+                _ => (0xFFFF_FE1B, 0xFFFF_FE1C),
+            };
+            let vo = self.sentinel_cached(vo_code);
             let _ = self.dyn_field_set(&v, "valueOf", vo);
-            let ts = self.sentinel_cached(0xFFFF_FFC5);
+            let ts = self.sentinel_cached(ts_code);
             let _ = self.dyn_field_set(&v, "toString", ts);
             if cl.func == 0xFFFF_FF00 {
                 let tls = self.sentinel_cached(0xFFFF_FD3C);
@@ -16264,14 +16284,11 @@ impl<'m> DynVm<'m> {
                 });
             }
             0xFFFF_FF1E => {
-                // Symbol.prototype.valueOf (Batch LE), shared with
-                // BigInt.prototype.valueOf: unbox Object(sym)/Object(1n).
+                // Symbol.prototype.valueOf (Batch LE): unbox
+                // Object(Symbol()) wrappers only.
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
                 if let Some(sym) = self.symbol_this(&recv) {
                     return Ok(sym);
-                }
-                if let Some(b) = self.bigint_this(&recv) {
-                    return Ok(Value::BigInt(Rc::new(b)));
                 }
                 return Err(self
                     .throw_class_str("TypeError: Symbol.prototype.valueOf called on non-Symbol"));
@@ -17377,12 +17394,14 @@ impl<'m> DynVm<'m> {
                     ));
                 };
                 let key = argv.get(1).cloned().unwrap_or(Value::Void);
-                let mut removed = false;
-                if let Some(entries) = self.map_states.get_mut(&id)
-                    && let Some(pos) = entries.iter().position(|(k, _)| same_value_zero(k, &key))
-                {
+                let removed_pos = self.map_states.get_mut(&id).and_then(|entries| {
+                    let pos = entries.iter().position(|(k, _)| same_value_zero(k, &key))?;
                     entries.remove(pos);
-                    removed = true;
+                    Some(pos)
+                });
+                let removed = removed_pos.is_some();
+                if let Some(pos) = removed_pos {
+                    self.adjust_live_iters_removed(true, id, pos, false);
                 }
                 return Ok(Value::Bool(removed));
             }
@@ -17396,6 +17415,7 @@ impl<'m> DynVm<'m> {
                 if let Some(entries) = self.map_states.get_mut(&id) {
                     entries.clear();
                 }
+                self.adjust_live_iters_removed(true, id, 0, true);
                 return Ok(Value::Void);
             }
             0xFFFF_FFF2..=0xFFFF_FFF4 => {
@@ -17407,16 +17427,12 @@ impl<'m> DynVm<'m> {
                         self.throw_class_str("TypeError: Map iterator on incompatible receiver")
                     );
                 };
-                let entries = self.map_states.get(&id).cloned().unwrap_or_default();
-                let elems: Vec<Value> = match code {
-                    0xFFFF_FFF2 => entries.into_iter().map(|(k, _)| k).collect(),
-                    0xFFFF_FFF3 => entries.into_iter().map(|(_, v)| v).collect(),
-                    _ => entries
-                        .into_iter()
-                        .map(|(k, v)| Self::arr_value(vec![k, v]))
-                        .collect(),
+                let kind = match code {
+                    0xFFFF_FFF2 => 0,
+                    0xFFFF_FFF3 => 1,
+                    _ => 2,
                 };
-                return Ok(self.new_iter(elems, IterProtoKind::Map));
+                return Ok(self.new_live_iter(IterProtoKind::Map, LiveColl::Map { id, kind }));
             }
             0xFFFF_FFF5 => {
                 // Map.forEach(cb[, thisArg]): cb(value, key, map) over the
@@ -17496,12 +17512,14 @@ impl<'m> DynVm<'m> {
                     ));
                 };
                 let val = argv.get(1).cloned().unwrap_or(Value::Void);
-                let mut removed = false;
-                if let Some(st) = self.set_states.get_mut(&id)
-                    && let Some(pos) = st.iter().position(|e| same_value_zero(e, &val))
-                {
+                let removed_pos = self.set_states.get_mut(&id).and_then(|st| {
+                    let pos = st.iter().position(|e| same_value_zero(e, &val))?;
                     st.remove(pos);
-                    removed = true;
+                    Some(pos)
+                });
+                let removed = removed_pos.is_some();
+                if let Some(pos) = removed_pos {
+                    self.adjust_live_iters_removed(false, id, pos, false);
                 }
                 return Ok(Value::Bool(removed));
             }
@@ -17515,6 +17533,7 @@ impl<'m> DynVm<'m> {
                 if let Some(st) = self.set_states.get_mut(&id) {
                     st.clear();
                 }
+                self.adjust_live_iters_removed(false, id, 0, true);
                 return Ok(Value::Void);
             }
             0xFFFF_FFFA..=0xFFFF_FFFB => {
@@ -17526,15 +17545,8 @@ impl<'m> DynVm<'m> {
                         self.throw_class_str("TypeError: Set iterator on incompatible receiver")
                     );
                 };
-                let vals = self.set_states.get(&id).cloned().unwrap_or_default();
-                let elems: Vec<Value> = if code == 0xFFFF_FFFA {
-                    vals
-                } else {
-                    vals.into_iter()
-                        .map(|v| Self::arr_value(vec![v.clone(), v]))
-                        .collect()
-                };
-                return Ok(self.new_iter(elems, IterProtoKind::Set));
+                let kind = if code == 0xFFFF_FFFA { 0 } else { 1 };
+                return Ok(self.new_live_iter(IterProtoKind::Set, LiveColl::Set { id, kind }));
             }
             0xFFFF_FFFC => {
                 // Set.forEach(cb[, thisArg]): cb(value, value, set) over the
@@ -19716,9 +19728,9 @@ impl<'m> DynVm<'m> {
                         || (0xFFFF_FE60..=0xFFFF_FE6F).contains(&cl.func)
                         || (0xFFFF_FEE2..=0xFFFF_FEEE).contains(&cl.func)
                         || (0xFFFF_FEC7..=0xFFFF_FECC).contains(&cl.func)
-                        || (0xFFFF_FE91..=0xFFFF_FE97).contains(&cl.func)
+                        || (0xFFFF_FE91..=0xFFFF_FE97).contains(&cl.func) || (0xFFFF_FE17..=0xFFFF_FE1F).contains(&cl.func)
                         || cl.func == 0xFFFF_FE75 || cl.func == 0xFFFF_FE77 || cl.func == 0xFFFF_FE30
-                        || (0xFFFF_FE91..=0xFFFF_FE97).contains(&cl.func)
+                        || (0xFFFF_FE91..=0xFFFF_FE97).contains(&cl.func) || (0xFFFF_FE17..=0xFFFF_FE1F).contains(&cl.func)
                         || cl.func == 0xFFFF_FE75 || cl.func == 0xFFFF_FE77
                         || (0xFFFF_FECD..=0xFFFF_FED0).contains(&cl.func))
                 };
@@ -19795,9 +19807,9 @@ impl<'m> DynVm<'m> {
                         || (0xFFFF_FE60..=0xFFFF_FE6F).contains(&cl.func)
                         || (0xFFFF_FEE2..=0xFFFF_FEEE).contains(&cl.func)
                         || (0xFFFF_FEC7..=0xFFFF_FECC).contains(&cl.func)
-                        || (0xFFFF_FE91..=0xFFFF_FE97).contains(&cl.func)
+                        || (0xFFFF_FE91..=0xFFFF_FE97).contains(&cl.func) || (0xFFFF_FE17..=0xFFFF_FE1F).contains(&cl.func)
                         || cl.func == 0xFFFF_FE75 || cl.func == 0xFFFF_FE77 || cl.func == 0xFFFF_FE30
-                        || (0xFFFF_FE91..=0xFFFF_FE97).contains(&cl.func)
+                        || (0xFFFF_FE91..=0xFFFF_FE97).contains(&cl.func) || (0xFFFF_FE17..=0xFFFF_FE1F).contains(&cl.func)
                         || cl.func == 0xFFFF_FE75 || cl.func == 0xFFFF_FE77
                         || (0xFFFF_FECD..=0xFFFF_FED0).contains(&cl.func))
                 };
@@ -20280,6 +20292,112 @@ impl<'m> DynVm<'m> {
                 return Ok(Value::Bool(truthy(
                     &argv.first().cloned().unwrap_or(Value::Void),
                 )));
+            }
+            0xFFFF_FE17..=0xFFFF_FE1E => {
+                // Brand-checked primitive prototype methods
+                // (Number/String/Boolean/BigInt). Each prototype owns
+                // its own sentinel so a foreign wrapper receiver throws
+                // a catchable TypeError like Node (D0 residual).
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let brand_ok = |p: &Option<Value>, want: &str| -> Option<Value> {
+                    match (p, want) {
+                        (Some(v @ Value::Num(_)), "number") => Some(v.clone()),
+                        (Some(v @ Value::Str(_)), "string") => Some(v.clone()),
+                        (Some(v @ Value::Bool(_)), "boolean") => Some(v.clone()),
+                        _ => None,
+                    }
+                };
+                match code {
+                    0xFFFF_FE17 | 0xFFFF_FE18 => {
+                        let method = if code == 0xFFFF_FE17 {
+                            "valueOf"
+                        } else {
+                            "toString"
+                        };
+                        let Some(Value::Num(n)) =
+                            brand_ok(&self.wrapper_primitive(&recv), "number")
+                        else {
+                            return Err(self.throw_class_str(&format!(
+                                "TypeError: Number.prototype.{method} requires that 'this' be a Number"
+                            )));
+                        };
+                        if code == 0xFFFF_FE17 {
+                            return Ok(Value::Num(n));
+                        }
+                        let radix_f = argv.get(1).map(to_number_js).unwrap_or(10.0);
+                        let r = radix_f.trunc();
+                        if r != 10.0 && !(2.0..=36.0).contains(&r) {
+                            return Err(self.throw_class_str(
+                                "RangeError: toString() radix argument must be between 2 and 36",
+                            ));
+                        }
+                        return Ok(Value::Str(num_to_string_radix(n, r as u32)));
+                    }
+                    0xFFFF_FE19 | 0xFFFF_FE1A => {
+                        let method = if code == 0xFFFF_FE19 {
+                            "valueOf"
+                        } else {
+                            "toString"
+                        };
+                        let Some(Value::Str(st)) =
+                            brand_ok(&self.wrapper_primitive(&recv), "string")
+                        else {
+                            return Err(self.throw_class_str(&format!(
+                                "TypeError: String.prototype.{method} requires that 'this' be a String"
+                            )));
+                        };
+                        return Ok(Value::Str(st));
+                    }
+                    0xFFFF_FE1B | 0xFFFF_FE1C => {
+                        let method = if code == 0xFFFF_FE1B {
+                            "valueOf"
+                        } else {
+                            "toString"
+                        };
+                        let Some(Value::Bool(b)) =
+                            brand_ok(&self.wrapper_primitive(&recv), "boolean")
+                        else {
+                            return Err(self.throw_class_str(&format!(
+                                "TypeError: Boolean.prototype.{method} requires that 'this' be a Boolean"
+                            )));
+                        };
+                        if code == 0xFFFF_FE1B {
+                            return Ok(Value::Bool(b));
+                        }
+                        return Ok(Value::Str(if b { "true" } else { "false" }.to_string()));
+                    }
+                    _ => {
+                        let Some(b) = self.bigint_this(&recv) else {
+                            return Err(self.throw_class_str(
+                                "TypeError: BigInt.prototype valueOf/toString called on non-BigInt",
+                            ));
+                        };
+                        if code == 0xFFFF_FE1D {
+                            return Ok(Value::BigInt(Rc::new(b)));
+                        }
+                        let radix = match argv.get(1) {
+                            None | Some(Value::Void) => 10.0,
+                            Some(v) => to_number_js(v),
+                        };
+                        let r = radix.trunc();
+                        if !(2.0..=36.0).contains(&r) {
+                            return Err(self.throw_class_str(
+                                "RangeError: toString() radix argument must be between 2 and 36",
+                            ));
+                        }
+                        return Ok(Value::Str(b.to_string_radix(r as u32)));
+                    }
+                }
+            }
+            0xFFFF_FE1F => {
+                // %TypedArray%.prototype[@@toStringTag] getter: the
+                // concrete typed-array name for a real typed array,
+                // undefined for any other receiver (Node).
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                return Ok(match Self::ta_kind_of(&recv) {
+                    Some(kind) => Value::Str(kind.name().to_string()),
+                    None => Value::Void,
+                });
             }
             0xFFFF_FE77 => {
                 // Number/String/Boolean.prototype.valueOf: unbox a
@@ -20919,6 +21037,16 @@ impl<'m> DynVm<'m> {
         if let Some(sk) = symbol_key(&self.iterator_symbol()) {
             let vs = self.sentinel_cached(0xFFFF_FE50);
             let _ = self.dyn_field_set(&m, &sk, vs);
+        }
+        // %TypedArray%.prototype[@@toStringTag] getter (which-typed-array
+        // reads through Object.getOwnPropertyDescriptor).
+        let sc = self.symbol_ctor();
+        let tt = self.field_get_value(&sc, "toStringTag");
+        if let Some(tk) = symbol_key(&tt) {
+            let mut av =
+                anagama_interp::ArrVal::new(vec![self.sentinel_cached(0xFFFF_FE1F), Value::Void]);
+            av.set_prop("__anagama_accessor", Value::Bool(true));
+            let _ = self.dyn_field_set(&m, &tk, Value::Arr(Rc::new(RefCell::new(av))));
         }
         self.closure_cache0.insert(0xFFFF_FC00, m.clone());
         m
@@ -26663,9 +26791,9 @@ impl<'m> DynVm<'m> {
         };
         let tls = self.sentinel_cached(0xFFFF_FD3D);
         let _ = self.dyn_field_set(&proto, "toLocaleString", tls);
-        let ts = self.sentinel_cached(0xFFFF_FFC5);
+        let ts = self.sentinel_cached(0xFFFF_FE1E);
         let _ = self.dyn_field_set(&proto, "toString", ts);
-        let vo = self.sentinel_cached(0xFFFF_FF1E);
+        let vo = self.sentinel_cached(0xFFFF_FE1D);
         let _ = self.dyn_field_set(&proto, "valueOf", vo);
         let sc = self.symbol_ctor();
         let tt = self.field_get_value(&sc, "toStringTag");
@@ -27158,6 +27286,9 @@ impl<'m> DynVm<'m> {
             0xFFFF_FFC3 => "toString",
             0xFFFF_FFC4 => "fromEntries",
             0xFFFF_FFC5 => "toString",
+            0xFFFF_FE17 | 0xFFFF_FE19 | 0xFFFF_FE1B | 0xFFFF_FE1D => "valueOf",
+            0xFFFF_FE18 | 0xFFFF_FE1A | 0xFFFF_FE1C | 0xFFFF_FE1E => "toString",
+            0xFFFF_FE1F => "get [Symbol.toStringTag]",
             0xFFFF_FFC6 => "Boolean",
             0xFFFF_FFC7 => "toFixed",
             0xFFFF_FFC8 => "Promise",
@@ -27516,6 +27647,8 @@ impl<'m> DynVm<'m> {
                 _ => 0,
             },
             0xFFFF_FE91..=0xFFFF_FE97 => 1,
+            0xFFFF_FE18 => 1,
+            0xFFFF_FE17 | 0xFFFF_FE19..=0xFFFF_FE1F => 0,
             _ => 0,
         }
     }
@@ -31163,7 +31296,9 @@ impl<'m> DynVm<'m> {
                 // @@unscopables; both are inherited, not own props.
                 let proto_sym = symbol_key(key).is_some()
                     && (self.is_well_known_symbol(key, "iterator")
-                        || self.is_well_known_symbol(key, "unscopables"));
+                        || self.is_well_known_symbol(key, "unscopables")
+                        || (self.is_well_known_symbol(key, "toStringTag")
+                            && Self::ta_kind_of(obj).is_some()));
                 let b = a.borrow();
                 proto_sym
                     || b.prop(name).is_some()
@@ -31493,6 +31628,7 @@ impl<'m> DynVm<'m> {
                 || (0xFFFF_FE60..=0xFFFF_FE6F).contains(&cl.func)
                 || (0xFFFF_FEE2..=0xFFFF_FEEE).contains(&cl.func)
                 || (0xFFFF_FE91..=0xFFFF_FE97).contains(&cl.func)
+                || (0xFFFF_FE17..=0xFFFF_FE1F).contains(&cl.func)
                 || matches!(cl.func, 0xFFFF_FEC7..=0xFFFF_FECC)
                 || (0xFFFF_FE82..=0xFFFF_FE90).contains(&cl.func)
                 || (0xFFFF_FECD..=0xFFFF_FED0).contains(&cl.func);
@@ -31762,6 +31898,48 @@ impl<'m> DynVm<'m> {
             };
             return Ok((m, false));
         }
+        let live = self.iter_states.get(&key).and_then(|st| st.live);
+        if let Some(live) = live {
+            let idx = self.iter_states.get(&key).map(|st| st.index).unwrap_or(0);
+            let item = match live {
+                LiveColl::Map { id, kind } => self
+                    .map_states
+                    .get(&id)
+                    .and_then(|entries| entries.get(idx))
+                    .map(|(k, v)| match kind {
+                        0 => k.clone(),
+                        1 => v.clone(),
+                        _ => Self::arr_value(vec![k.clone(), v.clone()]),
+                    }),
+                LiveColl::Set { id, kind } => self
+                    .set_states
+                    .get(&id)
+                    .and_then(|vals| vals.get(idx))
+                    .map(|v| {
+                        if kind == 0 {
+                            v.clone()
+                        } else {
+                            Self::arr_value(vec![v.clone(), v.clone()])
+                        }
+                    }),
+            };
+            match item {
+                Some(v) => {
+                    if let Some(st) = self.iter_states.get_mut(&key) {
+                        st.index = idx + 1;
+                    }
+                    return Ok((v, false));
+                }
+                None => {
+                    if let Some(st) = self.iter_states.get_mut(&key) {
+                        // Once a collection iterator reports done it
+                        // stays done even if the collection grows.
+                        st.live = None;
+                    }
+                    return Ok((Value::Void, true));
+                }
+            }
+        }
         let array_src = self.iter_states.get(&key).and_then(|st| st.array.clone());
         if let Some(src) = array_src {
             let idx = self.iter_states.get(&key).map(|st| st.index).unwrap_or(0);
@@ -31827,6 +32005,22 @@ impl<'m> DynVm<'m> {
             .map(|st| dyn_eq(&st.owner, v) && st.helper.is_some())
             .unwrap_or(false);
         if has_helper {
+            let mut out = Vec::new();
+            loop {
+                let (val, done) = self.iter_next_step(v)?;
+                if done {
+                    break;
+                }
+                out.push(val);
+            }
+            return Ok(Some(out));
+        }
+        let has_live = self
+            .iter_states
+            .get(&key)
+            .map(|st| dyn_eq(&st.owner, v) && st.live.is_some())
+            .unwrap_or(false);
+        if has_live {
             let mut out = Vec::new();
             loop {
                 let (val, done) = self.iter_next_step(v)?;
@@ -32458,6 +32652,31 @@ impl<'m> DynVm<'m> {
                     array: None,
                     regex: None,
                     helper: None,
+                    live: None,
+                },
+            );
+            self.side_ops_since_prune += 1;
+        }
+        let proto = self.iter_proto(kind);
+        self.set_proto_link(&obj, proto);
+        obj
+    }
+
+    /// Allocate a live Map/Set iterator object (no snapshot: every
+    /// step reads the backing side table).
+    fn new_live_iter(&mut self, kind: IterProtoKind, live: LiveColl) -> Value {
+        let obj = self.empty_obj();
+        if let Some(key) = Self::obj_key(&obj) {
+            self.iter_states.insert(
+                key,
+                IterState {
+                    owner: obj.clone(),
+                    items: Vec::new(),
+                    index: 0,
+                    array: None,
+                    regex: None,
+                    helper: None,
+                    live: Some(live),
                 },
             );
             self.side_ops_since_prune += 1;
@@ -33253,6 +33472,7 @@ impl<'m> DynVm<'m> {
                         done: false,
                     }),
                     helper: None,
+                    live: None,
                 },
             );
             self.side_ops_since_prune += 1;
@@ -33314,6 +33534,7 @@ impl<'m> DynVm<'m> {
                     array: Some(ArrayIterSource { target, kind, lazy }),
                     regex: None,
                     helper: None,
+                    live: None,
                 },
             );
             self.side_ops_since_prune += 1;
@@ -33368,6 +33589,7 @@ impl<'m> DynVm<'m> {
                         done: false,
                         running: false,
                     }),
+                    live: None,
                 },
             );
             self.side_ops_since_prune += 1;
@@ -33841,6 +34063,7 @@ impl<'m> DynVm<'m> {
                         done: false,
                         running: false,
                     }),
+                    live: None,
                 },
             );
             self.side_ops_since_prune += 1;
@@ -36314,11 +36537,36 @@ impl<'m> DynVm<'m> {
 
     /// Remove `v` from a Set side table.
     fn set_delete_value(&mut self, set: &Value, v: &Value) {
-        if let Some(id) = self.coll_key(set, "__anagama_set_id")
-            && let Some(st) = self.set_states.get_mut(&id)
-            && let Some(pos) = st.iter().position(|e| same_value_zero(e, v))
-        {
-            st.remove(pos);
+        if let Some(id) = self.coll_key(set, "__anagama_set_id") {
+            let removed_pos = self.set_states.get_mut(&id).and_then(|st| {
+                let pos = st.iter().position(|e| same_value_zero(e, v))?;
+                st.remove(pos);
+                Some(pos)
+            });
+            if let Some(pos) = removed_pos {
+                self.adjust_live_iters_removed(false, id, pos, false);
+            }
+        }
+    }
+
+    /// Keep live Map/Set iterator cursors aligned when the backing
+    /// entry list shifts (delete removes a slot; clear resets every
+    /// unexhausted cursor so later additions are still observed).
+    fn adjust_live_iters_removed(&mut self, is_map: bool, coll_id: usize, pos: usize, clear: bool) {
+        for st in self.iter_states.values_mut() {
+            let matches = match st.live {
+                Some(LiveColl::Map { id, .. }) => is_map && id == coll_id,
+                Some(LiveColl::Set { id, .. }) => !is_map && id == coll_id,
+                None => false,
+            };
+            if !matches {
+                continue;
+            }
+            if clear {
+                st.index = 0;
+            } else if pos < st.index {
+                st.index -= 1;
+            }
         }
     }
 
@@ -43044,6 +43292,7 @@ impl<'m> DynVm<'m> {
                             || (0xFFFF_FE60..=0xFFFF_FE6F).contains(&cl.func)
                             || (0xFFFF_FEE2..=0xFFFF_FEEE).contains(&cl.func)
                             || (0xFFFF_FE91..=0xFFFF_FE97).contains(&cl.func)
+                            || (0xFFFF_FE17..=0xFFFF_FE1F).contains(&cl.func)
                             || matches!(cl.func, 0xFFFF_FEC7..=0xFFFF_FECC)
                             || cl.func == 0xFFFF_FE75
                             || cl.func == 0xFFFF_FE77
@@ -43224,6 +43473,7 @@ impl<'m> DynVm<'m> {
                             || (0xFFFF_FE60..=0xFFFF_FE6F).contains(&cl.func)
                             || (0xFFFF_FEE2..=0xFFFF_FEEE).contains(&cl.func)
                             || (0xFFFF_FE91..=0xFFFF_FE97).contains(&cl.func)
+                            || (0xFFFF_FE17..=0xFFFF_FE1F).contains(&cl.func)
                             || (0xFFFF_FEC7..=0xFFFF_FECC).contains(&cl.func)
                             || cl.func == 0xFFFF_FE75
                             || cl.func == 0xFFFF_FE77
@@ -43724,7 +43974,7 @@ impl<'m> DynVm<'m> {
                             // Batch PAB3: computed Str fallbacks mirror
                             // dot access (toString FFC5, hasOwnProperty,
                             // constructor String).
-                            Value::Str(k) if k == "toString" => self.sentinel_cached(0xFFFF_FFC5),
+                            Value::Str(k) if k == "toString" => self.sentinel_cached(0xFFFF_FE1A),
                             Value::Str(k) if k == "hasOwnProperty" => {
                                 self.sentinel_cached(0xFFFF_FF8C)
                             }
@@ -43828,7 +44078,11 @@ impl<'m> DynVm<'m> {
                         let name: &str = name_owned.as_str();
                         let v = if name == "prototype" {
                             if self.fn_has_prototype(&arr) {
-                                self.ensure_proto(cl)
+                                if cl.func == 0xFFFF_FF4F {
+                                    self.date_proto()
+                                } else {
+                                    self.ensure_proto(cl)
+                                }
                             } else {
                                 Value::Void
                             }
@@ -43975,8 +44229,8 @@ impl<'m> DynVm<'m> {
                                 Some(Value::Str(s)) => Value::Str(s.clone()),
                                 _ => Value::Void,
                             },
-                            Value::Str(k) if k == "toString" => Self::sentinel_fn(0xFFFF_FF1D),
-                            Value::Str(k) if k == "valueOf" => Self::sentinel_fn(0xFFFF_FF1E),
+                            Value::Str(k) if k == "toString" => self.sentinel_cached(0xFFFF_FF1D),
+                            Value::Str(k) if k == "valueOf" => self.sentinel_cached(0xFFFF_FF1E),
                             _ => Value::Void,
                         };
                         stack.push(v);
@@ -44032,6 +44286,15 @@ impl<'m> DynVm<'m> {
                     // self-iterable factory; other symbols undefined.
                     if let Some(sk) = symbol_key(&idx) {
                         let own = a.borrow().prop(&sk);
+                        if own.is_none()
+                            && let Some(kind) = Self::ta_kind_of(&arr)
+                            && self.is_well_known_symbol(&idx, "toStringTag")
+                        {
+                            // Inherited %TypedArray%.prototype @@toStringTag
+                            // getter value for a real typed array.
+                            stack.push(Value::Str(kind.name().to_string()));
+                            continue;
+                        }
                         let v = match own {
                             Some(v) => v,
                             None if self.is_iterator_symbol(&idx) => {
@@ -45075,7 +45338,7 @@ impl<'m> DynVm<'m> {
                             continue;
                         }
                         if name == "toString" && matches!(obj, Value::Str(_)) {
-                            let v = self.sentinel_cached(0xFFFF_FFC5);
+                            let v = self.sentinel_cached(0xFFFF_FE1A);
                             stack.push(v);
                             continue;
                         }
@@ -45247,11 +45510,11 @@ impl<'m> DynVm<'m> {
                                     continue;
                                 }
                                 "toString" => {
-                                    stack.push(Self::sentinel_fn(0xFFFF_FF1D));
+                                    stack.push(self.sentinel_cached(0xFFFF_FF1D));
                                     continue;
                                 }
                                 "valueOf" => {
-                                    stack.push(Self::sentinel_fn(0xFFFF_FF1E));
+                                    stack.push(self.sentinel_cached(0xFFFF_FF1E));
                                     continue;
                                 }
                                 // Batch PAE (G5): s.constructor === Symbol.
@@ -45407,7 +45670,12 @@ impl<'m> DynVm<'m> {
                         continue;
                     }
                     if name == "toString" && matches!(obj, Value::Num(_) | Value::Bool(_)) {
-                        stack.push(Self::sentinel_fn(0xFFFF_FFC5));
+                        let code = if matches!(obj, Value::Num(_)) {
+                            0xFFFF_FE18
+                        } else {
+                            0xFFFF_FE1C
+                        };
+                        stack.push(self.sentinel_cached(code));
                         continue;
                     }
                     if let Value::Fn(cl) = &obj {
@@ -45432,6 +45700,7 @@ impl<'m> DynVm<'m> {
                                 let p = match cl.func {
                                     0xFFFF_FFEB => self.map_proto(),
                                     0xFFFF_FFEC => self.set_proto(),
+                                    0xFFFF_FF4F => self.date_proto(),
                                     0xFFFF_FF48 => self.string_proto(),
                                     0xFFFF_FF87 => self.regexp_proto(),
                                     0xFFFF_FFC8 => self.promise_proto(),
