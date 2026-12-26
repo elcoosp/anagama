@@ -8191,11 +8191,9 @@
         "0,1,2,3",
         "0,1,2"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "TypeError: undefined is not a function"
-      ],
-      "losses": "Prototype method calls now resolve; the probe reaches a later missing callable (undefined is not a function) in the generator/list path."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Flipped to run in the Q13 D0 compatibility batch (iterable/object-method fixes); no remaining loss on this probe."
     },
     {
       "name": "char-regex",

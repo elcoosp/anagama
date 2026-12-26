@@ -1622,7 +1622,12 @@ fn parse_source_with_type_opts(
                 for spec in d.specifiers.iter() {
                     let exported = module_export_name(&spec.exported);
                     let local_name = module_export_name(&spec.local);
-                    let local = Expr::Ident(ctx.resolve(&local_name));
+                    let resolved = ctx.resolve(&local_name);
+                    let local = match ctx.live_import(&resolved) {
+                        Some((tmp, Some(f))) => Expr::Member(Box::new(Expr::Ident(tmp)), f),
+                        Some((tmp, None)) => Expr::Ident(tmp),
+                        None => Expr::Ident(resolved),
+                    };
                     module
                         .toplevel
                         .push(exports_assign_stmt(&mut ctx, &exported, local));
@@ -5063,6 +5068,103 @@ fn desugar_array_pattern(
             }
         }
     }
+    if ap.rest.is_none() {
+        // Spec: array destructuring closes a non-exhausted iterator
+        // (IteratorClose on completion), like for-of break.
+        let close = ctx.declare(&format!("__destr_close_{uid}"));
+        out_stmts.push(Stmt {
+            id: ctx.id(),
+            kind: StmtKind::VarDecl {
+                is_var: false,
+                name: close.clone(),
+                ty: None,
+                init: Expr::Member(Box::new(Expr::Ident(iter.clone())), "return".to_string()),
+            },
+        });
+        out_stmts.push(Stmt {
+            id: ctx.id(),
+            kind: StmtKind::If {
+                cond: Expr::BinOp(
+                    BinOpKind::Eq,
+                    Box::new(Expr::Typeof(Box::new(Expr::Ident(close.clone())))),
+                    Box::new(Expr::Str("function".to_string())),
+                ),
+                then: vec![Stmt {
+                    id: ctx.id(),
+                    kind: StmtKind::ExprStmt(Expr::Call(
+                        Box::new(Expr::Member(
+                            Box::new(Expr::Ident(close)),
+                            "call".to_string(),
+                        )),
+                        vec![Expr::Ident(iter.clone())],
+                    )),
+                }],
+                els: Vec::new(),
+            },
+        });
+    }
+    if let Some(rest_el) = &ap.rest {
+        let rest_arr = ctx.declare(&format!("__destr_rest_{uid}"));
+        out_stmts.push(Stmt {
+            id: ctx.id(),
+            kind: StmtKind::VarDecl {
+                is_var: false,
+                name: rest_arr.clone(),
+                ty: None,
+                init: Expr::ArrayLit(Vec::new()),
+            },
+        });
+        let st = ctx.declare(&format!("__destr_st_{uid}"));
+        let step = Stmt {
+            id: ctx.id(),
+            kind: StmtKind::VarDecl {
+                is_var: false,
+                name: st.clone(),
+                ty: None,
+                init: Expr::Call(
+                    Box::new(Expr::Member(
+                        Box::new(Expr::Ident(iter.clone())),
+                        "next".to_string(),
+                    )),
+                    vec![],
+                ),
+            },
+        };
+        let done_check = Stmt {
+            id: ctx.id(),
+            kind: StmtKind::If {
+                cond: Expr::Member(Box::new(Expr::Ident(st.clone())), "done".to_string()),
+                then: vec![Stmt {
+                    id: ctx.id(),
+                    kind: StmtKind::Break,
+                }],
+                els: Vec::new(),
+            },
+        };
+        let push = Stmt {
+            id: ctx.id(),
+            kind: StmtKind::ExprStmt(Expr::Call(
+                Box::new(Expr::Member(
+                    Box::new(Expr::Ident(rest_arr.clone())),
+                    "push".to_string(),
+                )),
+                vec![Expr::Member(Box::new(Expr::Ident(st)), "value".to_string())],
+            )),
+        };
+        out_stmts.push(Stmt {
+            id: ctx.id(),
+            kind: StmtKind::While {
+                cond: Expr::Bool(true),
+                body: vec![step, done_check, push],
+            },
+        });
+        out_stmts.extend(desugar_binding_pattern(
+            ctx,
+            &rest_el.argument,
+            Expr::Ident(rest_arr),
+            is_var,
+        )?);
+    }
     Some(out_stmts)
 }
 
@@ -5135,6 +5237,22 @@ fn desugar_array_pattern_indexed(
                 out_stmts.extend(desugar_binding_pattern(ctx, pat, idx, is_var)?);
             }
         }
+    }
+    if let Some(rest_el) = &ap.rest {
+        let start = ap.elements.len();
+        let rest = Expr::Call(
+            Box::new(Expr::Member(
+                Box::new(Expr::Ident(tmp.clone())),
+                "slice".to_string(),
+            )),
+            vec![Expr::Num(start as f64)],
+        );
+        out_stmts.extend(desugar_binding_pattern(
+            ctx,
+            &rest_el.argument,
+            rest,
+            is_var,
+        )?);
     }
     Some(out_stmts)
 }
@@ -5774,7 +5892,7 @@ fn name_fn(mut e: Expr, name: Option<String>) -> Expr {
     if let Some(n) = name {
         match &mut e {
             Expr::FnExpr { name: slot, .. } => *slot = Some(n),
-            Expr::GeneratorFnExpr(inner) => {
+            Expr::GeneratorFnExpr(inner) | Expr::AsyncFnExpr(inner) => {
                 if let Expr::FnExpr { name: slot, .. } = &mut **inner {
                     *slot = Some(n);
                 }
@@ -5794,7 +5912,7 @@ fn class_element_name(key: &PropertyKey<'_>, accessor: Option<bool>) -> Option<S
         PropertyKey::StaticStringLiteral(s) => encode_js_literal!(s.value.chars()),
         PropertyKey::StaticNumericLiteral(n) => format!("{}", n.value),
         PropertyKey::PrivateIdentifier(id) => format!("#{}", id.name),
-        _ => return None,
+        _ => static_prop_key_name(key)?,
     };
     Some(match accessor {
         Some(true) => format!("get {base}"),
@@ -7159,13 +7277,22 @@ fn convert_class_inner(
                                 ),
                                 synth_stmt(
                                     ctx,
-                                    StmtKind::Assign {
-                                        target: Expr::Index(
-                                            Box::new(base),
-                                            Box::new(Expr::Ident(ktmp.clone())),
-                                        ),
-                                        value: Expr::Ident(ftmp.clone()),
-                                    },
+                                    StmtKind::ExprStmt(Expr::Call(
+                                        Box::new(Expr::Member(
+                                            Box::new(Expr::Ident("Object".to_string())),
+                                            "defineProperty".to_string(),
+                                        )),
+                                        vec![
+                                            base,
+                                            Expr::Ident(ktmp.clone()),
+                                            Expr::ObjectLit(vec![
+                                                ("value".to_string(), Expr::Ident(ftmp.clone())),
+                                                ("writable".to_string(), Expr::Bool(true)),
+                                                ("enumerable".to_string(), Expr::Bool(false)),
+                                                ("configurable".to_string(), Expr::Bool(true)),
+                                            ]),
+                                        ],
+                                    )),
                                 ),
                                 define_fn_name(ctx, Expr::Ident(ftmp), Expr::Ident(ktmp), None),
                             ])
@@ -7826,10 +7953,15 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                     Box::new(Expr::Ident(step_name.clone())),
                     "value".to_string(),
                 );
-                // for-await awaits each step value (AsyncFromSyncIterator
-                // for sync iterables; async iterators yield settled ones).
+                // AsyncFromSyncIterator awaits a sync iterable's value;
+                // a native async iterator's yielded value is passed
+                // through without a second await (no extra microtask).
                 let item_expr = if for_await {
-                    Expr::Await(Box::new(item_expr))
+                    Expr::Ternary(
+                        Box::new(Expr::Ident(sync_name.clone())),
+                        Box::new(Expr::Await(Box::new(item_expr.clone()))),
+                        Box::new(item_expr),
+                    )
                 } else {
                     item_expr
                 };
@@ -9169,7 +9301,11 @@ fn static_prop_key_name(key: &PropertyKey<'_>) -> Option<String> {
     match key {
         PropertyKey::StaticIdentifier(id) => Some(id.name.to_string()),
         PropertyKey::StaticStringLiteral(s) => Some(encode_js_literal!(s.value.chars())),
-        _ => None,
+        _ => match key.as_expression() {
+            Some(Expression::StringLiteral(s)) => Some(encode_js_literal!(s.value.chars())),
+            Some(Expression::NumericLiteral(n)) => Some(format!("{}", n.value)),
+            _ => None,
+        },
     }
 }
 
@@ -10237,16 +10373,12 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                 || o.properties.iter().any(|p| match p {
                     ObjectPropertyKind::SpreadProperty(_) => true,
                     ObjectPropertyKind::ObjectProperty(prop) => {
-                        !matches!(
-                            prop.key,
-                            PropertyKey::StaticIdentifier(_) | PropertyKey::StaticStringLiteral(_)
-                        ) && t0_symbol_iterator_key(ctx, &prop.key).is_none()
+                        static_prop_key_name(&prop.key).is_none()
+                            && t0_symbol_iterator_key(ctx, &prop.key).is_none()
                     }
                     ObjectPropertyKind::MethodProperty(prop) => {
-                        !matches!(
-                            prop.key,
-                            PropertyKey::StaticIdentifier(_) | PropertyKey::StaticStringLiteral(_)
-                        ) && t0_symbol_iterator_key(ctx, &prop.key).is_none()
+                        static_prop_key_name(&prop.key).is_none()
+                            && t0_symbol_iterator_key(ctx, &prop.key).is_none()
                     }
                 });
             if needs_desugar {
@@ -10297,6 +10429,19 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                                 return None;
                             };
                             let is_get = prop.kind == oxc_ast::ast::ObjectMethodKind::Get;
+                            let fn_expr = name_fn(
+                                fn_expr,
+                                class_element_name(
+                                    &prop.key,
+                                    if prop.kind == oxc_ast::ast::ObjectMethodKind::Set {
+                                        Some(false)
+                                    } else if is_get {
+                                        Some(true)
+                                    } else {
+                                        None
+                                    },
+                                ),
+                            );
                             let is_accessor =
                                 is_get || prop.kind == oxc_ast::ast::ObjectMethodKind::Set;
                             let val = if is_accessor {
@@ -10347,18 +10492,15 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
             for p in &o.properties {
                 match p {
                     ObjectPropertyKind::ObjectProperty(prop) => {
-                        let key = match &prop.key {
-                            PropertyKey::StaticIdentifier(id) => id.name.to_string(),
-                            PropertyKey::StaticStringLiteral(s) => {
-                                encode_js_literal!(s.value.chars())
-                            }
-                            k if t0_symbol_iterator_key(ctx, k).is_some() => {
-                                t0_symbol_iterator_key(ctx, k).unwrap()
-                            }
-                            _ => {
-                                ctx.err("unsupported object literal key");
-                                return None;
-                            }
+                        let key = match static_prop_key_name(&prop.key) {
+                            Some(k) => k,
+                            None => match t0_symbol_iterator_key(ctx, &prop.key) {
+                                Some(k) => k,
+                                None => {
+                                    ctx.err("unsupported object literal key");
+                                    return None;
+                                }
+                            },
                         };
                         if accessor_idx.contains_key(&key) {
                             ctx.err("mixed accessor/data property unsupported");
@@ -10387,18 +10529,15 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                     // field (runtime: `__anagama_accessor_` builtin).
                     ObjectPropertyKind::MethodProperty(prop) => {
                         let acc_kind = prop.kind;
-                        let key = match &prop.key {
-                            PropertyKey::StaticIdentifier(id) => id.name.to_string(),
-                            PropertyKey::StaticStringLiteral(s) => {
-                                encode_js_literal!(s.value.chars())
-                            }
-                            k if t0_symbol_iterator_key(ctx, k).is_some() => {
-                                t0_symbol_iterator_key(ctx, k).unwrap()
-                            }
-                            _ => {
-                                ctx.err("unsupported object literal method key");
-                                return None;
-                            }
+                        let key = match static_prop_key_name(&prop.key) {
+                            Some(k) => k,
+                            None => match t0_symbol_iterator_key(ctx, &prop.key) {
+                                Some(k) => k,
+                                None => {
+                                    ctx.err("unsupported object literal method key");
+                                    return None;
+                                }
+                            },
                         };
                         // PAH54: T0 has no function-value expression in the
                         // sealed tier, so a plain method is hoisted to a
@@ -10412,7 +10551,15 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                             fields.push((key, e));
                             continue;
                         }
-                        let fn_expr = convert_method_fn(ctx, &prop.value, prop.span)?;
+                        let accessor_hint = match acc_kind {
+                            oxc_ast::ast::ObjectMethodKind::Get => Some(true),
+                            oxc_ast::ast::ObjectMethodKind::Set => Some(false),
+                            _ => None,
+                        };
+                        let fn_expr = name_fn(
+                            convert_method_fn(ctx, &prop.value, prop.span)?,
+                            class_element_name(&prop.key, accessor_hint),
+                        );
                         match acc_kind {
                             oxc_ast::ast::ObjectMethodKind::Method => {
                                 fields.push((key, fn_expr));
