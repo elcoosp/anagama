@@ -7804,13 +7804,22 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                         // Batch FT: multiple declarators (block of
                         // VarDecls); missing initializer = undefined.
                         let mut decl_stmts: Vec<Stmt> = Vec::new();
+                        let is_var = v.kind == VariableDeclarationKind::Var;
                         for d in v.declarations.iter() {
+                            if !matches!(d.id, BindingPattern::BindingIdentifier(_)) {
+                                // Destructuring declarator in a for-init:
+                                // e.g. `for (let ke = k, {length} = ke; ...)`.
+                                let init_e = match &d.init {
+                                    Some(e) => convert_expr(ctx, e)?,
+                                    None => Expr::Ident("undefined".to_string()),
+                                };
+                                decl_stmts
+                                    .extend(desugar_binding_pattern(ctx, &d.id, init_e, is_var)?);
+                                continue;
+                            }
                             let name = match &d.id {
                                 BindingPattern::BindingIdentifier(mi) => mi.name.to_string(),
-                                _ => {
-                                    ctx.err("unsupported binding pattern in for-init declarator");
-                                    return None;
-                                }
+                                _ => unreachable!(),
                             };
                             let ty = d
                                 .type_annotation
@@ -7827,7 +7836,7 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                                     name,
                                     ty,
                                     init: init_e,
-                                    is_var: v.kind == VariableDeclarationKind::Var,
+                                    is_var,
                                 },
                             });
                         }
@@ -7924,12 +7933,13 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
             let coll_expr = convert_expr(ctx, &f.right)?;
             ctx.push_scope();
             let r: Option<StmtKind> = (|| {
-                let pattern = match &f.left {
-                    ForStatementLeft::VariableDeclaration(v) => &v.declarations.first()?.id,
-                    _ => {
-                        ctx.err("unsupported for-of left (only a binding declaration)");
-                        return None;
-                    }
+                // A for-of head is either a binding declaration
+                // (declares per-iteration names) or an assignment target
+                // (`for (key of iter.keys())` assigns the existing name).
+                let assign_target = for_of_assignment_target(ctx, &f.left)?;
+                let pattern: Option<&BindingPattern<'_>> = match &f.left {
+                    ForStatementLeft::VariableDeclaration(v) => Some(&v.declarations.first()?.id),
+                    _ => None,
                 };
                 // `var` head: one function-scoped binding (shared capture);
                 // `let`/`const`: per-iteration binding.
@@ -7939,7 +7949,7 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                         if v.kind == VariableDeclarationKind::Var
                 );
                 let ident_name = match pattern {
-                    BindingPattern::BindingIdentifier(mi) => Some(ctx.declare(&mi.name)),
+                    Some(BindingPattern::BindingIdentifier(mi)) => Some(ctx.declare(&mi.name)),
                     _ => None,
                 };
                 let uid = ctx.id();
@@ -7969,8 +7979,8 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                     item_expr
                 };
                 let mut body: Vec<Stmt> = Vec::new();
-                let item_name = match ident_name {
-                    Some(name) => {
+                let item_name = match (ident_name, assign_target) {
+                    (Some(name), _) => {
                         let bound = name.clone();
                         body.push(Stmt {
                             id: ctx.id(),
@@ -7983,7 +7993,17 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                         });
                         bound
                     }
-                    None => {
+                    (None, Some(target)) => {
+                        body.push(Stmt {
+                            id: ctx.id(),
+                            kind: StmtKind::Assign {
+                                target,
+                                value: item_expr,
+                            },
+                        });
+                        String::new()
+                    }
+                    (None, None) => {
                         let item_name = format!("__forof_item_{uid}");
                         body.push(Stmt {
                             id: ctx.id(),
@@ -7997,7 +8017,9 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
                         item_name
                     }
                 };
-                if !matches!(pattern, BindingPattern::BindingIdentifier(_)) {
+                if let Some(pattern) = pattern
+                    && !matches!(pattern, BindingPattern::BindingIdentifier(_))
+                {
                     body.extend(desugar_binding_pattern(
                         ctx,
                         pattern,
@@ -8540,53 +8562,46 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
         Statement::EmptyStatement(_) => StmtKind::Block(vec![]),
         Statement::DebuggerStatement(_) => StmtKind::Block(vec![]),
         Statement::DoWhileStatement(dw) => {
-            // Desugar: body; while (cond) body — only when the body has
-            // no break/continue of its own (those would bind to the
-            // wrong loop in the first copy); otherwise explicit Err.
-            fn binds_own_breaks(stmts: &[Stmt]) -> bool {
-                stmts.iter().any(|s| match &s.kind {
-                    StmtKind::Break | StmtKind::Continue => true,
-                    StmtKind::If { then, els, .. } => {
-                        binds_own_breaks(then) || binds_own_breaks(els)
-                    }
-                    StmtKind::Block(ss) => binds_own_breaks(ss),
-                    StmtKind::Labeled { body, .. } => match &body.kind {
-                        // A labeled loop owns its unlabeled jumps;
-                        // labeled jumps bind to their label, never to
-                        // this do-while, so they are allowed anywhere.
-                        StmtKind::While { .. } | StmtKind::For { .. } | StmtKind::ForIn { .. } => {
-                            false
-                        }
-                        _ => binds_own_breaks(std::slice::from_ref(body.as_ref())),
-                    },
-                    StmtKind::TryCatch {
-                        body, catch_body, ..
-                    } => binds_own_breaks(body) || binds_own_breaks(catch_body),
-                    StmtKind::TryFinally { body, finalizer } => {
-                        binds_own_breaks(body) || binds_own_breaks(finalizer)
-                    }
-                    _ => false,
-                })
-            }
+            // Desugar to a guarded first iteration:
+            //   let $first = true;
+            //   while ($first || cond) { $first = false; body }
+            // `continue` jumps to the while condition test, which after
+            // the first iteration re-tests `cond` exactly like do-while;
+            // `break` exits the loop. The body is converted once so
+            // breaks/continues bind to this loop.
             let body = stmt_as_block(ctx, &dw.body);
-            if binds_own_breaks(&body) {
-                ctx.err("do-while with break/continue unsupported in subset");
-                return None;
-            }
             let cond = convert_expr(ctx, &dw.test)?;
-            // Convert the body a second time for the loop copy so every
-            // statement gets fresh ids (shared ids would collide in
-            // downstream idmaps).
-            let loop_body = stmt_as_block(ctx, &dw.body);
-            let mut out = body;
-            out.push(Stmt {
+            let first_name = format!("__dowhile_first_{}", ctx.id());
+            let mut loop_body = vec![Stmt {
                 id: ctx.id(),
-                kind: StmtKind::While {
-                    cond,
-                    body: loop_body,
+                kind: StmtKind::Assign {
+                    target: Expr::Ident(first_name.clone()),
+                    value: Expr::Bool(false),
                 },
-            });
-            StmtKind::Block(out)
+            }];
+            loop_body.extend(body);
+            StmtKind::Block(vec![
+                Stmt {
+                    id: ctx.id(),
+                    kind: StmtKind::VarDecl {
+                        is_var: false,
+                        name: first_name.clone(),
+                        ty: None,
+                        init: Expr::Bool(true),
+                    },
+                },
+                Stmt {
+                    id: ctx.id(),
+                    kind: StmtKind::While {
+                        cond: Expr::Logical {
+                            and: false,
+                            left: Box::new(Expr::Ident(first_name)),
+                            right: Box::new(cond),
+                        },
+                        body: loop_body,
+                    },
+                },
+            ])
         }
         Statement::SwitchStatement(sw) => {
             // Desugar to a temp discriminant + if/else === chain
@@ -8761,7 +8776,10 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
             // while loop; the label must stay on that loop (a labeled
             // block would make `continue outer` illegal). Other statement
             // forms keep the plain labeled wrapper.
-            if matches!(l.body, Statement::ForOfStatement(_)) {
+            if matches!(
+                l.body,
+                Statement::ForOfStatement(_) | Statement::DoWhileStatement(_)
+            ) {
                 let body = label_inner_loop(ctx, body, &label);
                 StmtKind::Block(vec![body])
             } else {
@@ -8792,6 +8810,30 @@ fn convert_stmt_inner(ctx: &mut Ctx, s: &Statement<'_>) -> Option<Stmt> {
     Some(Stmt { id, kind })
 }
 
+/// Convert a non-declaration `for-of` head (`for (key of iter)`) into
+/// its assignment target expression. Returns `Ok(None)` when the head is
+/// a variable declaration and an explicit Err for unsupported shapes.
+fn for_of_assignment_target(ctx: &mut Ctx, left: &ForStatementLeft<'_>) -> Option<Option<Expr>> {
+    match left {
+        ForStatementLeft::VariableDeclaration(_) => Some(None),
+        ForStatementLeft::AssignmentTargetIdentifier(id) => {
+            Some(Some(Expr::Ident(ctx.resolve(&id.name))))
+        }
+        ForStatementLeft::StaticMemberExpression(m) => Some(Some(Expr::Member(
+            Box::new(convert_expr(ctx, &m.object)?),
+            m.property.name.to_string(),
+        ))),
+        ForStatementLeft::ComputedMemberExpression(m) => Some(Some(Expr::Index(
+            Box::new(convert_expr(ctx, &m.object)?),
+            Box::new(convert_expr(ctx, &m.expression)?),
+        ))),
+        _ => {
+            ctx.err("unsupported for-of left (only a binding declaration or assignment target)");
+            None
+        }
+    }
+}
+
 /// Legacy `for-of` desugar to an index loop (PAH51: kept for the
 /// D1/LIR subset, which cannot lower the iterator protocol yet).
 fn convert_for_of_index(ctx: &mut Ctx, f: &ForOfStatement<'_>) -> Option<StmtKind> {
@@ -8807,12 +8849,10 @@ fn convert_for_of_index(ctx: &mut Ctx, f: &ForOfStatement<'_>) -> Option<StmtKin
     let coll_expr = convert_expr(ctx, &f.right)?;
     ctx.push_scope();
     let r: Option<StmtKind> = (|| {
-        let pattern = match &f.left {
-            ForStatementLeft::VariableDeclaration(v) => &v.declarations.first()?.id,
-            _ => {
-                ctx.err("unsupported for-of left (only a binding declaration)");
-                return None;
-            }
+        let assign_target = for_of_assignment_target(ctx, &f.left)?;
+        let pattern: Option<&BindingPattern<'_>> = match &f.left {
+            ForStatementLeft::VariableDeclaration(v) => Some(&v.declarations.first()?.id),
+            _ => None,
         };
         // `var` head: one function-scoped binding (shared capture);
         // `let`/`const`: per-iteration binding.
@@ -8822,7 +8862,7 @@ fn convert_for_of_index(ctx: &mut Ctx, f: &ForOfStatement<'_>) -> Option<StmtKin
                 if v.kind == VariableDeclarationKind::Var
         );
         let ident_name = match pattern {
-            BindingPattern::BindingIdentifier(mi) => Some(ctx.declare(&mi.name)),
+            Some(BindingPattern::BindingIdentifier(mi)) => Some(ctx.declare(&mi.name)),
             _ => None,
         };
         let uid = ctx.id();
@@ -8833,8 +8873,8 @@ fn convert_for_of_index(ctx: &mut Ctx, f: &ForOfStatement<'_>) -> Option<StmtKin
             Box::new(Expr::Ident(idx_name.clone())),
         );
         let mut body: Vec<Stmt> = Vec::new();
-        let item_name = match ident_name {
-            Some(name) => {
+        let item_name = match (ident_name, assign_target) {
+            (Some(name), _) => {
                 let bound = name.clone();
                 body.push(Stmt {
                     id: ctx.id(),
@@ -8847,7 +8887,17 @@ fn convert_for_of_index(ctx: &mut Ctx, f: &ForOfStatement<'_>) -> Option<StmtKin
                 });
                 bound
             }
-            None => {
+            (None, Some(target)) => {
+                body.push(Stmt {
+                    id: ctx.id(),
+                    kind: StmtKind::Assign {
+                        target,
+                        value: item_expr,
+                    },
+                });
+                String::new()
+            }
+            (None, None) => {
                 let item_name = format!("__forof_item_{uid}");
                 body.push(Stmt {
                     id: ctx.id(),
@@ -8992,7 +9042,9 @@ fn convert_for_of_index(ctx: &mut Ctx, f: &ForOfStatement<'_>) -> Option<StmtKin
                 els: vec![],
             },
         });
-        if !matches!(pattern, BindingPattern::BindingIdentifier(_)) {
+        if let Some(pattern) = pattern
+            && !matches!(pattern, BindingPattern::BindingIdentifier(_))
+        {
             body.extend(desugar_binding_pattern(
                 ctx,
                 pattern,
@@ -9064,12 +9116,10 @@ fn convert_for_of_native(ctx: &mut Ctx, f: &ForOfStatement<'_>) -> Option<StmtKi
     let coll_expr = convert_expr(ctx, &f.right)?;
     ctx.push_scope();
     let r: Option<StmtKind> = (|| {
-        let pattern = match &f.left {
-            ForStatementLeft::VariableDeclaration(v) => &v.declarations.first()?.id,
-            _ => {
-                ctx.err("unsupported for-of left (only a binding declaration)");
-                return None;
-            }
+        let assign_target = for_of_assignment_target(ctx, &f.left)?;
+        let pattern: Option<&BindingPattern<'_>> = match &f.left {
+            ForStatementLeft::VariableDeclaration(v) => Some(&v.declarations.first()?.id),
+            _ => None,
         };
         let head_is_var = matches!(
             &f.left,
@@ -9077,7 +9127,7 @@ fn convert_for_of_native(ctx: &mut Ctx, f: &ForOfStatement<'_>) -> Option<StmtKi
                 if v.kind == VariableDeclarationKind::Var
         );
         let ident_name = match pattern {
-            BindingPattern::BindingIdentifier(mi) => Some(ctx.declare(&mi.name)),
+            Some(BindingPattern::BindingIdentifier(mi)) => Some(ctx.declare(&mi.name)),
             _ => None,
         };
         let uid = ctx.id();
@@ -9086,8 +9136,8 @@ fn convert_for_of_native(ctx: &mut Ctx, f: &ForOfStatement<'_>) -> Option<StmtKi
             |name: &str, args: Vec<Expr>| Expr::Call(Box::new(Expr::Ident(name.to_string())), args);
         let item_expr = call("__t0_iter_value", vec![Expr::Ident(iter_name.clone())]);
         let mut body: Vec<Stmt> = Vec::new();
-        let item_name = match ident_name {
-            Some(name) => {
+        let item_name = match (ident_name, assign_target) {
+            (Some(name), _) => {
                 let bound = name.clone();
                 body.push(Stmt {
                     id: ctx.id(),
@@ -9100,7 +9150,17 @@ fn convert_for_of_native(ctx: &mut Ctx, f: &ForOfStatement<'_>) -> Option<StmtKi
                 });
                 bound
             }
-            None => {
+            (None, Some(target)) => {
+                body.push(Stmt {
+                    id: ctx.id(),
+                    kind: StmtKind::Assign {
+                        target,
+                        value: item_expr,
+                    },
+                });
+                String::new()
+            }
+            (None, None) => {
                 let item_name = format!("__forof_item_{uid}");
                 body.push(Stmt {
                     id: ctx.id(),
@@ -9114,7 +9174,9 @@ fn convert_for_of_native(ctx: &mut Ctx, f: &ForOfStatement<'_>) -> Option<StmtKi
                 item_name
             }
         };
-        if !matches!(pattern, BindingPattern::BindingIdentifier(_)) {
+        if let Some(pattern) = pattern
+            && !matches!(pattern, BindingPattern::BindingIdentifier(_))
+        {
             body.extend(desugar_binding_pattern(
                 ctx,
                 pattern,
