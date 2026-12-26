@@ -2238,6 +2238,26 @@ const rows = [
   ["propNegClass", "[^\\p{Co}]", "u", lone],
   ["propSurAscii", "\\p{General_Category=Surrogate}", "u", "A"],
   ["propCoReal", "\\p{Co}", "u", real],
+    (
+        "d0-node-events",
+        "const { EventEmitter } = require(\"events\");\nconst ee = new EventEmitter();\nfunction a(x) { console.log(\"a:\" + x); }\nfunction b(x) { console.log(\"b:\" + x); }\nee.on(\"data\", a);\nee.once(\"data\", b);\nconsole.log(ee.listenerCount(\"data\"));\nconsole.log(ee.eventNames().join(\",\"));\nconsole.log(ee.emit(\"data\", 1));\nconsole.log(ee.listenerCount(\"data\"));\nee.off(\"data\", a);\nconsole.log(ee.emit(\"data\", 2));\nconsole.log(ee.eventNames().length);\ntry { ee.emit(\"error\", new Error(\"boom\")); } catch (e) { console.log(e.message); }\nconst ee2 = new EventEmitter();\ntry { ee2.emit(\"error\", 5); } catch (e) { console.log(e.name + \":\" + e.message); console.log(e.code); }\nconst cap = [];\nee.on(\"x\", (v) => cap.push(v));\nee.addListener(\"y\", (v) => cap.push(v));\nee.emit(\"x\", 1);\nee.emit(\"y\", 2);\nconsole.log(cap.join(\"-\"));\nfunction My() { EventEmitter.call(this); }\nrequire(\"util\").inherits(My, EventEmitter);\nconst m = new My();\nlet got = 0;\nm.on(\"hi\", (v) => { got = v; });\nm.emit(\"hi\", 7);\nconsole.log(got);\nconsole.log(m instanceof EventEmitter);\nconsole.log(EventEmitter.listenerCount(m, \"hi\"));\n",
+    ),
+    (
+        "d0-node-util",
+        "const util = require(\"util\");\nconsole.log(util.inspect({a:1,b:[1,\"x\",true,null,undefined]}));\nconsole.log(util.inspect([1,2,\"hi\"]));\nconsole.log(util.inspect({a:{b:{c:{d:1}}}}));\nconsole.log(util.inspect({a:1,b:{c:{d:2}}}, {depth:0}));\nconsole.log(util.inspect(\"hi\"));\nconsole.log(util.inspect(5), util.inspect(null), util.inspect(undefined));\nconsole.log(util.inspect(new Map([[\"a\",1]])));\nconsole.log(util.inspect(new Set([1,2])));\nconsole.log(util.inspect(Promise.resolve(1)));\nconsole.log(util.format(\"%s|%d|%i|%f|%o|%O|%j|%%\", \"x\", 3.7, 3.7, 3.7, {a:1}, {a:1}, {a:1}));\nconsole.log(util.format(\"%s\", {a:1}));\nconsole.log(util.format(\"x\", {a:1}, 2));\nconsole.log(util.format().length);\nconst t = util.types;\nconsole.log(t.isDate(new Date()), t.isRegExp(/a/), t.isPromise(Promise.resolve()), t.isMap(new Map()), t.isSet(new Set()), t.isUint8Array(new Uint8Array(1)), t.isArrayBuffer(new ArrayBuffer(1)), t.isNativeError(new Error(\"e\")), t.isArgumentsObject((function(){ return arguments; })()), t.isBoxedPrimitive(new Number(1)), t.isDate({}));\n",
+    ),
+    (
+        "d0-node-stream",
+        "const stream = require(\"stream\");\nconst { PassThrough, Writable, Readable, pipeline, finished } = stream;\nconst pt = new PassThrough();\npt.on(\"data\", (c) => console.log(\"d:\" + String(c)));\npt.on(\"end\", () => console.log(\"end\"));\npt.on(\"finish\", () => console.log(\"finish\"));\npt.write(\"a\");\npt.end(\"b\");\nconst w = new Writable({ write(chunk, enc, cb) { cb(); } });\nlet wf = false;\nw.on(\"finish\", () => { wf = true; });\nw.end(\"z\");\nconst r = Readable.from([\"x\", \"y\"]);\nlet acc = \"\";\nlet rend = false;\nr.on(\"data\", (c) => { acc += String(c); });\nr.on(\"end\", () => { rend = true; });\nconst a = new PassThrough();\nconst b = new PassThrough();\nconst c = new PassThrough();\nlet out = \"\";\nc.on(\"data\", (d) => { out += String(d); });\nlet pipeErr = \"none\";\npipeline(a, b, c, (err) => { pipeErr = String(err); });\na.write(\"1\");\na.end(\"2\");\nconst f = new PassThrough();\nf.on(\"data\", () => {});\nlet finErr = \"none\";\nfinished(f, (err) => { finErr = String(err); });\nf.end(\"q\");\nsetTimeout(() => { console.log(\"wf:\" + wf); console.log(\"acc:\" + acc + \":\" + rend); console.log(\"pipe:\" + pipeErr + \":\" + out); console.log(\"fin:\" + finErr); }, 10);\n",
+    ),
+    (
+        "d0-node-fs",
+        "const fs = require(\"fs\");\nconst path = require(\"path\");\nconst base = path.join(process.cwd(), \"d0_fs_probe\");\nconst p = base + \".txt\";\nconst d = base + \"_dir\";\ntry { fs.rmSync(p); } catch (e) {}\ntry { fs.rmSync(d, {recursive:true}); } catch (e) {}\nfs.writeFileSync(p, \"hello\");\nconsole.log(fs.readFileSync(p, \"utf8\"));\nconsole.log(fs.existsSync(p));\nconsole.log(fs.statSync(p).isFile());\nconsole.log(fs.readFileSync(p).toString(\"hex\"));\nfs.appendFileSync(p, \"!\");\nconsole.log(fs.readFileSync(p, \"utf8\"));\nfs.mkdirSync(d);\nconsole.log(fs.statSync(d).isDirectory());\nfs.mkdirSync(path.join(d, \"nested\"), {recursive:true});\nconsole.log(fs.readdirSync(d).join(\",\"));\nfs.copyFileSync(p, p + \".copy\");\nconsole.log(fs.readFileSync(p + \".copy\", \"utf8\"));\nfs.renameSync(p + \".copy\", p + \".moved\");\nconsole.log(fs.existsSync(p + \".copy\"), fs.existsSync(p + \".moved\"));\n(async () => {\n  await fs.promises.writeFile(p, \"hi\");\n  const t = await fs.promises.readFile(p, \"utf8\");\n  console.log(\"p:\" + t);\n  const st = await fs.promises.stat(p);\n  console.log(st.isFile());\n  const names = await fs.promises.readdir(path.dirname(p));\n  console.log(names.includes(path.basename(p)));\n  await fs.promises.unlink(p);\n  await fs.promises.unlink(p + \".moved\");\n  await fs.promises.rm(d, {recursive:true});\n  console.log(fs.existsSync(p), fs.existsSync(d));\n})().catch((e) => console.log(\"err:\" + e.message));\n",
+    ),
+    (
+        "d0-node-path-os",
+        "const path = require(\"path\");\nconst os = require(\"os\");\nconsole.log(path.join(\"/a\", \"b\", \"../c\"));\nconsole.log(path.dirname(\"/a/b.txt\"), path.basename(\"/a/b.txt\", \".txt\"), path.extname(\"/a/b.txt\"));\nconsole.log(path.normalize(\"/a//b/./../c\"));\nconsole.log(path.relative(\"/a/b\", \"/a/c\"));\nconsole.log(path.isAbsolute(\"/a\"), path.isAbsolute(\"a\"));\nconsole.log(path.parse(\"/a/b.txt\").dir, path.parse(\"/a/b.txt\").base);\nconsole.log(path.format({dir:\"/a\", base:\"b.txt\"}));\nconsole.log(path.sep, path.delimiter);\nconsole.log(path.toNamespacedPath(\"/a\") === \"/a\");\nconsole.log(os.platform().length > 0, os.arch().length > 0, os.type().length > 0);\nconsole.log(os.endianness() === \"LE\" || os.endianness() === \"BE\");\nconsole.log(os.EOL === \"\\n\" || os.EOL === \"\\r\\n\");\nconsole.log(os.homedir() === os.homedir());\nconsole.log(os.tmpdir().length > 0);\n",
+    ),
 ];
 for (const [name, p, f, s] of rows) {
   try { console.log(name + ":" + new RegExp(p, f).test(s)); } catch (e) { console.log(name + ":ERR"); }
@@ -2470,6 +2490,7 @@ console.log(/^(?:\p{Basic_Emoji})$/v.test("©️"), /^(?:\p{RGI_Emoji})$/v.test(
         "d0-missing-promises",
         "Promise.allSettled([Promise.resolve(1), Promise.reject(new Error(\"x\")), 3]).then((v) => {\n  for (const e of v) { console.log(e.status + \":\" + (e.status === \"fulfilled\" ? e.value : e.reason.message)); }\n});\nPromise.any([Promise.reject(1), Promise.resolve(2)]).then((v) => console.log(\"any:\" + v));\nPromise.any([Promise.reject(1), Promise.reject(new Error(\"b\"))]).catch((e) => { console.log(e.message); console.log(e.errors.length); });\nPromise.any([]).catch((e) => console.log(e.message));\nconsole.log(\"sync\");\n",
     ),
+<<<<<<< HEAD
     // Batch PAH49: the typed/sealed tier at this HEAD rejects most of
     // these features explicitly (Object integrity statics are
     // T0-only, Symbol/tagged templates/iterators/promises/try-catch
@@ -3840,6 +3861,29 @@ const cases = [
   ["Int32Array map big", () => new Int32Array(1).map(() => 1n)],
   ["BigInt64Array map num", () => new BigInt64Array(1).map(() => 1)],
   ["BigInt64Array from map num", () => BigInt64Array.from([1], (x) => x)],
+||||||| 6f2041d
+=======
+    (
+        "d0-node-events",
+        "const { EventEmitter } = require(\"events\");\nconst ee = new EventEmitter();\nfunction a(x) { console.log(\"a:\" + x); }\nfunction b(x) { console.log(\"b:\" + x); }\nee.on(\"data\", a);\nee.once(\"data\", b);\nconsole.log(ee.listenerCount(\"data\"));\nconsole.log(ee.eventNames().join(\",\"));\nconsole.log(ee.emit(\"data\", 1));\nconsole.log(ee.listenerCount(\"data\"));\nee.off(\"data\", a);\nconsole.log(ee.emit(\"data\", 2));\nconsole.log(ee.eventNames().length);\ntry { ee.emit(\"error\", new Error(\"boom\")); } catch (e) { console.log(e.message); }\nconst ee2 = new EventEmitter();\ntry { ee2.emit(\"error\", 5); } catch (e) { console.log(e.name + \":\" + e.message); console.log(e.code); }\nconst cap = [];\nee.on(\"x\", (v) => cap.push(v));\nee.addListener(\"y\", (v) => cap.push(v));\nee.emit(\"x\", 1);\nee.emit(\"y\", 2);\nconsole.log(cap.join(\"-\"));\nfunction My() { EventEmitter.call(this); }\nrequire(\"util\").inherits(My, EventEmitter);\nconst m = new My();\nlet got = 0;\nm.on(\"hi\", (v) => { got = v; });\nm.emit(\"hi\", 7);\nconsole.log(got);\nconsole.log(m instanceof EventEmitter);\nconsole.log(EventEmitter.listenerCount(m, \"hi\"));\n",
+    ),
+    (
+        "d0-node-util",
+        "const util = require(\"util\");\nconsole.log(util.inspect({a:1,b:[1,\"x\",true,null,undefined]}));\nconsole.log(util.inspect([1,2,\"hi\"]));\nconsole.log(util.inspect({a:{b:{c:{d:1}}}}));\nconsole.log(util.inspect({a:1,b:{c:{d:2}}}, {depth:0}));\nconsole.log(util.inspect(\"hi\"));\nconsole.log(util.inspect(5), util.inspect(null), util.inspect(undefined));\nconsole.log(util.inspect(new Map([[\"a\",1]])));\nconsole.log(util.inspect(new Set([1,2])));\nconsole.log(util.inspect(Promise.resolve(1)));\nconsole.log(util.format(\"%s|%d|%i|%f|%o|%O|%j|%%\", \"x\", 3.7, 3.7, 3.7, {a:1}, {a:1}, {a:1}));\nconsole.log(util.format(\"%s\", {a:1}));\nconsole.log(util.format(\"x\", {a:1}, 2));\nconsole.log(util.format().length);\nconst t = util.types;\nconsole.log(t.isDate(new Date()), t.isRegExp(/a/), t.isPromise(Promise.resolve()), t.isMap(new Map()), t.isSet(new Set()), t.isUint8Array(new Uint8Array(1)), t.isArrayBuffer(new ArrayBuffer(1)), t.isNativeError(new Error(\"e\")), t.isArgumentsObject((function(){ return arguments; })()), t.isBoxedPrimitive(new Number(1)), t.isDate({}));\n",
+    ),
+    (
+        "d0-node-stream",
+        "const stream = require(\"stream\");\nconst { PassThrough, Writable, Readable, pipeline, finished } = stream;\nconst pt = new PassThrough();\npt.on(\"data\", (c) => console.log(\"d:\" + String(c)));\npt.on(\"end\", () => console.log(\"end\"));\npt.on(\"finish\", () => console.log(\"finish\"));\npt.write(\"a\");\npt.end(\"b\");\nconst w = new Writable({ write(chunk, enc, cb) { cb(); } });\nlet wf = false;\nw.on(\"finish\", () => { wf = true; });\nw.end(\"z\");\nconst r = Readable.from([\"x\", \"y\"]);\nlet acc = \"\";\nlet rend = false;\nr.on(\"data\", (c) => { acc += String(c); });\nr.on(\"end\", () => { rend = true; });\nconst a = new PassThrough();\nconst b = new PassThrough();\nconst c = new PassThrough();\nlet out = \"\";\nc.on(\"data\", (d) => { out += String(d); });\nlet pipeErr = \"none\";\npipeline(a, b, c, (err) => { pipeErr = String(err); });\na.write(\"1\");\na.end(\"2\");\nconst f = new PassThrough();\nf.on(\"data\", () => {});\nlet finErr = \"none\";\nfinished(f, (err) => { finErr = String(err); });\nf.end(\"q\");\nsetTimeout(() => { console.log(\"wf:\" + wf); console.log(\"acc:\" + acc + \":\" + rend); console.log(\"pipe:\" + pipeErr + \":\" + out); console.log(\"fin:\" + finErr); }, 10);\n",
+    ),
+    (
+        "d0-node-fs",
+        "const fs = require(\"fs\");\nconst path = require(\"path\");\nconst base = path.join(process.cwd(), \"d0_fs_probe\");\nconst p = base + \".txt\";\nconst d = base + \"_dir\";\ntry { fs.rmSync(p); } catch (e) {}\ntry { fs.rmSync(d, {recursive:true}); } catch (e) {}\nfs.writeFileSync(p, \"hello\");\nconsole.log(fs.readFileSync(p, \"utf8\"));\nconsole.log(fs.existsSync(p));\nconsole.log(fs.statSync(p).isFile());\nconsole.log(fs.readFileSync(p).toString(\"hex\"));\nfs.appendFileSync(p, \"!\");\nconsole.log(fs.readFileSync(p, \"utf8\"));\nfs.mkdirSync(d);\nconsole.log(fs.statSync(d).isDirectory());\nfs.mkdirSync(path.join(d, \"nested\"), {recursive:true});\nconsole.log(fs.readdirSync(d).join(\",\"));\nfs.copyFileSync(p, p + \".copy\");\nconsole.log(fs.readFileSync(p + \".copy\", \"utf8\"));\nfs.renameSync(p + \".copy\", p + \".moved\");\nconsole.log(fs.existsSync(p + \".copy\"), fs.existsSync(p + \".moved\"));\n(async () => {\n  await fs.promises.writeFile(p, \"hi\");\n  const t = await fs.promises.readFile(p, \"utf8\");\n  console.log(\"p:\" + t);\n  const st = await fs.promises.stat(p);\n  console.log(st.isFile());\n  const names = await fs.promises.readdir(path.dirname(p));\n  console.log(names.includes(path.basename(p)));\n  await fs.promises.unlink(p);\n  await fs.promises.unlink(p + \".moved\");\n  await fs.promises.rm(d, {recursive:true});\n  console.log(fs.existsSync(p), fs.existsSync(d));\n})().catch((e) => console.log(\"err:\" + e.message));\n",
+    ),
+    (
+        "d0-node-path-os",
+        "const path = require(\"path\");\nconst os = require(\"os\");\nconsole.log(path.join(\"/a\", \"b\", \"../c\"));\nconsole.log(path.dirname(\"/a/b.txt\"), path.basename(\"/a/b.txt\", \".txt\"), path.extname(\"/a/b.txt\"));\nconsole.log(path.normalize(\"/a//b/./../c\"));\nconsole.log(path.relative(\"/a/b\", \"/a/c\"));\nconsole.log(path.isAbsolute(\"/a\"), path.isAbsolute(\"a\"));\nconsole.log(path.parse(\"/a/b.txt\").dir, path.parse(\"/a/b.txt\").base);\nconsole.log(path.format({dir:\"/a\", base:\"b.txt\"}));\nconsole.log(path.sep, path.delimiter);\nconsole.log(path.toNamespacedPath(\"/a\") === \"/a\");\nconsole.log(os.platform().length > 0, os.arch().length > 0, os.type().length > 0);\nconsole.log(os.endianness() === \"LE\" || os.endianness() === \"BE\");\nconsole.log(os.EOL === \"\\n\" || os.EOL === \"\\r\\n\");\nconsole.log(os.homedir() === os.homedir());\nconsole.log(os.tmpdir().length > 0);\n",
+    ),
+>>>>>>> origin/q13-node-builtins-breadth
 ];
 for (const [name, fn] of cases) {
   try { fn(); console.log(name, "ok"); } catch (e) { console.log(name, e.name); }
@@ -4685,11 +4729,12 @@ fn d0_subset_vs_node() {
         assert!(hard.is_empty(), "{name}: parse {hard:?}");
         let m = anagama_lower_dyn::lower_dyn(&outcome.module)
             .unwrap_or_else(|e| panic!("{name}: {e:?}"));
-        let mut vm = anagama_lower_dyn::DynVm::new(&m);
+        let mut vm = anagama_lower_dyn::DynVm::new(&m)
+            .with_host(Box::new(anagama_host::RealHost::allow_all()));
         vm.call("main", &[])
             .unwrap_or_else(|e| panic!("{name}: {e}"));
         let d0_out = vm.output.join("\n");
-        let f = dir.join(format!("{name}.mjs"));
+        let f = dir.join(format!("{name}.cjs"));
         std::fs::write(&f, src).unwrap();
         let run = Command::new(&node_bin).arg(&f).output().unwrap();
         assert!(
