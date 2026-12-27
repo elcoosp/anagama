@@ -3115,12 +3115,9 @@
       "expected_node_output": [
         "hello fred!"
       ],
-      "expected_anagama": "diff",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
-      "losses": "Runs after D0 with/eval support but diverges: lodash template interpolation returns the object literal instead of rendering \"hello fred!\" (with-scope/eval binding remains incomplete).",
-      "expected_anagama_output": [
-        "{ user: 'fred' }"
-      ]
+      "losses": "Flipped to run: runtime-compiled Function bodies now import nested closure templates with relocated function indices, so lodash's generated with-scope template function renders \"hello fred!\" like Node."
     },
     {
       "name": "lodash.result",

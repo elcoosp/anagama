@@ -1848,6 +1848,18 @@ const D0_CASES: &[(&str, &str)] = &[
         "const f = Function(\"x\", \"return x+1;\");\nconsole.log(f(41));\nconsole.log(Function(\"return 7;\")());\n",
     ),
     (
+        "d0-function-ctor-nested-with",
+        "const t = Function([\"obj\"], \"obj || (obj = {});\\nvar __t, __p = '';\\nwith (obj) {\\n__p += 'hello ' + ((__t = ( user )) == null ? '' : __t) + '!';\\n}\\nreturn __p\\n\");\nconsole.log(t({ user: 'fred' }));\nconsole.log(t({ user: 'barney' }));\n",
+    ),
+    (
+        "d0-function-ctor-nested-closure",
+        "const add = Function(\"n\", \"return function(x) { return x + n; };\")(40);\nconsole.log(add(2));\nconst render = Function([\"data\"], \"var out = '';\\nwith (data) { out += '<' + name + '>'; }\\nvar inner = function(s) { return s + '!'; };\\nreturn inner(out);\");\nconsole.log(render({ name: 'fred' }));\n",
+    ),
+    (
+        "d0-eval-nested-function-expr",
+        "console.log(eval(\"(function(x) { return x + 1; })(41)\"));\nconsole.log(eval(\"((a) => (b) => a + b)(20)(22)\"));\n",
+    ),
+    (
         "d0-proto-inherit",
         "function F() {}\nF.prototype.greet = \"hi\";\nconsole.log(new F().greet);\n",
     ),
