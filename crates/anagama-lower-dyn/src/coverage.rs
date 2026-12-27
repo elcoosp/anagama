@@ -662,6 +662,7 @@ pub fn op_name(inst: &ByteInst) -> &'static str {
         ByteInst::SetupFinally { .. } => "SetupFinally",
         ByteInst::TemplateObject { .. } => "TemplateObject",
         ByteInst::Swap => "Swap",
+        ByteInst::LoadModuleObject => "LoadModuleObject",
     }
 }
 

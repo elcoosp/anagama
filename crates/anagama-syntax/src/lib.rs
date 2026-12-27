@@ -5282,7 +5282,9 @@ fn desugar_object_pattern(
     let uid = ctx.id();
     let tmp = ctx.declare(&format!("__destr_{uid}"));
     let mut out_stmts: Vec<Stmt> = vec![destr_local(ctx, tmp.clone(), init_expr)];
-    destr_object_nullish_guard(ctx, &tmp, &mut out_stmts);
+    if op.properties.is_empty() {
+        destr_object_nullish_guard(ctx, &tmp, &mut out_stmts);
+    }
     let mut excluded: Vec<Expr> = Vec::new();
     for prop in op.properties.iter() {
         let member = destr_object_member(ctx, &prop.key, &tmp, &mut excluded, &mut out_stmts)?;
@@ -5607,7 +5609,9 @@ fn desugar_object_assignment(
     let uid = ctx.id();
     let tmp = ctx.declare(&format!("__destr_a_{uid}"));
     out.push(destr_local(ctx, tmp.clone(), init_expr));
-    destr_object_nullish_guard(ctx, &tmp, out);
+    if oap.properties.is_empty() {
+        destr_object_nullish_guard(ctx, &tmp, out);
+    }
     let mut excluded: Vec<Expr> = Vec::new();
     for prop in oap.properties.iter() {
         match prop {

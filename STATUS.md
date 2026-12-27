@@ -6855,6 +6855,17 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     pins: lodash.template (diff), is-absolute-url (diff), picomatch, he,
     humanize-duration, q.
 
+1141. **Corpus round 54**: 496 libs -> 494 run / 0 pinned Err / 2 recorded
+    diff. Flipped to run: is-absolute-url, humanize-duration, he, picomatch.
+    Supporting D0 fixes: Object.assign copies enumerable function-object
+    properties, String.replace/replaceAll accept function replacers,
+    persistent CJS module objects keep `var m = module` aliases live,
+    custom test/exec methods on non-RegExp receivers, Function.call/apply
+    composition through uncurryThis, and destructuring defaults read nullish
+    properties with Node's TypeError message. Remaining diff pins:
+    lodash.template (with/eval interpolation) and q (concurrent fulfilled
+    callback skipped).
+
 1014. **Class source in toString** (swarm fntostring2): the class
     constructor keeps the whole class source slice; FE0C prefers a stored
     source over the `class Name {}` brand (brand still drives the guard

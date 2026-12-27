@@ -5520,9 +5520,9 @@
         "extraArg:true",
         "stringObj:ERR:TypeError:Expected a `string`, got `object`"
       ],
-      "expected_anagama": "diff",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
-      "losses": "Runs after D0 syntax support but output still diverges from Node in probing.",
+      "losses": "Flipped to run after destructuring null-property TypeError parity.",
       "expected_anagama_output": [
         "reqType:object",
         "fnType:function",
@@ -8620,11 +8620,9 @@
         "false",
         "true"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "TypeError: test called on incompatible receiver"
-      ],
-      "losses": "D0 converter rejects destructured/default parameter patterns in lib/picomatch.js."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Flipped to run after custom test/exec methods on non-RegExp receivers."
     },
     {
       "name": "semver",
@@ -8786,11 +8784,9 @@
         "\"<>&'",
         "1.2.0"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "TypeError: undefined is not a function"
-      ],
-      "losses": "PAH61: look-around/backreferences landed; the probe now fails later with the pinned error."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Flipped to run after persistent CJS module object aliases (freeModule detection)."
     },
     {
       "name": "ini",
@@ -8949,11 +8945,9 @@
         "1 second",
         "1 hour"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "TypeError: Cannot read properties of undefined (reading 'length')"
-      ],
-      "losses": "Calling the exported humanizer trips D0 while resolving language/unit options (reads 'length' of undefined)."
+      "expected_anagama": "run",
+      "expected_err_substrings": [],
+      "losses": "Flipped to run after Object.assign function-property copy and string replace callback support."
     },
     {
       "name": "rfdc",
@@ -9025,11 +9019,13 @@
         "42",
         "boom"
       ],
-      "expected_anagama": "err",
-      "expected_err_substrings": [
-        "TypeError:  is not a function"
-      ],
-      "losses": "Do-while break/continue now parses; load reaches runtime TypeError during async scheduling (remaining parity gap)."
+      "expected_anagama": "diff",
+      "expected_err_substrings": [],
+      "losses": "Runs after Function.call/apply composition fixes but still diverges: Q(20).then callback is not invoked when a concurrent rejected promise handler is scheduled (expected 42 before boom).",
+      "expected_anagama_output": [
+        "function function",
+        "boom"
+      ]
     },
     {
       "name": "filter-obj",

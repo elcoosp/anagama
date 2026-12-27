@@ -2,8 +2,8 @@
 
 _Last updated 2026-12-27: PAH61 batch, async labeled-jump completion, the
 follow-up defect-fix swarm, the limits-resolution wave, the Q13-D0
-breadth/coverage/fuzz expansion, and the D0 feature-completion wave on
-`pah61-async-complete`._
+breadth/coverage/fuzz expansion, the D0 feature-completion wave, and corpus
+round 54 on `pah61-async-complete`._
 
 ## 1. Where the project stands
 
@@ -54,8 +54,11 @@ wave added optional chaining/nullish coalescing, destructuring, do-while/
 for-of assignment control flow, boxed-primitive/Date/Map/Set builtin
 residuals, subclass/Promise species semantics, extended Node builtins,
 with/eval scoping and async-generator delegation (STATUS rows 1132-1139),
-bringing corpus to 490 run / 4 pinned Err / 2 diff (row 1140). Workspace lib
-tests 678; test262 39; differential 38.
+bringing corpus to 490 run / 4 pinned Err / 2 diff (row 1140). A follow-up
+corpus pass added function-object Object.assign copies, string replace
+callbacks, persistent CJS module aliases, custom test/exec dispatch and
+Function.call/apply composition, reaching 494 run / 0 pinned Err / 2 diff
+(row 1141). Workspace lib tests 678; test262 39; differential 38.
 
 ## 1b. Follow-up defect-fix swarm (2026-12-24)
 
@@ -227,7 +230,7 @@ These are deliberate, documented gaps, not regressions:
 
 - Claims: 883 (`LEDGER.json`, 0 dupes, PAH61 closeout + async frames)
 - Crates: 25 in the 27 envelope
-- Corpus: 496 libs (490 run, 4 pinned Err, 2 recorded divergent runs)
+- Corpus: 496 libs (494 run, 0 pinned Err, 2 recorded divergent runs)
 - test262: 39 driver tests (D0 Node-compared cases + typed skeleton + module interop)
 - workspace lib tests: 678 (breadth swarm included)
 - Gate: fmt, clippy `-D warnings`, `whizzler check --workspace`, workspace lib

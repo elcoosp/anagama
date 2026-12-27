@@ -5616,6 +5616,26 @@ console.log(typeof fsp.readFile, typeof fsp.writeFile, typeof fsp.stat, typeof f
 console.log(typeof fs.readFileSync, typeof fs.existsSync);
 "#,
     ),
+    (
+        "d0-object-assign-function-props",
+        "function f() {}\nf.x = 1;\nconst o = Object.assign({}, f);\nconsole.log(o.x);\n",
+    ),
+    (
+        "d0-string-replace-callback",
+        "console.log(\"a.b.c\".replace(\".\", (m, off) => \"[\" + off + \"]\"));\nconsole.log(\"a.b.c\".replaceAll(\".\", (m, off) => \"[\" + off + \"]\"));\n",
+    ),
+    (
+        "d0-custom-test-method-on-function",
+        "function f() {}\nf.test = (s) => \"T:\" + s;\nconsole.log(f.test(\"x\"));\n",
+    ),
+    (
+        "d0-object-destructure-null-message",
+        "try { const { a = 1 } = null; } catch (e) { console.log(e.name + \":\" + e.message); }\n",
+    ),
+    (
+        "d0-function-call-apply-composition",
+        "const call = Function.call;\nfunction uncurryThis(f) { return function() { return call.apply(f, arguments); }; }\nconst idx = uncurryThis(Array.prototype.indexOf);\nconsole.log(idx([1, 2, 3], 2));\n",
+    ),
 ];
 
 #[test]

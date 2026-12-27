@@ -321,6 +321,7 @@ pub enum ByteInst {
     LoadExports,
     /// Push current `module.exports` top (Batch FR).
     LoadModuleExports,
+    LoadModuleObject,
     /// Pop value into current `module.exports` top (Batch FR).
     StoreExports,
     /// Pop value into the current module's `exports` binding
@@ -1684,23 +1685,7 @@ impl Lower {
                     // (Batch GB; user decls renamed in converter).
                     self.emit(ByteInst::LoadExports);
                 } else if n == "module" {
-                    // Batch IC/LL: bare `module` ident (freeModule
-                    // detection idiom) loads a {exports} wrapper
-                    // around the current exports value instead of
-                    // a TDZ local slot; `module.exports` member
-                    // paths keep their special-casing. The wrapper
-                    // makes `module.exports === exports` hold, as
-                    // in CJS.
-                    self.emit(ByteInst::LoadModuleExports);
-                    let names = vec!["exports".to_string()];
-                    let shape = match self.shapes.iter().position(|s| *s == names) {
-                        Some(i) => i as u32,
-                        None => {
-                            self.shapes.push(names);
-                            (self.shapes.len() - 1) as u32
-                        }
-                    };
-                    self.emit(ByteInst::ObjectNew { shape });
+                    self.emit(ByteInst::LoadModuleObject);
                 } else if n == "Infinity" {
                     self.emit(ByteInst::ConstNum(f64::INFINITY));
                 } else if n == "NaN" {
@@ -5685,6 +5670,9 @@ pub struct DynVm<'m> {
     /// `exports` identifier when the module started. `module.exports`
     /// replacement moves the cell, not this alias.
     exports_alias: Vec<Value>,
+    /// Persistent `module` object per exports cell (so `var m = module`
+    /// aliases stay live when m.exports is assigned).
+    module_objs: Vec<Option<Value>>,
     /// Modules that are mid-evaluation (circular require/import).
     pending_modules: std::collections::HashMap<String, PendingModule>,
     /// Exports cell index of the currently executing template's
@@ -8799,6 +8787,26 @@ fn call_protocol_method(
     }
 }
 
+fn call_replacer(vm: &mut DynVm, f: &Value, args: &[Value]) -> Result<String, String> {
+    let v = call_protocol_method(vm, f, &Value::Void, args)?;
+    match vm.to_string_vm(&v) {
+        Ok(s) => Ok(s),
+        Err(DynFlow::Throw(e)) => {
+            let name = match vm.field_get_value(&e, "name") {
+                Value::Str(s) => s,
+                _ => "Error".to_string(),
+            };
+            let msg = match vm.field_get_value(&e, "message") {
+                Value::Str(s) => s,
+                _ => String::new(),
+            };
+            Err(format!("{name}: {msg}"))
+        }
+        Err(DynFlow::Error(e)) => Err(e),
+        Err(_) => Err("Error: unexpected async flow in string replace".into()),
+    }
+}
+
 fn str_method_value(
     vm: &mut DynVm,
     s: &str,
@@ -9356,20 +9364,63 @@ fn str_method_value(
             };
             Value::Str(anagama_interp::utf16_slice(s, start, start + take).to_string())
         }
-        "replace" => {
-            // Batch PI: delegate to the canonical helper (JS-literal
-            // fallthrough for unknown $-patterns, superseding the
-            // old Err). Regex needles intercept before this fn.
+        "replace" | "replaceAll" => {
             arity(2..=2)?;
+            let global = method == "replaceAll";
             let needle = arg_str(0)?;
-            let repl = arg_str(1)?;
-            Value::Str(anagama_interp::str_replace(s, &needle, &repl, false))
-        }
-        "replaceAll" => {
-            arity(2..=2)?;
-            let needle = arg_str(0)?;
-            let repl = arg_str(1)?;
-            Value::Str(anagama_interp::str_replace(s, &needle, &repl, true))
+            if let Some(f) = args.get(1).filter(|v| matches!(v, Value::Fn(_))) {
+                let total = anagama_interp::utf16_len(s);
+                let mut out = String::new();
+                if needle.is_empty() {
+                    for pos in 0..=total {
+                        out.push_str(&call_replacer(
+                            vm,
+                            f,
+                            &[
+                                Value::Str(String::new()),
+                                Value::Num(pos as f64),
+                                Value::Str(s.to_string()),
+                            ],
+                        )?);
+                        if pos < total {
+                            out.push_str(&anagama_interp::utf16_slice(s, pos, pos + 1));
+                        }
+                        if !global {
+                            out.push_str(&anagama_interp::utf16_slice(s, pos + 1, total));
+                            break;
+                        }
+                    }
+                } else {
+                    let mut pos = 0usize;
+                    loop {
+                        let idx = anagama_interp::utf16_index_of(s, &needle, pos);
+                        if idx < 0 {
+                            out.push_str(&anagama_interp::utf16_slice(s, pos, total));
+                            break;
+                        }
+                        let idx = idx as usize;
+                        out.push_str(&anagama_interp::utf16_slice(s, pos, idx));
+                        out.push_str(&call_replacer(
+                            vm,
+                            f,
+                            &[
+                                Value::Str(needle.clone()),
+                                Value::Num(idx as f64),
+                                Value::Str(s.to_string()),
+                            ],
+                        )?);
+                        pos = idx + anagama_interp::utf16_len(&needle);
+                        if !global {
+                            out.push_str(&anagama_interp::utf16_slice(s, pos, total));
+                            break;
+                        }
+                    }
+                }
+                Value::Str(out)
+            } else {
+                let repl = arg_str(1)?;
+                Value::Str(anagama_interp::str_replace(s, &needle, &repl, global))
+            }
         }
         "isWellFormed" => {
             let units = anagama_interp::js_units(s);
@@ -10985,6 +11036,7 @@ impl<'m> DynVm<'m> {
             exports_stack: Vec::new(),
             exports_cells: Vec::new(),
             exports_alias: Vec::new(),
+            module_objs: Vec::new(),
             pending_modules: std::collections::HashMap::new(),
             active_exports: None,
             new_target_stack: Vec::new(),
@@ -11048,6 +11100,7 @@ impl<'m> DynVm<'m> {
         let o = vm.empty_obj();
         vm.exports_alias.push(o.clone());
         vm.exports_cells.push(Rc::new(RefCell::new(o)));
+        vm.module_objs.push(None);
         vm.exports_stack.push(0);
         // Bootstrap the Object prototype first: every later
         // ensure_proto anchors to it, so it must not be created after a
@@ -19884,6 +19937,23 @@ impl<'m> DynVm<'m> {
                                     }
                                     _ => v0,
                                 };
+                                self.dyn_field_set(&target, &k, v)?;
+                            }
+                        }
+                        Value::Fn(cl) => {
+                            let snapshot: Vec<(String, Value)> = cl
+                                .props
+                                .borrow()
+                                .iter()
+                                .filter(|(n, _)| {
+                                    n != "__sym_class"
+                                        && !n.starts_with("__sym_")
+                                        && !n.starts_with("__anagama_")
+                                        && self.prop_attrs_of(src, n).enumerable
+                                })
+                                .map(|(n, v)| (n.clone(), v.clone()))
+                                .collect();
+                            for (k, v) in snapshot {
                                 self.dyn_field_set(&target, &k, v)?;
                             }
                         }
@@ -32749,6 +32819,11 @@ impl<'m> DynVm<'m> {
         if cl.func == 0xFFFF_FDA1 {
             return self.deprecate_wrapper_call_this(cl, &this_v, &args);
         }
+        if matches!(cl.func, 0xFFFF_FF70 | 0xFFFF_FF71) {
+            let mut a2 = vec![this_v.clone()];
+            a2.extend(args.iter().cloned());
+            return self.builtin_dispatch(cl.func, &a2);
+        }
         if cl.func >= 0xFFFF_F000 {
             if matches!(cl.func, 0xFFFF_FFC9 | 0xFFFF_FFCA | 0xFFFF_FF08) {
                 return self.call_fn_value(&target, &args);
@@ -40044,11 +40119,18 @@ impl<'m> DynVm<'m> {
         pm: PendingModule,
         mode: SpecMode,
     ) -> Result<Value, DynFlow> {
-        let surface = self
-            .exports_cells
+        let surface = if let Some(obj) = self
+            .module_objs
             .get(pm.exports_cell)
-            .map(|c| c.borrow().clone())
-            .unwrap_or(Value::Void);
+            .and_then(|o| o.as_ref())
+        {
+            self.field_get_value(obj, "exports")
+        } else {
+            self.exports_cells
+                .get(pm.exports_cell)
+                .map(|c| c.borrow().clone())
+                .unwrap_or(Value::Void)
+        };
         if pm.is_module {
             let ns = match &pm.namespace {
                 Some(ns) => ns.clone(),
@@ -40467,6 +40549,7 @@ impl<'m> DynVm<'m> {
             let cell_obj = self.empty_obj();
             self.exports_alias.push(cell_obj.clone());
             self.exports_cells.push(Rc::new(RefCell::new(cell_obj)));
+            self.module_objs.push(None);
             self.exports_cells.len() - 1
         };
         self.pending_modules.insert(
@@ -40576,11 +40659,18 @@ impl<'m> DynVm<'m> {
         if !loaded.is_module {
             return Ok(());
         }
-        let surface = self
-            .exports_cells
+        let surface = if let Some(obj) = self
+            .module_objs
             .get(exports_cell_idx)
-            .map(|c| c.borrow().clone())
-            .unwrap_or(Value::Void);
+            .and_then(|o| o.as_ref())
+        {
+            self.field_get_value(obj, "exports")
+        } else {
+            self.exports_cells
+                .get(exports_cell_idx)
+                .map(|c| c.borrow().clone())
+                .unwrap_or(Value::Void)
+        };
         let fn_idx = |name: &str| -> Option<u32> {
             loaded
                 .functions
@@ -40696,11 +40786,18 @@ impl<'m> DynVm<'m> {
         self.depth += 1;
         let mut main_locals = vec![Value::Void; main_tmpl.locals.len()];
         if main_tmpl.this_offset == 1 && !main_locals.is_empty() && !main_tmpl.strict {
-            let ev = self
-                .exports_cells
+            let ev = if let Some(obj) = self
+                .module_objs
                 .get(exports_cell_idx)
-                .map(|c| c.borrow().clone())
-                .unwrap_or(Value::Void);
+                .and_then(|o| o.as_ref())
+            {
+                self.field_get_value(obj, "exports")
+            } else {
+                self.exports_cells
+                    .get(exports_cell_idx)
+                    .map(|c| c.borrow().clone())
+                    .unwrap_or(Value::Void)
+            };
             main_locals[0] = ev;
         }
         let mut r = self.exec_prepared(&main_tmpl, main_locals, &[], None);
@@ -40877,11 +40974,18 @@ impl<'m> DynVm<'m> {
         let Some(p) = self.pending_modules.remove(resolved) else {
             return Ok(None);
         };
-        let exports = self
-            .exports_cells
+        let exports = if let Some(obj) = self
+            .module_objs
             .get(p.exports_cell)
-            .map(|c| c.borrow().clone())
-            .unwrap_or(Value::Void);
+            .and_then(|o| o.as_ref())
+        {
+            self.field_get_value(obj, "exports")
+        } else {
+            self.exports_cells
+                .get(p.exports_cell)
+                .map(|c| c.borrow().clone())
+                .unwrap_or(Value::Void)
+        };
         if p.is_module {
             let ns = p.namespace.unwrap_or_else(|| self.empty_obj());
             let marker = self.null_proto();
@@ -41555,6 +41659,9 @@ impl<'m> DynVm<'m> {
             .active_exports
             .or_else(|| self.exports_stack.last().copied())
             .or(Some(0));
+        if let Some(obj) = idx.and_then(|i| self.module_objs.get(i).and_then(|o| o.as_ref())) {
+            return self.field_get_value(obj, "exports");
+        }
         idx.and_then(|i| self.exports_cells.get(i))
             .map(|c| c.borrow().clone())
             .unwrap_or(Value::Void)
@@ -44057,10 +44164,38 @@ impl<'m> DynVm<'m> {
                         .active_exports
                         .or_else(|| self.exports_stack.last().copied());
                     let v = idx
-                        .and_then(|i| self.exports_cells.get(i))
-                        .map(|c| c.borrow().clone())
+                        .and_then(|i| self.module_objs.get(i).and_then(|o| o.as_ref()))
+                        .map(|obj| self.field_get_value(obj, "exports"))
+                        .or_else(|| {
+                            idx.and_then(|i| self.exports_cells.get(i))
+                                .map(|c| c.borrow().clone())
+                        })
                         .unwrap_or(Value::Void);
                     stack.push(v);
+                }
+                ByteInst::LoadModuleObject => {
+                    let idx = self
+                        .active_exports
+                        .or_else(|| self.exports_stack.last().copied());
+                    let existing = idx.and_then(|i| self.module_objs.get(i).cloned().flatten());
+                    let obj = if let Some(o) = existing {
+                        o
+                    } else {
+                        let cellv = idx
+                            .and_then(|i| self.exports_cells.get(i))
+                            .map(|c| c.borrow().clone())
+                            .unwrap_or(Value::Void);
+                        let o = self.empty_obj();
+                        let _ = self.dyn_field_set(&o, "exports", cellv);
+                        if let Some(i) = idx {
+                            if self.module_objs.len() <= i {
+                                self.module_objs.resize(i + 1, None);
+                            }
+                            self.module_objs[i] = Some(o.clone());
+                        }
+                        o
+                    };
+                    stack.push(obj);
                 }
                 ByteInst::ImportNamespace => {
                     let spec_v = stack.pop().ok_or("D0 stack underflow")?;
@@ -44217,13 +44352,18 @@ impl<'m> DynVm<'m> {
                         .active_exports
                         .or_else(|| self.exports_stack.last().copied());
                     match idx.and_then(|i| self.exports_cells.get(i)) {
-                        Some(cell) => *cell.borrow_mut() = v,
+                        Some(cell) => *cell.borrow_mut() = v.clone(),
                         None => {
                             self.exports_cells.push(Rc::new(RefCell::new(v.clone())));
-                            self.exports_alias.push(v);
+                            self.exports_alias.push(v.clone());
+                            self.module_objs.push(None);
                             let i = self.exports_cells.len() - 1;
                             self.exports_stack.push(i);
                         }
+                    }
+                    if let Some(obj) = idx.and_then(|i| self.module_objs.get(i).cloned().flatten())
+                    {
+                        let _ = self.dyn_field_set(&obj, "exports", v);
                     }
                 }
                 ByteInst::StoreExportsAlias => {
@@ -44333,6 +44473,15 @@ impl<'m> DynVm<'m> {
                         invoke_obj_method!(
                             self, stack, method, argv, recv, shape, fields, handlers, pc
                         );
+                    } else if matches!(self.field_get_value(&recv, &method), Value::Fn(_)) {
+                        let f = self.field_get_value(&recv, &method);
+                        match self.call_fn_value_this(&f, &recv, &argv) {
+                            Ok(v) => stack.push(v),
+                            Err(DynFlow::Throw(tv)) => {
+                                unwind(&mut handlers, &mut stack, &mut pc, tv)?
+                            }
+                            Err(e) => return Err(e),
+                        }
                     } else {
                         // Batch PAH3: catchable TypeError.
                         unwind(
