@@ -6759,6 +6759,241 @@ show('rmdirmissing', () => fs.rmdirSync(path.join(dir, 'missing')));
 })();
 "#,
     ),
+    (
+        "d0-builtin-events-once-wrapper-depth4",
+        r#"const { EventEmitter, once, getEventListeners, listenerCount } = require('events');
+const e = new EventEmitter();
+function a() { console.log('a'); }
+function b() { console.log('b'); }
+e.on('x', a);
+e.once('x', b);
+const raw = e.rawListeners('x');
+console.log('raw', raw.length, raw[0] === a, raw[1] === b, typeof raw[1].listener, raw[1].listener === b, raw[1].name);
+console.log('listeners', e.listeners('x')[0] === a, e.listeners('x')[1] === b);
+e.emit('x');
+console.log('after', e.listenerCount('x'));
+const e2 = new EventEmitter();
+e2.once('y', b);
+e2.removeListener('y', b);
+e2.emit('y');
+console.log('removed-once', e2.listenerCount('y'));
+const e3 = new EventEmitter();
+const calls = [];
+function c() { calls.push('c'); }
+e3.once('z', c);
+const w = e3.rawListeners('z')[0];
+w();
+console.log('direct-wrapper', calls.length, e3.listenerCount('z'));
+const e4 = new EventEmitter();
+const evs = [];
+e4.on('newListener', (ev, fn) => evs.push('new:' + ev + ':' + fn.name));
+e4.on('removeListener', (ev, fn) => evs.push('rem:' + ev + ':' + fn.name));
+function m() {}
+e4.on('m', m);
+e4.removeListener('m', m);
+e4.on('v', a);
+e4.removeAllListeners('v');
+console.log('meta', evs.join(','));
+const e5 = new EventEmitter();
+const err = new Error('oops');
+try { e5.emit('error', err); } catch (x) { console.log('rethrow', x === err, x.message); }
+const e6 = new EventEmitter();
+const p = once(e6, 'val');
+e6.emit('val', 7);
+p.then(([v]) => console.log('once-promise', v));
+console.log('getEL', getEventListeners(e, 'x').length, listenerCount(e, 'x'));
+"#,
+    ),
+    (
+        "d0-builtin-util-inspect-depth4",
+        r#"const util = require('util');
+const o = { a: 1, b: 2 };
+Object.defineProperty(o, 'hidden', { value: 9, enumerable: false });
+Object.defineProperty(o, 'getter', { get() { return 42; }, enumerable: true });
+console.log('1', util.inspect(o));
+console.log('2', util.inspect(o, { showHidden: true }));
+console.log('3', util.inspect(o, { getters: true }));
+console.log('4', util.inspect(o, { getters: true, showHidden: true }));
+console.log('5', util.inspect({ s: 'abcdefghij' }, { maxStringLength: 4 }));
+console.log('6', util.inspect('abcdefghij', { maxStringLength: 4 }));
+console.log('7', util.inspect('abcdefghij', { maxStringLength: 0 }));
+console.log('8', util.inspect(123456789, { numericSeparator: true }));
+console.log('9', util.inspect(1234.5678, { numericSeparator: true }));
+console.log('10', util.inspect(12345678901234567890n, { numericSeparator: true }));
+console.log('11', util.inspect(Object(Symbol('x'))));
+console.log('12', util.inspect(Object(2n)));
+console.log('13', util.inspect(async function af() {}));
+console.log('14', util.inspect(function* g() {}));
+console.log('15', util.inspect(new ArrayBuffer(4)));
+const sym = Symbol('s');
+const o2 = { [sym]: 1 };
+console.log('16', util.inspect(o2));
+Object.defineProperty(o2, 'hid', { value: 2, enumerable: false });
+console.log('17', util.inspect(o2, { showHidden: true }));
+const custom = { [util.inspect.custom](depth, opts) { return 'D=' + depth + ':' + opts.showHidden + ':' + opts.getters + ':' + opts.maxStringLength; } };
+console.log('18', util.inspect(custom));
+console.log('19', util.inspect(custom, { showHidden: true }));
+"#,
+    ),
+    (
+        "d0-builtin-stream-prototype-depth4",
+        r#"const stream = require('stream');
+const { Readable, Writable, PassThrough, Transform, Duplex } = stream;
+console.log('proto', Object.getPrototypeOf(PassThrough.prototype) === Transform.prototype, Object.getPrototypeOf(Transform.prototype) === Duplex.prototype, Object.getPrototypeOf(Duplex.prototype) === Readable.prototype, Object.getPrototypeOf(Readable.prototype) === stream.Stream.prototype, Object.getPrototypeOf(Writable.prototype) === stream.Stream.prototype);
+const p = new PassThrough();
+console.log('inst', p instanceof PassThrough, p instanceof Transform, p instanceof Duplex, p instanceof Readable, p instanceof Writable, p instanceof stream.Stream, new Readable() instanceof Writable);
+console.log('om', new Readable().readableObjectMode, new Writable().writableObjectMode);
+const src = new Readable({ read() {} });
+const dst = new Writable({ write(c, e, cb) { cb(); } });
+const evs = [];
+dst.on('pipe', (s) => evs.push('pipe:' + (s === src)));
+dst.on('unpipe', (s) => evs.push('unpipe:' + (s === src)));
+console.log('piped', src.pipe(dst) === dst, dst.listenerCount('unpipe'));
+setImmediate(() => {
+  console.log('evs1', evs.join(','));
+  src.unpipe(dst);
+  console.log('unpipe-count', dst.listenerCount('unpipe'));
+  setImmediate(() => {
+    console.log('evs2', evs.join(','));
+    const t = new Transform({ transform(c, e, cb) { cb(null, String(c).toUpperCase()); } });
+    const out = [];
+    t.on('data', (d) => out.push(String(d)));
+    t.on('end', () => console.log('transform', out.join('|')));
+    t.write('ab');
+    t.end('cd');
+    const got = [];
+    const w = new Writable({ write(c, e, cb) { got.push(String(c)); cb(); } });
+    let fin = 0;
+    w.on('finish', () => fin++);
+    w.write('x'); w.write('y'); w.end();
+    const d = new Readable({ read() {} });
+    const dev = [];
+    d.on('error', (e) => dev.push('error:' + e.message));
+    d.on('close', () => dev.push('close'));
+    d.destroy(new Error('bad'));
+    setTimeout(() => {
+      console.log('write', got.join(''), fin);
+      console.log('destroy', d.destroyed, dev.join(','));
+      const om = new Transform({ objectMode: true, transform(c, e, cb) { cb(null, { n: c }); } });
+      const oo = [];
+      om.on('data', (x) => oo.push(x.n));
+      om.end(1);
+      setTimeout(() => console.log('objmode', om.readableObjectMode, om.writableObjectMode, oo.join(',')), 10);
+    }, 10);
+  });
+});
+"#,
+    ),
+    (
+        "d0-builtin-crypto-errors-depth4",
+        r#"const crypto = require('crypto');
+const show = (label, fn) => { try { fn(); console.log(label, 'none'); } catch (e) { console.log(label, e.code, e.name); } };
+show('randomInt-eq', () => crypto.randomInt(5, 5));
+show('randomInt-zero', () => crypto.randomInt(0));
+show('randomInt-rev', () => crypto.randomInt(10, 5));
+show('randomInt-frac', () => crypto.randomInt(1.5));
+show('randomBytes-neg', () => crypto.randomBytes(-1));
+show('randomBytes-nan', () => crypto.randomBytes(NaN));
+show('randomBytes-str', () => crypto.randomBytes('4'));
+show('timing-len', () => crypto.timingSafeEqual(Buffer.from('a'), Buffer.from('ab')));
+show('timing-type', () => crypto.timingSafeEqual('a', 'a'));
+show('createHash-none', () => crypto.createHash());
+show('createHash-num', () => crypto.createHash(123));
+show('createHash-bad', () => crypto.createHash('nope'));
+show('createHmac-none', () => crypto.createHmac('sha256'));
+show('secret-none', () => crypto.createSecretKey());
+show('secret-num', () => crypto.createSecretKey(5));
+show('export-der', () => crypto.createSecretKey('secret').export({ format: 'der', type: 'pkcs8' }));
+console.log('rb-frac', crypto.randomBytes(1.5).length);
+console.log('export-buf', crypto.createSecretKey('secret').export().toString());
+const h = crypto.createHash('sha256').update('a');
+const h2 = h.copy();
+h2.update('b');
+console.log('copy', h.digest('hex'), h2.digest('hex'));
+const big = new Uint8Array(70000);
+try { crypto.getRandomValues(big); } catch (e) { console.log('quota', e.name, e.code, e instanceof Error); }
+console.log('grv', (() => { const a = new Uint8Array(4); return crypto.getRandomValues(a) === a && a.length === 4; })());
+"#,
+    ),
+    (
+        "d0-builtin-fs-callbacks-depth4",
+        r#"const fs = require('fs'), path = require('path'), os = require('os');
+const dir = path.join(os.tmpdir(), 'ang-fs-seq-' + process.pid);
+fs.mkdirSync(dir, {recursive:true});
+const f = path.join(dir, 'a.txt');
+fs.writeFile(f, 'hello', (e) => {
+  console.log('write', e === null);
+  fs.readFile(f, 'utf8', (e2, d) => {
+    console.log('read', e2 === null, d);
+    fs.readFile(f, (e2b, d2) => {
+      console.log('readbuf', e2b === null, Buffer.isBuffer(d2), d2.toString());
+      fs.stat(f, (e3, st) => {
+        console.log('stat', e3 === null, st.isFile(), st.isDirectory(), st.size, typeof st.mode);
+        fs.readdir(dir, (e4, list) => {
+          console.log('readdir', e4 === null, list.join(','));
+          fs.exists(f, (ex) => {
+            console.log('exists', ex);
+            fs.exists(path.join(dir, 'nope'), (ex2) => {
+              console.log('exists2', ex2);
+              fs.realpath(f, (e5, rp) => {
+                console.log('realpath', e5 === null, rp.endsWith('a.txt'));
+                fs.mkdir(path.join(dir, 'sub', 'deep'), {recursive:true}, (e6) => {
+                  console.log('mkdir-rec', e6 === null);
+                  fs.mkdir(dir, (e7) => {
+                    console.log('mkdir-exists', e7 && e7.code, e7 && e7.syscall);
+                    fs.rmdir(path.join(dir, 'sub'), (e8) => {
+                      console.log('rmdir-nonempty', e8 && e8.code, e8 && e8.syscall);
+                      fs.readFile(path.join(dir, 'missing'), (e9) => {
+                        console.log('missing', e9.code, e9.syscall, e9.path === path.join(dir, 'missing'));
+                        fs.rmSync(dir, {recursive:true, force:true});
+                        console.log('done');
+                      });
+                    });
+                  });
+                });
+              });
+            });
+          });
+        });
+      });
+    });
+  });
+});
+"#,
+    ),
+    (
+        "d0-builtin-url-parse-depth4",
+        r#"const url = require('url');
+const p = url.parse('/foo?bar=1&baz=2', true);
+console.log('query', JSON.stringify(p.query), p.search, p.pathname);
+const p2 = url.parse('/foo?bar=1');
+console.log('raw', p2.query, typeof p2.query);
+const p3 = url.parse('http://x.com/a?q=1', true);
+console.log('q2', p3.query.q, p3.hostname);
+for (const bad of ['not a url', 'http://']) {
+  try { new URL(bad); } catch (e) { console.log('baderr', e.name, e.code, e.input === bad); }
+}
+console.log('canparse', URL.canParse('https://a.com'), URL.canParse('nope'));
+const parsed = URL.parse('https://a.com/x?y=1');
+console.log('urlparse', parsed && parsed.href, parsed && parsed.searchParams.get('y'));
+"#,
+    ),
+    (
+        "d0-builtin-timers-scheduler-depth4",
+        r#"const tp = require('timers/promises');
+(async () => {
+  const v = await tp.scheduler.wait(5);
+  console.log('wait', v);
+  const y = await tp.scheduler.yield();
+  console.log('yield', y);
+  const c = new AbortController();
+  setTimeout(() => c.abort(), 5);
+  try { await tp.scheduler.wait(50, { signal: c.signal }); } catch (e) { console.log('abort', e.name, e.code); }
+  console.log('keys', ['scheduler','setTimeout','setImmediate'].every(k => k in tp));
+  console.log('sched', typeof tp.scheduler.wait, typeof tp.scheduler.yield);
+})();
+"#,
+    ),
 ];
 
 #[test]
