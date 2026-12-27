@@ -3727,3 +3727,81 @@ fn d0_profile_flag_reports_steps_ops_and_function_counts() {
     assert!(stderr.contains("add steps="), "{stderr}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn d1_residual_wave_structure_match_node() {
+    // Residual D1 structural cases: try/finally union/array/function
+    // returns and void fallthrough, VoidNum object fields and field-held
+    // array widening (JSON omit-undefined), module-global/param nested
+    // VoidNum rows and closure VoidNum returns, and Obj|Null union
+    // returns/arguments. D1 must agree with D0 and Node.
+    let bin = env!("CARGO_BIN_EXE_anagama");
+    let dir = std::env::temp_dir().join(format!("anagama-d1-wave-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sources = [
+        r#"function f(c) { try { return c ? 1 : "s"; } finally { console.log("fin"); } }
+console.log(f(true)); console.log(f(false));
+function g() { try { return "a".codePointAt(9); } finally { console.log("g"); } }
+console.log(g()); console.log(typeof g());
+function h() { try { return [1,2]; } finally { console.log("h"); } }
+console.log(h()[1]);
+function k() { let x = 5; try { return () => x; } finally { console.log("k"); } }
+const gk = k(); console.log(gk());
+function m(c) { if (c) return 5; }
+console.log(m(true)); console.log(m(false));
+function p(c) { try { if (c) return "a".codePointAt(9); return 5; } finally { console.log("p"); } }
+console.log(p(true)); console.log(p(false));
+"#,
+        r#"function f() { const o = {a: "x".codePointAt(9)}; console.log(o.a); console.log(typeof o.a); o.a = 5; console.log(o.a); const r = {b: 1}; r.b = "y".codePointAt(9); console.log(r.b); console.log(r.b === undefined); console.log(JSON.stringify(r)); }
+function g() { const o = {p: [1, 2]}; o.p[0] = "x".codePointAt(9); console.log(o.p[0]); console.log(o.p[0] === undefined); console.log(o.p[1]); console.log(JSON.stringify(o)); }
+function h() { const o = {q: {b: 1}}; o.q.b = "z".codePointAt(9); console.log(o.q.b); }
+f(); g(); h();
+"#,
+        r#"const r = [1, 2]; const a = [r];
+function f() { a[0][0] = "a".codePointAt(9); console.log(a[0][0]); console.log(a[0][0] === undefined); console.log(r[0]); }
+function fill(row) { row[0] = "b".codePointAt(9); console.log(row[0]); console.log(row[0] === undefined); }
+function c1() { const x = [3,4]; fill(x); console.log(x[0]); console.log(x[1]); }
+function cl() { const d = [[1,2]]; d[0][0] = "x".codePointAt(9); const g = () => d[0][0]; console.log(g()); console.log(typeof g()); }
+f(); c1(); cl();
+"#,
+        r#"function mk(c) { const o = {x: 1}; if (c) return o; return null; }
+function show(q) { console.log(q === null); if (q !== null) console.log(q.x); }
+function f(c) { const o = mk(c); console.log(o === null); if (c) console.log(o.x); show(c ? {x: 2} : null); const r = {a: c ? {x: 3} : null}; show(r.a); }
+f(true); f(false);
+"#,
+    ];
+    let run_tier = |file: &std::path::Path, tier: &str| {
+        let out = Command::new(bin)
+            .args(["run", file.to_str().unwrap(), "--tier", tier])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "--tier {tier} {}: {}",
+            file.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    for (i, src) in sources.iter().enumerate() {
+        let file = dir.join(format!("wave{i}.js"));
+        std::fs::write(&file, src).unwrap();
+        let d1 = run_tier(&file, "d1");
+        let d0 = run_tier(&file, "d0");
+        assert_eq!(d1, d0, "wave case {i}: d1 vs d0");
+        if let Some(node) = node_path() {
+            let out = Command::new(node).arg(&file).output().unwrap();
+            assert!(
+                out.status.success(),
+                "node wave case {i}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                d1,
+                String::from_utf8_lossy(&out.stdout),
+                "wave case {i}: d1 vs node"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
