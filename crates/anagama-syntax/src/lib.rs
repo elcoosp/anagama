@@ -7300,7 +7300,11 @@ fn super_ctor_call(ctx: &mut Ctx, args: Vec<Expr>) -> Option<Expr> {
         )),
         Box::new(Expr::Ident(sup)),
     );
-    Some(Expr::Sequence(vec![arm, Expr::Call(Box::new(callee), all)]))
+    Some(Expr::Sequence(vec![
+        arm,
+        Expr::Call(Box::new(callee), all),
+        Expr::Ident("this".to_string()),
+    ]))
 }
 
 /// Convert one class method body into a function expression (Batch
@@ -7383,12 +7387,21 @@ fn convert_field_inits(ctx: &mut Ctx, fields: &[&PropertyDefinition<'_>]) -> Opt
                 ));
             }
             other => {
-                let target = class_key_expr(ctx, Expr::Ident("this".to_string()), other)?;
+                let key_expr = object_key_expr(ctx, other)?;
                 let value = match &p.value {
                     Some(e) => convert_expr(ctx, e)?,
                     None => Expr::Ident("undefined".to_string()),
                 };
-                out.push(synth_stmt(ctx, StmtKind::Assign { target, value }));
+                // Public fields are defined as own data properties
+                // (CreateDataProperty), not assigned: an inherited
+                // setter must not intercept the field initializer.
+                out.push(synth_stmt(
+                    ctx,
+                    StmtKind::ExprStmt(Expr::Call(
+                        Box::new(Expr::Ident("__anagama_define__".to_string())),
+                        vec![Expr::Ident("this".to_string()), key_expr, value],
+                    )),
+                ));
             }
         }
     }
@@ -7779,6 +7792,18 @@ fn convert_class_inner(
                 ),
                 value: Expr::Ident(inner.clone()),
             },
+        ));
+        // The constructor's [[Prototype]] is the superclass constructor
+        // (static inheritance / new.target chain).
+        body.push(synth_stmt(
+            ctx,
+            StmtKind::ExprStmt(Expr::Call(
+                Box::new(Expr::Member(
+                    Box::new(Expr::Ident("Object".to_string())),
+                    "setPrototypeOf".to_string(),
+                )),
+                vec![Expr::Ident(inner.clone()), Expr::Ident(sup.clone())],
+            )),
         ));
         // Inherit static members by descriptor, not by enumerable
         // for-in (Batch PAH53): class static accessors/methods are
@@ -11197,7 +11222,12 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                         }
                         ObjectPropertyKind::ObjectProperty(prop) => {
                             let key = object_key_expr(ctx, &prop.key)?;
-                            let v = convert_expr(ctx, &prop.value)?;
+                            let v = match (&prop.value, class_element_name(&prop.key, None)) {
+                                (Expression::ClassExpression(c), Some(name)) if c.id.is_none() => {
+                                    convert_class_expr_inferred(ctx, c, Some(&name))?
+                                }
+                                _ => convert_expr(ctx, &prop.value)?,
+                            };
                             let is_proto_literal = !prop.shorthand
                                 && matches!(
                                     &prop.key,
@@ -11310,7 +11340,13 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                             fields.push((key, e));
                             continue;
                         }
-                        fields.push((key, convert_expr(ctx, &prop.value)?));
+                        let v = match &prop.value {
+                            Expression::ClassExpression(c) if c.id.is_none() => {
+                                convert_class_expr_inferred(ctx, c, Some(&key))?
+                            }
+                            _ => convert_expr(ctx, &prop.value)?,
+                        };
+                        fields.push((key, v));
                     }
                     ObjectPropertyKind::SpreadProperty(_) => {
                         ctx.err("spread in object literal unsupported");

@@ -8570,10 +8570,43 @@ fn arr_method_value(
         }
         "concat" => {
             let mut out: Vec<Value> = a.borrow().elems.clone();
+            let sym_ctor = vm.symbol_ctor();
+            let spread_key = symbol_key(&vm.field_get_value(&sym_ctor, "isConcatSpreadable"));
             for arg in args {
-                match arg {
-                    Value::Arr(other) => out.extend(other.borrow().elems.iter().cloned()),
-                    v => out.push(v.clone()),
+                let is_object = matches!(
+                    arg,
+                    Value::Arr(_) | Value::Obj { .. } | Value::Fn(_) | Value::Cell(_)
+                );
+                let spreadable = if is_object {
+                    let override_val = match &spread_key {
+                        Some(k) => vm.get_method(arg, k)?,
+                        None => None,
+                    };
+                    match override_val {
+                        Some(v) if !matches!(v, Value::Void | Value::Tdz) => truthy(&v),
+                        _ => vm.proxy_is_array_checked(arg)?,
+                    }
+                } else {
+                    false
+                };
+                if spreadable {
+                    match arg {
+                        Value::Arr(other) => {
+                            let elems = other.borrow().elems.clone();
+                            out.extend(elems);
+                        }
+                        _ => {
+                            let len = vm.array_like_length(arg)?;
+                            for i in 0..len {
+                                match vm.get_method(arg, &i.to_string())? {
+                                    Some(v) => out.push(v),
+                                    None => out.push(Value::Hole),
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    out.push(arg.clone());
                 }
             }
             Ok(Value::Arr(std::rc::Rc::new(std::cell::RefCell::new(
@@ -14357,6 +14390,11 @@ impl<'m> DynVm<'m> {
         let has_writable = has("writable");
         let has_enumerable = has("enumerable");
         let has_configurable = has("configurable");
+        if is_accessor && (has_value || has_writable) {
+            return Err(self.throw_class_str(
+                "TypeError: Invalid property descriptor. Cannot both specify accessors and a value or writable attribute",
+            ));
+        }
         let flag = |vm: &mut Self, n: &str| truthy(&vm.field_get_value(desc, n));
 
         let old = self.own_prop_value(target, k);
@@ -14456,21 +14494,6 @@ impl<'m> DynVm<'m> {
             // Bypass the writable check while performing the allowed
             // redefinition, then install the resulting attributes.
             self.remove_prop_attrs(target, k);
-            if exists && old_is_accessor {
-                // An accessor slot must be removed first: the normal
-                // setter path would otherwise re-enter the old get/set
-                // pair instead of replacing it.
-                if let (Value::Arr(a), Some(i)) = (
-                    target,
-                    anagama_interp::array_index_of(&Value::Str(k.to_string())),
-                ) {
-                    if i < a.borrow().elems.len() {
-                        a.borrow_mut().elems[i] = Value::Hole;
-                    }
-                } else {
-                    let _ = self.dyn_delete_field(target, k);
-                }
-            }
             match target {
                 // Length keeps its range/truncation semantics.
                 Value::Arr(_) if k == "length" => {
@@ -14839,6 +14862,10 @@ impl<'m> DynVm<'m> {
         if let Some(n) = err_name {
             self.set_hidden_field(&v, "name", Value::Str(n.to_string()));
             self.set_hidden_field(&v, "message", Value::Str(String::new()));
+        }
+        if cl.func == 0xFFFF_FF0A {
+            let slice = self.sentinel_cached(0xFFFF_FCF1);
+            let _ = self.dyn_field_set(&v, "slice", slice);
         }
         // Chain to the shared Object.prototype anchor (Batch FP).
         // Batch PAD (S5): Error subtype prototypes chain to
@@ -16163,6 +16190,42 @@ impl<'m> DynVm<'m> {
                     ),
                 };
                 return Ok(Value::Bool(is_view));
+            }
+            0xFFFF_FCF1 => {
+                // ArrayBuffer.prototype.slice(start, end): copy the
+                // selected byte range into a new ArrayBuffer.
+                let target = argv.first().cloned().unwrap_or(Value::Void);
+                if !Self::is_arraybuffer(&target) {
+                    return Err(self.throw_class_str(
+                        "TypeError: Method get ArrayBuffer.prototype.slice called on incompatible receiver",
+                    ));
+                }
+                let len = match &target {
+                    Value::Arr(a) => a.borrow().elems.len() as f64,
+                    _ => 0.0,
+                };
+                let start = self.relative_array_index(argv.get(1), len as usize, 0.0)?;
+                let end = self.relative_array_index(argv.get(2), len as usize, len)?;
+                let src = match &target {
+                    Value::Arr(a) => a.borrow().elems.clone(),
+                    _ => Vec::new(),
+                };
+                let bytes = if end > start {
+                    src.get(start..end).map(|s| s.to_vec()).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let n = bytes.len();
+                let mut av = anagama_interp::ArrVal::new(bytes);
+                av.set_prop("__anagama_arraybuffer", Value::Bool(true));
+                av.set_prop("byteLength", Value::Num(n as f64));
+                let holder = Value::Arr(Rc::new(RefCell::new(av)));
+                let ctor = self.arraybuffer_ctor();
+                if let Value::Fn(cl) = &ctor {
+                    let proto = self.ensure_proto(cl);
+                    self.set_proto_link(&holder, proto);
+                }
+                return Ok(holder);
             }
             0xFFFF_F050 => {
                 let mut streams: Vec<Value> = argv.to_vec();
@@ -32123,6 +32186,13 @@ impl<'m> DynVm<'m> {
     /// own field, else proto chain; accessor getters invoked
     /// once (mirrors tostring_tag_get). None = missing.
     fn get_method(&mut self, recv: &Value, name: &str) -> Result<Option<Value>, DynFlow> {
+        if self.proxy_state_of(recv).is_some() {
+            let v = self.proxy_get(recv, &Value::Str(name.to_string()))?;
+            return Ok(match v {
+                Value::Void | Value::Tdz => None,
+                v => Some(v),
+            });
+        }
         let own: Option<Value> = match recv {
             Value::Obj { shape, fields } => {
                 let names = self.shape_names(shape.get());
@@ -34061,6 +34131,7 @@ impl<'m> DynVm<'m> {
                 || (0xFFFF_FEC1..=0xFFFF_FEC4).contains(&cl.func)
                 || (0xFFFF_FEA6..=0xFFFF_FEA9).contains(&cl.func)
                 || cl.func == 0xFFFF_FFDF
+                || cl.func == 0xFFFF_FCF1
                 || cl.func == 0xFFFF_FE0F
                 || cl.func == 0xFFFF_FE11
                 || cl.func == 0xFFFF_FE13
@@ -42862,6 +42933,57 @@ impl<'m> DynVm<'m> {
                 break;
             }
             once = false;
+            // A proxy receiver resolves its method through [[Get]] (so a
+            // get trap can supply a custom method). When the result is the
+            // canonical Array.prototype method, fall through to the shared
+            // algorithm; the HOF and proxy-aware paths read indices and
+            // length through the proxy traps.
+            if stack.len() > argc as usize {
+                let recv = stack[stack.len() - argc as usize - 1].clone();
+                if self.proxy_state_of(&recv).is_some() {
+                    let m = match self.proxy_get(&recv, &Value::Str(method.clone())) {
+                        Ok(v) => v,
+                        Err(DynFlow::Throw(tv)) => {
+                            unwind(handlers, stack, pc, tv)?;
+                            return Ok(());
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    let canonical = matches!(
+                        &m,
+                        Value::Fn(cl)
+                            if arr_sentinel_method(cl.func) == Some(method.as_str())
+                                || arr_hof_method(cl.func) == Some(method.as_str())
+                    );
+                    if !canonical {
+                        let mut argv = Vec::new();
+                        for _ in 0..argc {
+                            argv.push(stack.pop().ok_or("D0 stack underflow")?);
+                        }
+                        argv.reverse();
+                        let _ = stack.pop().ok_or("D0 stack underflow")?;
+                        if !matches!(m, Value::Fn(_)) && self.proxy_state_of(&m).is_none() {
+                            let flow = self
+                                .throw_class_str(&format!("TypeError: {method} is not a function"));
+                            if let DynFlow::Throw(tv) = flow {
+                                unwind(handlers, stack, pc, tv)?;
+                            }
+                            return Ok(());
+                        }
+                        match self.call_fn_value_this(&m, &recv, &argv) {
+                            Ok(v) => {
+                                stack.push(v);
+                                return Ok(());
+                            }
+                            Err(DynFlow::Throw(tv)) => {
+                                unwind(handlers, stack, pc, tv)?;
+                                return Ok(());
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
+            }
             // PAH59: `it.map(...)` on an iterator object must call
             // Iterator.prototype.map, not the array HOF path -- the
             // lowering emits ArrCall for these names on any receiver.
@@ -42924,6 +43046,39 @@ impl<'m> DynVm<'m> {
                         return Ok(());
                     }
                     match self.call_fn_value_this(&m, &recv, &argv0) {
+                        Ok(v) => {
+                            stack.push(v);
+                            return Ok(());
+                        }
+                        Err(DynFlow::Throw(tv)) => {
+                            unwind(handlers, stack, pc, tv)?;
+                            return Ok(());
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+            // ArrayBuffer.prototype.slice on an ArrayBuffer holder: the
+            // direct-call array path must not treat the byte holder as
+            // an Array.prototype.slice receiver.
+            if method == "slice" && stack.len() > argc as usize {
+                let recv = stack[stack.len() - argc as usize - 1].clone();
+                if Self::is_arraybuffer(&recv) {
+                    let mut argv = Vec::new();
+                    for _ in 0..argc {
+                        argv.push(stack.pop().ok_or("D0 stack underflow")?);
+                    }
+                    argv.reverse();
+                    let _ = stack.pop().ok_or("D0 stack underflow")?;
+                    let m = self.get_method(&recv, "slice")?.unwrap_or(Value::Void);
+                    if !matches!(m, Value::Fn(_)) {
+                        let flow = self.throw_class_str("TypeError: slice is not a function");
+                        if let DynFlow::Throw(tv) = flow {
+                            unwind(handlers, stack, pc, tv)?;
+                        }
+                        return Ok(());
+                    }
+                    match self.call_fn_value_this(&m, &recv, &argv) {
                         Ok(v) => {
                             stack.push(v);
                             return Ok(());
@@ -43448,6 +43603,34 @@ impl<'m> DynVm<'m> {
             }
             argv.reverse();
             let recv = stack.pop().ok_or("D0 stack underflow")?;
+            // Generic Array.prototype.push over a proxy: Set each index
+            // and the new length through the proxy's [[Set]] traps.
+            if method == "push" && self.proxy_state_of(&recv).is_some() {
+                let len = self.array_like_length(&recv)?;
+                let mut failed = false;
+                for (k, v) in argv.iter().enumerate() {
+                    if !self.proxy_set(&recv, &Value::Str((len + k).to_string()), v.clone())? {
+                        failed = true;
+                    }
+                }
+                if !self.proxy_set(
+                    &recv,
+                    &Value::Str("length".to_string()),
+                    Value::Num((len + argv.len()) as f64),
+                )? {
+                    failed = true;
+                }
+                if failed {
+                    let flow =
+                        self.throw_class_str("TypeError: Cannot assign to read only property");
+                    if let DynFlow::Throw(tv) = flow {
+                        unwind(handlers, stack, pc, tv)?;
+                    }
+                    return Ok(());
+                }
+                stack.push(Value::Num((len + argv.len()) as f64));
+                continue;
+            }
             // PAH56: Array.prototype.with is generic: non-array
             // receivers go through ToObject/Get into a dense copy.
             if method == "with" && !matches!(recv, Value::Arr(_)) {
@@ -44614,6 +44797,29 @@ impl<'m> DynVm<'m> {
                 ByteInst::BinOp(op) => {
                     let y = stack.pop().ok_or("D0 stack underflow")?;
                     let x = stack.pop().ok_or("D0 stack underflow")?;
+                    if matches!(
+                        op,
+                        anagama_syntax::BinOpKind::LooseEq | anagama_syntax::BinOpKind::LooseNe
+                    ) {
+                        let pair = if symbol_desc(&y).is_some() {
+                            self.symbol_box_inner(&x).map(|i| (i, y.clone()))
+                        } else if symbol_desc(&x).is_some() {
+                            self.symbol_box_inner(&y).map(|i| (x.clone(), i))
+                        } else {
+                            None
+                        };
+                        if let Some((a, b)) = pair {
+                            let eq = dyn_eq(&a, &b);
+                            stack.push(Value::Bool(
+                                if matches!(op, anagama_syntax::BinOpKind::LooseEq) {
+                                    eq
+                                } else {
+                                    !eq
+                                },
+                            ));
+                            continue;
+                        }
+                    }
                     // Batch PAE (G2): Symbol coercion throws catchably
                     // (direct -> number/string by Add domain; nested
                     // in an Arr operand -> string via join). Eq/Ne
@@ -48266,6 +48472,25 @@ impl<'m> DynVm<'m> {
                         stack.push(Value::Str(result));
                         continue;
                     }
+                    // ArrayBuffer.prototype.slice: the string-call list
+                    // also names `slice`, so resolve the real buffer
+                    // method instead of the array fallback.
+                    if method == "slice" && Self::is_arraybuffer(&recv) {
+                        let m = self.get_method(&recv, "slice")?.unwrap_or(Value::Void);
+                        if matches!(m, Value::Fn(_)) {
+                            match self.call_fn_value_this(&m, &recv, &argv) {
+                                Ok(v) => {
+                                    stack.push(v);
+                                    continue;
+                                }
+                                Err(DynFlow::Throw(tv)) => {
+                                    unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                                    continue;
+                                }
+                                Err(e) => return Err(e),
+                            }
+                        }
+                    }
                     // Batch GI: Buffer.prototype.slice via StrCall list.
                     if method == "slice" && Self::is_uint8(&recv) {
                         // Batch NT: Uint8Array.prototype.slice copy.
@@ -48527,6 +48752,25 @@ impl<'m> DynVm<'m> {
                         };
                         stack.push(Value::Str(result));
                         continue;
+                    }
+                    // ArrayBuffer.prototype.slice: the string-call list
+                    // also names `slice`, so resolve the real buffer
+                    // method instead of the array fallback.
+                    if method == "slice" && Self::is_arraybuffer(&recv) {
+                        let m = self.get_method(&recv, "slice")?.unwrap_or(Value::Void);
+                        if matches!(m, Value::Fn(_)) {
+                            match self.call_fn_value_this(&m, &recv, &argv) {
+                                Ok(v) => {
+                                    stack.push(v);
+                                    continue;
+                                }
+                                Err(DynFlow::Throw(tv)) => {
+                                    unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                                    continue;
+                                }
+                                Err(e) => return Err(e),
+                            }
+                        }
                     }
                     // Batch GI: Buffer.prototype.slice via StrCall list.
                     if method == "slice" && Self::is_uint8(&recv) {
