@@ -2248,6 +2248,20 @@ const D0_CASES: &[(&str, &str)] = &[
         "const rows = [\n  [\"stickyMiss\", \"/a/y\", \"ba\"],\n  [\"stickyHit\", \"/a/y\", \"ba\"],\n];\nconst r = /a/y;\nr.lastIndex = \"1\";\nconsole.log(\"coerce\", r.test(\"ba\"), r.lastIndex);\nconst z = /(?:)/y;\nz.lastIndex = 1;\nconsole.log(\"zero\", z.exec(\"ab\").index, z.lastIndex);\nconst m = /(?<x>a)(b)?/d.exec(\"a\");\nconsole.log(\"indices\", JSON.stringify(m.indices));\nconsole.log(\"dgroups\", JSON.stringify(m.indices.groups));\nconst g = \"xy\".matchAll(/(?:(?<a>x)|(?<a>y))/gd);\nconst out = [];\nfor (const hit of g) out.push(hit.groups.a + \":\" + hit.indices.groups.a.join(\"-\"));\nconsole.log(out.join(\",\"));\nconsole.log(\"source\", new RegExp(\"\").source, new RegExp(\"a/b\").source);\nconsole.log(\"toString\", new RegExp(\"a/b\", \"g\").toString());\nconsole.log(\"emptyV\", new RegExp(\"[]\", \"v\").test(\"a\"), /[^]/v.test(\"a\"));\nconsole.log(\"dupCapture\", /(?:(?<a>x)|(?<a>y))+/.exec(\"xyx\").slice(1).map(x => x === undefined ? \"U\" : x).join(\",\"));\nconsole.log(\"quantClear\", /((a)?b)+/.exec(\"abb\").slice(1).map(x => x === undefined ? \"U\" : x).join(\",\"));\nconsole.log(\"stickyUnicode\", (() => { const u = /./uy; u.lastIndex = 1; return [u.exec(\"😀\").index, u.lastIndex, u.exec(\"x\"), u.lastIndex].join(\",\"); })());\n",
     ),
     (
+        // Nested FnDecl captures of an enclosing closure's locals stay
+        // per-invocation: two concurrent scheduled callbacks must read
+        // their own captured state (Node-compared).
+        "d0-nested-fn-decl-capture",
+        "const queue = [];\nfunction schedule(f) { queue.push(f); }\nconst then = function (x, cb) {\n  const self = x;\n  function invoke(value) { return cb(value); }\n  function other() { return self; }\n  schedule(function () { console.log(invoke(self) + \":\" + other()); });\n};\nthen(20, function (v) { return v + 22; });\nthen(30, function (v) { return v + 12; });\nwhile (queue.length) queue.shift()();\n",
+    ),
+    (
+        // Promise-style concurrent then/catch chains with nested FnDecl
+        // handlers: the fulfilled task must see its own promise and value
+        // while the rejected task sees its rejection (Node-compared).
+        "d0-concurrent-then-catch-chains",
+        "const queue = [];\nfunction schedule(f) { queue.push(f); }\nconst proto = {\n  then: function (fulfilled, rejected) {\n    const self = this;\n    let done = false;\n    function _fulfilled(value) { return typeof fulfilled === \"function\" ? fulfilled(value) : value; }\n    function _rejected(exception) {\n      if (self.inspect().state === \"rejected\" && typeof rejected === \"function\") { return rejected(exception); }\n      return exception;\n    }\n    schedule(function () {\n      self.promiseDispatch(function (value) {\n        if (done) { return; }\n        done = true;\n        const out = _fulfilled(value);\n        if (out !== undefined) { console.log(out); }\n      }, \"when\", [function (exception) {\n        if (done) { return; }\n        done = true;\n        const out = _rejected(exception);\n        if (out !== undefined) { console.log(out); }\n      }]);\n    });\n  }\n};\nfunction make(value, err) {\n  const p = Object.create(proto);\n  const descriptor = { when: function (rej) { return err !== undefined ? (rej ? rej(err) : err) : value; } };\n  p.promiseDispatch = function (resolve, op, args) {\n    const r = descriptor[op].apply(p, args);\n    if (resolve) { resolve(r); }\n  };\n  p.inspect = function () { return { state: err !== undefined ? \"rejected\" : \"fulfilled\", value: value }; };\n  return p;\n}\nmake(20).then(function (v) { return v + 22; });\nmake(0, \"boom\").then(function (v) { console.log(\"ok:\" + v); }, function (e) { return \"catch:\" + e; });\nwhile (queue.length) queue.shift()();\n",
+    ),
+    (
         // u/v scalar regexes with lone surrogates must not collide with real
         // scalars in the old Plane 15 sentinel block, and surrogate code
         // points keep their JS property classification. Node-compared.

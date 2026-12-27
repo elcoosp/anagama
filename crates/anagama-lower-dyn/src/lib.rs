@@ -4391,16 +4391,17 @@ fn free_vars(body: &[Stmt], params: &[String], fn_index: &HashMap<String, u32>) 
                     defaults,
                     ..
                 } => {
-                    // Params bound inside; the decl name itself is
-                    // NOT bound for the body walk, so recursion reads
-                    // it as a capture (snapshot semantics record the
-                    // limitation: self-recursion via the decl name
-                    // captures the hoisted closure value).
-                    let mut inner: Vec<String> = params.clone();
-                    for d in defaults.iter().flatten() {
-                        walk_expr(d, &mut inner, free, fn_index);
+                    // A nested declaration's free variables are
+                    // resolved against the enclosing frame's bindings:
+                    // references to enclosing locals/params stay
+                    // captures of the nested function, not free
+                    // variables of this one.
+                    let inner = fn_free_vars(body, params, defaults, fn_index);
+                    for n in inner {
+                        if n != *name {
+                            use_name(&n, bound, free, fn_index);
+                        }
                     }
-                    walk_stmts(body, &mut inner, free, fn_index);
                     if !bound.contains(name) {
                         bound.push(name.clone());
                     }
