@@ -7356,7 +7356,15 @@ fn super_ctor_call(ctx: &mut Ctx, args: Vec<Expr>) -> Option<Expr> {
         )),
         Box::new(Expr::Ident(sup)),
     );
+    let clear_pending = Expr::AssignVal(
+        Box::new(Expr::Member(
+            Box::new(Expr::Ident("this".to_string())),
+            "__anagama_super_pending".to_string(),
+        )),
+        Box::new(Expr::Bool(false)),
+    );
     Some(Expr::Sequence(vec![
+        clear_pending,
         arm,
         Expr::Call(Box::new(callee), all),
         Expr::Ident("this".to_string()),
@@ -7597,9 +7605,16 @@ fn build_class_constructor(
             )),
             Box::new(Expr::Ident(sup)),
         );
+        let clear_pending = Expr::AssignVal(
+            Box::new(Expr::Member(
+                Box::new(Expr::Ident("this".to_string())),
+                "__anagama_super_pending".to_string(),
+            )),
+            Box::new(Expr::Bool(false)),
+        );
         stmts.push(synth_stmt(
             ctx,
-            StmtKind::ExprStmt(Expr::Sequence(vec![arm, call])),
+            StmtKind::ExprStmt(Expr::Sequence(vec![clear_pending, arm, call])),
         ));
         stmts.extend(setup);
     } else if !derived {
@@ -7656,6 +7671,44 @@ fn build_class_constructor(
     );
     stmts.insert(0, consume);
     stmts.insert(0, guard);
+    if derived {
+        stmts.insert(
+            2,
+            synth_stmt(
+                ctx,
+                StmtKind::ExprStmt(Expr::AssignVal(
+                    Box::new(Expr::Member(
+                        Box::new(Expr::Ident("this".to_string())),
+                        "__anagama_super_pending".to_string(),
+                    )),
+                    Box::new(Expr::Bool(true)),
+                )),
+            ),
+        );
+        let still_pending = Expr::Member(
+            Box::new(Expr::Ident("this".to_string())),
+            "__anagama_super_pending".to_string(),
+        );
+        let throw_missing_super = synth_stmt(
+            ctx,
+            StmtKind::Throw(Expr::New(
+                Box::new(Expr::Ident("ReferenceError".to_string())),
+                vec![Expr::Str(
+                    "Must call super constructor in derived class before accessing 'this' or returning from derived constructor"
+                        .to_string(),
+                )],
+            )),
+        );
+        let check_pending = synth_stmt(
+            ctx,
+            StmtKind::If {
+                cond: still_pending,
+                then: vec![throw_missing_super],
+                els: Vec::new(),
+            },
+        );
+        stmts.push(check_pending);
+    }
     Some(synth_stmt(
         ctx,
         StmtKind::FnDecl {
