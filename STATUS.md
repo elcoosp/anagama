@@ -6946,6 +6946,35 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     async-function `util.inspect` label after the depth-4 coverage. Full gate
     green: workspace lib tests 689, test262 41, differential 42, corpus 496.
 
+1156. **T0 dynamic/any function values**: any-bearing unions normalize to
+    `Any`, any-typed arrays and joins accept mixed function values, and
+    dynamic field/index get-set plus string-keyed calls work through T0.
+    Added T0-only dynamic ops explicitly rejected by sealed LIR and
+    T0/D0/Node closure parity coverage.
+
+1157. **D0 conformance wave 5**: added 62 Node-compared cases across
+    Array/TypedArray/DataView, Date, Error/AggregateError, JSON stringify,
+    descriptors/ownKeys/Proxy, class private/static/super, generators/async
+    iteration/microtasks, RegExp u/v edges and module/CJS interop. Fixed
+    generic Array.slice/at, DataView offsets, Date TimeClip/extended years,
+    spread/assign enumerability, Proxy descriptor/delete/set invariants,
+    derived-constructor `this`, lazy stack consumption, and module edges.
+
+1158. **D1 residual wave 5**: module-global flat/nested NumStr rows, parameter
+    and call-result row widening, NumStr JSON checked-get elements, captured
+    pair-backed parameter cells, Void+Str/PhiBool capture families and
+    undefined equality now match D0/Node. Added `d1_residual_wave5_...`.
+
+1159. **Node builtins depth round 5**: util.format/parseArgs/inspect gaps,
+    events.on async iteration, Readable async iteration, Transform flush,
+    crypto cipher streams plus AES modes/padding, fs lstat/Stats dates/open
+    read/write, URL percent-encoding, timers scheduling/clamping, os/process
+    surface and Buffer toJSON/swap methods. Added depth-5 Node comparisons.
+
+1160. **Integration wave 6**: merged the four workstreams cleanly and reran
+    the full gate. Workspace lib tests 696, test262 42, differential 44,
+    corpus 496; fmt, clippy `-D warnings` and check clean.
+
 1014. **Class source in toString** (swarm fntostring2): the class
     constructor keeps the whole class source slice; FE0C prefers a stored
     source over the `class Name {}` brand (brand still drives the guard

@@ -9,8 +9,8 @@ on `pah61-async-complete`._
 ## 1. Where the project stands
 
 The tree is green. The blocking gate (fmt, clippy `-D warnings`, `cargo check`,
-workspace lib tests 689, docs zero-width check) passes, and the driver
-integration suites pass (test262 41, differential 42, corpus 496).
+workspace lib tests 696, docs zero-width check) passes, and the driver
+integration suites pass (test262 42, differential 44, corpus 496).
 
 PAH61 ran a parallel wave: RegExp look-around/backreferences, D1 Error
 `.cause`, a closure-capture shadowing fix, corpus round 50, test262
@@ -75,7 +75,11 @@ wrappers, util.inspect options, stream prototype/pipe, crypto error/copy
 edges, fs callbacks, URL parse, timers scheduler), and HTML coverage reports
 (`--coverage=html`, `--coverage-html`, `--coverage-out`), with D0 harness
 keep-await parser alignment (rows 1151-1155). Workspace lib tests 689;
-test262 41; differential 42.
+test262 41; differential 42. The next four-agent wave added T0 dynamic/`any`
+function values, 62 D0 Node-compared conformance cases plus runtime fixes,
+D1 residual wave 5 row/capture widening, and Node builtins depth 5 with
+util/events/stream/crypto/fs/URL/timers/os extensions (rows 1156-1160).
+Workspace lib tests 696; test262 42; differential 44.
 
 ## 1b. Follow-up defect-fix swarm (2026-12-24)
 
@@ -215,15 +219,17 @@ These are deliberate, documented gaps, not regressions:
   closed), and async generators run as frames with a request queue.
 - **T0 oracle**: nested function expressions/arrows/declarations, rest and
   default parameters, ordinary-method `this`, `.call`/`.apply`/`.bind`,
-  Map/Set construction from user iterators, and propagated function-value
-  return types are supported; genuinely dynamic `any` function values still
-  Err where a concrete type is required.
+  Map/Set construction from user iterators, propagated function-value return
+  types, and dynamic `any` function values through locals/params/fields/
+  arrays/returns/indirect calls are supported; arithmetic/relational and most
+  `typeof`/equality on unions containing `Fn` remain explicit Errs.
 - **D1**: mutable/live captures, union capture kinds, VoidNum array leaves
   (including nested literal and local-row widening, indexOf/includes and
-  JSON), NumStr closure returns/arguments/throws and object fields, function
-  identity and `.cause` beyond straight-line locals are supported; remaining
-  explicit Errs include module-global nested stores, call-result/param rows,
-  NumStr JSON and incompatible mixed capture families. `.stack` is the Node
+  JSON), NumStr closure returns/arguments/throws, object fields, module-global
+  and call-result/param rows, NumStr JSON and captured pair-backed cells are
+  supported; remaining explicit Errs include incompatible mixed capture/call
+  families without a shared representation, PhiBool function returns,
+  non-NumStr checked-get JSON and `ArrCall` on `ArrIdx`. `.stack` is the Node
   first line only in D1/T0; D0 includes up to ten `at <name>` frames without
   source spans.
 - **Compiled tiers**: `codePointAt` OOB tags propagate through locals/fields/
@@ -248,7 +254,7 @@ These are deliberate, documented gaps, not regressions:
 - Claims: 883 (`LEDGER.json`, 0 dupes, PAH61 closeout + async frames)
 - Crates: 25 in the 27 envelope
 - Corpus: 496 libs (496 run, 0 pinned Err, 0 recorded divergent runs)
-- test262: 41 driver tests (D0 Node-compared cases + typed skeleton + module interop)
-- workspace lib tests: 689 (latest four-agent wave included)
+- test262: 42 driver tests (D0 Node-compared cases + typed skeleton + module interop)
+- workspace lib tests: 696 (latest four-agent wave included)
 - Gate: fmt, clippy `-D warnings`, `whizzler check --workspace`, workspace lib
-  tests, test262 41, differential 42, corpus 1 all pass on this tree.
+  tests, test262 42, differential 44, corpus 1 all pass on this tree.
