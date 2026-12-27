@@ -11937,6 +11937,13 @@ pub(crate) fn convert_formal_params(
             .type_annotation
             .as_ref()
             .map(|a| convert_ty(ctx, &a.type_annotation));
+        // A TS optional parameter also accepts `undefined` at runtime
+        // (omitted argument); reflect that in the declared type so T0's
+        // dynamic truthiness/call paths see the union.
+        let ty = match (p.optional, ty) {
+            (true, Some(t)) => Some(TyExpr::Union(vec![t, TyExpr::Named("undefined".into())])),
+            (_, ty) => ty,
+        };
         let slot = match &p.pattern {
             BindingPattern::BindingIdentifier(id) => ctx.resolve(&id.name),
             _ => {

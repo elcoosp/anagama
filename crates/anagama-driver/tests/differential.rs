@@ -349,6 +349,105 @@ console.log(mf === null ? 0 : mf(3));\n";
 }
 
 #[test]
+fn t0_d0_node_dynamic_function_ops_parity() {
+    // Arithmetic/relational ops on heterogeneous unions carrying a
+    // function, typeof/equality on dynamic function values, optional
+    // callback parameters with omitted arguments, and Object.keys over
+    // dynamically added fields must agree across T0, D0 and Node.
+    let ts_src = "type NF = ((x: number) => number) | number;\n\
+const flag: boolean = true;\n\
+const y: NF = flag ? 9 : (x: number): number => x + 1;\n\
+console.log(y + 1);\n\
+console.log(y > 5);\n\
+const z: NF = (x: number): number => x + 1;\n\
+console.log(z - 1);\n\
+console.log(z > 5);\n\
+const u: NF = flag ? (x: number): number => x + 1 : 9;\n\
+console.log(typeof u);\n\
+console.log(z > 5);\n\
+const f: any = (x: number): number => x + 1;\n\
+const g: any = f;\n\
+const h: any = (x: number): number => x + 1;\n\
+console.log(typeof f);\n\
+console.log(f === g);\n\
+console.log(f === h);\n\
+function run(cb?: (x: number) => number): number {\n\
+  return cb ? cb(4) : -1;\n\
+}\n\
+console.log(run((x: number): number => x * 2));\n\
+console.log(run());\n\
+function opt(cb?: (x: number) => number): string { return typeof cb; }\n\
+console.log(opt((x: number): number => x));\n\
+console.log(opt());\n\
+const o: any = { b: 1 };\n\
+o.a = 2;\n\
+o.c = 3;\n\
+console.log(Object.keys(o).join(\",\"));\n\
+console.log(Object.keys(o).length, Object.values(o).length, Object.entries(o).length);\n";
+    let js_src = "const flag = true;\n\
+const y = flag ? 9 : (x) => x + 1;\n\
+console.log(y + 1);\n\
+console.log(y > 5);\n\
+const z = (x) => x + 1;\n\
+console.log(z - 1);\n\
+console.log(z > 5);\n\
+const u = flag ? (x) => x + 1 : 9;\n\
+console.log(typeof u);\n\
+console.log(z > 5);\n\
+const f = (x) => x + 1;\n\
+const g = f;\n\
+const h = (x) => x + 1;\n\
+console.log(typeof f);\n\
+console.log(f === g);\n\
+console.log(f === h);\n\
+function run(cb) {\n\
+  return cb ? cb(4) : -1;\n\
+}\n\
+console.log(run((x) => x * 2));\n\
+console.log(run());\n\
+function opt(cb) { return typeof cb; }\n\
+console.log(opt((x) => x));\n\
+console.log(opt());\n\
+const o = { b: 1 };\n\
+o.a = 2;\n\
+o.c = 3;\n\
+console.log(Object.keys(o).join(\",\"));\n\
+console.log(Object.keys(o).length, Object.values(o).length, Object.entries(o).length);\n";
+    let bin = env!("CARGO_BIN_EXE_anagama");
+    let dir = std::env::temp_dir().join(format!("anagama-dynfnops-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ts_file = dir.join("prog.ts");
+    std::fs::write(&ts_file, ts_src).unwrap();
+    let run_tier = |tier: &str| {
+        let out = Command::new(bin)
+            .args(["run", ts_file.to_str().unwrap(), "--tier", tier])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "--tier {tier}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let t0 = run_tier("t0");
+    let d0 = run_tier("d0");
+    assert_eq!(t0, d0, "T0 vs D0");
+    if let Some(node) = node_path() {
+        let js_file = dir.join("prog.mjs");
+        std::fs::write(&js_file, js_src).unwrap();
+        let out = Command::new(node).arg(&js_file).output().unwrap();
+        assert!(
+            out.status.success(),
+            "node: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(t0, String::from_utf8_lossy(&out.stdout), "T0 vs Node");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn hello_binary_both_tiers() {
     let bin = env!("CARGO_BIN_EXE_anagama");
     let file = format!("{}/examples/ts/hello.ts", env!("CARGO_MANIFEST_DIR"));

@@ -1209,9 +1209,16 @@ fn lower_inst(
                     .into(),
             );
         }
-        T::FieldSetDyn { .. } | T::IndexGetDyn { .. } | T::IndexSetDyn { .. } | T::TruthyDyn(_) => {
-            // T0 dynamic any-typed property access and truthiness use
-            // runtime values; the sealed LIR tier has no such surface.
+        T::FieldSetDyn { .. }
+        | T::IndexGetDyn { .. }
+        | T::IndexSetDyn { .. }
+        | T::TruthyDyn(_)
+        | T::DynArith { .. }
+        | T::DynCmp { .. }
+        | T::ObjectKeysDyn { .. } => {
+            // T0 dynamic any-typed access, truthiness, dynamic arithmetic
+            // and runtime Object.keys use runtime values; the sealed LIR
+            // tier has no such surface.
             return Err(
                 "dynamic any-typed access is T0-only (run --tier t0; D0 for dynamic tiers)".into(),
             );

@@ -1499,6 +1499,9 @@ pub struct Vm<'m> {
     /// Dynamic properties added through `any`-typed field assignment on
     /// objects whose static shape does not declare the field.
     dyn_fields: HashMap<(usize, String), (ObjToken, Value)>,
+    /// Insertion order of dynamic field names per object id (JS own-key
+    /// order is observable through `Object.keys`).
+    dyn_order: HashMap<usize, Vec<String>>,
     /// PAH53: canonical function values for T0 `FnRef` (identity is
     /// observable: `f === f` must hold for the same function).
     fn_cache: HashMap<u32, Rc<ClosureVal>>,
@@ -1533,6 +1536,7 @@ impl<'m> Vm<'m> {
             prop_attrs: HashMap::new(),
             non_extensible: HashMap::new(),
             dyn_fields: HashMap::new(),
+            dyn_order: HashMap::new(),
             fn_cache: HashMap::new(),
             bound_fns: HashMap::new(),
             thrown: None,
@@ -2130,8 +2134,129 @@ impl<'m> Vm<'m> {
                 obj.kind_name()
             ));
         };
+        let fresh = !self.dyn_fields.contains_key(&(k, name.to_string()));
         self.dyn_fields.insert((k, name.to_string()), (tok, val));
+        if fresh {
+            self.dyn_order.entry(k).or_default().push(name.to_string());
+        }
         Ok(())
+    }
+
+    /// Own enumerable string properties of a runtime T0 value as
+    /// `(key, value)` pairs in `[[OwnPropertyKeys]]` order: canonical
+    /// integer indices ascending, then the remaining keys in insertion
+    /// order. Static shape fields come first, followed by dynamic fields
+    /// added through an `any` receiver.
+    fn dyn_own_entries(&mut self, v: &Value) -> Result<Vec<(String, Value)>, String> {
+        let v = match v {
+            Value::Cell(c) => c.borrow().clone(),
+            other => other.clone(),
+        };
+        let mut out: Vec<(String, Value)> = Vec::new();
+        let push = |out: &mut Vec<(String, Value)>, name: String, val: Value| {
+            if name.starts_with("__sym_") || out.iter().any(|(n, _)| n == &name) {
+                return;
+            }
+            out.push((name, val));
+        };
+        match &v {
+            Value::Obj { shape, fields } => {
+                let sid = shape.get() as usize;
+                if let Some(sh) = self.module.shapes.get(sid) {
+                    for (i, (n, _)) in sh.fields.iter().enumerate() {
+                        if n.starts_with("__sym_") {
+                            continue;
+                        }
+                        if !self.prop_attrs_of(&v, n).enumerable {
+                            continue;
+                        }
+                        let pv = fields.borrow().get(i).cloned().unwrap_or(Value::Void);
+                        push(&mut out, n.clone(), pv);
+                    }
+                }
+            }
+            Value::ObjRt { rref, shape, .. } => {
+                let sid = shape.get() as usize;
+                let rref = *rref;
+                let fields = self
+                    .module
+                    .shapes
+                    .get(sid)
+                    .map(|s| s.fields.clone())
+                    .unwrap_or_default();
+                for (i, (n, fty)) in fields.iter().enumerate() {
+                    if n.starts_with("__sym_") {
+                        continue;
+                    }
+                    if !self.prop_attrs_of(&v, n).enumerable {
+                        continue;
+                    }
+                    let pv = self.rt_decode(rref, i as u32, fty);
+                    push(&mut out, n.clone(), pv);
+                }
+            }
+            Value::Arr(a) => {
+                let b = a.borrow();
+                for (i, e) in b.elems.iter().enumerate() {
+                    if !matches!(e, Value::Hole) {
+                        push(&mut out, i.to_string(), e.clone());
+                    }
+                }
+                for (n, val) in &b.props {
+                    if n.starts_with("__sym_") || !self.prop_attrs_of(&v, n).enumerable {
+                        continue;
+                    }
+                    push(&mut out, n.clone(), val.clone());
+                }
+            }
+            Value::Str(st) => {
+                for i in 0..utf16_len(st) {
+                    let ch = utf16_char_at(st, i).map(Value::Str).unwrap_or(Value::Void);
+                    push(&mut out, i.to_string(), ch);
+                }
+            }
+            Value::Fn(cl) => {
+                for (n, val) in cl.props.borrow().iter() {
+                    if !self.prop_attrs_of(&v, n).enumerable {
+                        continue;
+                    }
+                    push(&mut out, n.clone(), val.clone());
+                }
+            }
+            Value::Null | Value::Void | Value::Hole | Value::Tdz => {
+                return Err("TypeError: Cannot convert undefined or null to object".into());
+            }
+            _ => {}
+        }
+        // Append dynamic fields (only for object-like receivers that own
+        // a slot in the side table).
+        if let Some(k) = Self::obj_key(&v) {
+            let names = self.dyn_order.get(&k).cloned().unwrap_or_default();
+            for n in names {
+                if n.starts_with("__sym_") || out.iter().any(|(x, _)| x == &n) {
+                    continue;
+                }
+                if !self.prop_attrs_of(&v, &n).enumerable {
+                    continue;
+                }
+                if let Some((tok, val)) = self.dyn_fields.get(&(k, n.clone())).cloned()
+                    && Self::token_matches(&tok, &v)
+                {
+                    push(&mut out, n, val);
+                }
+            }
+        }
+        fn canon(s: &str) -> Option<u64> {
+            if s.is_empty()
+                || (s.len() > 1 && s.starts_with('0'))
+                || !s.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            s.parse::<u64>().ok().filter(|n| *n < 4_294_967_295)
+        }
+        out.sort_by_key(|(k, _)| canon(k).map(|n| (0u8, n)).unwrap_or((1, 0)));
+        Ok(out)
     }
 
     /// Read a dynamic property by runtime key (`any[key]`): numeric keys
@@ -4592,6 +4717,32 @@ impl<'m> Vm<'m> {
                 }
                 set(Value::Bool(v.truthy()), vals);
             }
+            Op::DynArith { op, a, b } => {
+                let x = vals[*a as usize].clone();
+                let y = vals[*b as usize].clone();
+                let r = dyn_js_binop(*op, &x, &y)?;
+                set(r, vals);
+            }
+            Op::DynCmp { op, a, b } => {
+                let x = vals[*a as usize].clone();
+                let y = vals[*b as usize].clone();
+                set(Value::Bool(dyn_js_cmp(*op, &x, &y)), vals);
+            }
+            Op::ObjectKeysDyn { obj, mode } => {
+                let ov = vals[*obj as usize].clone();
+                let entries = self.dyn_own_entries(&ov)?;
+                let out: Vec<Value> = match *mode {
+                    0 => entries.into_iter().map(|(k, _)| Value::Str(k)).collect(),
+                    1 => entries.into_iter().map(|(_, v)| v).collect(),
+                    _ => entries
+                        .into_iter()
+                        .map(|(k, v)| {
+                            Value::Arr(Rc::new(RefCell::new(ArrVal::new(vec![Value::Str(k), v]))))
+                        })
+                        .collect(),
+                };
+                set(Value::Arr(Rc::new(RefCell::new(ArrVal::new(out)))), vals);
+            }
             Op::TypeOfDyn(a) => {
                 let v = &vals[*a as usize];
                 let is_undef = match v {
@@ -4858,6 +5009,142 @@ impl Json {
             Json::Obj(_) => "object",
             Json::Void => "undefined",
         }
+    }
+}
+
+/// JS ToPrimitive default hint for T0 runtime values: objects, arrays,
+/// functions and collections stringify (`to_display`); primitives stay.
+fn dyn_to_primitive(v: &Value) -> Value {
+    match v {
+        Value::Cell(c) => dyn_to_primitive(&c.borrow()),
+        Value::Obj { .. }
+        | Value::ObjRt { .. }
+        | Value::Arr(_)
+        | Value::Fn(_)
+        | Value::Map(_)
+        | Value::Set(_)
+        | Value::Iter(_) => Value::Str(v.to_display()),
+        other => other.clone(),
+    }
+}
+
+/// JS ToNumber on a T0 runtime value (used by the dynamic op family).
+fn dyn_to_number(v: &Value) -> f64 {
+    match v {
+        Value::Cell(c) => dyn_to_number(&c.borrow()),
+        Value::Num(n) => {
+            if n.to_bits() == anagama_tir::UNDEF_MARKER_BITS {
+                f64::NAN
+            } else {
+                *n
+            }
+        }
+        Value::Bool(b) => {
+            if *b {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        Value::Null => 0.0,
+        Value::Void | Value::Hole | Value::Tdz => f64::NAN,
+        Value::Str(s) => parse_str_to_num(s, 0, 10),
+        Value::Arr(a) => {
+            let joined = a
+                .borrow()
+                .elems
+                .iter()
+                .map(|e| match e {
+                    Value::Void | Value::Hole => String::new(),
+                    other => dyn_to_string(other),
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            parse_str_to_num(&joined, 0, 10)
+        }
+        Value::BigInt(b) => b.to_decimal_string().parse::<f64>().unwrap_or(f64::NAN),
+        _ => f64::NAN,
+    }
+}
+
+/// JS ToString on a T0 runtime value.
+fn dyn_to_string(v: &Value) -> String {
+    match v {
+        Value::Cell(c) => dyn_to_string(&c.borrow()),
+        Value::Num(n) if n.to_bits() == anagama_tir::UNDEF_MARKER_BITS => "undefined".into(),
+        other => other.to_display(),
+    }
+}
+
+/// Dynamic arithmetic for `any`/function-union T0 values: JS ToPrimitive
+/// for `+` (string concatenation when either side becomes a string) and
+/// ToNumber for the other operators.
+fn dyn_js_binop(op: BinOp, x: &Value, y: &Value) -> Result<Value, String> {
+    match op {
+        BinOp::Add => {
+            let px = dyn_to_primitive(x);
+            let py = dyn_to_primitive(y);
+            if matches!(px, Value::Str(_)) || matches!(py, Value::Str(_)) {
+                Ok(Value::Str(format!(
+                    "{}{}",
+                    dyn_to_string(&px),
+                    dyn_to_string(&py)
+                )))
+            } else {
+                Ok(Value::Num(dyn_to_number(&px) + dyn_to_number(&py)))
+            }
+        }
+        BinOp::Sub => Ok(Value::Num(dyn_to_number(x) - dyn_to_number(y))),
+        BinOp::Mul => Ok(Value::Num(dyn_to_number(x) * dyn_to_number(y))),
+        BinOp::Div => Ok(Value::Num(dyn_to_number(x) / dyn_to_number(y))),
+        BinOp::Rem => Ok(Value::Num(dyn_to_number(x) % dyn_to_number(y))),
+        BinOp::Pow => Ok(Value::Num(js_pow(dyn_to_number(x), dyn_to_number(y)))),
+        BinOp::BitOr => Ok(Value::Num((to_int32_js(x) | to_int32_js(y)) as f64)),
+        BinOp::BitAnd => Ok(Value::Num((to_int32_js(x) & to_int32_js(y)) as f64)),
+        BinOp::BitXor => Ok(Value::Num((to_int32_js(x) ^ to_int32_js(y)) as f64)),
+        BinOp::Shl => Ok(Value::Num(
+            (to_int32_js(x) << (to_int32_js(y) as u32 & 31)) as f64,
+        )),
+        BinOp::Shr => Ok(Value::Num(
+            (to_int32_js(x) >> (to_int32_js(y) as u32 & 31)) as f64,
+        )),
+        BinOp::UShr => Ok(Value::Num(
+            ((to_int32_js(x) as u32) >> (to_int32_js(y) as u32 & 31)) as f64,
+        )),
+    }
+}
+
+/// Dynamic relational comparison for `any`/function-union T0 values
+/// (JS abstract relational comparison; NaN comparisons are false).
+fn dyn_js_cmp(op: CmpOp, x: &Value, y: &Value) -> bool {
+    let px = dyn_to_primitive(x);
+    let py = dyn_to_primitive(y);
+    let ord = match (&px, &py) {
+        (Value::Str(a), Value::Str(b)) => Some(js_string_cmp(a, b)),
+        _ => {
+            let (a, b) = (dyn_to_number(&px), dyn_to_number(&py));
+            if a.is_nan() || b.is_nan() {
+                None
+            } else if a < b {
+                Some(std::cmp::Ordering::Less)
+            } else if a > b {
+                Some(std::cmp::Ordering::Greater)
+            } else {
+                Some(std::cmp::Ordering::Equal)
+            }
+        }
+    };
+    match op {
+        CmpOp::Lt => ord.is_some_and(|o| o.is_lt()),
+        CmpOp::Le => ord.is_some_and(|o| o.is_le()),
+        CmpOp::Gt => ord.is_some_and(|o| o.is_gt()),
+        CmpOp::Ge => ord.is_some_and(|o| o.is_ge()),
+        CmpOp::Eq => {
+            matches!((&px, &py), (Value::Str(a), Value::Str(b)) if js_string_cmp(a, b).is_eq())
+                || (!matches!((&px, &py), (Value::Str(_), _) | (_, Value::Str(_)))
+                    && dyn_to_number(&px) == dyn_to_number(&py))
+        }
+        CmpOp::Ne => !dyn_js_cmp(CmpOp::Eq, x, y),
     }
 }
 
@@ -5246,6 +5533,52 @@ mod tests {
              console.log(q(4));\n",
         );
         assert_eq!(lines, vec!["3 4", "5", "20", "6", "7", "12"]);
+    }
+
+    #[test]
+    fn dynamic_function_ops_arithmetic_typeof_optional_and_keys() {
+        let (_, lines) = run_src(
+            "type NF = ((x: number) => number) | number;\n\
+             const flag: boolean = true;\n\
+             const y: NF = flag ? 9 : (x: number): number => x + 1;\n\
+             console.log(y + 1, y > 5);\n\
+             const z: NF = (x: number): number => x + 1;\n\
+             console.log(z - 1, z > 5);\n\
+             const u: NF = flag ? (x: number): number => x + 1 : 9;\n\
+             console.log(typeof u, typeof y, u !== null);\n\
+             const f: any = (x: number): number => x + 1;\n\
+             const g: any = f;\n\
+             const h: any = (x: number): number => x + 1;\n\
+             console.log(typeof f, f === g, f === h);\n\
+             function run(cb?: (x: number) => number): number {\n\
+               return cb ? cb(4) : -1;\n\
+             }\n\
+             console.log(run((x: number): number => x * 2));\n\
+             console.log(run());\n\
+             function opt(cb?: (x: number) => number): string { return typeof cb; }\n\
+             console.log(opt((x: number): number => x));\n\
+             console.log(opt());\n\
+             const o: any = { b: 1 };\n\
+             o.a = 2;\n\
+             o.c = (x: number): number => x + 1;\n\
+             console.log(Object.keys(o).join(\",\"));\n\
+             console.log(Object.keys(o).length, Object.values(o).length, Object.entries(o).length);\n",
+        );
+        assert_eq!(
+            lines,
+            vec![
+                "10 true",
+                "NaN false",
+                "function number true",
+                "function true false",
+                "8",
+                "-1",
+                "function",
+                "undefined",
+                "b,a,c",
+                "3 3 3",
+            ]
+        );
     }
 
     #[test]

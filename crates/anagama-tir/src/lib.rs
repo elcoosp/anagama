@@ -524,6 +524,28 @@ pub enum Op {
     /// Runtime JS truthiness of a dynamic (`any`/function-union) value.
     /// T0 classifies its tagged `Value`; the sealed LIR tier rejects it.
     TruthyDyn(u32),
+    /// T0-only dynamic arithmetic on runtime values (heterogeneous unions
+    /// carrying function/collection values): applies JS ToPrimitive /
+    /// ToNumber coercion. The sealed LIR tier rejects it.
+    DynArith {
+        op: BinOp,
+        a: u32,
+        b: u32,
+    },
+    /// T0-only dynamic relational comparison on runtime values (JS
+    /// ToPrimitive / ToNumber semantics). The sealed LIR tier rejects it.
+    DynCmp {
+        op: CmpOp,
+        a: u32,
+        b: u32,
+    },
+    /// T0-only `Object.keys`/`values`/`entries` over a runtime receiver
+    /// (`any` or a T0-only union), including dynamically added fields.
+    /// The sealed LIR tier rejects it.
+    ObjectKeysDyn {
+        obj: u32,
+        mode: u8,
+    },
     /// T0-only builtin Error identity (`x instanceof Error`): true when
     /// the runtime value is an object carrying the Error shape (the T0
     /// stand-in for the Error prototype). The sealed LIR tier rejects it.
@@ -1192,7 +1214,11 @@ fn collect_used(op: &Op, out: &mut Vec<u32>) {
         Op::IndexGetDyn { obj, key } => out.extend([*obj, *key]),
         Op::IndexSetDyn { obj, key, val } => out.extend([*obj, *key, *val]),
         Op::TruthyDyn(a) => out.push(*a),
-        Op::ObjectKeys { obj, .. } => out.push(*obj),
+        Op::DynArith { a, b, .. } | Op::DynCmp { a, b, .. } => {
+            out.push(*a);
+            out.push(*b);
+        }
+        Op::ObjectKeys { obj, .. } | Op::ObjectKeysDyn { obj, .. } => out.push(*obj),
         Op::ObjectIntegrity { obj, .. } => out.push(*obj),
         Op::UndefNumFlag(a) | Op::CanonNan(a) => out.push(*a),
         Op::ObjectDefineProperties { target, props, .. } => {

@@ -433,6 +433,20 @@ fn dynamic_truthy_ty(ty: &Ty) -> bool {
     }
 }
 
+/// Does this type carry a T0-only value kind (function or collection)
+/// in a heterogeneous union (or concretely)? Operations on such values
+/// route through T0's dynamic runtime ops; the sealed LIR tier rejects the
+/// explicit `DYN_KIND_ANY` box they carry.
+fn t0_dyn_operand_ty(ty: &Ty) -> bool {
+    match ty {
+        Ty::Fn(_) | Ty::Map | Ty::Set | Ty::Iter(_) => true,
+        Ty::Union(ms) => ms
+            .iter()
+            .any(|m| matches!(m, Ty::Fn(_) | Ty::Map | Ty::Set | Ty::Iter(_))),
+        _ => false,
+    }
+}
+
 /// Return type of a callable type: a single function's return type, or for
 /// a union carrying function members the join of those return types.
 fn callable_return_ty(ty: &Ty) -> Option<Ty> {
@@ -1082,6 +1096,10 @@ impl<'a> FnLower<'a> {
                     let (ta, tb) = (self.infer(env, a), self.infer(env, b));
                     if ta == Ty::Str || tb == Ty::Str {
                         Ty::Str
+                    } else if t0_dyn_operand_ty(&ta) || t0_dyn_operand_ty(&tb) {
+                        // Dynamic `+` may concatenate (function/collection
+                        // ToPrimitive yields a string) or add numbers.
+                        Ty::Any
                     } else {
                         Ty::Num
                     }
@@ -1311,7 +1329,11 @@ impl<'a> FnLower<'a> {
                                 }
                             }
                         }
-                        None => Ty::Any,
+                        None => match m.as_str() {
+                            "keys" => Ty::Arr(Box::new(Ty::Str)),
+                            "values" => Ty::Arr(Box::new(Ty::Any)),
+                            _ => Ty::Arr(Box::new(Ty::Arr(Box::new(Ty::Any)))),
+                        },
                     }
                 }
                 // A call through a function value: the callee's type carries
@@ -2071,6 +2093,13 @@ impl<'a> FnLower<'a> {
                     let v = self.lower_expr(env, inner, None)?;
                     return Ok(self.emit(Op::TypeOfDyn(v), true));
                 }
+                // A union carrying a function/collection value is classified
+                // at run time too; boxing marks the sealed-LIR rejection.
+                if dynamic_truthy_ty(&ity) || t0_dyn_operand_ty(&ity) {
+                    let v = self.lower_expr(env, inner, None)?;
+                    let v = self.box_dyn(v, &ity)?;
+                    return Ok(self.emit(Op::TypeOfDyn(v), true));
+                }
                 // Other types are folded statically; keep the operand's
                 // effects.
                 let _ = self.lower_expr(env, inner, None)?;
@@ -2535,6 +2564,19 @@ impl<'a> FnLower<'a> {
             _ => None,
         };
         if let Some(c) = cmp {
+            if matches!(
+                op,
+                BinOpKind::Lt | BinOpKind::Le | BinOpKind::Gt | BinOpKind::Ge
+            ) && (t0_dyn_operand_ty(&ta) || t0_dyn_operand_ty(&tb))
+            {
+                // Relational comparison on a heterogeneous union carrying a
+                // function/collection value: JS ToPrimitive/ToNumber.
+                let x = self.lower_expr(env, a, None)?;
+                let y = self.lower_expr(env, b, None)?;
+                let x = self.box_dyn(x, &ta)?;
+                let y = self.box_dyn(y, &tb)?;
+                return Ok(self.emit(Op::DynCmp { op: c, a: x, b: y }, true));
+            }
             if (op == BinOpKind::Eq || op == BinOpKind::Ne) && ta == Ty::Str && tb == Ty::Str {
                 let x = self.lower_expr(env, a, Some(&Ty::Str))?;
                 let y = self.lower_expr(env, b, Some(&Ty::Str))?;
@@ -2559,13 +2601,19 @@ impl<'a> FnLower<'a> {
                     });
                 }
                 if a_obj ^ b_obj {
-                    let _ = self.lower_expr(env, a, None)?;
-                    let _ = self.lower_expr(env, b, None)?;
-                    return Ok(self.emit(Op::ConstBool(op == BinOpKind::Ne), true));
+                    let other = if a_obj { &tb } else { &ta };
+                    if !matches!(other, Ty::Any | Ty::Union(_)) {
+                        let _ = self.lower_expr(env, a, None)?;
+                        let _ = self.lower_expr(env, b, None)?;
+                        return Ok(self.emit(Op::ConstBool(op == BinOpKind::Ne), true));
+                    }
                 }
             }
             if (op == BinOpKind::Eq || op == BinOpKind::Ne)
-                && (is_tagged_dyn(&ta) || is_tagged_dyn(&tb))
+                && (is_tagged_dyn(&ta)
+                    || is_tagged_dyn(&tb)
+                    || t0_dyn_operand_ty(&ta)
+                    || t0_dyn_operand_ty(&tb))
             {
                 // PAH62: mixed scalar unions / any compare through the
                 // runtime tags (NaN-boxed strings, bools, null, numbers).
@@ -2800,6 +2848,50 @@ impl<'a> FnLower<'a> {
                 });
             }
             return Ok(self.emit(Op::Cmp(c, x, y), true));
+        }
+        if matches!(
+            op,
+            BinOpKind::Add
+                | BinOpKind::Sub
+                | BinOpKind::Mul
+                | BinOpKind::Div
+                | BinOpKind::Rem
+                | BinOpKind::Pow
+                | BinOpKind::BitOr
+                | BinOpKind::BitAnd
+                | BinOpKind::BitXor
+                | BinOpKind::Shl
+                | BinOpKind::Shr
+                | BinOpKind::UShr
+        ) && (t0_dyn_operand_ty(&ta) || t0_dyn_operand_ty(&tb))
+        {
+            let bop = match op {
+                BinOpKind::Add => BinOp::Add,
+                BinOpKind::Sub => BinOp::Sub,
+                BinOpKind::Mul => BinOp::Mul,
+                BinOpKind::Div => BinOp::Div,
+                BinOpKind::Rem => BinOp::Rem,
+                BinOpKind::Pow => BinOp::Pow,
+                BinOpKind::BitOr => BinOp::BitOr,
+                BinOpKind::BitAnd => BinOp::BitAnd,
+                BinOpKind::BitXor => BinOp::BitXor,
+                BinOpKind::Shl => BinOp::Shl,
+                BinOpKind::Shr => BinOp::Shr,
+                BinOpKind::UShr => BinOp::UShr,
+                _ => unreachable!(),
+            };
+            let x = self.lower_expr(env, a, None)?;
+            let y = self.lower_expr(env, b, None)?;
+            let x = self.box_dyn(x, &ta)?;
+            let y = self.box_dyn(y, &tb)?;
+            return Ok(self.emit(
+                Op::DynArith {
+                    op: bop,
+                    a: x,
+                    b: y,
+                },
+                true,
+            ));
         }
         if op == BinOpKind::Add && (ta == Ty::Str || tb == Ty::Str) {
             if ta != Ty::Str || tb != Ty::Str {
@@ -3321,9 +3413,19 @@ impl<'a> FnLower<'a> {
         // Ptr/i64, so the join produces verifier-invalid LIR; typing
         // the join as the non-null branch made `q === null` fold false
         // and `q.x` deref null (segfault). A tagged union is needed.
+        // A branch typed as a union that already contains the other
+        // branch (e.g. an optional parameter's `number | undefined`
+        // against `number` after an undefined check) joins to that union
+        // without runtime boxing.
+        let subset_union = |a: &Ty, b: &Ty| match a {
+            Ty::Union(ms) => ms.contains(b),
+            _ => false,
+        };
+        let union_join = rt != rf && (subset_union(&rt, &rf) || subset_union(&rf, &rt));
         let dyn_join = rt != rf
+            && !union_join
             && (expected.map(dynamic_join_ty).unwrap_or(false) || rt == Ty::Any || rf == Ty::Any);
-        if rt != rf && !dyn_join {
+        if rt != rf && !dyn_join && !union_join {
             return Err(format!(
                 "ternary branches have different types ({rt:?} vs {rf:?}) (no runtime tags)"
             ));
@@ -3331,6 +3433,8 @@ impl<'a> FnLower<'a> {
         let any_ty = Ty::Any;
         let branch_expected = if dyn_join {
             expected.or(Some(&any_ty))
+        } else if union_join && expected.is_none() {
+            None
         } else {
             expected
         };
@@ -3349,6 +3453,12 @@ impl<'a> FnLower<'a> {
         let jvars = self.joined_vars(&pre, &env_t, &env_f);
         let result_ty = if dyn_join {
             expected.cloned().unwrap_or(Ty::Any)
+        } else if union_join {
+            if matches!(rt, Ty::Union(_)) {
+                rt.clone()
+            } else {
+                rf.clone()
+            }
         } else {
             expected.cloned().unwrap_or(rt)
         };
@@ -4146,7 +4256,20 @@ impl<'a> FnLower<'a> {
                 if args.len() != 1 {
                     return Err(format!("Object.{m} expects 1 arg in sealed tier"));
                 }
-                let Ty::Obj(sid) = self.infer(env, &args[0]) else {
+                let mode = match m.as_str() {
+                    "keys" => 0,
+                    "values" => 1,
+                    _ => 2,
+                };
+                let ot = self.infer(env, &args[0]);
+                let Ty::Obj(sid) = ot.clone() else {
+                    if ot == Ty::Any || t0_dyn_operand_ty(&ot) {
+                        // Runtime enumeration over an `any`/function-union
+                        // receiver, including dynamically added fields.
+                        let v = self.lower_expr(env, &args[0], None)?;
+                        let v = self.box_dyn(v, &ot)?;
+                        return Ok(self.emit(Op::ObjectKeysDyn { obj: v, mode }, true));
+                    }
                     return Err(format!(
                         "Object.{m} on non-object/any/union operand unsupported in sealed tier (D0 only)"
                     ));
@@ -4166,11 +4289,6 @@ impl<'a> FnLower<'a> {
                     }
                     _ => {}
                 }
-                let mode = match m.as_str() {
-                    "keys" => 0,
-                    "values" => 1,
-                    _ => 2,
-                };
                 let v = self.lower_expr(env, &args[0], None)?;
                 return Ok(self.emit(
                     Op::ObjectKeys {
@@ -7833,6 +7951,25 @@ mod tests {
             "IndexSetDyn",
             "TruthyDyn",
         ] {
+            assert!(text.contains(op), "missing {op} in\n{text}");
+        }
+    }
+
+    #[test]
+    fn dynamic_function_arith_typeof_and_keys_lower() {
+        let m = lower(
+            "type NF = ((x: number) => number) | number;\n\
+             const flag: boolean = true;\n\
+             const u: NF = flag ? (x: number): number => x + 1 : 9;\n\
+             console.log(u + 1, u > 5, typeof u, u === null);\n\
+             function run(cb?: (x: number) => number): string { return typeof cb; }\n\
+             console.log(run());\n\
+             const o: any = { b: 1 };\n\
+             o.a = 2;\n\
+             console.log(Object.keys(o).join(\",\"));\n",
+        );
+        let text = m.to_text();
+        for op in ["DynArith", "DynCmp", "TypeOfDyn", "ObjectKeysDyn"] {
             assert!(text.contains(op), "missing {op} in\n{text}");
         }
     }
