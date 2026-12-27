@@ -3878,3 +3878,121 @@ show();
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn d1_residual_wave4_numstr_arrays_union_rows_throws_match_node() {
+    // Residual D1 wave 4: NumStr-leaf arrays + JSON/join/search,
+    // three-way Void|Num|Str union through captures/returns/object
+    // JSON, module-global/call-result nested rows, and function-value
+    // throws from call results and cross-frame rethrows. D1 must
+    // agree with D0 and Node.
+    let bin = env!("CARGO_BIN_EXE_anagama");
+    let dir = std::env::temp_dir().join(format!("anagama-d1-wave4-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sources = [
+        r#"function f(c) {
+  const q = c ? 1 : "s";
+  const a = [q, 2, "t"];
+  console.log(a[0]); console.log(typeof a[0]);
+  console.log(a.join("-"));
+  console.log(JSON.stringify(a));
+  console.log(a.indexOf("s"));
+  console.log(a.includes(1));
+  a[0] = c ? "z" : 3;
+  console.log(a[0]); console.log(typeof a[0]);
+  console.log(JSON.stringify(a));
+  console.log(a.join("/"));
+}
+f(true); f(false);
+function g(c) {
+  const q = c === 0 ? "a".codePointAt(9) : (c === 1 ? 1 : "s");
+  const a = [q, "x"];
+  console.log(JSON.stringify(a));
+  console.log(a.join("|"));
+  console.log(typeof q);
+  console.log(q === undefined);
+}
+g(0); g(1); g(2);
+function h(c) { const a = [1, 2]; const q = c ? 3 : "x"; a[0] = q; console.log(JSON.stringify(a)); console.log(a.join(",")); console.log(typeof a[0]); }
+h(true); h(false);
+function mk(c) { return c ? [1, "s"] : [2, "t"]; }
+function show(r) { console.log(r[0]); console.log(typeof r[1]); console.log(JSON.stringify(r)); console.log(r.join("-")); }
+show(mk(true)); show(mk(false));
+const m = [[1, "a"], ["b", 2]];
+console.log(m[0][0]); console.log(typeof m[0][0]); console.log(JSON.stringify(m)); console.log(m.join(";"));
+"#,
+        r#"function mk(c) {
+  const v = c === 0 ? "a".codePointAt(9) : (c === 1 ? 1 : "s");
+  const g = () => v;
+  return g;
+}
+console.log(mk(0)()); console.log(typeof mk(0)()); console.log(mk(0)() === undefined);
+console.log(mk(1)()); console.log(typeof mk(1)());
+console.log(mk(2)()); console.log(typeof mk(2)());
+function mix(c) {
+  const v = c === 0 ? "a".codePointAt(9) : (c === 1 ? 1 : "s");
+  console.log(v); console.log(typeof v); console.log(v === undefined);
+  const o = { x: v };
+  console.log(JSON.stringify(o));
+  return v;
+}
+console.log(mix(0)); console.log(typeof mix(0));
+console.log(mix(1)); console.log(typeof mix(1));
+console.log(mix(2)); console.log(typeof mix(2));
+"#,
+        r#"function mk3() { return [[1, 2]]; }
+function f() { const a = mk3(); a[0][0] = "x".codePointAt(9); console.log(a[0][0] === undefined); console.log(a[0][1]); }
+f();
+function mk2() { return [1, 2]; }
+const a = [mk2()];
+function g2() { a[0][0] = "y".codePointAt(9); console.log(a[0][0] === undefined); console.log(a[0][1]); }
+g2();
+function mk4() { return [1, 2]; }
+let r = mk4(); const b = [r];
+function h() { b[0][0] = "z".codePointAt(9); console.log(b[0][0] === undefined); console.log(b[0][1]); }
+h();
+function mkc() { return (x) => x + 1; }
+function boom() { throw mkc(); }
+function c1() { try { boom(); } catch (e) { console.log(typeof e); console.log(e(41)); } }
+c1();
+function boom1() { throw (x) => x * 2; }
+function boom2() { try { boom1(); } catch (e) { throw e; } }
+function c2() { try { boom2(); } catch (e) { console.log(typeof e); console.log(e(21)); } }
+c2();
+"#,
+    ];
+    let run_tier = |file: &std::path::Path, tier: &str| {
+        let out = Command::new(bin)
+            .args(["run", file.to_str().unwrap(), "--tier", tier])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "--tier {tier} {}: {}",
+            file.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    for (i, src) in sources.iter().enumerate() {
+        let file = dir.join(format!("wave4_{i}.js"));
+        std::fs::write(&file, src).unwrap();
+        let d1 = run_tier(&file, "d1");
+        let d0 = run_tier(&file, "d0");
+        assert_eq!(d1, d0, "wave4 case {i}: d1 vs d0");
+        if let Some(node) = node_path() {
+            let out = Command::new(node).arg(&file).output().unwrap();
+            assert!(
+                out.status.success(),
+                "node wave4 case {i}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                d1,
+                String::from_utf8_lossy(&out.stdout),
+                "wave4 case {i}: d1 vs node"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

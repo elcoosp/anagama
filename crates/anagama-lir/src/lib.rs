@@ -3498,6 +3498,14 @@ impl<'m> RefVm<'m> {
                                         }
                                         _ => String::new(),
                                     },
+                                    7 => match vm.heap.get(v) {
+                                        Some(HeapObj::Arr(p)) if p.len() >= 3 => match p[1] {
+                                            0 => String::new(),
+                                            3 => vm.str_of(p[2]),
+                                            _ => fmt_join_num(p[2]),
+                                        },
+                                        _ => String::new(),
+                                    },
                                     _ => fmt_join_num(*v),
                                 })
                                 .collect::<Vec<_>>()
@@ -3699,6 +3707,15 @@ impl<'m> RefVm<'m> {
                                 // Void|Num element: undefined marker vs number.
                                 6 if *v == 0x7ff8_0000_0000_0001i64 => "undefined".to_string(),
                                 6 => fmt_slot_num(*v),
+                                // Num|Str|Void element: [flag, bits] pair.
+                                7 => match vm.heap.get(v) {
+                                    Some(HeapObj::Arr(p)) if p.len() >= 3 => match p[1] {
+                                        0 => "undefined".to_string(),
+                                        3 => vm.str_of(p[2]),
+                                        _ => fmt_slot_num(p[2]),
+                                    },
+                                    _ => "undefined".to_string(),
+                                },
                                 _ => fmt_slot_num(*v),
                             })
                             .collect::<Vec<_>>()
