@@ -5662,6 +5662,249 @@ console.log(typeof fs.readFileSync, typeof fs.existsSync);
         "d0-function-call-apply-composition",
         "const call = Function.call;\nfunction uncurryThis(f) { return function() { return call.apply(f, arguments); }; }\nconst idx = uncurryThis(Array.prototype.indexOf);\nconsole.log(idx([1, 2, 3], 2));\n",
     ),
+    (
+        "d0-builtin-crypto-depth2",
+        r#"const crypto = require('crypto');
+console.log(crypto.createHash('sha256').update('hello').digest('hex'));
+console.log(crypto.createHmac('sha256', 'key').update('hello').digest('hex'));
+console.log(crypto.createHmac('sha1', Buffer.from('key')).update('hi').digest('hex'));
+const h = crypto.createHmac('md5', 'k'); h.update('a'); h.update('b'); console.log(h.digest('hex'));
+console.log(crypto.hash('sha256', 'hello', 'hex'));
+const r1 = crypto.randomBytes(8);
+console.log(r1.length, Buffer.isBuffer(r1), crypto.randomBytes(0).length);
+const fill = Buffer.alloc(4);
+const same = crypto.randomFillSync(fill);
+console.log(fill.length, same === fill);
+console.log(crypto.timingSafeEqual(Buffer.from('ab'), Buffer.from('ab')), crypto.timingSafeEqual(Buffer.from('ab'), Buffer.from('cd')));
+try { crypto.timingSafeEqual(Buffer.from('a'), Buffer.from('ab')); } catch (e) { console.log(e.name); }
+const r = crypto.randomInt(5); console.log(r >= 0 && r < 5, Number.isInteger(r));
+crypto.randomBytes(3, (err, buf) => { console.log('cb', err === null, buf.length); });
+"#,
+    ),
+    (
+        "d0-builtin-util-depth2",
+        r#"const util = require('util');
+console.log(util.format('%d %i %s', 10n, 7n, 3n));
+console.log(util.format('x', {a:1}));
+console.log(util.isDeepStrictEqual({a:[1,2]}, {a:[1,2]}), util.isDeepStrictEqual({a:1},{a:'1'}));
+console.log(util.isArray([]), util.isArray(new Uint8Array(1)));
+console.log(util.isError);
+console.log(typeof util.formatWithOptions, util.formatWithOptions({}, '%s', 'ok'));
+console.log(util.types.isDataView(new DataView(new ArrayBuffer(4))), util.types.isDataView(new Uint8Array(1)));
+console.log(util.types.isProxy(new Proxy({}, {})), util.types.isProxy({}));
+async function af() {}; function* gf() {};
+console.log(util.types.isAsyncFunction(af), util.types.isGeneratorFunction(gf), util.types.isAsyncFunction(function(){}));
+console.log(util.types.isUint8ClampedArray(new Uint8ClampedArray(1)));
+"#,
+    ),
+    (
+        "d0-builtin-process-depth2",
+        r#"console.log(typeof process.arch, process.arch.length > 0);
+console.log(typeof process.ppid, typeof process.title, typeof process.execPath);
+console.log(process.execArgv.length, Array.isArray(process.execArgv));
+console.log(typeof process.hrtime, typeof process.hrtime.bigint, typeof process.uptime, typeof process.memoryUsage, typeof process.cpuUsage, typeof process.emitWarning);
+const a = process.hrtime(); const b = process.hrtime(a); console.log(b.length, b[0] >= 0, b[1] >= 0);
+const t1 = process.hrtime.bigint(); let s=0; for (let i=0;i<1000;i++) s+=i; const t2 = process.hrtime.bigint(); console.log(t2 >= t1);
+const m = process.memoryUsage(); console.log(Object.keys(m).sort().join(','), typeof m.rss, m.rss > 0);
+const c = process.cpuUsage(); console.log(typeof c.user, typeof c.system);
+const warn = [];
+process.on('warning', (w) => warn.push(w.name + ':' + w.message + ':' + w.code));
+process.emitWarning('careful', 'CustomWarning', 'W1');
+setImmediate(() => console.log(warn.join(',')));
+const orig = process.cwd(); console.log(typeof orig, orig.length > 0);
+try { process.chdir('/definitely/not/a/real/dir'); } catch(e) { console.log('chdir-err', e.name); }
+"#,
+    ),
+    (
+        "d0-builtin-url-depth2",
+        r#"console.log(URL.canParse('https://example.com/x'), URL.canParse('not a url'), URL.canParse('/x', 'https://example.com'));
+const parsed = URL.parse('https://a.test:8080/p?q=1#h');
+console.log(parsed.hostname, parsed.port, parsed.searchParams.get('q'));
+console.log(URL.parse('nope'));
+const sp = new URLSearchParams('a=1&b=2&a=3');
+console.log(sp.has('a'), sp.has('a','3'), sp.has('a','9'));
+sp.delete('a','3'); console.log(sp.toString());
+sp.sort(); console.log(sp.toString());
+const sp2 = new URLSearchParams();
+sp2.append('b','2'); sp2.append('a','1'); sp2.append('b','1');
+sp2.sort(); console.log(sp2.toString());
+const u = new URL('https://x.test/?a=1'); u.searchParams.append('b','2'); console.log(u.search, u.href);
+"#,
+    ),
+    (
+        "d0-builtin-events-depth2",
+        r#"const events = require('events');
+const EventEmitter = events;
+const ee = new EventEmitter();
+console.log(typeof events.once, typeof events.getEventListeners, typeof events.getMaxListeners, typeof events.setMaxListeners);
+console.log(events.getMaxListeners(ee));
+events.setMaxListeners(22, ee);
+console.log(ee.getMaxListeners(), events.getMaxListeners(ee));
+const f = () => {};
+ee.on('x', f);
+console.log(events.getEventListeners(ee, 'x').length);
+ee.removeListener('x', f);
+events.once(ee, 'ping').then((args) => {
+  console.log('once', args.length, args[0], args[1]);
+  console.log('after', ee.listenerCount('ping'), ee.listenerCount('error'));
+});
+ee.emit('ping', 'a', 2);
+const ee2 = new EventEmitter();
+events.once(ee2, 'ok').catch((e) => console.log('rejected', e.message));
+ee2.emit('error', new Error('boom'));
+"#,
+    ),
+    (
+        "d0-builtin-stream-from-depth2",
+        r#"const { Readable } = require('stream');
+const r = Readable.from(['a', 'b']);
+const out = [];
+r.on('data', (d) => out.push(String(d)));
+r.on('end', () => console.log('readable', out.join('')));
+const r3 = Readable.from(new Set(['p', 'q']));
+const out3 = [];
+r3.on('data', (d) => out3.push(String(d)));
+r3.on('end', () => console.log('set', out3.join('')));
+"#,
+    ),
+    (
+        "d0-builtin-stream-push-depth2",
+        r#"const { Readable } = require('stream');
+const r2 = new Readable();
+console.log('paused', r2.isPaused());
+const out2 = [];
+r2.on('data', (d) => out2.push(String(d)));
+r2.push('x');
+r2.push('y');
+r2.on('end', () => console.log('pushed', out2.join(','), 'paused', r2.isPaused()));
+r2.push(null);
+r2.pause(); console.log('after-pause', r2.isPaused()); r2.resume();
+"#,
+    ),
+    (
+        "d0-builtin-stream-pass-through-depth2",
+        r#"const { PassThrough, Writable } = require('stream');
+const pt = new PassThrough();
+const got = [];
+pt.on('data', (d) => got.push(String(d)));
+pt.write('hi');
+pt.end('!');
+pt.on('end', () => console.log('pt', got.join('')));
+const w = new Writable();
+console.log('methods', typeof w.write, typeof w.cork, w.cork(), w.uncork());
+"#,
+    ),
+    (
+        "d0-builtin-timers-depth2",
+        r#"const t = setTimeout(() => console.log('fired'), 10);
+console.log(typeof t.ref, typeof t.unref, typeof t.hasRef, typeof t.refresh, typeof t.close);
+console.log(t.hasRef(), t.ref() === t, t.unref() === t, t.hasRef());
+t.ref();
+console.log(t.hasRef());
+const t2 = setTimeout(() => console.log('refresh-fire'), 5);
+console.log(t2.refresh() === t2);
+const t3 = setImmediate(() => console.log('immediate'));
+console.log(t3.hasRef());
+const un = setTimeout(() => console.log('unref-runs'), 1);
+un.unref();
+const alive = setTimeout(() => console.log('alive'), 20);
+console.log('alive-ref', alive.hasRef());
+"#,
+    ),
+];
+
+const D0_HOST_CASES: &[(&str, &str)] = &[
+    (
+        "d0-builtin-fs-sync-depth2",
+        r#"const fs = require('fs');
+const path = require('path');
+const os = require('os');
+const dir = path.join(os.tmpdir(), 'ang-bi-fs-' + process.pid);
+fs.mkdirSync(dir, {recursive:true});
+const file = path.join(dir, 'a.txt');
+fs.writeFileSync(file, 'hello');
+console.log(fs.readFileSync(file, 'utf8'));
+fs.appendFileSync(file, ' world');
+console.log(fs.readFileSync(file, {encoding:'utf8'}));
+console.log(fs.existsSync(file), fs.existsSync(path.join(dir,'missing')));
+const st = fs.statSync(file);
+console.log(st.isFile(), st.isDirectory(), st.isSymbolicLink(), st.size);
+console.log(fs.realpathSync(file).endsWith('/a.txt'));
+fs.copyFileSync(file, path.join(dir,'b.txt'));
+console.log(fs.readdirSync(dir).sort().join(','));
+fs.renameSync(file, path.join(dir,'c.txt'));
+console.log(fs.readdirSync(dir).sort().join(','));
+fs.unlinkSync(path.join(dir,'b.txt'));
+console.log(fs.readdirSync(dir).sort().join(','));
+fs.rmSync(path.join(dir,'nope'), {force:true});
+console.log('rmforce ok');
+const sub = path.join(dir,'sub');
+fs.mkdirSync(sub, {recursive:true});
+console.log(fs.statSync(sub).isDirectory());
+fs.rmdirSync(sub);
+console.log(fs.existsSync(sub));
+fs.rmSync(dir, {recursive:true, force:true});
+console.log(fs.existsSync(dir));
+"#,
+    ),
+    (
+        "d0-builtin-fs-promises-depth2",
+        r#"const fs = require('fs'); const path = require('path'); const os = require('os');
+const dir = path.join(os.tmpdir(), 'ang-bi-fsp-' + process.pid);
+const file = path.join(dir, 'p.txt');
+(async () => {
+  await fs.promises.mkdir(dir, {recursive:true});
+  await fs.promises.writeFile(file, 'abc');
+  console.log(await fs.promises.readFile(file, 'utf8'));
+  const st = await fs.promises.stat(file);
+  console.log(st.isFile(), st.size);
+  console.log((await fs.promises.readdir(dir)).join(','));
+  console.log((await fs.promises.realpath(file)).endsWith('/p.txt'));
+  await fs.promises.appendFile(file, 'd');
+  console.log(await fs.promises.readFile(file, 'utf8'));
+  await fs.promises.copyFile(file, path.join(dir,'q.txt'));
+  await fs.promises.rename(path.join(dir,'q.txt'), path.join(dir,'r.txt'));
+  console.log((await fs.promises.readdir(dir)).sort().join(','));
+  await fs.promises.unlink(path.join(dir,'r.txt'));
+  try { await fs.promises.readFile(path.join(dir,'missing')); } catch (e) { console.log('readerr', typeof e.message); }
+  await fs.promises.rm(path.join(dir,'missing'), {force:true});
+  console.log('rmforce');
+  const empty = path.join(dir, 'empty');
+  await fs.promises.mkdir(empty);
+  await fs.promises.rmdir(empty);
+  console.log('rmdirEmpty', fs.existsSync(empty));
+  await fs.promises.rm(dir, {recursive:true});
+  console.log('done', fs.existsSync(dir));
+})();
+"#,
+    ),
+    (
+        "d0-builtin-fs-callbacks-depth2",
+        r#"const fs = require('fs'), path = require('path'), os = require('os');
+const dir = path.join(os.tmpdir(), 'ang-bi-fscb-' + process.pid);
+fs.mkdirSync(dir, {recursive:true});
+const file = path.join(dir, 'cb.txt');
+fs.writeFile(file, 'one', (err) => {
+  console.log('w', err === null);
+  fs.appendFile(file, 'two', (err2) => {
+    console.log('a', err2 === null);
+    fs.readFile(file, 'utf8', (err3, data) => {
+      console.log('r', err3 === null, data);
+      fs.copyFile(file, path.join(dir,'cb2.txt'), (err4) => {
+        console.log('c', err4 === null);
+        fs.readdir(dir, (err5, names) => {
+          console.log('l', err5 === null, names.sort().join(','));
+          fs.unlink(file, (err6) => {
+            console.log('u', err6 === null);
+            fs.rm(dir, {recursive:true}, (err7) => console.log('end', err7 === null));
+          });
+        });
+      });
+    });
+  });
+});
+"#,
+    ),
 ];
 
 #[test]
@@ -5719,6 +5962,64 @@ fn d0_builtin_cases_vs_node() {
     assert!(
         failures.is_empty(),
         "D0 builtin cases must match node; failures={failures:?}"
+    );
+}
+
+#[test]
+fn d0_builtin_host_cases_vs_node() {
+    let Some(node_bin) = node_bin() else {
+        eprintln!("node unavailable: D0 host builtin comparison skipped");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("anagama-d0bih-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut failures: Vec<String> = Vec::new();
+    for (name, src) in D0_HOST_CASES {
+        let outcome = anagama_syntax::parse_source(src);
+        let hard: Vec<_> = outcome
+            .errors
+            .iter()
+            .filter(|e| !e.contains("ADR-30"))
+            .collect();
+        if !hard.is_empty() {
+            failures.push(format!("{name}: parse {hard:?}"));
+            continue;
+        }
+        let m = match anagama_lower_dyn::lower_dyn(&outcome.module) {
+            Ok(m) => m,
+            Err(e) => {
+                failures.push(format!("{name}: lower {e:?}"));
+                continue;
+            }
+        };
+        let mut vm = anagama_lower_dyn::DynVm::new(&m)
+            .with_host(Box::new(anagama_host::RealHost::allow_all()));
+        let d0_out = match vm.call("main", &[]) {
+            Ok(_) => vm.output.join("\n"),
+            Err(e) => {
+                failures.push(format!("{name}: run {e}"));
+                continue;
+            }
+        };
+        let f = dir.join(format!("{name}.cjs"));
+        std::fs::write(&f, src).unwrap();
+        let run = Command::new(&node_bin).arg(&f).output().unwrap();
+        if !run.status.success() {
+            failures.push(format!(
+                "{name}: node {}",
+                String::from_utf8_lossy(&run.stderr)
+            ));
+            continue;
+        }
+        let node_out = String::from_utf8_lossy(&run.stdout).trim().to_string();
+        if d0_out != node_out {
+            failures.push(format!("{name}: d0={d0_out:?} node={node_out:?}"));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        failures.is_empty(),
+        "D0 host builtin cases must match node; failures={failures:?}"
     );
 }
 
