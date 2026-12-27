@@ -18,6 +18,10 @@ pub struct StatInfo {
     pub size: u64,
     pub is_file: bool,
     pub is_dir: bool,
+    pub is_symlink: bool,
+    pub mtime_ms: i64,
+    pub atime_ms: i64,
+    pub ctime_ms: i64,
 }
 
 pub trait Host {
@@ -28,6 +32,10 @@ pub trait Host {
     /// support inherit an explicit Err.
     fn stat(&mut self, _path: &str) -> Result<StatInfo, String> {
         Err("stat unsupported by host".into())
+    }
+    /// Like `stat`, but does not follow a final symlink.
+    fn lstat(&mut self, path: &str) -> Result<StatInfo, String> {
+        self.stat(path)
     }
     /// Symlink target for `path` (realpath support, PAH54); hosts
     /// without link support inherit an explicit Err.
@@ -106,6 +114,16 @@ fn splitmix(state: &mut u64) -> u64 {
     z ^ (z >> 31)
 }
 
+fn metadata_times(md: &std::fs::Metadata) -> (i64, i64, i64) {
+    let ms = |t: std::io::Result<SystemTime>| {
+        t.ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0)
+    };
+    (ms(md.modified()), ms(md.accessed()), ms(md.created()))
+}
+
 impl Host for RealHost {
     fn now_ms(&mut self) -> i64 {
         SystemTime::now()
@@ -135,21 +153,14 @@ impl Host for RealHost {
             return Err(format!("capability denied: stat {path}"));
         }
         let md = std::fs::metadata(path).map_err(|e| format!("stat {path}: {e}"))?;
-        #[cfg(unix)]
-        let (mode, uid, gid) = {
-            use std::os::unix::fs::MetadataExt;
-            (md.mode(), md.uid(), md.gid())
-        };
-        #[cfg(not(unix))]
-        let (mode, uid, gid) = (if md.is_dir() { 0o40755 } else { 0o100644 }, 0, 0);
-        Ok(StatInfo {
-            mode,
-            uid,
-            gid,
-            size: md.len(),
-            is_file: md.is_file(),
-            is_dir: md.is_dir(),
-        })
+        Ok(real_stat_info(&md))
+    }
+    fn lstat(&mut self, path: &str) -> Result<StatInfo, String> {
+        if !self.caps.allows(path) {
+            return Err(format!("capability denied: lstat {path}"));
+        }
+        let md = std::fs::symlink_metadata(path).map_err(|e| format!("lstat {path}: {e}"))?;
+        Ok(real_stat_info(&md))
     }
     fn write_file(&mut self, path: &str, content: &str) -> Result<(), String> {
         if !self.caps.allows(path) {
@@ -194,6 +205,29 @@ impl Host for RealHost {
     }
     fn print(&mut self, text: &str) {
         println!("{text}");
+    }
+}
+
+fn real_stat_info(md: &std::fs::Metadata) -> StatInfo {
+    #[cfg(unix)]
+    let (mode, uid, gid) = {
+        use std::os::unix::fs::MetadataExt;
+        (md.mode(), md.uid(), md.gid())
+    };
+    #[cfg(not(unix))]
+    let (mode, uid, gid) = (if md.is_dir() { 0o40755 } else { 0o100644 }, 0, 0);
+    let (mtime_ms, atime_ms, ctime_ms) = metadata_times(md);
+    StatInfo {
+        mode,
+        uid,
+        gid,
+        size: md.len(),
+        is_file: md.is_file(),
+        is_dir: md.is_dir(),
+        is_symlink: md.file_type().is_symlink(),
+        mtime_ms,
+        atime_ms,
+        ctime_ms,
     }
 }
 
@@ -325,16 +359,10 @@ impl Host for SimHost {
                 size: 0,
                 is_file: false,
                 is_dir: true,
-            });
-        }
-        if self.dirs.contains(path) {
-            return Ok(StatInfo {
-                mode: 0o40755,
-                uid: 0,
-                gid: 0,
-                size: 0,
-                is_file: false,
-                is_dir: true,
+                is_symlink: false,
+                mtime_ms: self.clock_ms,
+                atime_ms: self.clock_ms,
+                ctime_ms: self.clock_ms,
             });
         }
         let real = self.follow_links(path);
@@ -346,9 +374,31 @@ impl Host for SimHost {
                 size: content.len() as u64,
                 is_file: true,
                 is_dir: false,
+                is_symlink: false,
+                mtime_ms: self.clock_ms,
+                atime_ms: self.clock_ms,
+                ctime_ms: self.clock_ms,
             }),
             None => Err(format!("no such file: {path}")),
         }
+    }
+    fn lstat(&mut self, path: &str) -> Result<StatInfo, String> {
+        self.calls.push(format!("lstat:{path}"));
+        if let Some(target) = self.links.get(path) {
+            return Ok(StatInfo {
+                mode: 0o120777,
+                uid: 0,
+                gid: 0,
+                size: target.len() as u64,
+                is_file: false,
+                is_dir: false,
+                is_symlink: true,
+                mtime_ms: self.clock_ms,
+                atime_ms: self.clock_ms,
+                ctime_ms: self.clock_ms,
+            });
+        }
+        self.stat(path)
     }
     fn write_file(&mut self, path: &str, content: &str) -> Result<(), String> {
         self.calls.push(format!("write_file:{path}"));

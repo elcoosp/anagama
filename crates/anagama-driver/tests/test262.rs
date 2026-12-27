@@ -6491,18 +6491,18 @@ console.log('methods', typeof w.write, typeof w.cork, w.cork(), w.uncork());
     ),
     (
         "d0-builtin-timers-depth2",
-        r#"const t = setTimeout(() => console.log('fired'), 10);
+        r#"const t = setTimeout(() => console.log('fired'), 20);
 console.log(typeof t.ref, typeof t.unref, typeof t.hasRef, typeof t.refresh, typeof t.close);
 console.log(t.hasRef(), t.ref() === t, t.unref() === t, t.hasRef());
 t.ref();
 console.log(t.hasRef());
-const t2 = setTimeout(() => console.log('refresh-fire'), 5);
+const t2 = setTimeout(() => console.log('refresh-fire'), 12);
 console.log(t2.refresh() === t2);
 const t3 = setImmediate(() => console.log('immediate'));
 console.log(t3.hasRef());
-const un = setTimeout(() => console.log('unref-runs'), 1);
+const un = setTimeout(() => console.log('unref-runs'), 8);
 un.unref();
-const alive = setTimeout(() => console.log('alive'), 20);
+const alive = setTimeout(() => console.log('alive'), 30);
 console.log('alive-ref', alive.hasRef());
 "#,
     ),
@@ -6976,6 +6976,196 @@ for (const bad of ['not a url', 'http://']) {
 console.log('canparse', URL.canParse('https://a.com'), URL.canParse('nope'));
 const parsed = URL.parse('https://a.com/x?y=1');
 console.log('urlparse', parsed && parsed.href, parsed && parsed.searchParams.get('y'));
+"#,
+    ),
+    (
+        "d0-builtin-util-format-parseargs-depth5",
+        r#"const util = require('util');
+console.log(1, util.format('%d-%i-%f', 3.7, '3.9x', '2.5x'));
+console.log(2, util.format('%s-%s', -0, 10n));
+console.log(3, util.format('%%'));
+console.log(4, util.format('%%', 1));
+console.log(5, util.format('%s', { toString() { return 'custom'; } }));
+console.log(6, util.format('%j', { a: 1 }));
+const { parseArgs } = util;
+const p = parseArgs({ args: ['-a', '1', '--foo=bar', 'pos'], options: { a: { type: 'string' }, foo: { type: 'string' } }, allowPositionals: true });
+console.log(7, JSON.stringify(p));
+const q = parseArgs({ args: ['-x', '1', '-x', '2'], options: { x: { type: 'string', multiple: true } } });
+console.log(8, JSON.stringify(q));
+const t = parseArgs({ args: ['-a', '1', '--', 'p'], options: { a: { type: 'string' } }, allowPositionals: true, tokens: true });
+console.log(9, JSON.stringify(t));
+const show = (fn) => { try { fn(); return 'ok'; } catch (e) { return e.code; } };
+console.log(10, show(() => parseArgs({ args: ['--nope'], options: {} })));
+console.log(11, show(() => parseArgs({ args: ['p'] })));
+console.log(12, show(() => parseArgs({ args: ['-a'], options: { a: { type: 'string' } } })));
+console.log(13, JSON.stringify(parseArgs({ args: ['-ab'], options: { a: { type: 'boolean' }, b: { type: 'boolean' } } })));
+"#,
+    ),
+    (
+        "d0-builtin-events-on-off-depth5",
+        r#"const { EventEmitter, on, once } = require('events');
+const e = new EventEmitter();
+const order = [];
+const a = () => order.push('a');
+const b = () => order.push('b');
+e.on('x', a); e.prependListener('x', b); e.on('x', a);
+e.emit('x');
+console.log(1, order.join(','));
+e.off('x', a);
+console.log(2, e.listenerCount('x'));
+const e2 = new EventEmitter();
+e2.once('y', (v) => console.log(3, v));
+e2.emit('y', 7); e2.emit('y', 8);
+const e3 = new EventEmitter();
+e3.on('error', (err) => console.log(4, err.message));
+e3.emit('error', new Error('boom'));
+(async () => {
+  const e4 = new EventEmitter();
+  let n = 0;
+  (async () => {
+    for await (const [v] of on(e4, 'tick')) {
+      console.log(5, v);
+      if (++n === 2) break;
+    }
+    console.log(6, 'done');
+  })();
+  e4.emit('tick', 1);
+  e4.emit('tick', 2);
+  await new Promise((r) => setTimeout(r, 10));
+  const e5 = new EventEmitter();
+  const p = once(e5, 'v');
+  e5.emit('v', 42);
+  const arr = await p;
+  console.log(7, arr.join(','));
+})();
+"#,
+    ),
+    (
+        "d0-builtin-stream-async-depth5",
+        r#"const { Readable, Transform, PassThrough } = require('stream');
+(async () => {
+  const r = Readable.from([1,2,3], { objectMode: true });
+  const got = [];
+  for await (const v of r) got.push(v);
+  console.log(1, got.join(','));
+  const out = [];
+  const t = new Transform({ transform(c,e,cb) { cb(null, String(c).toUpperCase()); }, flush(cb) { this.push('!'); cb(); } });
+  t.on('data', d => out.push(String(d)));
+  t.end('hi');
+  await new Promise(res => t.on('end', res));
+  console.log(2, out.join(''), t.writableFinished);
+  const a = new PassThrough(); const b = new PassThrough(); const res = [];
+  b.on('data', d => res.push(String(d)));
+  b.on('end', () => console.log(3, res.join('')));
+  a.end('xyz'); a.pipe(b);
+  await new Promise(r => setTimeout(r, 20));
+  console.log(4, 'done');
+})();
+"#,
+    ),
+    (
+        "d0-builtin-crypto-cipher-depth5",
+        r#"const crypto = require('crypto');
+const { PassThrough } = require('stream');
+(async () => {
+  const key = Buffer.alloc(32, 0), iv = Buffer.alloc(16, 0);
+  const c = crypto.createCipheriv('aes-256-cbc', key, iv);
+  const enc = Buffer.concat([c.update('hello'), c.final()]);
+  console.log(1, enc.toString('hex'));
+  const d = crypto.createDecipheriv('aes-256-cbc', key, iv);
+  console.log(2, Buffer.concat([d.update(enc), d.final()]).toString());
+  const ctr = crypto.createCipheriv('aes-128-ctr', Buffer.alloc(16, 5), Buffer.alloc(16, 0));
+  const e2 = Buffer.concat([ctr.update('abcdefghijklmnopqrstuvwxyz'), ctr.final()]);
+  console.log(3, e2.toString('hex'));
+  const c3 = crypto.createCipheriv('aes-256-ecb', key, null);
+  c3.setAutoPadding(false);
+  console.log(4, Buffer.concat([c3.update(Buffer.alloc(16, 0)), c3.final()]).toString('hex'));
+  console.log(5, crypto.getCiphers().includes('aes-256-cbc'), crypto.getCiphers().includes('aes-128-ctr'));
+  console.log(6, crypto.createHmac('sha256', 'key').update('msg').digest('hex'));
+  const h = crypto.createHash('sha256');
+  const hp = new Promise(res => h.on('end', res));
+  h.on('readable', () => { let chunk; while ((chunk = h.read()) !== null) console.log(7, chunk.toString('hex')); });
+  h.write('ab'); h.end('c');
+  await hp;
+  console.log(8, 'end');
+  const cipher = crypto.createCipheriv('aes-256-cbc', key, iv);
+  const out = [];
+  const cp = new Promise(res => cipher.on('end', res));
+  cipher.on('data', x => out.push(Buffer.from(x)));
+  const ps = new PassThrough();
+  ps.end('hello');
+  ps.pipe(cipher);
+  await cp;
+  console.log(9, Buffer.concat(out).toString('hex'));
+})();
+"#,
+    ),
+    (
+        "d0-builtin-fs-stat-fd-depth5",
+        r#"const fs = require('fs'), path = require('path'), os = require('os');
+const dir = path.join(os.tmpdir(), 'ang-bi-fs5-' + process.pid);
+fs.mkdirSync(dir, {recursive:true});
+const file = path.join(dir, 'a.txt');
+fs.writeFileSync(file, 'hello');
+const st = fs.statSync(file);
+console.log(1, st.isFile(), st.isDirectory(), st.isSymbolicLink(), st.mtime instanceof Date, st.atime instanceof Date, st.mtimeMs > 0);
+console.log(2, fs.lstatSync(file).isFile(), fs.lstatSync(file).isSymbolicLink());
+console.log(3, fs.readdirSync(dir, {withFileTypes:true}).map(d => d.name + ':' + d.isFile() + ':' + d.isDirectory()).join(','));
+const fd = fs.openSync(file, 'r'); const buf = Buffer.alloc(5); const n = fs.readSync(fd, buf, 0, 5, 0); fs.closeSync(fd);
+console.log(4, n, buf.toString());
+const wfd = fs.openSync(path.join(dir, 'b.txt'), 'w'); console.log(5, fs.writeSync(wfd, 'abc')); fs.closeSync(wfd);
+console.log(6, fs.readFileSync(path.join(dir, 'b.txt'), 'utf8'));
+try { fs.readFileSync(file, 'badenc'); } catch (e) { console.log(7, e.code, e.name); }
+(async () => {
+  try { await fs.promises.readFile(file, 'badenc'); } catch (e) { console.log(8, e.code, e.name); }
+  try { await fs.promises.stat(path.join(dir, 'missing')); } catch (e) { console.log(9, e.code, e.syscall); }
+  console.log(10, (await fs.promises.lstat(file)).isFile());
+  fs.unlinkSync(path.join(dir, 'b.txt')); fs.rmSync(dir, {recursive:true, force:true});
+  console.log(11, fs.existsSync(dir));
+})();
+"#,
+    ),
+    (
+        "d0-builtin-url-encoding-depth5",
+        r#"const u = new URL('https://a.com/c d?q=a b#h i');
+console.log(1, u.href);
+u.pathname = '/e f'; u.search = '?x=1 2'; u.hash = '#g h';
+console.log(2, u.href);
+console.log(3, u.searchParams.get('x'));
+const sp = new URLSearchParams('a=1&b=2&a=3'); sp.sort(); console.log(4, sp.toString(), sp.size);
+u.searchParams.append('z', '4'); console.log(5, u.href);
+console.log(6, URL.canParse('/x', 'https://a.com'));
+"#,
+    ),
+    (
+        "d0-builtin-timers-interval-depth5",
+        r#"const tp = require('timers/promises');
+(async () => {
+  const order = [];
+  setTimeout(() => order.push('b'), 1);
+  setTimeout(() => order.push('a'), 0);
+  await tp.setTimeout(20);
+  console.log(1, order.join(','));
+  let n = 0;
+  for await (const v of tp.setInterval(5, 'tick')) {
+    console.log(2, v, ++n);
+    if (n === 2) break;
+  }
+  const ac = new AbortController(); ac.abort('stop');
+  try { for await (const v of tp.setInterval(5, 'x', { signal: ac.signal })) { console.log('no', v); break; } } catch (e) { console.log(3, e.name, e.code); }
+  console.log(4, typeof tp.setInterval);
+})();
+"#,
+    ),
+    (
+        "d0-builtin-path-os-process-buffer-depth5",
+        r#"const path = require('path'), os = require('os'), process = require('process');
+console.log(1, path.resolve('/a','b'), path.resolve('/a','/b','c'), path.relative('/a/b','/a/b/c/d'));
+console.log(2, typeof os.release(), os.release().length > 0, typeof os.hostname(), os.hostname().length > 0);
+console.log(3, Array.isArray(os.cpus()), os.cpus().length > 0, typeof os.totalmem(), os.totalmem() > 0, os.loadavg().length, typeof os.networkInterfaces(), typeof os.userInfo().username);
+console.log(4, typeof process.release.name, process.release.name, typeof process.features, typeof process.exit, typeof process.stdout.write);
+console.log(5, JSON.stringify(Buffer.from([1,2])), Buffer.from('0102','hex').swap16().toString('hex'));
+console.log(6, Buffer.from('x').toJSON().type, Buffer.from([2,1]).swap16().toString('hex'));
 "#,
     ),
     (
