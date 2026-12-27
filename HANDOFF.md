@@ -1,14 +1,15 @@
 # HANDOFF - Anagama
 
-_Last updated 2026-12-26: PAH61 batch, async labeled-jump completion, the
-follow-up defect-fix swarm, the limits-resolution wave, and the Q13-D0
-breadth/coverage/fuzz expansion on `pah61-async-complete`._
+_Last updated 2026-12-27: PAH61 batch, async labeled-jump completion, the
+follow-up defect-fix swarm, the limits-resolution wave, the Q13-D0
+breadth/coverage/fuzz expansion, and the D0 feature-completion wave on
+`pah61-async-complete`._
 
 ## 1. Where the project stands
 
 The tree is green. The blocking gate (fmt, clippy `-D warnings`, `cargo check`,
 workspace lib tests 678, docs zero-width check) passes, and the driver
-integration suites pass (test262 38, differential 37, corpus 496).
+integration suites pass (test262 39, differential 38, corpus 496).
 
 PAH61 ran a parallel wave: RegExp look-around/backreferences, D1 Error
 `.cause`, a closure-capture shadowing fix, corpus round 50, test262
@@ -48,7 +49,13 @@ breadth swarm then added Node builtin breadth (events/util/stream/fs/path/os),
 Q15 coverage report renderers, Q14 fuzz expansion, D1/T0 stack frames, Q13 D0
 compatibility breadth, D0 residual parity and a corpus object-inspect flip
 (STATUS rows 1125-1131). Workspace lib tests 678; test262 38; differential 37;
-corpus 496 (474 run, 19 pinned Err, 3 diff).
+corpus 496 (474 run, 19 pinned Err, 3 diff). A final D0 feature-completion
+wave added optional chaining/nullish coalescing, destructuring, do-while/
+for-of assignment control flow, boxed-primitive/Date/Map/Set builtin
+residuals, subclass/Promise species semantics, extended Node builtins,
+with/eval scoping and async-generator delegation (STATUS rows 1132-1139),
+bringing corpus to 490 run / 4 pinned Err / 2 diff (row 1140). Workspace lib
+tests 678; test262 39; differential 38.
 
 ## 1b. Follow-up defect-fix swarm (2026-12-24)
 
@@ -220,8 +227,8 @@ These are deliberate, documented gaps, not regressions:
 
 - Claims: 883 (`LEDGER.json`, 0 dupes, PAH61 closeout + async frames)
 - Crates: 25 in the 27 envelope
-- Corpus: 496 libs (474 run, 19 pinned Err, 3 recorded divergent runs)
-- test262: 38 driver tests (D0 Node-compared cases + typed skeleton + module interop)
+- Corpus: 496 libs (490 run, 4 pinned Err, 2 recorded divergent runs)
+- test262: 39 driver tests (D0 Node-compared cases + typed skeleton + module interop)
 - workspace lib tests: 678 (breadth swarm included)
 - Gate: fmt, clippy `-D warnings`, `whizzler check --workspace`, workspace lib
-  tests, test262 38, differential 37, corpus 1 all pass on this tree.
+  tests, test262 39, differential 38, corpus 1 all pass on this tree.

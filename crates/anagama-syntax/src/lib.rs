@@ -11746,6 +11746,14 @@ fn param_tdz_throw_stmt(ctx: &mut Ctx, slot: &str) -> Stmt {
     }
 }
 
+type ConvertedFormalParams = (
+    Vec<(String, Option<TyExpr>)>,
+    Option<usize>,
+    Vec<Option<Expr>>,
+    Vec<Stmt>,
+);
+type ParamNames = (Vec<String>, Option<usize>, Vec<Option<Expr>>, Vec<Stmt>);
+
 /// Convert formal parameters, desugaring binding patterns. Parameter
 /// initialization runs left to right: parameters before the first
 /// pattern keep their defaults in the lowered default prologue, while
@@ -11755,12 +11763,7 @@ fn param_tdz_throw_stmt(ctx: &mut Ctx, slot: &str) -> Stmt {
 pub(crate) fn convert_formal_params(
     ctx: &mut Ctx,
     params: &FormalParameters<'_>,
-) -> Option<(
-    Vec<(String, Option<TyExpr>)>,
-    Option<usize>,
-    Vec<Option<Expr>>,
-    Vec<Stmt>,
-)> {
+) -> Option<ConvertedFormalParams> {
     for p in &params.items {
         predeclare_binding_pattern(ctx, &p.pattern);
     }
@@ -11841,10 +11844,7 @@ pub(crate) fn convert_formal_params(
     Some((names, rest, defaults, prologue))
 }
 
-pub(crate) fn fn_param_names(
-    ctx: &mut Ctx,
-    params: &FormalParameters<'_>,
-) -> Option<(Vec<String>, Option<usize>, Vec<Option<Expr>>, Vec<Stmt>)> {
+pub(crate) fn fn_param_names(ctx: &mut Ctx, params: &FormalParameters<'_>) -> Option<ParamNames> {
     let (names, rest, defaults, prologue) = convert_formal_params(ctx, params)?;
     Some((
         names.into_iter().map(|(n, _)| n).collect(),

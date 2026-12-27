@@ -6802,6 +6802,59 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
 1131. **Corpus object-inspect flip**: `object-inspect` moved from pinned Err
     to run after the D0 breadth fixes, preserving its Node `function` output.
 
+1132. **D0 optional chaining and nullish coalescing**: optional
+    property/computed/call chains short-circuit to `undefined` in D0, and
+    `??` preserves left unless nullish. Added Node-compared cases; corpus
+    `is-npm` and `filter-obj` now run.
+
+1133. **D0 destructuring patterns**: object/array binding patterns in
+    declarations, parameters, for-of/for-in and assignment targets, with
+    defaults, nested patterns and rest (assignment targets keep right-hand
+    single evaluation). Added Node-compared cases; corpus `dedent`, `dotenv`,
+    `kleur`, `filesize` and `is-stream` now run, `is-absolute-url` is pinned
+    as a run divergence for its null-destructure error message.
+
+1134. **D0 loop/control-flow completion**: do-while with real break/continue
+    semantics (single body conversion), for-of assignment targets
+    (`for (key of ...)`), and destructuring for-init declarators. Added
+    Node-compared cases; corpus `dequal` and `semver` now run, and `flatted`
+    runs after the for-init fix. `q` remains pinned on its runtime TypeError.
+
+1135. **D0 builtin object-model residual**: boxed primitive brand checks
+    (String/Number/Boolean/Symbol wrappers), Date prototype methods as
+    first-class properties, typed-array @@toStringTag, and live Map/Set
+    iterators. Added Node-compared cases; corpus `is-string`,
+    `is-number-object`, `is-typed-array` and `is-date-object` now match Node.
+
+1136. **D0 subclass and species semantics**: builtin subclass construction
+    keeps ordinary subclass instances and prototype chains across Array,
+    Error, Map, Set and Promise; Promise subclass species/constructor
+    behavior now transforms and chains results correctly; WeakMap/WeakSet
+    prototype surfaces added.
+
+1137. **Extended Node builtins host surface**: util.deprecate and expanded
+    util.types, EventEmitter/process methods, assert, querystring, url,
+    timers/timers/promises and fs/promises subsets, with low sentinel
+    dispatch reachable. Corpus `util-deprecate` and `signal-exit` now run.
+
+1138. **D0 with-statement and eval scoping**: sloppy-mode `with` lowers as a
+    dynamic lookup chain with lexical shadowing; Function-constructor/eval
+    scoping support. Corpus `lodash.template` now runs but remains a pinned
+    divergence (`{ user: 'fred' }` vs Node's `hello fred!`).
+
+1139. **Async generator delegation completion**: async `yield*` now follows
+    Node for delegate next/return/throw, awaited rejection, no-throw
+    delegates and async generator prototype chains. Function-expression
+    source/name propagation improved; D0 catchable-phase pin updated for
+    source-preserving Function.prototype.toString.
+
+1140. **Corpus round 53**: 496 libs -> 490 run / 4 pinned Err / 2 recorded
+    diff. Flipped to run: is-npm, filter-obj, dedent, dotenv, kleur,
+    filesize, is-stream, dequal, semver, flatted, is-string, is-number-object,
+    is-typed-array, is-date-object, util-deprecate, signal-exit. Remaining
+    pins: lodash.template (diff), is-absolute-url (diff), picomatch, he,
+    humanize-duration, q.
+
 1014. **Class source in toString** (swarm fntostring2): the class
     constructor keeps the whole class source slice; FE0C prefers a stored
     source over the `class Name {}` brand (brand still drives the guard
