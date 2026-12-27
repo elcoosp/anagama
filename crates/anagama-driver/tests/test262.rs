@@ -6463,6 +6463,137 @@ const alive = setTimeout(() => console.log('alive'), 20);
 console.log('alive-ref', alive.hasRef());
 "#,
     ),
+    (
+        "d0-builtin-crypto-hashes-depth3",
+        r#"const crypto = require('crypto');
+console.log(crypto.createHash('sha224').update('hello').digest('hex'));
+console.log(crypto.createHash('sha384').update('hello').digest('hex'));
+console.log(crypto.createHash('sha512').update('hello').digest('hex'));
+console.log(crypto.createHash('sha512-256').update('hello').digest('hex'));
+console.log(crypto.createHash('SHA-256').update('hello').digest('hex'));
+console.log(crypto.createHmac('sha384', 'key').update('hello').digest('hex'));
+console.log(crypto.createHmac('sha512', 'key').update('hello').digest('hex'));
+console.log(crypto.hash('sha512', 'hello', 'hex'));
+const hashes = crypto.getHashes();
+console.log(hashes.includes('sha384'), hashes.includes('sha512'), hashes.includes('sha512-256'));
+"#,
+    ),
+    (
+        "d0-builtin-crypto-keyobject-depth3",
+        r#"const crypto = require('crypto');
+const k = crypto.createSecretKey(Buffer.from('secret'));
+console.log(k.type, k.symmetricKeySize, k.asymmetricKeyType, k instanceof crypto.KeyObject);
+console.log(Buffer.isBuffer(k.export()), k.export().toString());
+console.log(JSON.stringify(k.export({format: 'jwk'})));
+const k2 = crypto.createSecretKey('secret', 'utf8');
+console.log(k.equals(k2), k.equals(crypto.createSecretKey('other')));
+try { crypto.KeyObject.from(k); } catch (e) { console.log('from', e.name); }
+console.log(crypto.createHmac('sha256', k).update('hi').digest('hex'));
+try { crypto.sign('sha256', 'data', k); } catch (e) { console.log('signsecret', e.name); }
+"#,
+    ),
+    (
+        "d0-builtin-crypto-rsa-sign-depth3",
+        r#"const crypto = require('crypto');
+const jwkPriv = {"kty":"RSA","n":"w4ntXHKT9SimmAWtivBZGIFEWwxkHkug0RFxQc-I1zmLcO9OQ-YnGel-7pBuNdWVVBiOuKm5eWfSFVt2CiHiAQGGou0hAgPZ78xKGj2vee9Gh87tPaxJaTiVzhSLp3pzOIiOae9Tocc3zuDI93NeLi02idBDqgGCKhBWK-z8OM0","e":"AQAB","d":"ZzEw_KrS_nxXfr7wWPSCcHY3tr0RUROkaPEFji-SDdMmjZEdAqRBWmFpRUkfgHWY-uqC111qrnFl4zODVdGPzP7iwn4vIztD1ZoyQL7LhONoidHsznW94ArTJZ4rHIeNZfme0wD3BMPSDEd2f2PPCgfzXSo-Y7pr6mZk3izLoRk","p":"9hUtWJsn2Jtc4zaLj8t1D2swc-Hr4mK_bW6csGuiULSUHHM1ht4XEnLkt6kt6v54yEgGNh8RnIY4Grj5lXx6Kw","q":"y2tKb211yD6Nei7gwgWRB18_aid1W5x0Ooq-kGXBUBn_0Ao8LnkU911r445R6q6Rpp6-XF7ZFJ4dBWKooCv05w","dp":"ZuEtpxiezQEPEXLxX_mYhAy1Ig12t5u_GjofSeaF4qXMMiS8YRkinjToiBwztUYUKu9poWDV1RGMDSf-OE_lJw","dq":"XLQhsRRWaBKx0SwJ_AIjbROoR82Bu2Vaxs8yN4ZYChQ_M-VmNduyhWUK5SKYDHbQI_oWUOxcy_ueyDSFGrHNow","qi":"xfUPitsDtiJuXnGTMAA7SlmgQGyc5ncE66TmVlBBNALEvUFnhUAGsqcBk-NBIjS4RtRt0WYw3vDGcpkoU5eDjQ"};
+const pubJwk = {kty: 'RSA', n: jwkPriv.n, e: jwkPriv.e};
+const priv = crypto.createPrivateKey({key: jwkPriv, format: 'jwk'});
+const pub = crypto.createPublicKey({key: pubJwk, format: 'jwk'});
+console.log(priv.type, priv.asymmetricKeyType, pub.type, pub.asymmetricKeyType);
+const sig = crypto.sign('sha256', 'hello', priv);
+console.log(sig.length, sig.toString('base64'));
+console.log(crypto.verify('sha256', 'hello', pub, sig));
+console.log(crypto.verify('sha256', 'hello!', pub, sig));
+const sig512 = crypto.sign('sha512', 'hello', priv);
+console.log(sig512.toString('base64'));
+console.log(crypto.verify('sha512', 'hello', pub, sig512));
+const s = crypto.createSign('sha256'); s.update('hel'); s.update('lo');
+console.log(s.sign(priv, 'base64'));
+const v = crypto.createVerify('sha256'); v.update('hello');
+console.log(v.verify(pub, sig));
+console.log(Object.keys(priv.export({format:'jwk'})).join(','));
+"#,
+    ),
+    (
+        "d0-builtin-util-inspect-depth3",
+        r#"const util = require('util');
+console.log(Object.keys(util.inspect.defaultOptions).join(','));
+console.log(typeof util.inspect.custom, util.inspect.custom === Symbol.for('nodejs.util.inspect.custom'));
+const o = { [util.inspect.custom](depth, opts, inspect) { return 'CUSTOM(' + depth + ',' + typeof inspect + ',' + (inspect === util.inspect) + ')'; }, a: 1 };
+console.log(util.inspect(o));
+console.log(util.inspect({ x: o }));
+console.log(util.inspect(o, { depth: 5 }));
+const r = { [util.inspect.custom]() { return { a: 1 }; } };
+console.log(util.inspect(r));
+console.log(util.inspect({ b: 1, a: 2, c: { z: 1, y: 2 } }, { sorted: true }));
+console.log(util.inspect({ a: 1, b: 2 }, { compact: false }));
+console.log(util.inspect([1, 2, 3, 4], { breakLength: 10 }));
+console.log(util.inspect([1, 2, 3], { maxArrayLength: 2 }));
+console.log(util.inspect([1, [2, [3, [4]]]]));
+console.log(util.inspect([1, [2, [3, [4]]]], { depth: 1 }));
+console.log(util.inspect([1, [2]], { depth: 0 }));
+const o2 = { [util.inspect.custom]() { return 42; } };
+console.log(util.inspect(o2));
+"#,
+    ),
+    (
+        "d0-builtin-stream-surface-depth3",
+        r#"const stream = require('stream');
+const { Readable, Writable, PassThrough } = stream;
+console.log(typeof Readable.prototype.push, typeof Readable.prototype.pause, typeof Readable.prototype.isPaused, typeof Readable.prototype.destroy, typeof Readable.prototype.setEncoding, typeof Readable.prototype.unpipe, typeof Readable.prototype.toArray);
+console.log(typeof Writable.prototype.write, typeof Writable.prototype.end, typeof Writable.prototype.cork, typeof Writable.prototype.setDefaultEncoding, typeof Writable.prototype.read, typeof Readable.prototype.write);
+const r = new Readable();
+console.log('R', r.readable, r.writable, r.destroyed, r.readableEnded, r.readableFlowing);
+const w = new Writable();
+console.log('W', w.readable, w.writable, w.destroyed, w.writableEnded, w.writableFinished);
+const pt = new PassThrough();
+console.log('P', pt.readable, pt.writable, pt.destroyed);
+const r2 = Readable.from([Buffer.from('a'), Buffer.from('b')]);
+r2.setEncoding('utf8');
+const out = [];
+r2.on('data', (d) => out.push(typeof d + ':' + d));
+r2.on('end', () => {
+  console.log('encoded', out.join(','));
+  const r3 = Readable.from(['x', 'y', 'z']);
+  r3.toArray().then((arr) => {
+    console.log('toArray', arr.join(','), Array.isArray(arr));
+    const src = Readable.from(['1', '2']);
+    const dst = new PassThrough();
+    src.pipe(dst);
+    const got = [];
+    dst.on('data', (d) => got.push(String(d)));
+    dst.on('end', () => console.log('piped', got.join('')));
+  });
+});
+"#,
+    ),
+    (
+        "d0-builtin-timers-abort-depth3",
+        r#"const tp = require('timers/promises');
+(async () => {
+  const pre = new AbortController(); pre.abort();
+  try { await tp.setTimeout(10, 'x', { signal: pre.signal }); console.log('nope'); } catch (e) { console.log('pre', e.name, e.code); }
+  const pre2 = new AbortController(); pre2.abort();
+  try { await tp.setImmediate('x', { signal: pre2.signal }); console.log('nope'); } catch (e) { console.log('preimm', e.name, e.code); }
+  const c = new AbortController();
+  const p = tp.setTimeout(50, 'late', { signal: c.signal });
+  setTimeout(() => c.abort(), 5);
+  try { console.log(await p); } catch (e) { console.log('during', e.name, e.code); }
+  const c2 = new AbortController();
+  const p2 = tp.setTimeout(5, 'ok', { signal: c2.signal });
+  console.log('value', await p2);
+  c2.abort(); console.log('after', c2.signal.aborted);
+  const c3 = new AbortController();
+  const p3 = tp.setImmediate('imm', { signal: c3.signal });
+  console.log('immval', await p3);
+  const c4 = new AbortController();
+  const p4 = tp.setTimeout(10, 'never', { signal: c4.signal });
+  c4.abort();
+  try { await p4; } catch (e) { console.log('immabort', e.name); }
+  console.log('done');
+})();
+"#,
+    ),
 ];
 
 const D0_HOST_CASES: &[(&str, &str)] = &[
@@ -6555,6 +6686,34 @@ fs.writeFile(file, 'one', (err) => {
     });
   });
 });
+"#,
+    ),
+    (
+        "d0-builtin-fs-error-codes-depth3",
+        r#"const fs = require('fs'), path = require('path'), os = require('os');
+const dir = path.join(os.tmpdir(), 'ang-bi-fserr-' + process.pid);
+fs.mkdirSync(dir, {recursive:true});
+fs.writeFileSync(path.join(dir, 'a.txt'), 'x');
+function show(label, fn) { try { fn(); console.log(label, 'none'); } catch (e) { console.log(label, e.code, e.syscall); } }
+show('read', () => fs.readFileSync(path.join(dir, 'missing')));
+show('readdir', () => fs.readdirSync(path.join(dir, 'missing')));
+show('stat', () => fs.statSync(path.join(dir, 'missing')));
+show('access', () => fs.accessSync(path.join(dir, 'missing')));
+show('unlink', () => fs.unlinkSync(path.join(dir, 'missing')));
+show('mkdir', () => fs.mkdirSync(dir));
+show('rmdir', () => fs.rmdirSync(dir));
+show('readdirfile', () => fs.readdirSync(path.join(dir, 'a.txt')));
+show('rmdirmissing', () => fs.rmdirSync(path.join(dir, 'missing')));
+(async () => {
+  try { await fs.promises.readFile(path.join(dir, 'missing')); } catch (e) { console.log('p-read', e.code, e.syscall); }
+  try { await fs.promises.stat(path.join(dir, 'missing')); } catch (e) { console.log('p-stat', e.code, e.syscall); }
+  try { await fs.promises.mkdir(dir); } catch (e) { console.log('p-mkdir', e.code, e.syscall); }
+  fs.unlink(path.join(dir, 'missing'), (e) => {
+    console.log('cb-unlink', e.code, e.syscall);
+    fs.rmSync(dir, {recursive:true, force:true});
+    console.log('done');
+  });
+})();
 "#,
     ),
 ];
