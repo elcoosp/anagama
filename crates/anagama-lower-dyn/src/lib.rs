@@ -41261,18 +41261,33 @@ impl<'m> DynVm<'m> {
         }
         let dynm = lower_dyn(&out.module)
             .map_err(|e| self.throw_class_str(&format!("SyntaxError: {}", e.join("; "))))?;
-        let mut tmpl = dynm
+        let main_idx = dynm
             .functions
             .iter()
-            .find(|f| f.name == fname)
-            .ok_or_else(|| self.throw_class_str(&format!("SyntaxError: no function {fname}")))?
-            .clone();
+            .position(|f| f.name == fname)
+            .ok_or_else(|| self.throw_class_str(&format!("SyntaxError: no function {fname}")))?;
+        // A runtime-compiled unit can contain nested function
+        // templates (closures / function expressions). Import every
+        // template and relocate the unit-local function indices to
+        // the shared VM function table, with the requested entry
+        // template first so callers' `base + before` stays valid.
+        let base = (self.module.functions.len() + self.extra_fns.len()) as u32;
+        let mut idx_map = vec![0u32; dynm.functions.len()];
+        idx_map[main_idx] = base;
+        let mut next = base + 1;
+        for (i, slot) in idx_map.iter_mut().enumerate() {
+            if i != main_idx {
+                *slot = next;
+                next += 1;
+            }
+        }
         // Reserve template-object cache slots for runtime-compiled
         // code (Batch PAH48): each eval/Function body has its own sites.
         let tbase = self.template_objects.len() as u32;
-        let tcount = tmpl
-            .code
+        let tcount = dynm
+            .functions
             .iter()
+            .flat_map(|f| f.code.iter())
             .filter_map(|inst| match inst {
                 ByteInst::TemplateObject { site } => Some(*site + 1),
                 _ => None,
@@ -41297,20 +41312,37 @@ impl<'m> DynVm<'m> {
                 })
                 .collect()
         };
-        for inst in tmpl.code.iter_mut() {
-            match inst {
-                ByteInst::TemplateObject { site } => *site += tbase,
-                ByteInst::SetLoc(i) => *i += lbase,
-                ByteInst::ObjectNew { shape } => {
-                    *shape = shape_map.get(*shape as usize).copied().unwrap_or(*shape);
+        let mut mapped: Vec<DynFn> = Vec::with_capacity(dynm.functions.len());
+        for (i, f) in dynm.functions.iter().enumerate() {
+            let mut nf = f.clone();
+            for inst in nf.code.iter_mut() {
+                match inst {
+                    ByteInst::Call { func, .. }
+                    | ByteInst::CallSpread { func, .. }
+                    | ByteInst::MakeClosure { func, .. }
+                    | ByteInst::MakeClosureMemo { func } => {
+                        *func = idx_map.get(*func as usize).copied().unwrap_or(*func);
+                    }
+                    ByteInst::TemplateObject { site } => *site += tbase,
+                    ByteInst::SetLoc(k) => *k += lbase,
+                    ByteInst::ObjectNew { shape } => {
+                        *shape = shape_map.get(*shape as usize).copied().unwrap_or(*shape);
+                    }
+                    _ => {}
                 }
-                _ => {}
+            }
+            if i == main_idx && fname == "anonymous" {
+                nf.runtime_global = true;
+            }
+            mapped.push(nf);
+        }
+        let tmpl = mapped[main_idx].clone();
+        self.extra_fns.push(tmpl.clone());
+        for (i, nf) in mapped.into_iter().enumerate() {
+            if i != main_idx {
+                self.extra_fns.push(nf);
             }
         }
-        if fname == "anonymous" {
-            tmpl.runtime_global = true;
-        }
-        self.extra_fns.push(tmpl.clone());
         Ok(tmpl)
     }
 
