@@ -11642,6 +11642,14 @@ impl<'m> DynVm<'m> {
         Some(cov.render_json(&self.coverage_fn_reports()))
     }
 
+    /// Self-contained HTML D0 coverage report, if `with_coverage` was
+    /// enabled. Line annotations come from the same syntax source-span
+    /// positions as the text/JSON reports; `source` adds a source view.
+    pub fn coverage_html_report(&self, source_path: &str, source: Option<&str>) -> Option<String> {
+        let cov = self.run_stats.as_ref()?.coverage.as_ref()?;
+        Some(cov.render_html(&self.coverage_fn_reports(), source_path, source))
+    }
+
     /// Rendered D0 profile report, if `with_profile` was enabled.
     pub fn profile_report(&self) -> Option<String> {
         self.run_stats

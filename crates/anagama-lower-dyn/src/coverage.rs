@@ -266,6 +266,133 @@ impl D0Coverage {
         out
     }
 
+    /// Render a self-contained HTML coverage report. The source-view
+    /// annotations use the same line positions recorded from the
+    /// syntax source-span table as the text/JSON reports. When
+    /// `source` is supplied, the instrumented lines are shown in a
+    /// source browser; otherwise only the instrumented line table is
+    /// rendered.
+    pub fn render_html(
+        &self,
+        defined: &[FnReport],
+        source_path: &str,
+        source: Option<&str>,
+    ) -> String {
+        let sum = self.report(defined);
+        let mut out = String::new();
+        out.push_str("<!doctype html>\n<html lang=\"en\">\n<head>\n");
+        out.push_str("<meta charset=\"utf-8\">\n");
+        out.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n");
+        out.push_str(&format!(
+            "<title>D0 coverage - {}</title>\n",
+            escape_html(source_path)
+        ));
+        out.push_str(HTML_STYLE);
+        out.push_str("</head>\n<body>\n<header>\n<h1>D0 coverage</h1>\n");
+        out.push_str(&format!(
+            "<p class=\"source-path\">{}</p>\n</header>\n",
+            escape_html(source_path)
+        ));
+        out.push_str("<section class=\"summary\">\n");
+        out.push_str(&metric_card(
+            "functions",
+            sum.functions_covered,
+            sum.functions_total,
+            &pct(sum.functions_covered, sum.functions_total),
+        ));
+        out.push_str(&metric_card(
+            "statements",
+            sum.statements_covered,
+            sum.statements_total,
+            &pct(sum.statements_covered, sum.statements_total),
+        ));
+        out.push_str(&metric_card(
+            "lines",
+            sum.lines_covered,
+            sum.lines_total,
+            &pct(sum.lines_covered, sum.lines_total),
+        ));
+        out.push_str("</section>\n");
+        out.push_str("<section>\n<h2>Functions</h2>\n");
+        out.push_str(
+            "<table class=\"functions\">\n<thead><tr><th>Function</th><th>Calls</th><th>Statements</th><th>Lines</th><th>Uncovered lines</th></tr></thead>\n<tbody>\n",
+        );
+        for f in &sum.functions {
+            let class = if f.calls > 0 { "hit" } else { "miss" };
+            let uncovered = f
+                .uncovered_lines
+                .iter()
+                .map(|l| format!("<a href=\"#L{l}\">{l}</a>"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push_str(&format!(
+                "<tr class=\"{class}\"><td><code>{}</code></td><td>{}</td><td>{} / {} ({})</td><td>{} / {} ({})</td><td>{}</td></tr>\n",
+                escape_html(&f.name),
+                f.calls,
+                f.statements_covered,
+                f.statements_total,
+                pct(f.statements_covered, f.statements_total),
+                f.lines_covered,
+                f.lines_total,
+                pct(f.lines_covered, f.lines_total),
+                uncovered
+            ));
+        }
+        out.push_str("</tbody>\n</table>\n</section>\n");
+        let line_stats: BTreeMap<u32, &SourceLineStats> =
+            sum.source_lines.iter().map(|l| (l.line, l)).collect();
+        out.push_str("<section>\n<h2>Source</h2>\n");
+        match source {
+            Some(text) => {
+                out.push_str(
+                    "<table class=\"source-view\">\n<thead><tr><th>Line</th><th>Hits</th><th>Functions</th><th>Code</th></tr></thead>\n<tbody>\n",
+                );
+                for (i, line) in text.split('\n').enumerate() {
+                    let n = (i + 1) as u32;
+                    let clean = line.strip_suffix('\r').unwrap_or(line);
+                    match line_stats.get(&n) {
+                        Some(stats) => {
+                            let class = if stats.hits > 0 { "hit" } else { "miss" };
+                            out.push_str(&format!(
+                                "<tr id=\"L{n}\" class=\"line {class}\"><td class=\"ln\">{n}</td><td class=\"hits\">{}</td><td class=\"fns\">{}</td><td class=\"code\"><code>{}</code></td></tr>\n",
+                                stats.hits,
+                                escape_html(&stats.functions.join(", ")),
+                                escape_html(clean)
+                            ));
+                        }
+                        None => out.push_str(&format!(
+                            "<tr id=\"L{n}\" class=\"line neutral\"><td class=\"ln\">{n}</td><td class=\"hits\"></td><td class=\"fns\"></td><td class=\"code\"><code>{}</code></td></tr>\n",
+                            escape_html(clean)
+                        )),
+                    }
+                }
+                out.push_str("</tbody>\n</table>\n");
+            }
+            None => {
+                out.push_str(
+                    "<table class=\"source-lines\">\n<thead><tr><th>Line</th><th>Coverage</th><th>Hits</th><th>Functions</th></tr></thead>\n<tbody>\n",
+                );
+                for l in &sum.source_lines {
+                    let (class, state) = if l.hits > 0 {
+                        ("hit", "covered")
+                    } else {
+                        ("miss", "uncovered")
+                    };
+                    out.push_str(&format!(
+                        "<tr id=\"L{}\" class=\"line {class}\"><td class=\"ln\">{}</td><td>{state}</td><td class=\"hits\">{}</td><td class=\"fns\">{}</td></tr>\n",
+                        l.line,
+                        l.line,
+                        l.hits,
+                        escape_html(&l.functions.join(", "))
+                    ));
+                }
+                out.push_str("</tbody>\n</table>\n");
+            }
+        }
+        out.push_str("</section>\n</body>\n</html>\n");
+        out
+    }
+
     /// Render a machine-readable JSON coverage report.
     pub fn render_json(&self, defined: &[FnReport]) -> String {
         let sum = self.report(defined);
@@ -385,6 +512,50 @@ fn json_str(s: &str) -> String {
     out.push('"');
     out
 }
+
+fn escape_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn metric_card(name: &str, covered: usize, total: usize, percent: &str) -> String {
+    format!(
+        "<div class=\"metric\" data-metric=\"{name}\"><span class=\"label\">{name}</span><span class=\"count\">{covered} / {total}</span><span class=\"pct\">{percent}</span></div>\n"
+    )
+}
+
+const HTML_STYLE: &str = "<style>\n\
+:root { color-scheme: light dark; --hit: #d8f5dc; --miss: #ffd8d8; --hit-border: #2e7d32; --miss-border: #c62828; }\n\
+body { font: 14px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; margin: 0 auto; max-width: 1200px; padding: 24px; }\n\
+h1 { font-size: 20px; margin: 0 0 4px; }\n\
+h2 { font-size: 16px; margin: 24px 0 8px; }\n\
+.source-path { margin: 0; opacity: 0.75; word-break: break-all; }\n\
+.summary { display: flex; gap: 12px; flex-wrap: wrap; margin: 20px 0; }\n\
+.metric { border: 1px solid currentColor; border-radius: 6px; padding: 8px 14px; display: flex; gap: 10px; align-items: baseline; }\n\
+.metric .label { text-transform: uppercase; font-size: 11px; letter-spacing: 0.06em; opacity: 0.75; }\n\
+.metric .pct { font-weight: 700; }\n\
+table { border-collapse: collapse; width: 100%; }\n\
+th, td { border: 1px solid rgba(128, 128, 128, 0.35); padding: 3px 8px; text-align: left; vertical-align: top; }\n\
+th { font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; }\n\
+tr.hit { background: var(--hit); color: #102a12; }\n\
+tr.miss { background: var(--miss); color: #3a1111; }\n\
+tr.neutral { color: inherit; }\n\
+.source-view td.ln, .source-lines td.ln { text-align: right; width: 4em; }\n\
+.source-view td.hits { text-align: right; width: 4em; }\n\
+.source-view td.fns { max-width: 18em; overflow-wrap: anywhere; }\n\
+.source-view td.code { white-space: pre-wrap; word-break: break-word; }\n\
+.source-view code { font: inherit; }\n\
+</style>\n";
 
 #[derive(Debug, Clone, Default)]
 pub struct D0Profile {
@@ -709,6 +880,42 @@ mod tests {
         );
         assert!(json.contains("\"uncovered_lines\": [4]"), "{json}");
         assert!(json.contains("\"line\": 4, \"covered\": false"), "{json}");
+    }
+
+    #[test]
+    fn coverage_html_report_marks_source_lines_and_escapes_source() {
+        let mut cov = D0Coverage::default();
+        cov.record_entry("f", 6);
+        for pc in [0, 1, 3, 4] {
+            cov.record_inst("f", pc);
+        }
+        let defined = vec![FnReport {
+            name: "f".into(),
+            code_len: 6,
+            lines: vec![(0, 1), (1, 2), (3, 3), (5, 4)],
+        }];
+        let source = "let a = 1;\nif (a < 2 && a > 0) {\n  a += 1;\n}\n";
+        let html = cov.render_html(&defined, "/tmp/app&<x>.ts", Some(source));
+        assert!(html.starts_with("<!doctype html>"), "{html}");
+        assert!(
+            html.contains("<title>D0 coverage - /tmp/app&amp;&lt;x&gt;.ts</title>"),
+            "{html}"
+        );
+        assert!(html.contains("data-metric=\"lines\""), "{html}");
+        assert!(html.contains("3 / 4"), "{html}");
+        assert!(html.contains("<tr id=\"L2\" class=\"line hit\">"), "{html}");
+        assert!(
+            html.contains("<tr id=\"L4\" class=\"line miss\">"),
+            "{html}"
+        );
+        assert!(html.contains("&lt; 2 &amp;&amp;"), "{html}");
+        assert!(
+            html.contains("<tr id=\"L5\" class=\"line neutral\">"),
+            "{html}"
+        );
+        let html = cov.render_html(&defined, "app.ts", None);
+        assert!(html.contains("class=\"source-lines\""), "{html}");
+        assert!(html.contains("<td>uncovered</td>"), "{html}");
     }
 
     #[test]

@@ -3695,6 +3695,107 @@ fn d0_coverage_json_flag_reports_machine_readable_lines() {
 }
 
 #[test]
+fn d0_coverage_html_flag_renders_source_annotations_and_output_file() {
+    let bin = env!("CARGO_BIN_EXE_anagama");
+    let dir = std::env::temp_dir().join(format!("anagama-covhtml-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("cov_html.ts");
+    std::fs::write(
+        &file,
+        "function used(x: number): number {\n  if (x < 3 && x > 0) { return x; }\n  return 0;\n}\nfunction unused(): number { return 1; }\nconsole.log(used(2));\n",
+    )
+    .unwrap();
+    let plain = Command::new(bin)
+        .args(["run", file.to_str().unwrap(), "--tier", "d0"])
+        .output()
+        .unwrap();
+    assert!(plain.status.success());
+    let out = Command::new(bin)
+        .args(["run", file.to_str().unwrap(), "--coverage=html"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "html coverage run: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&plain.stdout),
+        "html coverage must not change program stdout"
+    );
+    let html = String::from_utf8_lossy(&out.stderr);
+    assert!(html.starts_with("<!doctype html>"), "{html}");
+    assert!(html.contains("<title>D0 coverage - "), "{html}");
+    assert!(html.contains("data-metric=\"lines\""), "{html}");
+    assert!(html.contains("class=\"functions\""), "{html}");
+    assert!(html.contains("class=\"source-view\""), "{html}");
+    assert!(html.contains("class=\"line hit\""), "{html}");
+    assert!(html.contains("class=\"line miss\""), "{html}");
+    assert!(html.contains("&lt; 3 &amp;&amp; x &gt; 0"), "{html}");
+    assert!(html.contains("</html>"), "{html}");
+
+    let report_path = dir.join("coverage.html");
+    let out = Command::new(bin)
+        .args([
+            "run",
+            file.to_str().unwrap(),
+            "--coverage-html",
+            "--coverage-out",
+            report_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "html coverage file run: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "2\n");
+    assert!(
+        !String::from_utf8_lossy(&out.stderr).contains("<!doctype html>"),
+        "report should go to the requested file"
+    );
+    let written = std::fs::read_to_string(&report_path).unwrap();
+    assert!(written.starts_with("<!doctype html>"), "{written}");
+    assert!(written.contains("class=\"line hit\""), "{written}");
+
+    let report_eq = dir.join("coverage-eq.html");
+    let out = Command::new(bin)
+        .args([
+            "run",
+            file.to_str().unwrap(),
+            "--coverage=html",
+            &format!("--coverage-out={}", report_eq.display()),
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(
+        std::fs::read_to_string(&report_eq)
+            .unwrap()
+            .contains("</html>")
+    );
+
+    let no_cov = Command::new(bin)
+        .args([
+            "run",
+            file.to_str().unwrap(),
+            "--coverage-out",
+            report_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(no_cov.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&no_cov.stderr).contains("requires --coverage"),
+        "{}",
+        String::from_utf8_lossy(&no_cov.stderr)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn d0_profile_flag_reports_steps_ops_and_function_counts() {
     let bin = env!("CARGO_BIN_EXE_anagama");
     let dir = std::env::temp_dir().join(format!("anagama-prof-{}", std::process::id()));
