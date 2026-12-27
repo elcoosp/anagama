@@ -12595,6 +12595,14 @@ impl<'m> DynVm<'m> {
         }
         self.field_get_value(holder, key)
     }
+    fn time_clip(ms: f64) -> f64 {
+        if !ms.is_finite() || ms.abs() > 8.64e15 {
+            f64::NAN
+        } else {
+            ms.trunc()
+        }
+    }
+
     fn json_revive(
         &mut self,
         holder: &Value,
@@ -13205,6 +13213,9 @@ impl<'m> DynVm<'m> {
     }
 
     fn dyn_array_set(&mut self, arr: &Value, idx: &Value, val: Value) -> Result<(), DynFlow> {
+        if self.super_pending(arr) {
+            return Err(self.super_pending_error());
+        }
         // Batch PAH55: Proxy [[Set]] (trap or ordinary target write).
         if self.proxy_state_of(arr).is_some() {
             let ok = self.proxy_set(arr, idx, val)?;
@@ -14974,7 +14985,34 @@ impl<'m> DynVm<'m> {
         Ok(true)
     }
 
+    fn super_pending(&self, v: &Value) -> bool {
+        let Value::Obj { shape, fields } = v else {
+            return false;
+        };
+        let names = self.shape_names(shape.get());
+        names
+            .iter()
+            .position(|n| n == "__anagama_super_pending")
+            .is_some_and(|i| matches!(fields.borrow().get(i), Some(Value::Bool(true))))
+    }
+
+    fn super_pending_error(&mut self) -> DynFlow {
+        self.throw_class_str(
+            "ReferenceError: Must call super constructor in derived class before accessing 'this' or returning from derived constructor",
+        )
+    }
+
+    fn super_pending_throw_value(&mut self) -> Value {
+        match self.super_pending_error() {
+            DynFlow::Throw(v) => v,
+            _ => Value::Void,
+        }
+    }
+
     fn dyn_field_set(&mut self, obj: &Value, name: &str, val: Value) -> Result<(), DynFlow> {
+        if name != "__anagama_super_pending" && self.super_pending(obj) {
+            return Err(self.super_pending_error());
+        }
         // Batch PAE (G7): writes to a symbol receiver are ignored.
         if symbol_desc(obj).is_some() {
             return Ok(());
@@ -15207,33 +15245,39 @@ impl<'m> DynVm<'m> {
     /// [[Delete]] (a constructor may have frozen `this`, and the marker
     /// is runtime bookkeeping, never user-visible after the call).
     fn remove_construct_marker(&mut self, obj: &Value) {
+        const PENDING: &str = "__anagama_super_pending";
         if let Value::Arr(a) = obj {
-            a.borrow_mut().props.retain(|(n, _)| n != CONSTRUCT_MARKER);
+            a.borrow_mut()
+                .props
+                .retain(|(n, _)| n != CONSTRUCT_MARKER && n != PENDING);
             self.remove_prop_attrs(obj, CONSTRUCT_MARKER);
+            self.remove_prop_attrs(obj, PENDING);
             return;
         }
         let Value::Obj { shape, fields } = obj else {
             return;
         };
-        let names = self.shape_names(shape.get());
-        let Some(idx) = names.iter().position(|n| n == CONSTRUCT_MARKER) else {
-            return;
-        };
-        let mut new_names = names;
-        new_names.remove(idx);
-        let id = {
-            let mut shapes = self.shapes.borrow_mut();
-            match shapes.iter().position(|s| *s == new_names) {
-                Some(i) => i as u32,
-                None => {
-                    shapes.push(new_names);
-                    (shapes.len() - 1) as u32
+        for marker in [CONSTRUCT_MARKER, PENDING] {
+            let names = self.shape_names(shape.get());
+            let Some(idx) = names.iter().position(|n| n == marker) else {
+                continue;
+            };
+            let mut new_names = names;
+            new_names.remove(idx);
+            let id = {
+                let mut shapes = self.shapes.borrow_mut();
+                match shapes.iter().position(|s| *s == new_names) {
+                    Some(i) => i as u32,
+                    None => {
+                        shapes.push(new_names);
+                        (shapes.len() - 1) as u32
+                    }
                 }
-            }
-        };
-        shape.set(id);
-        fields.borrow_mut().remove(idx);
-        self.remove_prop_attrs(obj, CONSTRUCT_MARKER);
+            };
+            shape.set(id);
+            fields.borrow_mut().remove(idx);
+            self.remove_prop_attrs(obj, marker);
+        }
     }
 
     /// Install a named property on a function value, bypassing
@@ -17274,6 +17318,20 @@ impl<'m> DynVm<'m> {
                     let av = Rc::new(RefCell::new(anagama_interp::ArrVal::new(elems)));
                     return arr_method_value(self, &av, "slice", &argv[1..]);
                 }
+                if code == 0xFFFF_FF49 && !matches!(recv, Value::Arr(_)) {
+                    let obj = self.object_for_array(&recv)?;
+                    let len = self.array_like_length(&obj)?;
+                    let start = self.relative_array_index(argv.get(1), len, 0.0)?;
+                    let end = self.relative_array_index(argv.get(2), len, len as f64)?;
+                    let mut elems = Vec::new();
+                    for i in start..end {
+                        elems.push(
+                            self.get_method(&obj, &i.to_string())?
+                                .unwrap_or(Value::Void),
+                        );
+                    }
+                    return Ok(Self::arr_value(elems));
+                }
                 let Value::Arr(a) = &recv else {
                     return Err(self.throw_class_str("TypeError: array method on non-array"));
                 };
@@ -18393,6 +18451,10 @@ impl<'m> DynVm<'m> {
                     ));
                 }
                 let key = argv.get(1).cloned().unwrap_or(Value::Void);
+                if self.proxy_state_of(&target).is_some() {
+                    let ok = self.proxy_delete(&target, &key)?;
+                    return Ok(Value::Bool(ok));
+                }
                 let name = self.property_key_name(&key)?;
                 if matches!(&target, Value::Arr(_)) && name == "length" {
                     return Ok(Value::Bool(false));
@@ -18751,7 +18813,7 @@ impl<'m> DynVm<'m> {
                 // Batch D0: resolve the wall-clock result with the
                 // compatible disambiguation (earlier instant on
                 // overlap, pre-transition offset in a gap).
-                let utc = Self::local_ms_to_utc(local_new);
+                let utc = Self::time_clip(Self::local_ms_to_utc(local_new));
                 let _ = self.dyn_field_set(&recv, "__anagama_time", Value::Num(utc));
                 return Ok(Value::Num(utc));
             }
@@ -18848,6 +18910,7 @@ impl<'m> DynVm<'m> {
                         day_ms + tod(h, mi, s, milli)
                     }
                 };
+                let new_ms = Self::time_clip(new_ms);
                 let _ = self.dyn_field_set(&recv, "__anagama_time", Value::Num(new_ms));
                 return Ok(Value::Num(new_ms));
             }
@@ -21941,6 +22004,10 @@ impl<'m> DynVm<'m> {
                             let snapshot: Vec<(String, Value)> = names
                                 .iter()
                                 .enumerate()
+                                .filter(|(_, n)| {
+                                    !n.starts_with("__anagama_")
+                                        && self.prop_attrs_of(src, n).enumerable
+                                })
                                 .map(|(i, n)| {
                                     (
                                         n.clone(),
@@ -24939,8 +25006,9 @@ impl<'m> DynVm<'m> {
         };
         let off = if off_f.is_nan() { 0.0 } else { off_f.trunc() };
         if off < 0.0 || off > total as f64 {
-            return Err(self
-                .throw_class_str("RangeError: Start offset is outside the bounds of the buffer"));
+            return Err(self.throw_class_str(&format!(
+                "RangeError: Start offset {off_f} is outside the bounds of the buffer"
+            )));
         }
         let off = off as usize;
         let len_f = match argv.get(2) {
@@ -24951,7 +25019,9 @@ impl<'m> DynVm<'m> {
             }
         };
         if len_f < 0.0 || off + len_f as usize > total {
-            return Err(self.throw_class_str("RangeError: Invalid DataView length"));
+            return Err(
+                self.throw_class_str(&format!("RangeError: Invalid DataView length {len_f}"))
+            );
         }
         let obj = self.empty_obj();
         self.set_hidden_field(&obj, "__anagama_dataview", Value::Bool(true));
@@ -27322,10 +27392,10 @@ impl<'m> DynVm<'m> {
             Some((token, init)) if Self::weak_key_matches(token, obj) => init.clone(),
             _ => return raw,
         };
-        self.lazy_stacks.remove(&key);
         if !matches!(&raw, Value::Str(s) if *s == init) {
             return raw;
         }
+        self.lazy_stacks.remove(&key);
         let name = match self.field_get_value(obj, "name") {
             Value::Void => "Error".to_string(),
             v => v.to_display(),
@@ -34914,11 +34984,9 @@ impl<'m> DynVm<'m> {
         if !d.configurable {
             match &target_desc {
                 None => {
-                    if !self.proxy_is_extensible(&st.target)? {
-                        return Err(self.proxy_type_error(
-                            "getOwnPropertyDescriptor trap reported a new property on a non-extensible target",
-                        ));
-                    }
+                    return Err(self.proxy_type_error(
+                        "getOwnPropertyDescriptor trap reported a non-configurable property that does not exist on the target",
+                    ));
                 }
                 Some(td) if td.configurable => {
                     return Err(self.proxy_type_error(
@@ -40460,9 +40528,15 @@ impl<'m> DynVm<'m> {
         match Self::date_parts(ms) {
             None => "Invalid Date".to_string(),
             Some((y, mo, d, _, h, mi, s, milli)) => {
+                let year = if (0..=9999).contains(&y) {
+                    format!("{y:04}")
+                } else if y > 9999 {
+                    format!("+{y}")
+                } else {
+                    format!("-{:06}", -y)
+                };
                 format!(
-                    "{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}.{milli:03}Z",
-                    y = y,
+                    "{year}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}.{milli:03}Z",
                     mo = mo + 1
                 )
             }
@@ -40654,6 +40728,7 @@ impl<'m> DynVm<'m> {
     /// Build a Date holder from epoch ms (Batch JJ).
     fn make_date(&mut self, ms: f64) -> Value {
         let obj = self.empty_obj();
+        let ms = Self::time_clip(ms);
         let _ = self.dyn_field_set(&obj, "__anagama_time", Value::Num(ms));
         let proto = self.date_proto();
         self.set_proto_link(&obj, proto);
@@ -45790,6 +45865,10 @@ impl<'m> DynVm<'m> {
                     let r = str_method_value(self, s, &method, &argv);
                     self.push_str_result(stack, handlers, pc, r)?;
                 }
+                Value::Str(s) if method == "at" => {
+                    let r = str_method_value(self, s, "at", &argv);
+                    self.push_str_result(stack, handlers, pc, r)?;
+                }
                 // `concat` is dispatched as an array method first; on a
                 // string receiver it is String.prototype.concat.
                 Value::Str(s) if method == "concat" => {
@@ -49684,6 +49763,15 @@ impl<'m> DynVm<'m> {
                 ByteInst::ArrayGet => {
                     let idx = stack.pop().ok_or("D0 stack underflow")?;
                     let arr = stack.pop().ok_or("D0 stack underflow")?;
+                    if self.super_pending(&arr) {
+                        unwind(
+                            &mut handlers,
+                            &mut stack,
+                            &mut pc,
+                            self.super_pending_throw_value(),
+                        )?;
+                        continue;
+                    }
                     if self.proxy_state_of(&arr).is_some() {
                         match self.proxy_get(&arr, &idx) {
                             Ok(v) => stack.push(v),
@@ -51067,6 +51155,15 @@ impl<'m> DynVm<'m> {
                 }
                 ByteInst::FieldGet(name) => {
                     let obj = stack.pop().ok_or("D0 stack underflow")?;
+                    if name != "__anagama_super_pending" && self.super_pending(&obj) {
+                        unwind(
+                            &mut handlers,
+                            &mut stack,
+                            &mut pc,
+                            self.super_pending_throw_value(),
+                        )?;
+                        continue;
+                    }
                     if self.proxy_state_of(&obj).is_some() {
                         match self.proxy_get(&obj, &Value::Str(name.clone())) {
                             Ok(v) => stack.push(v),
@@ -51874,11 +51971,16 @@ impl<'m> DynVm<'m> {
                     if self.proxy_state_of(&obj).is_some() {
                         match self.proxy_set(&obj, &Value::Str(name.clone()), val.clone()) {
                             Ok(true) => {}
-                            Ok(false) => {
-                                self.reject_mutation(format!(
-                                    "Cannot assign to read only property '{name}'"
-                                ))?;
-                            }
+                            Ok(false) => match self.reject_mutation(format!(
+                                "Cannot assign to read only property '{name}'"
+                            )) {
+                                Ok(_) => {}
+                                Err(DynFlow::Throw(tv)) => {
+                                    unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                                    continue;
+                                }
+                                Err(e) => return Err(e),
+                            },
                             Err(DynFlow::Throw(tv)) => {
                                 unwind(&mut handlers, &mut stack, &mut pc, tv)?
                             }
@@ -51947,11 +52049,16 @@ impl<'m> DynVm<'m> {
                     if self.proxy_state_of(&obj).is_some() {
                         match self.proxy_set(&obj, &Value::Str(name.clone()), val) {
                             Ok(true) => {}
-                            Ok(false) => {
-                                self.reject_mutation(format!(
-                                    "Cannot assign to read only property '{name}'"
-                                ))?;
-                            }
+                            Ok(false) => match self.reject_mutation(format!(
+                                "Cannot assign to read only property '{name}'"
+                            )) {
+                                Ok(_) => {}
+                                Err(DynFlow::Throw(tv)) => {
+                                    unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                                    continue;
+                                }
+                                Err(e) => return Err(e),
+                            },
                             Err(DynFlow::Throw(tv)) => {
                                 unwind(&mut handlers, &mut stack, &mut pc, tv)?
                             }
@@ -52012,11 +52119,16 @@ impl<'m> DynVm<'m> {
                     if self.proxy_state_of(&obj).is_some() {
                         match self.proxy_set(&obj, &Value::Str(name.clone()), val) {
                             Ok(true) => {}
-                            Ok(false) => {
-                                self.reject_mutation(format!(
-                                    "Cannot assign to read only property '{name}'"
-                                ))?;
-                            }
+                            Ok(false) => match self.reject_mutation(format!(
+                                "Cannot assign to read only property '{name}'"
+                            )) {
+                                Ok(_) => {}
+                                Err(DynFlow::Throw(tv)) => {
+                                    unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                                    continue;
+                                }
+                                Err(e) => return Err(e),
+                            },
                             Err(DynFlow::Throw(tv)) => {
                                 unwind(&mut handlers, &mut stack, &mut pc, tv)?
                             }

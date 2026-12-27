@@ -1388,6 +1388,923 @@ fn t0_closures_vs_node() {
     );
 }
 
+const D0_RUNTIME_EDGE_CASES: &[(&str, &str)] = &[
+    (
+        "d0-edge-aggregate-error-edge",
+        r#"const a = new AggregateError([1, 2, 'x'], 'many');
+console.log(a.name, a.message, a.errors.length, a.errors.join(','), a instanceof Error, a instanceof AggregateError);
+console.log(String(a));
+const empty = new AggregateError([]);
+console.log(empty.message === '', empty.errors.length);
+const a2 = AggregateError([3], 'm');
+console.log(a2 instanceof AggregateError, a2.errors[0]);
+console.log(Object.keys(a).includes('errors'), a.errors === a.errors);
+"#,
+    ),
+    (
+        "d0-edge-array-at-edge",
+        r#"const a = [10, 20, 30];
+console.log(a.at(0), a.at(-1), a.at(3), a.at(-4));
+console.log([].at(0));
+try { console.log(Array.prototype.at.call({ 0: 'x', length: 2 }, 0)); } catch (e) { console.log('obj', e.name); }
+try { console.log(Array.prototype.at.call('abc', -1)); } catch (e) { console.log('str', e.name); }
+"#,
+    ),
+    (
+        "d0-edge-array-edge-more",
+        r#"const a = [1, 2, 3, 4];
+console.log(a.copyWithin(0, 2).join(','));
+const s = [1, 2, 3, 4];
+console.log(JSON.stringify(s.splice(1, 2, 9)), s.join(','));
+const b = [1, 2, 3];
+b.length = 1;
+console.log(b.join(','), b.length);
+const c = {0: 'a', 1: 'b', length: 2};
+console.log(Array.prototype.map.call(c, (x) => x + '!').join(','));
+console.log(Array.prototype.slice.call(c, 1).join(','));
+const nested = [1, [2, [3, [4]]]];
+console.log(JSON.stringify(nested.flat(1)), JSON.stringify(nested.flat(2)), JSON.stringify(nested.flat(Infinity)));
+console.log([3,1,2].sort((a,b)=>a-b).join(','), [1,2,3].findLast((x)=>x<3));
+console.log([].every(()=>false), [].some(()=>true), JSON.stringify([].flat()));
+"#,
+    ),
+    (
+        "d0-edge-array-from-iterable",
+        r#"console.log(Array.from('abc').join(','));
+console.log(Array.from([1,2,3], (x, i) => x * 10 + i).join(','));
+console.log(Array.from({length: 3}, (_, i) => i).join(','));
+const it = { *[Symbol.iterator]() { yield 4; yield 5; } };
+console.log(Array.from(it).join(','));
+console.log(Array.of(7).length, Array.of().length);
+console.log(Array(3).length, 0 in Array(3), Array(1, 2).join(','));
+"#,
+    ),
+    (
+        "d0-edge-array-splice-holes",
+        r#"const a = [1, , 3, undefined];
+console.log(a.length, 1 in a, a[1], a[3]);
+console.log(JSON.stringify(a));
+console.log(a.indexOf(undefined), a.includes(undefined));
+console.log(a.flat().length, JSON.stringify(a.flat()));
+const b = [3, 1, 20, 10];
+console.log(b.sort().join(','), b.toSorted((x, y) => x - y).join(','), b.join(','));
+console.log(b.slice().reverse().join(','), b.toReversed().join(','));
+console.log([1,2,3].with(1, 9).join(','), [1,2,3].toSpliced(1, 1, 8, 9).join(','));
+"#,
+    ),
+    (
+        "d0-edge-async-finally-order",
+        r#"const log = [];
+async function f() {
+  try { log.push('try'); await Promise.resolve(); throw new Error('x'); }
+  catch (e) { log.push('catch:' + e.message); return 'ret'; }
+  finally { log.push('finally'); }
+}
+async function g() {
+  try { return 1; } finally { log.push('gfin'); await Promise.resolve(); log.push('gfin2'); }
+}
+async function h() { throw new Error('h'); }
+(async () => {
+  log.push('start');
+  console.log(await f());
+  console.log(await g());
+  try { await h(); } catch (e) { log.push('hcaught'); }
+  log.push('end');
+  console.log(log.join(','));
+})();
+"#,
+    ),
+    (
+        "d0-edge-async-iteration",
+        r#"async function* g() { yield 1; yield await Promise.resolve(2); return 3; }
+(async () => {
+  for await (const v of g()) console.log('v', v);
+  const it = g();
+  console.log(JSON.stringify(await it.next()));
+  const r = g();
+  console.log(JSON.stringify(await r.return(9)));
+  async function* h() { try { yield 1; yield 2; } finally { console.log('fin'); } }
+  for await (const v of h()) { console.log('h', v); break; }
+  console.log('done');
+})();
+"#,
+    ),
+    (
+        "d0-edge-class-advanced",
+        r#"const key = 'dyn';
+class A {
+  [key]() { return 'dyn'; }
+  static get [key + 'S']() { return 'S'; }
+  get v() { return 1; }
+  set v(x) { this._v = x; }
+}
+const a = new A();
+a.v = 9;
+console.log(a.dyn(), A.dynS, a.v, a._v);
+const d = Object.getOwnPropertyDescriptor(A.prototype, 'v');
+console.log(typeof d.get, typeof d.set, d.enumerable, d.configurable);
+console.log(Object.getOwnPropertyDescriptor(A.prototype, 'dyn').enumerable);
+class B { #x = 1; getX() { return this.#x; } }
+class C extends B { getX2() { return this.getX() + 1; } }
+console.log(new C().getX2());
+const m = new B().getX;
+try { console.log(m()); } catch (e) { console.log('brand', e.name); }
+class D { static #v = 0; static inc() { return ++D.#v; } }
+console.log(D.inc(), D.inc());
+class E extends B { #own = 5; sum() { return this.getX() + this.#own; } }
+console.log(new E().sum());
+"#,
+    ),
+    (
+        "d0-edge-class-fields-order",
+        r#"class A {
+  a = 1;
+  b = this.a + 1;
+  ['c' + 2] = 3;
+  static s = 10;
+  static t = A.s + 5;
+}
+const x = new A();
+console.log(x.a, x.b, x.c2, A.s, A.t);
+console.log(Object.keys(x).join(','));
+class B { x = 1; constructor(x) { this.y = x; } }
+console.log(JSON.stringify(new B(2)));
+const f = new A();
+console.log(f !== new A(), f.a);
+"#,
+    ),
+    (
+        "d0-edge-class-private-static",
+        r#"class A {
+  #x = 1;
+  static #count = 0;
+  #bump() { this.#x += 1; return this; }
+  static make() { A.#count++; return new A().#bump(); }
+  get x() { return this.#x; }
+  static count() { return A.#count; }
+  static hasX(o) { return #x in o; }
+}
+const a = A.make();
+console.log(a.x, A.count(), A.hasX(a), A.hasX({}));
+try { A.hasX(1); } catch (e) { console.log(e.name); }
+class B { #v; constructor(v) { this.#v = v; } get v() { return this.#v; } set v(x) { this.#v = x; } }
+const b = new B(4);
+b.v = 9;
+console.log(b.v);
+const out = (function () { class L { #p = 5; static get(o) { return o.#p; } } return L.get(new L()); })();
+console.log(out);
+"#,
+    ),
+    (
+        "d0-edge-class-private",
+        r#"class C {
+  #x = 1;
+  static #s = 2;
+  #inc() { this.#x++; return this.#x; }
+  bump() { return this.#inc(); }
+  get x() { return this.#x; }
+  static get s() { return C.#s; }
+  static has(o) { return #x in o; }
+  static read(o) { try { return o.#x; } catch (e) { return e.name; } }
+}
+const c = new C();
+console.log(c.x, typeof c.bump, c.bump(), c.x);
+console.log(C.s, C.has(c), C.has({}), C.read(c), C.read({}));
+class D { #v; constructor(v) { this.#v = v; } get v() { return this.#v; } set v(x) { this.#v = x; } }
+const d = new D(4);
+d.v = 9;
+console.log(d.v);
+console.log(Object.keys(c).length);
+"#,
+    ),
+    (
+        "d0-edge-class-static-block",
+        r#"const log = [];
+class A {
+  static x = 1;
+  static { log.push('block1:' + this.x); this.y = 2; }
+  static { log.push('block2:' + this.y); }
+  static z = (log.push('z'), 3);
+}
+console.log(log.join(','), A.y, A.z);
+const obj = { a: 1, b: 2 };
+console.log(JSON.stringify(obj));
+class B { static { this.self = this; } }
+console.log(B.self === B);
+"#,
+    ),
+    (
+        "d0-edge-class-super-errors",
+        r#"class C { m() { return 'C'; } }
+try { class E extends C { constructor() {} } new E(); } catch (e) { console.log('nosuper', e.name); }
+try { class F extends C { constructor() { this.x = 1; super(); } } new F(); } catch (e) { console.log('this', e.name); }
+class G extends C { constructor() { return {}; } }
+console.log(new G() instanceof G, new G().m === undefined);
+class H extends C { constructor() { super(); return { custom: true }; } }
+console.log(new H().custom, new H() instanceof H);
+class I extends C { constructor() { super(); } }
+const i = new I();
+console.log(i instanceof I, i.m(), Object.keys(i).length);
+"#,
+    ),
+    (
+        "d0-edge-class-super",
+        r#"class Base {
+  constructor(v) { this.v = v; }
+  m() { return 'base:' + this.v; }
+  static sm() { return 'sbase'; }
+  get g() { return this.v * 2; }
+}
+class Sub extends Base {
+  constructor(v) { super(v + 1); this.w = 1; }
+  m() { return super.m() + ':' + this.w; }
+  static sm() { return super.sm() + ':sub'; }
+  get g() { return super.g + 1; }
+}
+const s = new Sub(4);
+console.log(s instanceof Base, s instanceof Sub, s.v, s.w, s.m(), Sub.sm(), s.g);
+class C { m() { return 'C'; } }
+class D extends C { m() { return super.m() + 'D'; } }
+const d = new D();
+const m = D.prototype.m;
+console.log(d.m());
+try { class E extends C { constructor() {} } new E(); } catch (e) { console.log(e.name); }
+class F extends C { constructor() { super(); } }
+console.log(new F().m());
+"#,
+    ),
+    (
+        "d0-edge-dataview-edge",
+        r#"const buf = new ArrayBuffer(8);
+const dv = new DataView(buf);
+dv.setInt16(0, -2);
+console.log(dv.getInt16(0), dv.getUint16(0));
+dv.setInt16(2, -2, true);
+console.log(dv.getInt16(2), dv.getUint16(2));
+dv.setUint32(4, 0x01020304);
+console.log(dv.getUint8(4), dv.getUint8(7), dv.getUint32(4));
+dv.setFloat32(0, 1.5);
+console.log(dv.getFloat32(0));
+dv.setFloat64(0, -0.25);
+console.log(dv.getFloat64(0), Object.is(dv.getFloat64(0), -0.25));
+const sub = new DataView(buf, 2, 4);
+console.log(sub.byteOffset, sub.byteLength);
+try { dv.getInt32(6); } catch (e) { console.log(e.name); }
+try { new DataView(buf, 20); } catch (e) { console.log(e.name, e.message); }
+try { new DataView({}); } catch (e) { console.log(e.name); }
+console.log(ArrayBuffer.isView(dv), ArrayBuffer.isView(new Uint8Array(1)), ArrayBuffer.isView(buf));
+"#,
+    ),
+    (
+        "d0-edge-dataview-errors",
+        r#"const buf = new ArrayBuffer(8);
+const dv = new DataView(buf);
+try { dv.getInt32(6); } catch (e) { console.log(e.name, e.message); }
+try { dv.setInt32(9, 1); } catch (e) { console.log(e.name, e.message); }
+try { new DataView(buf, 20); } catch (e) { console.log(e.name, e.message); }
+try { new DataView(buf, -1); } catch (e) { console.log(e.name, e.message); }
+try { new DataView(buf, 2, 20); } catch (e) { console.log(e.name, e.message); }
+const bad = new DataView(buf, 4);
+try { bad.getFloat64(1); } catch (e) { console.log(e.name, e.message); }
+console.log(dv.byteOffset, dv.byteLength, bad.byteOffset, bad.byteLength);
+"#,
+    ),
+    (
+        "d0-edge-date-parse-edge",
+        r#"console.log(new Date('2020-01-01T00:00:00+02:00').toISOString());
+console.log(new Date('2020-01-01T00:00:00.123Z').getUTCMilliseconds());
+console.log(new Date('2020-01-01').toISOString());
+console.log(Date.parse('1970-01-01T00:00:00.000Z'), Date.parse('2020-01-01T00:00:00'));
+console.log(new Date(Date.UTC(2020, 0)).toUTCString());
+console.log(new Date(0).toUTCString(), new Date(NaN).toUTCString());
+console.log(new Date(-1).getUTCMilliseconds(), new Date(-1).getUTCSeconds(), new Date(-1).toISOString());
+console.log(new Date(Date.UTC(1969, 11, 31, 23, 59, 59, 999)).getTime());
+"#,
+    ),
+    (
+        "d0-edge-date-range-edge",
+        r#"const max = 8.64e15;
+console.log(new Date(max).getTime(), new Date(max).toISOString());
+console.log(new Date(-max).toISOString());
+console.log(new Date(max + 1).getTime(), String(new Date(max + 1)));
+console.log(new Date(-max - 1).getTime(), String(new Date(-max - 1)));
+console.log(new Date(1.9).getTime(), new Date(-1.9).getTime());
+const d = new Date(Date.UTC(2020, 5, 1));
+console.log(d.getTime(), d.valueOf(), +d === d.getTime());
+try { new Date(NaN).toISOString(); } catch (e) { console.log(e.name); }
+try { new Date(NaN).toJSON(); } catch (e) { console.log(e.name, String(e)); }
+"#,
+    ),
+    (
+        "d0-edge-date-setters-edge",
+        r#"const d = new Date(Date.UTC(2020, 0, 1, 0, 0, 0, 0));
+console.log(d.setUTCFullYear(2021), d.toISOString());
+console.log(d.setUTCHours(25, 61, 61, 1001), d.toISOString());
+console.log(d.setUTCDate(0), d.toISOString());
+const t = new Date(Date.UTC(2020, 5, 15));
+console.log(t.setUTCMonth(12), t.toISOString());
+console.log(new Date(8.64e15 + 1).getTime(), new Date(8.64e15).toISOString());
+console.log(Date.UTC(2000, 0) === new Date('2000-01-01T00:00:00.000Z').getTime());
+"#,
+    ),
+    (
+        "d0-edge-date-utc-edge",
+        r#"const d = new Date(Date.UTC(2020, 1, 29, 12, 34, 56, 789));
+console.log(d.toISOString());
+console.log(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), d.getUTCDay(), d.getUTCHours(), d.getUTCMinutes(), d.getUTCSeconds(), d.getUTCMilliseconds());
+console.log(Date.UTC(1970, 0, 1), Date.UTC(2020, 13, 1), new Date(Date.UTC(2020, 13, 1)).getUTCMonth());
+console.log(new Date(0).toISOString(), new Date(0).toJSON());
+console.log(Date.parse('2020-02-29T12:34:56.789Z'), Date.parse('invalid'));
+console.log(new Date('bad').toString(), new Date(NaN).getTime(), JSON.stringify({d: new Date(0)}), JSON.stringify({d: new Date(NaN)}));
+console.log(new Date(Date.UTC(2021, 2, 1)).getUTCDay());
+const s = new Date(Date.UTC(2020, 0, 31));
+s.setUTCMonth(1);
+console.log(s.toISOString());
+"#,
+    ),
+    (
+        "d0-edge-error-cause-edge",
+        r#"const e = new Error('outer', { cause: { code: 42 } });
+console.log(e.message, e.cause.code, 'cause' in e);
+const e2 = new TypeError('bad');
+console.log(e2.name, e2.message, String(e2), e2 instanceof Error, e2 instanceof TypeError);
+const e3 = new Error();
+console.log(String(e3), e3.message);
+e3.name = 'Custom';
+e3.message = '';
+console.log(String(e3));
+class MyErr extends Error { constructor(m) { super(m, { cause: 7 }); this.name = 'MyErr'; } }
+const m = new MyErr('m');
+console.log(m.name, m.message, m.cause, m instanceof Error, String(m));
+console.log(Object.getOwnPropertyDescriptor(e2, 'message').enumerable, Object.getOwnPropertyDescriptor(e2, 'message').writable);
+"#,
+    ),
+    (
+        "d0-edge-error-subclass-edge",
+        r#"class MyError extends TypeError {
+  constructor(msg, opts) { super(msg, opts); this.name = 'MyError'; }
+}
+const e = new MyError('bad', { cause: 'root' });
+console.log(e.name, e.message, e.cause, e instanceof MyError, e instanceof TypeError, e instanceof Error);
+console.log(Object.getPrototypeOf(MyError) === TypeError, MyError.prototype.constructor === MyError);
+console.log(String(e), e.stack.startsWith('MyError: bad'));
+console.log(Error.prototype.toString.call({ name: 'N', message: 'M' }));
+console.log(Error.prototype.toString.call({ name: '', message: 'M' }));
+console.log(Error.prototype.toString.call({ name: 'N', message: '' }));
+const opts = { get cause() { return 99; } };
+console.log(new Error('x', opts).cause);
+const ag = new AggregateError(new Set([1, 2]), 'set');
+console.log(ag.errors.length, ag.errors[1]);
+"#,
+    ),
+    (
+        "d0-edge-generator-basic",
+        r#"function* g() { yield 1; yield 2; return 3; }
+const it = g();
+console.log(JSON.stringify(it.next()), JSON.stringify(it.next()), JSON.stringify(it.next()), JSON.stringify(it.next()));
+console.log([...g()].join(','));
+for (const v of g()) console.log('v', v);
+const it2 = g();
+it2.next();
+console.log('ret', JSON.stringify(it2.return(9)), JSON.stringify(it2.next()));
+function* fin() { try { yield 1; yield 2; } finally { console.log('finally'); } }
+const f = fin();
+console.log(f.next().value, f.return(5).value, f.next().done);
+function* del() { yield* [1, 2]; yield 3; }
+console.log([...del()].join(','));
+"#,
+    ),
+    (
+        "d0-edge-generator-extra",
+        r#"function* g() { yield 1; }
+const it = g();
+console.log(JSON.stringify(it.next()), JSON.stringify(it.return(5)), JSON.stringify(it.next()));
+try { it.throw('x'); } catch (e) { console.log('done-throw', e); }
+function* h() { try { yield 1; yield 2; } finally { yield 3; } }
+const x = h();
+console.log(JSON.stringify(x.next()), JSON.stringify(x.return(9)), JSON.stringify(x.next()));
+function* dele() { const r = yield* [1, 2]; console.log('r', r); }
+const d = dele();
+console.log(d.next().value, d.next().value, JSON.stringify(d.next(7)));
+function* withArgs(a) { yield arguments.length; yield this.v; }
+console.log([...withArgs.call({ v: 8 }, 1, 2)].join(','));
+async function* ag() { yield 1; return 2; }
+(async () => {
+  const a = ag();
+  console.log(JSON.stringify(await a.next()), JSON.stringify(await a.next()));
+  async function* err() { yield 1; throw new Error('boom'); }
+  const e = err();
+  console.log((await e.next()).value);
+  try { await e.next(); } catch (x) { console.log(x.name, x.message); }
+})();
+"#,
+    ),
+    (
+        "d0-edge-generator-throw",
+        r#"function* g() { try { yield 1; } catch (e) { console.log('caught', e); yield 2; } finally { console.log('fin'); } }
+const it = g();
+console.log(it.next().value);
+console.log(it.throw('x').value);
+console.log(JSON.stringify(it.next()));
+function* h() { yield 1; }
+const h1 = h();
+h1.next();
+try { h1.throw('boom'); } catch (e) { console.log('threw', e); }
+function* gn() { const x = yield 10; console.log('x', x); }
+const n = gn();
+n.next();
+console.log(JSON.stringify(n.next(42)));
+"#,
+    ),
+    (
+        "d0-edge-json-edge-values",
+        r#"console.log(JSON.stringify({ a: undefined, b: function(){}, c: Symbol('s'), d: 1 }));
+console.log(JSON.stringify([undefined, function(){}, Symbol('s'), 1]));
+console.log(JSON.stringify([NaN, Infinity, -Infinity, -0]));
+console.log(JSON.stringify({ toJSON(k) { return { k, v: 1 }; } }));
+console.log(JSON.stringify({ d: new Date(0) }));
+console.log(JSON.stringify({ s: new String('x'), n: new Number(2), b: new Boolean(false) }));
+console.log(JSON.stringify('a"b\\c\n\t'), JSON.stringify(null), JSON.stringify(undefined));
+console.log(JSON.stringify({ ['a-b']: 1, ['']: 2 }));
+try { JSON.stringify(1n); } catch (e) { console.log(e.name); }
+const cyc = {}; cyc.self = cyc;
+try { JSON.stringify(cyc); } catch (e) { console.log(e.name); }
+"#,
+    ),
+    (
+        "d0-edge-json-hook-order",
+        r#"const log = [];
+const o = { get a() { log.push('get-a'); return 1; }, b: 2 };
+console.log(JSON.stringify(o), log.join(','));
+const r = JSON.stringify({ a: 1, b: 2 }, function (k, v) { log.push('r:' + k); return v; });
+console.log(r, log.slice(1).join(','));
+const replacer = [];
+Object.defineProperty(replacer, '0', { get() { log.push('rep0'); return 'a'; }, enumerable: true });
+console.log(JSON.stringify({ a: 1 }, replacer), log.filter(x => x.startsWith('rep')).join(','));
+console.log(JSON.stringify({ a: [1, undefined] }, null, ' '));
+console.log(JSON.stringify({ a: 1 }, null, new Number(2)));
+console.log(JSON.stringify([1, [2, [3]]], null, 1));
+console.log(JSON.stringify({ 'a b': 1, 'é': 2 }));
+"#,
+    ),
+    (
+        "d0-edge-json-parse-reviver",
+        r#"const r = JSON.parse('{"a":1,"b":{"c":2},"d":3}', function (k, v) { if (k === 'd') return undefined; if (k === 'a') return v + 10; return v; });
+console.log(JSON.stringify(r));
+const seen = [];
+JSON.parse('{"x":[1,2]}', function (k, v) { seen.push(k); return v; });
+console.log(seen.join(','));
+console.log(JSON.stringify(JSON.parse('[1,2,3]', (k, v) => typeof v === 'number' ? v * 2 : v)));
+try { JSON.parse('{bad}'); } catch (e) { console.log(e.name); }
+try { JSON.parse('undefined'); } catch (e) { console.log(e.name); }
+console.log(JSON.parse('0', () => 9));
+"#,
+    ),
+    (
+        "d0-edge-json-replacer-array",
+        r#"const o = { b: 1, a: 2, c: 3 };
+console.log(JSON.stringify(o, ['a', 'b', 'x']));
+console.log(JSON.stringify({ x: { b: 1, a: 2 }, a: 1 }, ['x', 'a', 'b']));
+console.log(JSON.stringify([1, 2], ['0']));
+console.log(JSON.stringify({ a: 1, b: 2 }, []));
+console.log(JSON.stringify({ a: 1 }, [1, 'a', 'a']));
+console.log(JSON.stringify({ 1: 'a', b: 2 }, ['b', 1]));
+"#,
+    ),
+    (
+        "d0-edge-json-replacer-fn",
+        r#"const out = JSON.stringify({ a: 1, b: 2, c: { a: 3 } }, function (k, v) {
+  if (k === 'b') return undefined;
+  if (k === 'a' && typeof v === 'number') return v * 10;
+  return v;
+});
+console.log(out);
+const keys = [];
+JSON.stringify({ x: 1, y: [2] }, function (k, v) { keys.push(k + ':' + (this === undefined ? 'u' : typeof this)); return v; });
+console.log(keys.join(','));
+console.log(JSON.stringify({ a: 1 }, function (k, v) { return k === '' ? undefined : v; }));
+console.log(JSON.stringify({ a: 1 }, function (k, v) { return 5; }));
+"#,
+    ),
+    (
+        "d0-edge-json-space-edge",
+        r#"console.log(JSON.stringify({ a: 1, b: [2, 3] }, null, 2));
+console.log(JSON.stringify({ a: {} }, null, 2));
+console.log(JSON.stringify({ a: [] }, null, 2));
+console.log(JSON.stringify([1, 2], null, '**'));
+console.log(JSON.stringify({ a: 1 }, null, 20).length);
+console.log(JSON.stringify({ a: 1 }, null, 'abcdefghijklm'));
+console.log(JSON.stringify({ a: 1 }, null, 0) === JSON.stringify({ a: 1 }));
+console.log(JSON.stringify([], null, 2), JSON.stringify({}, null, 2));
+"#,
+    ),
+    (
+        "d0-edge-json-stringify-boxed",
+        r#"console.log(JSON.stringify(new Number(7)), JSON.stringify(new Boolean(false)), JSON.stringify(new String('hi')));
+console.log(JSON.stringify(new Date(0)), JSON.stringify(new Date(NaN)));
+const obj = { toJSON(k) { return k === '' ? 'root' : 'nested'; } };
+console.log(JSON.stringify(obj), JSON.stringify({ a: obj }));
+const arr = [1]; arr.toJSON = function (k) { return [k, this.length]; };
+console.log(JSON.stringify(arr));
+const nested = { a: [1, { b: 2 }], c: undefined };
+console.log(JSON.stringify(nested, null, '\t'));
+console.log(JSON.stringify({ a: 1 }, (k, v) => typeof v === 'number' ? v + 1 : v));
+"#,
+    ),
+    (
+        "d0-edge-json-stringify-escape",
+        r#"console.log(JSON.stringify('a\u0000b\u001fc'));
+console.log(JSON.stringify('\u2028\u2029'));
+console.log(JSON.stringify('😀'));
+console.log(JSON.stringify('a/b'), JSON.stringify('</script>'));
+console.log(JSON.stringify({ 0: 'a', 1: 'b' }, null, 1));
+console.log(JSON.stringify({ a: [ { b: [1] } ] }, null, 1));
+console.log(JSON.stringify({ a: 1 }, null, -1), JSON.stringify({ a: 1 }, null, 1.9));
+console.log(JSON.stringify({ a: 1 }, null, 10).split('\n')[1]);
+console.log(JSON.stringify({ a: 1 }, ['a', 'a']));
+console.log(JSON.stringify(42), JSON.stringify(true), JSON.stringify(-0), JSON.stringify(''));
+"#,
+    ),
+    (
+        "d0-edge-microtask-extra",
+        r#"const log = [];
+async function f() { log.push('f1'); await null; log.push('f2'); }
+log.push('s');
+f();
+Promise.resolve().then(() => log.push('p1'));
+queueMicrotask(() => log.push('q1'));
+log.push('e');
+Promise.all([1, Promise.resolve(2)]).then((v) => log.push('all:' + v.join(',')));
+Promise.race([Promise.resolve('r'), new Promise(() => {})]).then((v) => log.push('race:' + v));
+Promise.resolve({ then(res) { log.push('thenable'); res(3); } }).then((v) => log.push('th:' + v));
+setTimeout(() => console.log(log.join(',')), 0);
+"#,
+    ),
+    (
+        "d0-edge-microtask-order",
+        r#"const log = [];
+queueMicrotask(() => log.push('qm'));
+Promise.resolve().then(() => log.push('p1')).then(() => log.push('p2'));
+log.push('sync');
+Promise.resolve().then(() => { log.push('p3'); queueMicrotask(() => log.push('qm2')); });
+Promise.reject('r').catch(() => log.push('catch'));
+Promise.resolve(1).then((v) => { log.push('v' + v); return v + 1; }).then((v) => log.push('v' + v));
+setTimeout(() => console.log('T:' + log.join(',')), 0);
+"#,
+    ),
+    (
+        "d0-edge-obj-assign-spread",
+        r#"const src = { get g() { return { v: 1 }; }, set s(v) { this.w = v; } };
+const log = [];
+const target = { set g(v) { log.push('setg'); } };
+Object.assign(target, src);
+console.log(log.join(','));
+const o = Object.create({ inherited: 1 });
+o.own = 2;
+console.log(JSON.stringify({ ...o }), Object.keys({ ...o }).join(','));
+const getter = { get x() { return { y: 3 }; } };
+const sp = { ...getter };
+console.log(sp.x === getter.x, JSON.stringify(sp));
+const s = Symbol('k');
+const src2 = { [s]: 5, a: 1 };
+const c = { ...src2 };
+console.log(c[s], Object.getOwnPropertySymbols(c).length);
+const nonEnum = {};
+Object.defineProperty(nonEnum, 'hidden', { value: 1, enumerable: false });
+console.log(JSON.stringify({ ...nonEnum }));
+console.log(JSON.stringify(Object.assign({ a: 1 }, null, undefined, { b: 2 })));
+"#,
+    ),
+    (
+        "d0-edge-obj-create-reflect",
+        r#"const o = Object.create(null, { a: { value: 1, enumerable: true } });
+console.log(Object.getPrototypeOf(o) === null, o.a, Object.keys(o).join(','));
+console.log(Reflect.set({ a: 1 }, 'b', 2), Reflect.get({ a: 1 }, 'a'));
+const r = {};
+console.log(Reflect.apply(Math.max, null, [1, 5, 2]), Reflect.construct(Array, [1, 2]).length);
+console.log(Reflect.has({ a: undefined }, 'a'), Reflect.deleteProperty({ a: 1 }, 'a'));
+console.log(Reflect.ownKeys({ b: 1, 0: 2 }).join(','));
+console.log(Reflect.getOwnPropertyDescriptor({ a: 1 }, 'a').value, Reflect.getPrototypeOf([]) === Array.prototype);
+const p = {};
+console.log(Reflect.defineProperty(p, 'x', { value: 1 }), Reflect.defineProperty(p, 'x', { value: 1, configurable: true }));
+console.log(Reflect.isExtensible(p));
+"#,
+    ),
+    (
+        "d0-edge-obj-define-defaults",
+        r#"const o = {};
+Object.defineProperty(o, 'a', { value: 1 });
+console.log(JSON.stringify(Object.getOwnPropertyDescriptor(o, 'a')));
+console.log(Reflect.set(o, 'a', 2), o.a);
+console.log(Object.keys(o).length, o.propertyIsEnumerable('a'));
+Object.defineProperty(o, 'b', { value: 2, writable: true, enumerable: true, configurable: true });
+o.b = 3;
+console.log(o.b, JSON.stringify(Object.keys(o)));
+try { Object.defineProperty(o, 'a', { value: 9 }); } catch (e) { console.log('redef', e.name); }
+const d = Object.getOwnPropertyDescriptor([1, 2], 'length');
+console.log(d.writable, d.enumerable, d.configurable);
+const sd = Object.getOwnPropertyDescriptor('ab', '0');
+console.log(sd.value, sd.writable, sd.enumerable, sd.configurable);
+const td = Object.getOwnPropertyDescriptor(new Uint8Array([7]), '0');
+console.log(td.value, td.writable, td.enumerable, td.configurable);
+"#,
+    ),
+    (
+        "d0-edge-obj-enumerable-edges",
+        r#"const nonEnum = {};
+Object.defineProperty(nonEnum, 'hidden', { value: 1, enumerable: false });
+Object.defineProperty(nonEnum, 'shown', { value: 2, enumerable: true, configurable: true });
+console.log(JSON.stringify({ ...nonEnum }), Object.keys({ ...nonEnum }).join(','));
+console.log(JSON.stringify(Object.assign({}, nonEnum)));
+console.log(JSON.stringify(Object.fromEntries([['a', 1], ['b', 2]])));
+console.log(Object.hasOwn({ a: undefined }, 'a'), Object.hasOwn({}, 'a'));
+const d = Object.getOwnPropertyDescriptors({ a: 1, get b() { return 2; } });
+console.log(Object.keys(d).join(','), d.a.value, d.a.enumerable, typeof d.b.get);
+const p = Object.create({ a: 1 }, { b: { value: 2, enumerable: true } });
+console.log(JSON.stringify({ ...p }), JSON.stringify(Object.assign({}, p)));
+"#,
+    ),
+    (
+        "d0-edge-obj-freeze-seal",
+        r#"const o = { a: 1, b: { c: 2 } };
+Object.freeze(o);
+console.log(Object.isFrozen(o), Object.isSealed(o), Object.isExtensible(o));
+console.log(Reflect.set(o, 'a', 9), o.a);
+console.log(Reflect.deleteProperty(o, 'b'), 'b' in o, Object.isFrozen(o.b));
+const s = { x: 1 };
+Object.seal(s);
+s.x = 2;
+console.log(Reflect.deleteProperty(s, 'x'), s.x, Object.isSealed(s), Object.isFrozen(s));
+const p = { y: 1 };
+Object.preventExtensions(p);
+console.log(Reflect.set(p, 'z', 3), JSON.stringify(p), Object.isExtensible(p), Object.isSealed(p), Object.isFrozen(p));
+const e = Object.freeze({});
+console.log(Object.isFrozen(e), Object.isSealed([]), Object.isFrozen([1]));
+"#,
+    ),
+    (
+        "d0-edge-obj-key-order",
+        r#"const o = { b: 1, 2: 'two', a: 2, 1: 'one', 0: 'zero' };
+console.log(Object.keys(o).join(','));
+console.log(Object.getOwnPropertyNames(o).join(','));
+const s = Symbol('s');
+o[s] = 3;
+console.log(Object.keys(o).join(','), Object.getOwnPropertySymbols(o).length);
+const a = [10, 20];
+a.foo = 1;
+console.log(Object.keys(a).join(','));
+const num = Object.keys({ 10: 1, 2: 2, '-1': 3, '01': 4, '1.5': 5 });
+console.log(num.join(','));
+const o2 = { [s]: 1, z: 2 };
+console.log(JSON.stringify(Reflect.ownKeys(o2)), Object.keys(o2).join(','));
+"#,
+    ),
+    (
+        "d0-edge-object-descriptor-extra",
+        r#"const a = [1, 2];
+Object.defineProperty(a, '0', { value: 9, writable: false, enumerable: true, configurable: false });
+console.log(a[0], a.join(','));
+const fn = function named(x, y) {};
+console.log(fn.name, fn.length, Object.getOwnPropertyDescriptor(fn, 'name').configurable, Object.getOwnPropertyDescriptor(fn, 'length').writable);
+const o = {};
+Object.defineProperty(o, 'x', { get() { return this.y; }, set(v) { this.y = v; }, enumerable: true, configurable: true });
+o.x = 5;
+console.log(o.x, o.y, JSON.stringify(o));
+const d = Object.getOwnPropertyDescriptor(o, 'x');
+console.log(typeof d.get, typeof d.set, d.enumerable, d.configurable);
+console.log(Object.getOwnPropertyNames(fn).join(','));
+const e = Object.create({ inherited: 1 }, { own: { value: 2, enumerable: true } });
+console.log(Object.entries(e).map(([k, v]) => k + '=' + v).join(','));
+console.log(Object.values({ a: 1, 0: 2, b: 3 }).join(','));
+"#,
+    ),
+    (
+        "d0-edge-proxy-basic",
+        r#"const log = [];
+const target = { a: 1, b: 2 };
+const p = new Proxy(target, {
+  get(t, k, r) { log.push('get:' + String(k)); return Reflect.get(t, k, r); },
+  set(t, k, v, r) { log.push('set:' + String(k)); return Reflect.set(t, k, v, r); },
+  has(t, k) { log.push('has:' + String(k)); return k in t; },
+  deleteProperty(t, k) { log.push('del:' + String(k)); return delete t[k]; },
+});
+console.log(p.a);
+p.c = 3;
+console.log('b' in p, delete p.b, target.c, target.b);
+console.log(log.join(','));
+console.log(Object.keys(p).join(','));
+const r = Proxy.revocable({ x: 1 }, {});
+r.revoke();
+try { console.log(r.proxy.x); } catch (e) { console.log(e.name); }
+try { Object.keys(r.proxy); } catch (e) { console.log(e.name); }
+"#,
+    ),
+    (
+        "d0-edge-proxy-construct-apply",
+        r#"function F(x) { this.x = x; }
+const C = new Proxy(F, { construct(t, args, nt) { return { made: args[0], nt: nt === C }; } });
+console.log(JSON.stringify(new C(7)));
+const f = (a, b) => a + b;
+const P = new Proxy(f, { apply(t, thisArg, args) { return t.apply(thisArg, args) * 2; } });
+console.log(P(2, 3), P.call(null, 1, 1));
+const p = new Proxy(function(){}, { get(t, k) { if (k === 'prototype') return { z: 9 }; return Reflect.get(t, k); } });
+console.log(new p().z);
+class A { constructor(v) { this.v = v; } m() { return this.v; } }
+const PA = new Proxy(A, { construct(t, args, nt) { args[0] *= 2; return Reflect.construct(t, args, nt); } });
+console.log(new PA(5).m());
+"#,
+    ),
+    (
+        "d0-edge-proxy-invariant-extra",
+        r#"const p = new Proxy({}, { isExtensible() { return true; } });
+try { Object.isExtensible(p); } catch (e) { console.log('isext', e.name); }
+const pe = new Proxy(Object.preventExtensions({}), { isExtensible() { return false; } });
+console.log(Object.isExtensible(pe));
+const pg = new Proxy({}, { getPrototypeOf() { return {}; } });
+try { Object.getPrototypeOf(pg); } catch (e) { console.log('proto', e.name); }
+const ps = new Proxy({}, { set() { return false; } });
+console.log(Reflect.set(ps, 'a', 1));
+const pd = new Proxy({ a: 1 }, { deleteProperty() { return false; } });
+console.log(Reflect.deleteProperty(pd, 'a'), 'a' in pd);
+const f = new Proxy(function (x) { return x + 1; }, { apply(t, th, args) { return t.apply(th, args) * 10; } });
+console.log(f(4), typeof f);
+const c = new Proxy(function () {}, { construct() { return undefined; } });
+try { new c(); } catch (e) { console.log('ctorundef', e.name); }
+"#,
+    ),
+    (
+        "d0-edge-proxy-invariants",
+        r#"const t = {};
+Object.defineProperty(t, 'a', { value: 1, configurable: false, enumerable: true });
+const p = new Proxy(t, { getOwnPropertyDescriptor() { return undefined; } });
+try { Object.getOwnPropertyDescriptor(p, 'a'); } catch (e) { console.log('desc', e.name); }
+const p2 = new Proxy(Object.preventExtensions({ a: 1 }), { ownKeys() { return []; } });
+try { Object.getOwnPropertyNames(p2); } catch (e) { console.log('keys', e.name); }
+const p3 = new Proxy({}, { ownKeys() { return ['a']; }, getOwnPropertyDescriptor() { return { value: 1, configurable: false, enumerable: true }; } });
+try { console.log(Object.keys(p3).join(',')); } catch (e) { console.log('ext', e.name); }
+const p4 = new Proxy({ a: 1 }, { get() { return 5; } });
+console.log(p4.a, p4.missing);
+const p5 = new Proxy([1, 2], { get(t, k, r) { return k === 'length' ? 2 : Reflect.get(t, k, r); } });
+try { console.log(p5.length); } catch (e) { console.log(e.name); }
+const p6 = new Proxy({}, { has() { return true; } });
+console.log('toString' in p6, 'x' in p6);
+"#,
+    ),
+    (
+        "d0-edge-proxy-ownkeys-invariants",
+        r#"const t1 = Object.preventExtensions({ a: 1 });
+try { Object.getOwnPropertyNames(new Proxy(t1, { ownKeys() { return ['a', 'b']; } })); } catch (e) { console.log('extra', e.name); }
+try { Object.getOwnPropertyNames(new Proxy({}, { ownKeys() { return ['a', 'a']; } })); } catch (e) { console.log('dup', e.name); }
+const t2 = { a: 1 };
+Object.defineProperty(t2, 'h', { value: 1, enumerable: false, configurable: false });
+try { Object.getOwnPropertyNames(new Proxy(t2, { ownKeys() { return ['a']; } })); } catch (e) { console.log('missing', e.name); }
+const p3 = new Proxy({}, { ownKeys() { return ['a']; }, getOwnPropertyDescriptor() { return { value: 1, configurable: false, enumerable: true }; } });
+try { Object.keys(p3); } catch (e) { console.log('ext', e.name); }
+const t4 = {};
+Object.defineProperty(t4, 'a', { value: 1, configurable: false, enumerable: true });
+try { Object.getOwnPropertyDescriptor(new Proxy(t4, { getOwnPropertyDescriptor() { return { value: 2, configurable: false, enumerable: true }; } }), 'a'); } catch (e) { console.log('const', e.name); }
+try { console.log('has', new Proxy(t4, { has() { return false; } }).hasOwnProperty('a')); } catch (e) { console.log('has', e.name); }
+"#,
+    ),
+    (
+        "d0-edge-regexp-edge-more",
+        r#"const r = /a*/g;
+console.log(r.exec('aa').index, r.lastIndex, r.exec('aa').index, r.lastIndex);
+console.log('a1b2c'.replace(/([a-z])(\d)/g, '$2$1'));
+const m = /(?<y>\d{4})-(?<m>\d{2})/.exec('2026-12');
+console.log(m.groups.y, m.groups.m, m.indices && m.indices.groups.y.join(':'));
+console.log(/[\p{ASCII}&&\p{Letter}]/v.test('a'), /[\p{ASCII}--\p{Letter}]/v.test('1'));
+console.log(/[\q{abc|def}]/v.test('def'));
+console.log('😀a'.match(/./gu).length, '😀a'.match(/./g).length);
+console.log(/(?<x>a)\k<x>/.test('aa'), /(a)\1/.test('aa'));
+console.log('abc'.search(/b/), 'abc'.search(/z/));
+console.log([...'a1b2'.matchAll(/(\d)/g)].map(m => m[1]).join(','));
+"#,
+    ),
+    (
+        "d0-edge-regexp-lookaround-groups",
+        r#"console.log(/(?<=a)b/.exec('ab')[0], /(?<!a)b/.test('cb'));
+console.log(/a(?<x>b)/.exec('ab').groups.x);
+console.log([...('a1b2'.matchAll(/\d/g))].map((m) => m.index).join(','));
+const r = /(?<=\p{Letter})\d+/u;
+console.log(r.exec('x12')[0]);
+console.log(/(a)|(b)/.exec('b')[1], /(a)|(b)/.exec('b').length);
+console.log(/[\u{1F600}-\u{1F64F}]/u.test('😃'));
+console.log(new RegExp('a', 'iu').test('A'), new RegExp('a', 'v').flags);
+"#,
+    ),
+    (
+        "d0-edge-regexp-modifiers-flags",
+        r#"console.log(/(?i:ABC)/.test('abc'));
+console.log(/ABC/i.test('abc'), /ABC/.test('abc'));
+try { new RegExp('(?i-i:a)').test('a'); } catch (e) { console.log('dupflag', e.name); }
+const r = /(?<word>\w+)-(\d+)/d;
+const m = r.exec('abc-123');
+console.log(m[1], m[2], m.groups.word, m.indices[1].join(':'));
+const g = /a/g;
+console.log(g.test('aba'), g.lastIndex, g.test('aba'), g.lastIndex, g.test('aba'), g.lastIndex);
+console.log('a1b2'.replace(/\d/g, (m) => '[' + m + ']'));
+console.log('x'.replaceAll('x', 'y'), 'a-b-c'.split(/(-)/).join('|'));
+console.log(/a(y)?b/.exec('ab')[1], /a(y)?b/.exec('ab').length);
+"#,
+    ),
+    (
+        "d0-edge-regexp-replace-edge",
+        r#"console.log('abc'.replace(/b/, '[$&]'), 'abc'.replace(/(b)/, '[$1]'));
+console.log('abc'.replace(/b/, '$`'), 'abc'.replace(/b/, "$'"));
+console.log('aa'.replaceAll('a', '$$'), 'abc'.replace(/(b)/g, '<$1>'));
+console.log('a1b2c3'.replace(/\d/g, (m, off) => '[' + m + '@' + off + ']'));
+console.log('abc'.replace('b', (m, off) => off), 'abc'.replaceAll('b', (m, off) => off));
+console.log('x'.split(/(x)?/).join('|'));
+console.log('a,b,c'.split(/,/, 2).join('|'), 'abc'.split('').join('.'));
+console.log('aba'.match(/a/g).join(','), 'aba'.match(/a/).index);
+console.log('ab'.matchAll(/(?<c>.)/g).next().value.groups.c);
+"#,
+    ),
+    (
+        "d0-edge-regexp-source-flags",
+        r#"const r = /abc/gim;
+console.log(r.source, r.flags);
+console.log(new RegExp('a/b').source, new RegExp('/').source, new RegExp('').source);
+console.log(new RegExp('a', 'dgimsy').flags);
+try { new RegExp('a', 'dgimsuvy'); } catch (e) { console.log('both', e.name); }
+console.log(/a/.dotAll, /a/s.dotAll, /a/y.sticky, /a/gi.flags);
+console.log(/a/gi.global, /a/i.ignoreCase, /a/m.multiline);
+console.log(String(/ab/gi));
+console.log(/a/uy.test('a'));
+console.log(/^./m.test('x\ny'));
+try { new RegExp('(', 'u'); } catch (e) { console.log(e.name); }
+"#,
+    ),
+    (
+        "d0-edge-regexp-u-v",
+        r#"console.log(/./u.test('\u{1F600}'), /^.$/u.test('\u{1F600}'), /^.$/.test('\u{1F600}'));
+console.log(/\u{1F600}/u.test('😀'), /\p{Letter}/u.test('A'), /\p{Letter}/u.test('1'));
+console.log('a'.codePointAt(0), [...'a😀'].length);
+console.log(/[\p{ASCII}]+/u.test('abc'));
+console.log(/\p{Script=Greek}/u.test('α'), /\p{Script=Greek}/u.test('a'));
+try { new RegExp('a', 'uv'); } catch (e) { console.log('uv', e.name); }
+console.log(/a/v.test('a'));
+console.log(/[\p{ASCII}--[a-z]]/v.test('A'), /[\p{ASCII}--[a-z]]/v.test('a'));
+console.log(/[\q{ab|cd}]/v.test('cd'));
+console.log(new RegExp('[\\p{ASCII}&&\\p{Letter}]', 'v').test('a'));
+"#,
+    ),
+    (
+        "d0-edge-typedarray-bigint",
+        r#"const b = new BigInt64Array([1n, -2n, 3n]);
+console.log(b.length, b[0], b[1], b.toString());
+b[0] = 10n;
+console.log(b.join(','));
+console.log(BigInt64Array.BYTES_PER_ELEMENT, BigUint64Array.BYTES_PER_ELEMENT);
+console.log(new Uint8ClampedArray([-5, 300, 1.5]).join(','));
+const u = new Uint8Array([1, 2, 3]);
+console.log(typeof u.map, u.every((x) => x > 0), u.reduce((a, x) => a + x, 0));
+console.log(u.filter((x) => x > 1).join(','), u.findIndex((x) => x === 2));
+console.log(ArrayBuffer.isView(b), b.byteLength);
+"#,
+    ),
+    (
+        "d0-edge-typedarray-buffer-edge",
+        r#"const ab = new ArrayBuffer(4);
+const u8 = new Uint8Array(ab);
+u8.set([1, 2, 3, 4]);
+const sub = u8.subarray(1, 3);
+sub[0] = 9;
+console.log(u8.join(','), sub.join(','), sub.buffer === ab);
+const sl = u8.slice(1, 3);
+sl[0] = 7;
+console.log(u8.join(','), sl.join(','));
+const view = new Uint16Array(ab, 2);
+console.log(view.length, view[0]);
+const conv = new Uint8Array(new Uint16Array([256, 300, 5]));
+console.log(conv.join(','));
+console.log(ab.slice(1, 3).byteLength, new Uint8Array(ab.slice(1,3)).join(','));
+"#,
+    ),
+    (
+        "d0-edge-typedarray-edge",
+        r#"const u = new Uint8Array([1, 255, 256, -1]);
+console.log(u.join(','), u.length, u.byteLength);
+console.log(new Uint8Array(3).join(','), new Uint8Array({length: 2}).join(','));
+const b = new Uint8Array([1,2,3,4,5]);
+console.log(b.subarray(1, 4).join(','), b.subarray(-2).join(','), b.slice(1, 3).join(','));
+console.log(b.copyWithin(0, 3).join(','));
+b.fill(9, 1, 3);
+console.log(b.join(','));
+const c = new Uint8Array(5);
+c.set([1,2], 2);
+c.set(new Uint8Array([7,8]), 0);
+console.log(c.join(','));
+try { c.set([1], 10); } catch (e) { console.log(e.name); }
+console.log(Uint8Array.from([258, 2]).join(','), Uint8Array.of(1, 2).join(','));
+const i = new Int32Array([5, -1]);
+console.log(i.join(','), i.byteLength, i.BYTES_PER_ELEMENT);
+console.log(new Uint8Array(new ArrayBuffer(4)).byteLength);
+"#,
+    ),
+];
+
 const D0_CASES: &[(&str, &str)] = &[
     (
         "d0-fib",
@@ -7888,6 +8805,141 @@ export * as ns from './orig.mjs';
                 ),
             ],
         ),
+        (
+            "export-star-ambiguous",
+            "main.mjs",
+            &[
+                (
+                    "main.mjs",
+                    r#"import * as ns from './re.mjs';
+console.log(Object.keys(ns).sort().join(','));
+console.log('x' in ns);
+"#,
+                ),
+                (
+                    "a.mjs",
+                    r#"export const x = 1; export const a = 'A';
+"#,
+                ),
+                (
+                    "b.mjs",
+                    r#"export const x = 2; export const b = 'B';
+"#,
+                ),
+                (
+                    "re.mjs",
+                    r#"export * from './a.mjs';
+export * from './b.mjs';
+"#,
+                ),
+            ],
+        ),
+        (
+            "cjs-static-named-imports",
+            "main.mjs",
+            &[
+                (
+                    "main.mjs",
+                    r#"import { a, b } from './c.cjs';
+import def from './c.cjs';
+console.log(a, b, JSON.stringify(def));
+"#,
+                ),
+                (
+                    "c.cjs",
+                    r#"exports.a = 1;
+exports.b = 2;
+"#,
+                ),
+            ],
+        ),
+        (
+            "default-fn-decl-name",
+            "main.mjs",
+            &[
+                (
+                    "main.mjs",
+                    r#"import f, { n } from './d.mjs';
+console.log(f.name, f(), n);
+"#,
+                ),
+                (
+                    "d.mjs",
+                    r#"export default function named() { return 'named'; }
+export const n = 3;
+"#,
+                ),
+            ],
+        ),
+        (
+            "export-star-explicit-shadow",
+            "main.mjs",
+            &[
+                (
+                    "main.mjs",
+                    r#"import * as ns from './re.mjs';
+console.log(Object.keys(ns).sort().join(','), ns.x, ns.y);
+"#,
+                ),
+                (
+                    "a.mjs",
+                    r#"export const x = 1; export const y = 'a';
+"#,
+                ),
+                (
+                    "b.mjs",
+                    r#"export const x = 2; export const z = 'b';
+"#,
+                ),
+                (
+                    "re.mjs",
+                    r#"export * from './a.mjs';
+export * from './b.mjs';
+export const x = 'own';
+"#,
+                ),
+            ],
+        ),
+        (
+            "cjs-primitive-namespace",
+            "main.mjs",
+            &[
+                (
+                    "main.mjs",
+                    r#"import * as ns from './c.cjs';
+import def from './c.cjs';
+console.log(typeof ns.default, ns.default === def, def);
+"#,
+                ),
+                (
+                    "c.cjs",
+                    r#"module.exports = 5;
+"#,
+                ),
+            ],
+        ),
+        (
+            "pkg-type-commonjs",
+            "main.mjs",
+            &[
+                (
+                    "main.mjs",
+                    r#"import d, { a } from './m.js';
+console.log(d, a);
+"#,
+                ),
+                (
+                    "package.json",
+                    r#"{"type":"commonjs"}
+"#,
+                ),
+                (
+                    "m.js",
+                    r#"exports.a = 7;
+"#,
+                ),
+            ],
+        ),
     ];
     let dir = std::env::temp_dir().join(format!("anagama-d0-mod-{}", std::process::id()));
     for (name, entry, files) in cases {
@@ -8062,6 +9114,43 @@ fn d0_static_tla_never_settles_vs_node() {
     );
     let node_out = String::from_utf8_lossy(&run.stdout).trim().to_string();
     assert_eq!(d0_out, node_out);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn d0_runtime_edges_vs_node() {
+    let node = node_bin();
+    let Some(node_bin) = node else {
+        eprintln!("node unavailable: D0 runtime edge comparison skipped");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("anagama-d0edge-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, src) in D0_RUNTIME_EDGE_CASES {
+        let outcome = anagama_syntax::parse_source_keep_await(src);
+        let hard: Vec<_> = outcome
+            .errors
+            .iter()
+            .filter(|e| !e.contains("ADR-30"))
+            .collect();
+        assert!(hard.is_empty(), "{name}: parse {hard:?}");
+        let m = anagama_lower_dyn::lower_dyn(&outcome.module)
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let mut vm = anagama_lower_dyn::DynVm::new(&m);
+        vm.call("main", &[])
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let d0_out = vm.output.join("\n");
+        let f = dir.join(format!("{name}.mjs"));
+        std::fs::write(&f, src).unwrap();
+        let run = Command::new(&node_bin).arg(&f).output().unwrap();
+        assert!(
+            run.status.success(),
+            "{name}: node {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let node_out = String::from_utf8_lossy(&run.stdout).trim().to_string();
+        assert_eq!(d0_out, node_out, "{name}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
