@@ -13,6 +13,7 @@ use anagama_syntax::{BinOpKind, ChainStep, Expr, Stmt, StmtKind, SyntaxModule};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use unicode_normalization::UnicodeNormalization;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ByteInst {
@@ -1744,6 +1745,11 @@ impl Lower {
                 }
             }
             Expr::RegExp { pattern, flags } => {
+                if let Err(e) = anagama_interp::regex::normalize_flags(flags)
+                    .and_then(|f| anagama_interp::regex::compile(pattern, &f))
+                {
+                    self.errors.push(format!("SyntaxError: {e}"));
+                }
                 self.emit(ByteInst::MakeRegExp {
                     pattern: pattern.clone(),
                     flags: flags.clone(),
@@ -2380,6 +2386,7 @@ impl Lower {
                             | "padEnd"
                             | "isWellFormed"
                             | "toWellFormed"
+                            | "normalize"
                     ) {
                         self.expr(obj);
                         match &spread_counts {
@@ -9621,6 +9628,7 @@ fn str_method_names() -> &'static [&'static str] {
         "padEnd",
         "isWellFormed",
         "toWellFormed",
+        "normalize",
     ]
 }
 
@@ -9635,6 +9643,8 @@ fn str_method_arity(name: &str) -> usize {
         | "match" | "matchAll" | "search" | "charCodeAt" | "lastIndexOf" | "repeat"
         | "codePointAt" | "at" | "padStart" | "padEnd" => 1,
         "slice" | "substring" | "replace" | "replaceAll" | "split" | "substr" => 2,
+        "[Symbol.match]" | "[Symbol.matchAll]" | "[Symbol.search]" => 1,
+        "[Symbol.replace]" | "[Symbol.split]" => 2,
         _ => 0,
     }
 }
@@ -9730,11 +9740,21 @@ fn str_method_value(
     method: &str,
     args: &[Value],
 ) -> Result<Value, String> {
+    str_method_value_inner(vm, s, method, args, true)
+}
+
+fn str_method_value_inner(
+    vm: &mut DynVm,
+    s: &str,
+    method: &str,
+    args: &[Value],
+    protocol: bool,
+) -> Result<Value, String> {
     // Batch FT: String.match(regex) + explicit Err for regex
     // replace/search patterns (no silent display coercion).
     if method == "match" {
         let recv0 = args.first().cloned().unwrap_or(Value::Void);
-        if let Some(m) = protocol_method(vm, &recv0, "match") {
+        if protocol && let Some(m) = protocol_method(vm, &recv0, "match") {
             return call_protocol_method(vm, &m, &recv0, &[Value::Str(s.to_string())]);
         }
         let Some((pattern, flags)) = DynVm::regex_of(args.first().unwrap_or(&Value::Void)) else {
@@ -9776,7 +9796,7 @@ fn str_method_value(
     // one code point. The global flag is required.
     if method == "matchAll" {
         let recv0 = args.first().cloned().unwrap_or(Value::Void);
-        if let Some(m) = protocol_method(vm, &recv0, "matchAll") {
+        if protocol && let Some(m) = protocol_method(vm, &recv0, "matchAll") {
             return call_protocol_method(vm, &m, &recv0, &[Value::Str(s.to_string())]);
         }
         let Some((pattern, flags)) = DynVm::regex_of(args.first().unwrap_or(&Value::Void)) else {
@@ -9794,7 +9814,7 @@ fn str_method_value(
     // Batch JG: String.search(regexp|pattern-string) -> index.
     if method == "search" {
         let recv0 = args.first().cloned().unwrap_or(Value::Void);
-        if let Some(m) = protocol_method(vm, &recv0, "search") {
+        if protocol && let Some(m) = protocol_method(vm, &recv0, "search") {
             return call_protocol_method(vm, &m, &recv0, &[Value::Str(s.to_string())]);
         }
         let (pattern, flags) = match args.first() {
@@ -9821,7 +9841,7 @@ fn str_method_value(
     // takes over (custom splitter objects).
     if method == "split" {
         let recv0 = args.first().cloned().unwrap_or(Value::Void);
-        if let Some(m) = protocol_method(vm, &recv0, "split") {
+        if protocol && let Some(m) = protocol_method(vm, &recv0, "split") {
             let limit = args.get(1).cloned().unwrap_or(Value::Void);
             return call_protocol_method(vm, &m, &recv0, &[Value::Str(s.to_string()), limit]);
         }
@@ -9850,7 +9870,7 @@ fn str_method_value(
     }
     if method == "replace" {
         let recv0 = args.first().cloned().unwrap_or(Value::Void);
-        if let Some(m) = protocol_method(vm, &recv0, "replace") {
+        if protocol && let Some(m) = protocol_method(vm, &recv0, "replace") {
             let repl = args.get(1).cloned().unwrap_or(Value::Void);
             return call_protocol_method(vm, &m, &recv0, &[Value::Str(s.to_string()), repl]);
         }
@@ -9928,6 +9948,47 @@ fn str_method_value(
     };
     let arg_num = |i: usize| -> Result<f64, String> { as_num(&args[i]) };
     Ok(match method {
+        "normalize" => {
+            arity(0..=1)?;
+            let form = match args.first() {
+                None | Some(Value::Void) => "NFC".to_string(),
+                Some(Value::Str(v)) => v.clone(),
+                Some(other) => {
+                    if symbol_direct(other) {
+                        return Err("TypeError: Cannot convert a Symbol value to a string".into());
+                    }
+                    match vm.to_string_vm(other) {
+                        Ok(v) => v,
+                        Err(DynFlow::Throw(e)) => {
+                            let name = match vm.field_get_value(&e, "name") {
+                                Value::Str(s) => s,
+                                _ => "Error".to_string(),
+                            };
+                            let msg = match vm.field_get_value(&e, "message") {
+                                Value::Str(s) => s,
+                                _ => String::new(),
+                            };
+                            return Err(format!("{name}: {msg}"));
+                        }
+                        Err(DynFlow::Error(e)) => return Err(e),
+                        Err(_) => return Err("Error: unexpected async flow in normalize".into()),
+                    }
+                }
+            };
+            let out = match form.as_str() {
+                "NFC" => s.nfc().collect::<String>(),
+                "NFD" => s.nfd().collect::<String>(),
+                "NFKC" => s.nfkc().collect::<String>(),
+                "NFKD" => s.nfkd().collect::<String>(),
+                _ => {
+                    return Err(
+                        "RangeError: The normalization form should be one of NFC, NFD, NFKC, NFKD."
+                            .into(),
+                    );
+                }
+            };
+            Value::Str(out)
+        }
         "toUpperCase" => {
             arity(0..=0)?;
             Value::Str(s.to_uppercase())
@@ -12667,6 +12728,15 @@ impl<'m> DynVm<'m> {
         if self.proxy_state_of(v).is_some() {
             return self.json_ser_proxy(v, replacer, depth, indent, ancestors);
         }
+        if matches!(v, Value::Obj { .. })
+            && matches!(
+                self.field_get_value(v, "__anagama_rawjson"),
+                Value::Bool(true)
+            )
+            && let Value::Str(raw) = self.field_get_value(v, "rawJSON")
+        {
+            return Ok(Some(raw));
+        }
         // Number/String/Boolean/BigInt wrappers serialize as their
         // primitive value (after toJSON and the replacer have run).
         if let Some(prim) = self.json_boxed_primitive(v) {
@@ -13184,7 +13254,18 @@ impl<'m> DynVm<'m> {
             }
             _ => {}
         }
-        self.call_json_hook(reviver, holder, vec![Value::Str(key.to_string()), val])
+        let ctx = self.empty_obj();
+        let source = match &val {
+            Value::Num(n) if n.is_finite() => Some(Value::Num(*n).to_display()),
+            Value::Str(s) => Some(json_quote(s)),
+            Value::Bool(b) => Some(b.to_string()),
+            Value::Null => Some("null".to_string()),
+            _ => None,
+        };
+        if let Some(src) = source {
+            let _ = self.dyn_field_set(&ctx, "source", Value::Str(src));
+        }
+        self.call_json_hook(reviver, holder, vec![Value::Str(key.to_string()), val, ctx])
     }
 
     /// Batch PAH48: a rejected [[Set]]/[[Delete]] (non-writable or
@@ -16089,6 +16170,17 @@ impl<'m> DynVm<'m> {
         let test = Self::fn_with_captures(0xFFFF_FE30, vec![Value::Str("test".to_string())]);
         let _ = self.dyn_field_set(&m, "exec", exec);
         let _ = self.dyn_field_set(&m, "test", test);
+        let sc = self.symbol_ctor();
+        for sym in ["match", "matchAll", "replace", "search", "split"] {
+            let sv = self.field_get_value(&sc, sym);
+            if let Some(key) = symbol_key(&sv) {
+                let meth = Self::fn_with_captures(
+                    0xFFFF_FE30,
+                    vec![Value::Str(format!("[Symbol.{sym}]"))],
+                );
+                let _ = self.dyn_field_set(&m, &key, meth);
+            }
+        }
         self.closure_cache0
             .insert(0xFFFF_FF87 ^ 0x1111_1111, m.clone());
         m
@@ -17049,6 +17141,25 @@ impl<'m> DynVm<'m> {
                 .map(|v| v.to_display())
                 .unwrap_or_default();
             let recv = argv.first().cloned().unwrap_or(Value::Void);
+            if let Some(sym_name) = name
+                .strip_prefix("[Symbol.")
+                .and_then(|r| r.strip_suffix(']'))
+            {
+                if Self::regex_of(&recv).is_none() {
+                    return Err(self.throw_class_str(&format!(
+                        "TypeError: RegExp.prototype[Symbol.{sym_name}] called on incompatible receiver"
+                    )));
+                }
+                let subject = self.to_string_vm(&argv.get(1).cloned().unwrap_or(Value::Void))?;
+                let mut margs = vec![recv.clone()];
+                if matches!(sym_name, "replace" | "split") {
+                    margs.push(argv.get(2).cloned().unwrap_or(Value::Void));
+                }
+                return match str_method_value_inner(self, &subject, sym_name, &margs, false) {
+                    Ok(v) => Ok(v),
+                    Err(msg) => Err(self.throw_class_str(&msg)),
+                };
+            }
             if matches!(name.as_str(), "exec" | "test") && Self::regex_of(&recv).is_none() {
                 return Err(self.throw_class_str(&format!(
                     "TypeError: RegExp.prototype.{name} called on incompatible receiver"
@@ -17101,7 +17212,10 @@ impl<'m> DynVm<'m> {
                 }
                 _ => self.to_string_vm(&recv)?,
             };
-            return Ok(str_method_value(self, &s, &name, &argv[1..])?);
+            return match str_method_value(self, &s, &name, &argv[1..]) {
+                Ok(v) => Ok(v),
+                Err(msg) => Err(self.throw_class_str(&msg)),
+            };
         }
         if cl.func == 0xFFFF_FDA1 {
             return self.deprecate_wrapper_call(cl, argv);
@@ -17314,6 +17428,61 @@ impl<'m> DynVm<'m> {
                     result = self.json_revive_top(&result, rv)?;
                 }
                 return Ok(result);
+            }
+            0xFFFF_FDBE => {
+                let raw = match argv.first() {
+                    Some(Value::Str(s)) => s.clone(),
+                    Some(other) => {
+                        if symbol_direct(other) {
+                            return Err(self.throw_class_str(
+                                "TypeError: Cannot convert a Symbol value to a string",
+                            ));
+                        }
+                        self.to_string_vm(other)?
+                    }
+                    None => "undefined".to_string(),
+                };
+                let trimmed = raw.trim();
+                let parsed = if trimmed == raw && !raw.is_empty() {
+                    anagama_interp::parse_json(&raw)
+                } else {
+                    Err("invalid raw JSON".to_string())
+                };
+                let primitive = matches!(
+                    parsed,
+                    Ok(anagama_interp::Json::Num(_))
+                        | Ok(anagama_interp::Json::Bool(_))
+                        | Ok(anagama_interp::Json::Str(_))
+                        | Ok(anagama_interp::Json::Void)
+                );
+                if !primitive {
+                    return Err(
+                        self.throw_class_str("SyntaxError: JSON.rawJSON text is not valid JSON")
+                    );
+                }
+                let obj = self.empty_obj();
+                let _ = self.dyn_field_set(&obj, "rawJSON", Value::Str(raw));
+                self.set_prop_attrs(
+                    &obj,
+                    "rawJSON",
+                    PropAttrs {
+                        writable: false,
+                        enumerable: true,
+                        configurable: false,
+                    },
+                );
+                self.set_hidden_field(&obj, "__anagama_rawjson", Value::Bool(true));
+                self.set_integrity(&obj, true);
+                return Ok(obj);
+            }
+            0xFFFF_FDBF => {
+                let v = argv.first().cloned().unwrap_or(Value::Void);
+                let is_raw = matches!(&v, Value::Obj { .. })
+                    && matches!(
+                        self.field_get_value(&v, "__anagama_rawjson"),
+                        Value::Bool(true)
+                    );
+                return Ok(Value::Bool(is_raw));
             }
             0xFFFF_FEDE => {
                 // Symbol.prototype.description getter.
@@ -32687,6 +32856,8 @@ impl<'m> DynVm<'m> {
             0xFFFF_FED6 => "btoa",
             0xFFFF_FEDC => "stringify",
             0xFFFF_FEDD => "parse",
+            0xFFFF_FDBE => "rawJSON",
+            0xFFFF_FDBF => "isRawJSON",
             0xFFFF_FEDE => "description",
             0xFFFF_FEDF => "log",
             0xFFFF_FFAF => "Buffer",
@@ -33368,6 +33539,7 @@ impl<'m> DynVm<'m> {
             // JSON / console.
             0xFFFF_FEDC => 3,
             0xFFFF_FEDD => 2,
+            0xFFFF_FDBE | 0xFFFF_FDBF => 1,
             // Math.
             0xFFFF_FF24 | 0xFFFF_FF25 | 0xFFFF_FF26 | 0xFFFF_FFBC | 0xFFFF_FE24 | 0xFFFF_FE35 => 2,
             0xFFFF_FF20..=0xFFFF_FF23
@@ -33415,6 +33587,11 @@ impl<'m> DynVm<'m> {
             };
             let base = self.fn_display_name(&target).unwrap_or_default();
             return Some(format!("bound {base}"));
+        }
+        if cl.func == 0xFFFF_FE30
+            && let Some(name) = cl.captures.borrow().first()
+        {
+            return Some(name.to_display());
         }
         if let Some(t) = self.tmpl_by_idx(cl.func) {
             // Function expressions/arrows carry a synthetic template
@@ -33608,6 +33785,8 @@ impl<'m> DynVm<'m> {
         let j = self.empty_obj();
         let _ = self.dyn_field_set(&j, "stringify", Self::sentinel_fn(0xFFFF_FEDC));
         let _ = self.dyn_field_set(&j, "parse", Self::sentinel_fn(0xFFFF_FEDD));
+        let _ = self.dyn_field_set(&j, "rawJSON", Self::sentinel_fn(0xFFFF_FDBE));
+        let _ = self.dyn_field_set(&j, "isRawJSON", Self::sentinel_fn(0xFFFF_FDBF));
         self.closure_cache0.insert(0xFFFF_FEE0, j.clone());
         j
     }
@@ -42625,7 +42804,7 @@ impl<'m> DynVm<'m> {
         if iso.is_nan() {
             Self::parse_date_legacy(s)
         } else {
-            iso
+            Self::time_clip(iso)
         }
     }
 
@@ -42663,21 +42842,31 @@ impl<'m> DynVm<'m> {
             Some(i) => (&s[..i], Some(s[i + 1..].trim())),
             None => (s, None),
         };
-        let dsegs: Vec<&str> = date_part.split('-').collect();
+        let (year_sign, date_body, expanded) = match date_part.strip_prefix('+') {
+            Some(r) => (1i64, r, true),
+            None => match date_part.strip_prefix('-') {
+                Some(r) => (-1i64, r, true),
+                None => (1, date_part, false),
+            },
+        };
+        let dsegs: Vec<&str> = date_body.split('-').collect();
+        let (year_lo, year_hi): (usize, usize) = if expanded { (6, 6) } else { (4, 6) };
         let (year, month, day): (i64, i64, i64) = match dsegs.len() {
-            1 => match digits(dsegs[0], 4, 6) {
+            1 => match digits(dsegs[0], year_lo, year_hi) {
                 Some(y) => (y, 1, 1),
                 None => return f64::NAN,
             },
             2 => {
-                let (Some(y), Some(m)) = (digits(dsegs[0], 4, 6), digits(dsegs[1], 1, 2)) else {
+                let (Some(y), Some(m)) =
+                    (digits(dsegs[0], year_lo, year_hi), digits(dsegs[1], 1, 2))
+                else {
                     return f64::NAN;
                 };
                 (y, m, 1)
             }
             3 => {
                 let (Some(y), Some(m), Some(d)) = (
-                    digits(dsegs[0], 4, 6),
+                    digits(dsegs[0], year_lo, year_hi),
                     digits(dsegs[1], 1, 2),
                     digits(dsegs[2], 1, 2),
                 ) else {
@@ -42687,6 +42876,7 @@ impl<'m> DynVm<'m> {
             }
             _ => return f64::NAN,
         };
+        let year = year * year_sign;
         if !(1..=12).contains(&month) || day < 1 || day > days_in_month(year, month as u32) as i64 {
             return f64::NAN;
         }
@@ -42797,7 +42987,7 @@ impl<'m> DynVm<'m> {
                 let year = if (0..=9999).contains(&y) {
                     format!("{y:04}")
                 } else if y > 9999 {
-                    format!("+{y}")
+                    format!("+{y:06}")
                 } else {
                     format!("-{:06}", -y)
                 };
@@ -52428,14 +52618,19 @@ impl<'m> DynVm<'m> {
                         }
                         let v = match own {
                             Some(v) => v,
-                            None if self.is_iterator_symbol(&idx) => {
-                                // PAH51: Array.prototype[@@iterator] is
-                                // values (spec identity), so the protocol
-                                // desugar gets a real iterator object
-                                // with next().
-                                self.sentinel_cached(0xFFFF_FE50)
+                            None => {
+                                let inherited = self.proto_lookup(&arr, &sk, 0);
+                                if matches!(inherited, Value::Void) && self.is_iterator_symbol(&idx)
+                                {
+                                    // PAH51: Array.prototype[@@iterator] is
+                                    // values (spec identity), so the protocol
+                                    // desugar gets a real iterator object
+                                    // with next().
+                                    self.sentinel_cached(0xFFFF_FE50)
+                                } else {
+                                    inherited
+                                }
                             }
-                            None => Value::Void,
                         };
                         stack.push(v);
                         continue;
