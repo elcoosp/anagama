@@ -3805,3 +3805,76 @@ f(true); f(false);
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn d1_residual_wave3_throws_match_node() {
+    // Residual D1 throw/catch cases: Obj|Null union throws (same-fn,
+    // cross-frame, rethrow, finally) and thrown function values (fresh
+    // closures and memoized declarations, typeof/call/identity/print).
+    // D1 must agree with D0 and Node.
+    let bin = env!("CARGO_BIN_EXE_anagama");
+    let dir = std::env::temp_dir().join(format!("anagama-d1-wave3-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sources = [
+        r#"function f(c) { const o = {a: 1}; const q = c ? o : null; try { throw q; } catch (e) { console.log(e === null); if (e !== null) console.log(e.a); } }
+f(true); f(false);
+function boom(c) { const o = {a: 2}; throw c ? o : null; }
+function caller(c) { try { boom(c); } catch (e) { console.log(e === null); if (e !== null) console.log(e.a); } }
+caller(true); caller(false);
+function g(c) { const o = {b: 3}; try { try { throw c ? o : null; } catch (e) { throw e; } } catch (e2) { console.log(e2 === null); if (e2 !== null) console.log(e2.b); } }
+g(true); g(false);
+function h(c) { const o = {d: 4}; try { try { throw c ? o : null; } finally { console.log("fin"); } } catch (e) { console.log(e === null); if (e !== null) console.log(e.d); } }
+h(true); h(false);
+"#,
+        r#"function f() { const g = (x) => x + 1; try { throw g; } catch (e) { console.log(typeof e); console.log(e(41)); console.log(e === g); } }
+f();
+function hi() { return 3; }
+function h() { try { throw hi; } catch (e) { console.log(e()); console.log(typeof e); console.log(e === hi); } }
+h();
+function boom() { const g = (x) => x + 5; throw g; }
+function cross() { try { boom(); } catch (e) { console.log(typeof e); console.log(e(37)); } }
+cross();
+function boomHi() { throw hi; }
+function crossHi() { try { boomHi(); } catch (e) { console.log(e()); console.log(e === hi); } }
+crossHi();
+function fin() { const g = (x) => x * 2; try { try { throw g; } finally { console.log("fin"); } } catch (e) { console.log(e(21)); } }
+fin();
+function show() { const g = () => 9; try { throw g; } catch (e) { console.log(e); } }
+show();
+"#,
+    ];
+    let run_tier = |file: &std::path::Path, tier: &str| {
+        let out = Command::new(bin)
+            .args(["run", file.to_str().unwrap(), "--tier", tier])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "--tier {tier} {}: {}",
+            file.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    for (i, src) in sources.iter().enumerate() {
+        let file = dir.join(format!("wave3_{i}.js"));
+        std::fs::write(&file, src).unwrap();
+        let d1 = run_tier(&file, "d1");
+        let d0 = run_tier(&file, "d0");
+        assert_eq!(d1, d0, "wave3 case {i}: d1 vs d0");
+        if let Some(node) = node_path() {
+            let out = Command::new(node).arg(&file).output().unwrap();
+            assert!(
+                out.status.success(),
+                "node wave3 case {i}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                d1,
+                String::from_utf8_lossy(&out.stdout),
+                "wave3 case {i}: d1 vs node"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

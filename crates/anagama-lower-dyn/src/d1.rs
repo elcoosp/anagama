@@ -148,7 +148,10 @@
 //! cause. NumStr
 //! union returns, call arguments and throw/catch cross direct and
 //! indirect call boundaries through the same transfer-slot protocol
-//! as VoidNum. A fresh zero-capture
+//! as VoidNum; Obj|Null throws travel the same pair exception cell
+//! (flags encoded 1/2 so the null arm stays pending), and function
+//! values (fresh closures and memoized declarations) throw and catch
+//! as their Ptr/I64 payloads. A fresh zero-capture
 //! `MakeClosure` allocates a heap env `[fnptr]`, so function
 //! expressions have per-evaluation object identity like Node, while
 //! `MakeClosureMemo` top-level declarations keep one identity.
@@ -942,27 +945,28 @@ impl FnLower {
                 func,
                 ncaptures,
                 memo,
-            } => {
-                if memo && ncaptures == 0 {
-                    self.fresh(op::CONST_FN, LTy::I64, 0, 0, 0, 0, func)
-                } else {
-                    let env = self.fresh(op::ALLOC_ARR, LTy::Ptr, 0, 0, 0, 0, 1 + ncaptures);
-                    let fnptr = self.fresh(op::CONST_FN, LTy::I64, 0, 0, 0, 0, func);
-                    let zero = self.const_i(0);
-                    self.emit(LInst::new(
-                        op::STORE_ARR,
-                        LTy::Void,
-                        u32::MAX,
-                        env,
-                        zero,
-                        fnptr,
-                        0,
-                        0,
-                    ));
-                    env
-                }
-            }
+            } => self.fn_dummy(func, ncaptures, memo),
             _ => self.const_f(0.0),
+        }
+    }
+    fn fn_dummy(&mut self, func: u32, ncaptures: u32, memo: bool) -> u32 {
+        if memo && ncaptures == 0 {
+            self.fresh(op::CONST_FN, LTy::I64, 0, 0, 0, 0, func)
+        } else {
+            let env = self.fresh(op::ALLOC_ARR, LTy::Ptr, 0, 0, 0, 0, 1 + ncaptures);
+            let fnptr = self.fresh(op::CONST_FN, LTy::I64, 0, 0, 0, 0, func);
+            let zero = self.const_i(0);
+            self.emit(LInst::new(
+                op::STORE_ARR,
+                LTy::Void,
+                u32::MAX,
+                env,
+                zero,
+                fnptr,
+                0,
+                0,
+            ));
+            env
         }
     }
     fn const_str(&mut self, s: &str) -> u32 {
@@ -2348,40 +2352,48 @@ impl FnLower {
         } else {
             None
         };
-        if matches!(k, Kind::Fn { .. }) {
-            return Err(format!(
-                "D1 v0: throwing a function value unsupported in {fname}"
-            ));
-        }
-        if matches!(k, Kind::ObjNull { .. }) {
-            return Err(format!(
-                "D1 v0: Obj|Null union throw unsupported in {fname}"
-            ));
-        }
         self.throw_kinds.push(k);
         let packed_val = (self.globals_id << 16) | 0xFFFE;
         let packed_flag = (self.globals_id << 16) | 0xFFFF;
         // Num|Str union: the payload bits travel in the value cell
         // (I64, number bits or string pointer) and the tag word
-        // (1=number / 3=string) in the exception flag cell.
-        let (sv, vty, tag_f) = if k == Kind::NumStr {
-            let (fs, es, _) = *self
-                .idx_results
-                .get(&v)
-                .ok_or("D1 internal: Num|Str without slots")?;
-            let flag = self.load_local_typed(fs, LTy::I64);
-            let bits = self.load_local_typed(es, LTy::I64);
-            let tag = self.fresh(op::TO_NUM_I, LTy::F64, flag, 0, 0, 0, 0);
-            (bits, LTy::I64, Some(tag))
-        } else {
-            (
-                v,
-                match k {
-                    Kind::Num | Kind::Bool => LTy::F64,
-                    _ => LTy::Ptr,
-                },
-                None,
-            )
+        // (1=number / 3=string) in the exception flag cell. Obj|Null
+        // uses the same pair protocol with the object pointer in the
+        // value cell and the null/object tag (0=null / 1=obj) in the
+        // flag cell.
+        let (sv, vty, tag_f) = match k {
+            Kind::NumStr => {
+                let (fs, es, _) = *self
+                    .idx_results
+                    .get(&v)
+                    .ok_or("D1 internal: Num|Str without slots")?;
+                let flag = self.load_local_typed(fs, LTy::I64);
+                let bits = self.load_local_typed(es, LTy::I64);
+                let tag = self.fresh(op::TO_NUM_I, LTy::F64, flag, 0, 0, 0, 0);
+                (bits, LTy::I64, Some(tag))
+            }
+            Kind::ObjNull { .. } => {
+                let (fs, es, _) = *self
+                    .idx_results
+                    .get(&v)
+                    .ok_or("D1 internal: ObjNull without slots")?;
+                let flag = self.load_local_typed(fs, LTy::I64);
+                let ptr = self.load_local_typed(es, LTy::Ptr);
+                // The exception flag cell doubles as the pending flag:
+                // encode the 0/1 pair tag as 1/2 so a null arm is still
+                // nonzero (a 0 cell means no exception).
+                let one = self.const_i(1);
+                let enc = self.fresh(op::ADD_I, LTy::I64, flag, one, 0, 0, 0);
+                let tag = self.fresh(op::TO_NUM_I, LTy::F64, enc, 0, 0, 0, 0);
+                (ptr, LTy::Ptr, Some(tag))
+            }
+            Kind::Fn {
+                ncaptures: 0,
+                memo: true,
+                ..
+            } => (v, LTy::I64, None),
+            Kind::Num | Kind::Bool => (v, LTy::F64, None),
+            _ => (v, LTy::Ptr, None),
         };
         let dummy = self.ret_dummy();
         if self.probe_obj {
@@ -2414,6 +2426,20 @@ impl FnLower {
                         self.idx_results.insert(d, (fs, es, Kind::Num));
                         d
                     }
+                    Kind::ObjNull { shape } => {
+                        let (fs, es, _) = *self
+                            .idx_results
+                            .get(&v)
+                            .ok_or("D1 internal: ObjNull without slots")?;
+                        let d = self.alloc();
+                        self.idx_results.insert(d, (fs, es, Kind::Obj { shape }));
+                        d
+                    }
+                    Kind::Fn {
+                        func,
+                        ncaptures,
+                        memo,
+                    } => self.fn_dummy(func, ncaptures, memo),
                     _ => self.const_f(0.0),
                 };
                 let dk = if matches!(k, Kind::ArrIdx | Kind::PhiBool) {
@@ -2467,9 +2493,20 @@ impl FnLower {
                     }
                 }
                 let lv = self.fresh(op::LOAD_GLOBAL, vty, 0, 0, 0, 0, packed_val);
-                let tag = if k == Kind::NumStr {
+                let pair_ek = match k {
+                    Kind::NumStr => Some(Kind::Num),
+                    Kind::ObjNull { shape } => Some(Kind::Obj { shape }),
+                    _ => None,
+                };
+                let tag = if pair_ek.is_some() {
                     let tf = self.fresh(op::LOAD_GLOBAL, LTy::F64, 0, 0, 0, 0, packed_flag);
-                    Some(self.fresh(op::TO_INT_F, LTy::I64, tf, 0, 0, 0, 0))
+                    let raw = self.fresh(op::TO_INT_F, LTy::I64, tf, 0, 0, 0, 0);
+                    if matches!(k, Kind::ObjNull { .. }) {
+                        let one = self.const_i(1);
+                        Some(self.fresh(op::SUB_I, LTy::I64, raw, one, 0, 0, 0))
+                    } else {
+                        Some(raw)
+                    }
                 } else {
                     None
                 };
@@ -2493,7 +2530,7 @@ impl FnLower {
                     self.store_local(fs, tag);
                     self.store_local(es, lv);
                     let d = self.alloc();
-                    self.idx_results.insert(d, (fs, es, Kind::Num));
+                    self.idx_results.insert(d, (fs, es, pair_ek.unwrap()));
                     self.push_k(d, k);
                 } else {
                     self.push_k(lv, k);
@@ -4337,12 +4374,28 @@ impl FnLower {
                 let ty = match ek {
                     Kind::Num | Kind::Bool => LTy::F64,
                     Kind::NumStr => LTy::I64,
+                    Kind::Fn {
+                        ncaptures: 0,
+                        memo: true,
+                        ..
+                    } => LTy::I64,
                     _ => LTy::Ptr,
                 };
                 let lv = self.fresh(op::LOAD_GLOBAL, ty, 0, 0, 0, 0, packed_val);
-                let tag = if ek == Kind::NumStr {
+                let pair_ek = match ek {
+                    Kind::NumStr => Some(Kind::Num),
+                    Kind::ObjNull { shape } => Some(Kind::Obj { shape }),
+                    _ => None,
+                };
+                let tag = if pair_ek.is_some() {
                     let tf = self.fresh(op::LOAD_GLOBAL, LTy::F64, 0, 0, 0, 0, packed_flag);
-                    Some(self.fresh(op::TO_INT_F, LTy::I64, tf, 0, 0, 0, 0))
+                    let raw = self.fresh(op::TO_INT_F, LTy::I64, tf, 0, 0, 0, 0);
+                    if matches!(ek, Kind::ObjNull { .. }) {
+                        let one = self.const_i(1);
+                        Some(self.fresh(op::SUB_I, LTy::I64, raw, one, 0, 0, 0))
+                    } else {
+                        Some(raw)
+                    }
                 } else {
                     None
                 };
@@ -4366,7 +4419,7 @@ impl FnLower {
                     self.store_local(fs, tag);
                     self.store_local(es, lv);
                     let d = self.alloc();
-                    self.idx_results.insert(d, (fs, es, Kind::Num));
+                    self.idx_results.insert(d, (fs, es, pair_ek.unwrap()));
                     self.push_k(d, ek);
                 } else {
                     self.push_k(lv, ek);
@@ -6931,6 +6984,20 @@ fn lower_fn_full(
                     lo.idx_results.insert(d, (fs, es, Kind::Num));
                     d
                 }
+                Kind::ObjNull { shape } => {
+                    let zero = lo.const_i(0);
+                    let (fs, es) = lo.alloc_tmp_pair()?;
+                    lo.store_local(fs, zero);
+                    lo.store_local(es, zero);
+                    let d = lo.alloc();
+                    lo.idx_results.insert(d, (fs, es, Kind::Obj { shape }));
+                    d
+                }
+                Kind::Fn {
+                    func,
+                    ncaptures,
+                    memo,
+                } => lo.fn_dummy(func, ncaptures, memo),
                 _ => lo.const_f(0.0),
             };
             lo.push_k(d, ek);
@@ -7514,6 +7581,21 @@ fn lower_fn_full(
                         };
                         let r = lo.const_f(0.0);
                         lo.push_k(r, rk);
+                        continue;
+                    }
+                    // Probe tolerance for a function value whose kind is
+                    // still a Num placeholder in a probe round (a
+                    // top-level declaration-only global while a caught
+                    // kind is already concrete): results are discarded
+                    // and the strict pass re-lowers both sides.
+                    if lo.probe_obj
+                        && matches!(binop, BinOpKind::Eq | BinOpKind::Ne)
+                        && ((matches!(kx, Kind::Fn { .. }) && ky == Kind::Num)
+                            || (matches!(ky, Kind::Fn { .. }) && kx == Kind::Num))
+                    {
+                        lo.probe_used = true;
+                        let r = lo.const_f(0.0);
+                        lo.push_k(r, Kind::Bool);
                         continue;
                     }
                     // Void|Num (codePointAt) binops. The pair is
@@ -15536,18 +15618,11 @@ mod tests {
 
     #[test]
     fn d1_objnull_err_pins() {
-        // Union return and direct call arguments now cross the
-        // transfer-slot pair protocol (tested positively below); throw
-        // stays an explicit Err. Object field and array-index flows
-        // lower (narrowing fields/index checks).
-        let err_of = |src: &str| -> String {
-            let out = anagama_syntax::parse_source(src);
-            let dynm = crate::lower_dyn(&out.module).unwrap();
-            lower_dyn_to_lir(&dynm).unwrap_err()
-        };
-        let e = err_of("function f(c) { const o = {a: 1}; const q = c ? o : null; throw q; }\n");
-        assert!(e.contains("Obj|Null union throw"), "got: {e}");
+        // Union return, direct call arguments and throw/catch now cross
+        // the transfer-slot pair protocol; object field and array-index
+        // flows lower (narrowing fields/index checks).
         for src in [
+            "function f(c) { const o = {a: 1}; const q = c ? o : null; throw q; }\n",
             "function f(c) { const o = {a: 1}; const q = c ? o : null; return q; }\n",
             "function g(x) { return x === null; }\nfunction f(c) { const o = {a: 1}; const q = c ? o : null; return g(q); }\n",
             "function f(c) { const o = {a: 1}; const q = c ? o : null; const r = {x: q}; return r; }\n",
@@ -22474,5 +22549,57 @@ f(true); f(false);
             let dynm = crate::lower_dyn(&out.module).unwrap();
             assert!(lower_dyn_to_lir(&dynm).is_err(), "{src}");
         }
+    }
+
+    #[test]
+    fn d1_residual_wave3_objnull_throw() {
+        // Obj|Null union throws now cross the exception cell pair
+        // protocol: same-function catch, cross-frame propagation,
+        // same-function rethrow and try/finally. The null arm carries
+        // a nonzero pending flag (1=null / 2=obj) so callers still see
+        // the exception (Node-verified).
+        let src = r#"function f(c) { const o = {a: 1}; const q = c ? o : null; try { throw q; } catch (e) { console.log(e === null); if (e !== null) console.log(e.a); } }
+f(true); f(false);
+function boom(c) { const o = {a: 2}; throw c ? o : null; }
+function caller(c) { try { boom(c); } catch (e) { console.log(e === null); if (e !== null) console.log(e.a); } }
+caller(true); caller(false);
+function g(c) { const o = {b: 3}; try { try { throw c ? o : null; } catch (e) { throw e; } } catch (e2) { console.log(e2 === null); if (e2 !== null) console.log(e2.b); } }
+g(true); g(false);
+function h(c) { const o = {d: 4}; try { try { throw c ? o : null; } finally { console.log("fin"); } } catch (e) { console.log(e === null); if (e !== null) console.log(e.d); } }
+h(true); h(false);
+"#;
+        d1_string_backends(
+            src,
+            "false\n1\ntrue\nfalse\n2\ntrue\nfalse\n3\ntrue\nfin\nfalse\n4\nfin\ntrue\n",
+        );
+    }
+
+    #[test]
+    fn d1_residual_wave3_function_value_throw() {
+        // Throwing a function value (fresh closures and memoized
+        // declarations) lowers like any Ptr/I64 exception payload, so
+        // catch can inspect typeof, call it, compare template identity
+        // and hand it back through finally. Cross-frame throws seed the
+        // callee's effective thrown kind (Node-verified).
+        let src = r#"function f() { const g = (x) => x + 1; try { throw g; } catch (e) { console.log(typeof e); console.log(e(41)); console.log(e === g); } }
+f();
+function hi() { return 3; }
+function h() { try { throw hi; } catch (e) { console.log(e()); console.log(typeof e); console.log(e === hi); } }
+h();
+function boom() { const g = (x) => x + 5; throw g; }
+function cross() { try { boom(); } catch (e) { console.log(typeof e); console.log(e(37)); } }
+cross();
+function boomHi() { throw hi; }
+function crossHi() { try { boomHi(); } catch (e) { console.log(e()); console.log(e === hi); } }
+crossHi();
+function fin() { const g = (x) => x * 2; try { try { throw g; } finally { console.log("fin"); } } catch (e) { console.log(e(21)); } }
+fin();
+function show() { const g = () => 9; try { throw g; } catch (e) { console.log(e); } }
+show();
+"#;
+        d1_string_backends(
+            src,
+            "function\n42\ntrue\n3\nfunction\ntrue\nfunction\n42\n3\ntrue\nfin\n42\n[Function: g]\n",
+        );
     }
 }
