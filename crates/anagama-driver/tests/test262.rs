@@ -5547,6 +5547,619 @@ b.then((v) => console.log("basic", v, v instanceof Basic));
         "d0-destructuring-assignment",
         "let a, b;\n({ a, b = 9 } = { a: 7 });\nconsole.log(a, b);\n",
     ),
+    (
+        "d0-array-es2024-edges",
+        r##"console.log([1, 2, 3].at(-1), [1, 2, 3].at(-4), [].at(0));
+console.log([1, [2, [3, [4]]]].flat(2).join(','));
+console.log([1, [2, [3]]].flat(Infinity).join(','));
+console.log([1, 2, 3].copyWithin(0, 2).join(','), [1, 2, 3, 4, 5].copyWithin(-2, 0, 2).join(','));
+console.log([1, 2, 3].with(1, 9).join(','), (() => { try { return [1, 2].with(5, 0); } catch (e) { return e.constructor.name; } })());
+console.log([1, 2, 3, 4].toSpliced(1, 2, 'a').join('|'), [1,2,3].toReversed().join(','), [3,1,2].toSorted().join(','));
+console.log([1, 2, 3].findLast(x => x < 3), [1, 2, 3].findLastIndex(x => x < 3));
+console.log([1, 2, 3, 2].lastIndexOf(2), [1, 2, 3].lastIndexOf(2, -3), [1, 2, 3].lastIndexOf(4));
+console.log([, 1].reduce((a, b) => a + b));
+console.log([].reduce((a, b) => a + b, 10));
+try { [].reduce((a, b) => a + b); } catch (e) { console.log('reduce empty', e.constructor.name); }
+const holes = [1, , 3];
+console.log(holes.map(x => x * 2).length, holes.filter(() => true).join(','), holes.join('-'), 1 in holes);
+console.log(Array.from('abc', (c, i) => c + i).join(','), Array.from({ length: 3 }, () => 7).join(','));
+console.log(Array.of(7).join(','), Array(3).length, Array(1, 2).join(','));
+"##,
+    ),
+    (
+        "d0-array-sort-splice-holes",
+        r##"const a = [10, 2, 1, 20];
+console.log(a.sort().join(','));
+const b = [3, 1, 2];
+console.log(b.sort((x, y) => y - x).join(','), b === b.sort());
+const c = [1, 2, 3, 4];
+console.log(c.splice(1, 2, 'x', 'y', 'z').join(','), c.join(','));
+const d = [1, 2, 3];
+console.log(d.splice(-2).join(','), d.join(','), d.splice(0, 0, 9).length, d.join(','));
+const e = [1, 2, 3];
+console.log(e.unshift(0), e.join(','), e.pop(), e.shift(), e.join(','));
+const f = [];
+console.log(f.push(1, 2), f.length, f.push(), f.length);
+console.log([1, 2, 3].reverse().join(','), [1, 2, 3].toReversed().join(','));
+const sparse = [1, , 3];
+console.log(sparse.sort().join(','), 1 in sparse, sparse.length);
+const mix = [3, undefined, , 1, null];
+console.log(mix.sort().map(x => String(x)).join('|'), mix.length, 1 in mix);
+"##,
+    ),
+    (
+        "d0-async-await-ordering",
+        r##"const log = [];
+async function f() { log.push('f1'); await null; log.push('f2'); await { then(r) { log.push('thenable'); r(); } }; log.push('f3'); return 9; }
+const p = f();
+log.push('after-call');
+p.then(v => log.push('resolved ' + v));
+Promise.resolve().then(() => log.push('t1')).then(() => log.push('t2')).then(() => log.push('t3'));
+(async () => { for (let i = 0; i < 8; i++) await null; console.log(log.join('|')); })();
+"##,
+    ),
+    (
+        "d0-async-forawait-close",
+        r##"const log = [];
+const iterable = {
+  [Symbol.asyncIterator]() {
+    let i = 0;
+    return {
+      next() { return Promise.resolve({ value: i++, done: false }); },
+      return() { log.push('closed'); return Promise.resolve({ value: undefined, done: true }); }
+    };
+  }
+};
+(async () => {
+  try { for await (const x of iterable) { log.push('v' + x); if (x === 2) throw new Error('stop'); } }
+  catch (e) { log.push('caught ' + e.message); }
+  const sync = { [Symbol.iterator]() { let i = 0; return { next() { return { value: i++, done: false }; }, return() { log.push('sync closed'); return { done: true }; } }; } };
+  for await (const y of sync) { log.push('s' + y); if (y === 1) break; }
+  log.push('end');
+  console.log(log.join(','));
+})();
+"##,
+    ),
+    (
+        "d0-async-forawait-custom",
+        r##"const log = [];
+const iterable = {
+  [Symbol.asyncIterator]() {
+    let i = 0;
+    return {
+      next() { log.push('next' + i); return i < 3 ? Promise.resolve({ value: i++, done: false }) : Promise.resolve({ value: 9, done: true }); },
+      return() { log.push('return'); return Promise.resolve({ value: undefined, done: true }); }
+    };
+  }
+};
+(async () => {
+  for await (const x of iterable) { log.push('body' + x); if (x === 1) break; }
+  log.push('done');
+  console.log(log.join(','));
+})();
+"##,
+    ),
+    (
+        "d0-async-generator-order",
+        r##"const log = [];
+async function* gen() {
+  log.push('start');
+  yield 1;
+  log.push('mid');
+  yield 2;
+  return 3;
+}
+const g = gen();
+Promise.resolve().then(() => log.push('tick'));
+(async () => {
+  log.push('call next');
+  for await (const v of g) { log.push('got' + v); }
+  log.push('done');
+  console.log(log.join(','));
+})();
+"##,
+    ),
+    (
+        "d0-async-microtask-interleave",
+        r##"const log = [];
+log.push('sync');
+Promise.resolve().then(() => log.push('p1'));
+queueMicrotask(() => log.push('q1'));
+Promise.resolve().then(() => { log.push('p2'); Promise.resolve().then(() => log.push('p3')); });
+(async () => { log.push('a1'); await 0; log.push('a2'); await Promise.resolve(); log.push('a3'); })();
+Promise.resolve().then(() => log.push('p4'));
+log.push('end');
+(async () => {
+  for (let i = 0; i < 6; i++) await null;
+  console.log(log.join(','));
+})();
+"##,
+    ),
+    (
+        "d0-class-derivation-super",
+        r##"class Base { constructor(a) { this.a = a; } greet() { return 'base'; } }
+class Mid extends Base { constructor(a) { super(a * 2); this.m = 1; } greet() { return super.greet() + '-mid'; } }
+class Leaf extends Mid { constructor() { super(5); } greet() { return super.greet() + '-leaf'; } }
+const l = new Leaf();
+console.log(l.a, l.m, l.greet(), l instanceof Base, Object.getPrototypeOf(Leaf) === Mid);
+class Ret extends Base { constructor() { super(1); return { custom: true }; } }
+const r = new Ret();
+console.log(r.custom, r instanceof Ret, r.a);
+class Throws { constructor() { this.x = 1; } }
+try { new (class extends Throws { x = (() => { throw new Error('field'); })(); constructor() { super(); } })(); } catch (e) { console.log('field throw', e.message); }
+class NT { constructor() { this.nt = new.target.name; } }
+console.log(new NT().nt, new (class SubNT extends NT {})().nt);
+class WithSuperExpr extends Base { constructor() { const r = super(9); this.same = r === this; } }
+const w = new WithSuperExpr();
+console.log(w.a, w.same);
+"##,
+    ),
+    (
+        "d0-class-field-own-definition",
+        r##"let keys = [];
+const key = (n) => (keys.push(n), n);
+class C {
+  [key('a')] = 1;
+  static [key('b')] = 2;
+  [key('c')]() { return 3; }
+  get [key('d')]() { return 4; }
+  [key('e')] = 5;
+}
+const c = new C();
+console.log(c.a, C.b, c.c(), c.d, c.e, keys.length);
+class A { get x() { return this._x; } set x(v) { this._x = v * 2; } }
+class B extends A { x = 5; }
+const b = new B();
+console.log(b.x, b._x, Object.getOwnPropertyDescriptor(b, 'x').value);
+class Super { set val(v) { this.record = v; } }
+class Child extends Super { val = 9; }
+const ch = new Child();
+console.log(ch.val, ch.record, Object.prototype.hasOwnProperty.call(ch, 'val'));
+class Access { static #x = 10; static get x() { return this.#x; } }
+console.log(Access.x);
+class Exp { static x; }
+"##,
+    ),
+    (
+        "d0-class-fields-order",
+        r##"const log = [];
+class Base { constructor() { log.push('base'); } f = (log.push('base-field'), 1); }
+class Derived extends Base {
+  a = (log.push('a'), 2);
+  b = this.a + (log.push('b'), 3);
+  constructor() { super(); log.push('ctor', this.a, this.b); }
+  static s = (log.push('static'), 10);
+}
+const d = new Derived();
+console.log(log.join(','), d.a, d.b, Derived.s);
+class Counter { n = 0; inc = () => { this.n++; return this.n; }; }
+const c = new Counter();
+console.log(c.inc(), c.inc(), c.n);
+"##,
+    ),
+    (
+        "d0-class-name-inference",
+        r##"class Named { m() {} static s() {} get g() { return 1; } }
+const n = new Named();
+console.log(Named.name, Named.length, typeof Named.prototype.m, Object.getOwnPropertyNames(Named.prototype).join(','));
+console.log(n.constructor === Named, Named.prototype.constructor === Named);
+class Anon {}
+const Expr = class Inner {};
+console.log(Anon.name, Expr.name, typeof Inner);
+const obj = { C: class {} };
+console.log(obj.C.name);
+const meth = { m() {} }.m;
+console.log(meth.name);
+const f = function () {};
+console.log((class { static x = 1; }).x);
+console.log(Named.toString().startsWith('class Named'), typeof Named.prototype.g);
+"##,
+    ),
+    (
+        "d0-class-private-members",
+        r##"class Box {
+  #v = 1;
+  static #count = 0;
+  #secret = () => this.#v * 2;
+  constructor(v) { this.#v = v; Box.#count++; }
+  get #half() { return this.#v / 2; }
+  set #half(x) { this.#v = x * 2; }
+  static isBox(o) { return #v in o; }
+  static count() { return Box.#count; }
+  get value() { return this.#v; }
+  test() { this.#half = 5; return this.#half; }
+  call() { return this.#secret(); }
+  #m() { return 'm'; }
+  m2() { return this.#m(); }
+}
+const b = new Box(3);
+console.log(Box.isBox(b), Box.isBox({}), Box.count(), b.value, b.test(), b.value, b.call(), b.m2());
+class Sub extends Box {}
+console.log(Box.isBox(new Sub(1)), Sub.isBox(new Sub(2)));
+try { Box.isBox.call(null, {}); } catch (e) { console.log('bad', e.constructor.name); }
+class Brand { #x = 1; static hasAny(o) { try { return #x in o; } catch (e) { return 'err'; } } }
+console.log(Brand.hasAny(5));
+"##,
+    ),
+    (
+        "d0-class-static-blocks-order",
+        r##"const log = [];
+class A {
+  static x = (log.push('x'), 1);
+  static { log.push('block1', this.x); this.y = 2; }
+  static z = (log.push('z'), this.y + 1);
+  static { log.push('block2', this.z); }
+}
+console.log(log.join(','), A.x, A.y, A.z);
+class B { static #priv = 7; static getPriv() { return this.#priv; } static { this.#priv += 1; } }
+console.log(B.getPriv());
+const E = class Named { static self = Named; };
+console.log(E.self === E, E.name);
+class F { static m() { return this === F; } }
+console.log(F.m(), typeof F.m);
+class G { static { this.ready = () => this.name; } }
+console.log(G.ready());
+"##,
+    ),
+    (
+        "d0-descriptor-accessor-transitions",
+        r##"const o = {};
+Object.defineProperty(o, 'x', { get() { return this._x || 0; }, set(v) { this._x = v + 1; }, enumerable: true, configurable: true });
+o.x = 5;
+console.log(o.x, o._x);
+const d = Object.getOwnPropertyDescriptor(o, 'x');
+console.log(typeof d.get, typeof d.set, d.enumerable, d.configurable, 'value' in d);
+Object.defineProperty(o, 'x', { value: 9 });
+console.log(o.x, Object.keys(o).join(','), Object.getOwnPropertyDescriptor(o, 'x').writable);
+try { Object.defineProperty(o, 'x', { value: 10 }); } catch (e) { console.log('redef', e.constructor.name); }
+const base = { get g() { return this.v * 2; } };
+const child = Object.create(base); child.v = 4;
+console.log(child.g);
+Object.defineProperty(child, 'g', { value: 99 });
+console.log(child.g, base.g === undefined);
+const proto = { set s(v) { this.recorded = v; } };
+const c2 = Object.create(proto); c2.s = 12;
+console.log(c2.recorded, Object.prototype.hasOwnProperty.call(c2, 's'));
+try { Object.defineProperty({}, 'bad', { get() { return 1; }, value: 2 }); } catch (e) { console.log('mixed', e.constructor.name); }
+const descObj = { get a() { return 1; }, b: 2 };
+const desc = Object.getOwnPropertyDescriptor({ a: 1 }, 'a');
+console.log(desc.writable, desc.enumerable, desc.configurable);
+"##,
+    ),
+    (
+        "d0-descriptor-object-ops",
+        r##"const src = {}; Object.defineProperty(src, 'a', { get() { return 3; }, enumerable: true, configurable: true });
+const target = Object.defineProperties({}, { b: { value: 2, writable: true }, c: { value: 4, enumerable: false } });
+console.log(JSON.stringify(target), Object.keys(target).join(','), Object.getOwnPropertyNames(target).join(','));
+const spread = { ...src };
+console.log(spread.a, Object.getOwnPropertyDescriptor(spread, 'a').value);
+const clone = Object.assign({}, src);
+console.log(clone.a);
+const d2 = Object.create(null, { x: { value: 1, enumerable: true } });
+console.log(d2.x, Object.getPrototypeOf(d2), Object.keys(d2).join(','));
+let log = [];
+const obs = new Proxy({}, { defineProperty(t, k, d) { log.push('def ' + k); return Reflect.defineProperty(t, k, d); }, getOwnPropertyDescriptor(t, k) { log.push('gopd ' + k); return Reflect.getOwnPropertyDescriptor(t, k); } });
+Object.defineProperties(obs, { a: { value: 1, enumerable: true }, b: { value: 2 } });
+console.log(Object.getOwnPropertyNames(obs).join(','), log.join(','));
+console.log('__proto__' in {});
+const lit = { __proto__: { inherited: 5 }, own: 1 };
+console.log(lit.inherited, Object.keys(lit).join(','), Object.getPrototypeOf(lit).inherited);
+const computed = { ['__proto__']: { z: 9 }, y: 2 };
+console.log(Object.keys(computed).join(','), Object.getPrototypeOf(computed) === Object.prototype);
+"##,
+    ),
+    (
+        "d0-freeze-seal-descriptor-flags",
+        r##"const o = { a: 1, b: { c: 2 } };
+Object.seal(o);
+console.log(Object.isSealed(o), Object.isFrozen(o), Object.isExtensible(o));
+o.a = 5; console.log(o.a);
+try { delete o.a; } catch (e) {} console.log('a' in o);
+o.b.c = 3; console.log(o.b.c);
+Object.freeze(o);
+console.log(Object.isFrozen(o), Object.isSealed(o));
+try { o.a = 9; } catch (e) {} console.log('a', o.a);
+try { o.d = 1; } catch (e) {} console.log('d' in o);
+const d = Object.getOwnPropertyDescriptor(o, 'a');
+console.log(d.writable, d.configurable, d.enumerable);
+const p = Object.freeze(Object.preventExtensions({ x: 1 }));
+console.log(Object.isFrozen(p), Object.isSealed(p));
+const empty = Object.freeze({});
+console.log(Object.isFrozen(empty), Object.isSealed(empty));
+const arr = Object.freeze([1, 2]);
+try { arr.push(3); } catch (e) { console.log('arr', e.constructor.name); }
+console.log(arr.length);
+console.log(Object.isFrozen(1), Object.isExtensible('x'), Object.isSealed(null));
+"##,
+    ),
+    (
+        "d0-promise-microtask-combinators",
+        r##"const log = [];
+Promise.all([Promise.resolve(1), 2, Promise.resolve().then(() => 3)]).then(v => log.push('all ' + v.join(',')));
+Promise.race([Promise.resolve().then(() => 4), 5]).then(v => log.push('race ' + v));
+Promise.any([Promise.reject('e1'), Promise.resolve(6)]).then(v => log.push('any ' + v));
+Promise.allSettled([Promise.reject('r'), Promise.resolve(7)]).then(v => log.push('settled ' + v.map(x => x.status).join(',')));
+Promise.resolve().then(() => log.push('m1')).then(() => log.push('m2'));
+(async () => {
+  for (let i = 0; i < 10; i++) await null;
+  console.log(log.join('|'));
+})();
+"##,
+    ),
+    (
+        "d0-proxy-array-hof-push",
+        r##"const arr = [1, 2, 3];
+const p = new Proxy(arr, { set(t, k, v, r) { if (k === 'length') { throw new Error('no length'); } return Reflect.set(t, k, v, r); } });
+try { p.push(4); } catch (e) { console.log('push threw', e.message, arr.length); }
+console.log(p[0], p.length, Array.isArray(p), Object.prototype.toString.call(p));
+const p2 = new Proxy([10, 20], { get(t, k, r) { if (k === '0') return 99; return Reflect.get(t, k, r); } });
+console.log(p2.map(x => x).join(','), [...p2].join(','));
+const p3 = new Proxy({}, { get(t, k, r) { if (k === Symbol.iterator) return function* () { yield 1; yield 2; }; return Reflect.get(t, k, r); } });
+console.log([...p3].join(','));
+console.log(JSON.stringify(new Proxy({ a: 1, b: [2] }, { ownKeys(t) { return ['a', 'b']; } })));
+"##,
+    ),
+    (
+        "d0-proxy-construct-call",
+        r##"function F(a, b) { this.sum = a + b; }
+const p = new Proxy(F, { construct(target, args, nt) { return Reflect.construct(target, args, nt); } });
+const o = new p(2, 3);
+console.log(o.sum, o instanceof F, o instanceof p);
+const p2 = new Proxy(F, { construct() { return 5; } });
+try { new p2(1, 2); } catch (e) { console.log('prim threw', e.constructor.name); }
+const p3 = new Proxy(F, { construct(target, args) { return { custom: args.length }; } });
+console.log(new p3(1, 2, 3).custom, new p3() instanceof F);
+const p4 = new Proxy(function named(x) { return x * 2; }, { apply(t, th, args) { return Reflect.apply(t, th, args) + 1; } });
+console.log(p4(5), typeof p4, p4.name, p4.length);
+try { new p4(2); } catch (e) { console.log('new threw', e.constructor.name); }
+class C { constructor() { this.tag = new.target.name; } }
+const PC = new Proxy(C, {});
+console.log(new PC().tag, Reflect.construct(C, [], function D() {}).tag);
+"##,
+    ),
+    (
+        "d0-proxy-getprototypeof-invariants",
+        r##"const t = Object.preventExtensions({});
+const p = new Proxy(t, { getPrototypeOf() { return Array.prototype; } });
+try { console.log(Reflect.getPrototypeOf(p) === Array.prototype); } catch (e) { console.log('gp threw', e.constructor.name); }
+const p2 = new Proxy(t, { getPrototypeOf() { return Object.getPrototypeOf(t); } });
+console.log('same', Reflect.getPrototypeOf(p2) === Object.prototype);
+const t3 = { a: 1 };
+const p3 = new Proxy(t3, { getPrototypeOf() { return null; } });
+console.log('ext', Reflect.getPrototypeOf(p3));
+const p4 = new Proxy(t3, { getPrototypeOf() { return 5; } });
+try { console.log('prim', Reflect.getPrototypeOf(p4)); } catch (e) { console.log('prim threw', e.constructor.name); }
+"##,
+    ),
+    (
+        "d0-proxy-invariant-get",
+        r##"const t = {};
+Object.defineProperty(t, 'x', { value: 1, writable: false, configurable: false });
+const p1 = new Proxy(t, { get() { return 2; } });
+try { console.log('p1', p1.x); } catch (e) { console.log('p1 threw', e.constructor.name); }
+const p2 = new Proxy(t, { get(target, k) { return Reflect.get(target, k); } });
+console.log('p2', p2.x);
+const t2 = {}; Object.defineProperty(t2, 'y', { get() { return 5; }, configurable: false });
+const p3 = new Proxy(t2, { get() { return 6; } });
+try { console.log('p3', p3.y); } catch (e) { console.log('p3 threw', e.constructor.name); }
+const t3 = {}; Object.defineProperty(t3, 'z', { value: 7, writable: false, configurable: true });
+const p4 = new Proxy(t3, { get() { return 8; } });
+console.log('p4', p4.z);
+"##,
+    ),
+    (
+        "d0-proxy-invariant-has-delete",
+        r##"const t = {}; Object.defineProperty(t, 'a', { value: 1, enumerable: true, configurable: false });
+const p = new Proxy(t, { has() { return false; } });
+try { console.log('has', 'a' in p); } catch (e) { console.log('has threw', e.constructor.name); }
+const d = new Proxy(t, { deleteProperty() { return true; } });
+try { console.log('del', delete d.a); } catch (e) { console.log('del threw', e.constructor.name); }
+console.log(Object.keys(t).join(','));
+const t2 = {}; Object.defineProperty(t2, 'hidden', { value: 1, enumerable: false, configurable: false });
+const p2 = new Proxy(t2, { has() { return false; } });
+try { console.log('has2', 'hidden' in p2); } catch (e) { console.log('has2 threw', e.constructor.name); }
+const t3 = Object.preventExtensions({ b: 2 });
+const p3 = new Proxy(t3, { has() { return false; } });
+try { console.log('has3', 'b' in p3); } catch (e) { console.log('has3 threw', e.constructor.name); }
+const p4 = new Proxy({}, { has() { return true; } });
+try { console.log('has4', 'ghost' in p4); } catch (e) { console.log('has4 threw', e.constructor.name); }
+"##,
+    ),
+    (
+        "d0-proxy-invariant-ownkeys",
+        r##"const t = { a: 1 }; Object.defineProperty(t, 'b', { value: 2, enumerable: false, configurable: false });
+const p = new Proxy(t, { ownKeys() { return ['a']; } });
+try { console.log('keys', Object.getOwnPropertyNames(p).join(',')); } catch (e) { console.log('keys threw', e.constructor.name); }
+const p2 = new Proxy(t, { ownKeys() { return ['a', 'a', 'b']; } });
+try { console.log('dup', Object.getOwnPropertyNames(p2).join(',')); } catch (e) { console.log('dup threw', e.constructor.name); }
+const p3 = new Proxy(t, { ownKeys() { return ['a', 'b', 'c']; } });
+try { console.log('extra', Object.getOwnPropertyNames(p3).join(',')); } catch (e) { console.log('extra threw', e.constructor.name); }
+const p4 = new Proxy(t, { ownKeys() { return [1]; } });
+try { console.log('nonstr', Object.getOwnPropertyNames(p4).join(',')); } catch (e) { console.log('nonstr threw', e.constructor.name); }
+const t5 = Object.preventExtensions({ x: 1 });
+const p5 = new Proxy(t5, { ownKeys() { return []; } });
+try { console.log('nonext', Object.getOwnPropertyNames(p5).join(',')); } catch (e) { console.log('nonext threw', e.constructor.name); }
+"##,
+    ),
+    (
+        "d0-proxy-reflect-receiver",
+        r##"const target = { get x() { return this.v; }, set x(n) { this.v = n * 2; } };
+const recv = { v: 10 };
+console.log(Reflect.get(target, 'x', recv));
+Reflect.set(target, 'x', 4, recv);
+console.log(recv.v, target.v);
+const p = new Proxy(target, { get(t, k, r) { return k === 'x' ? 99 : Reflect.get(t, k, r); } });
+const recv2 = { v: 3 };
+console.log(Reflect.get(p, 'x', recv2));
+console.log(Reflect.set({}, 'a', 1), Reflect.set({}, 'a', 1, Object.freeze({})));
+let log = [];
+const p2 = new Proxy({ a: 1 }, { defineProperty(t, k, d) { log.push(k + ':' + d.value); return Reflect.defineProperty(t, k, d); }, deleteProperty(t, k) { log.push('del ' + k); return Reflect.deleteProperty(t, k); } });
+Object.defineProperty(p2, 'b', { value: 2, configurable: true });
+delete p2.a;
+console.log(log.join(','), JSON.stringify(p2));
+console.log(Reflect.has({ x: 1 }, 'x'), Reflect.getOwnPropertyDescriptor({ x: 1 }, 'x').value);
+"##,
+    ),
+    (
+        "d0-proxy-revoked-ops",
+        r##"const { proxy, revoke } = Proxy.revocable({ x: 1 }, { get(t, k) { return t[k]; } });
+console.log(proxy.x);
+revoke();
+for (const op of [() => proxy.x, () => 'x' in proxy, () => Object.keys(proxy), () => proxy.x = 2, () => delete proxy.x, () => Reflect.ownKeys(proxy), () => Reflect.getPrototypeOf(proxy), () => Object.isExtensible(proxy), () => Object.preventExtensions(proxy)]) {
+  try { console.log('op', op()); } catch (e) { console.log('revoked', e.constructor.name); }
+}
+revoke();
+console.log('double-revoke-ok');
+"##,
+    ),
+    (
+        "d0-string-indexing-edges",
+        r##"console.log('abc'.slice(-2), 'abc'.slice(1, -1), 'abc'.slice(3, 1), 'abc'.slice(-10, 10));
+console.log('abc'.substring(2, 0), 'abc'.substring(-1, 2), 'abc'.substring(5));
+console.log('a-b-c'.split('-', 2).join(','), 'abc'.split('', 2).join(','), ''.split('').length);
+console.log('abc'.split(undefined).join(','), 'a,b'.split(/,/, 1).join(','));
+console.log('abc'.replaceAll('', '-'), 'aaa'.replaceAll('a', 'b'));
+console.log('abc'.padStart(5, 'xy'), 'abc'.padEnd(5, 'xy'), 'abc'.padStart(2, 'z'));
+console.log('abc'.repeat(0), 'a'.repeat(3), ''.repeat(5));
+console.log('  a b  '.trim(), '  a b  '.trimStart(), '  a b  '.trimEnd());
+console.log('abc'.indexOf('b'), 'abc'.indexOf(''), 'abc'.indexOf('z'), 'abc'.indexOf('b', 2));
+console.log('abc'.lastIndexOf('a', -1), 'abcabc'.lastIndexOf('abc'), 'abc'.lastIndexOf('', 1));
+console.log('abc'.includes('b', 2), 'abc'.startsWith('b', 1), 'abc'.endsWith('b', 2));
+console.log('abc'.charAt(5), 'abc'.charCodeAt(5), 'abc'.codePointAt(5), 'abc'[5], 'abc'.at(-1));
+"##,
+    ),
+    (
+        "d0-string-replace-advanced",
+        r##"console.log('abc'.replace('b', (m, off, s) => m.toUpperCase() + off + s.length));
+console.log('aaa'.replace(/a/g, (m, i) => i));
+console.log('abc'.replace(/b/, '$&-$`-$\'-$\'-$$'));
+let calls = [];
+'abc'.replace(/./g, (m, ...rest) => { calls.push(m + ':' + rest.slice(0, 3).join('/')); return m; });
+console.log(calls.join(','));
+console.log('a1b2'.match(/\d/g).join(','), 'abc'.match(/z/));
+console.log([... 'a1b2'.matchAll(/(\d)/g)].map(m => m[1] + m.index).join(','));
+console.log('a1b2'.search(/\d/), 'abc'.search(/z/));
+const r = /b/;
+console.log('abc'.replace(r, '[$$]'));
+console.log('x'.replace(/(x)/, '$1$1$01'));
+"##,
+    ),
+    (
+        "d0-string-unicode-wellformed",
+        r##"const s = 'a\u00e9\ud83d\ude42b';
+console.log(s.length, [...s].length, Array.from(s).map(c => c.codePointAt(0)).join(','));
+console.log(s.codePointAt(2), s.charCodeAt(2), s.at(2).length);
+console.log(s.slice(1, 4).length, s.substring(1, 4).length);
+console.log('\ud800'.isWellFormed(), '\ud800'.toWellFormed().length, 'a\udc00b'.isWellFormed());
+console.log('\ud800'.toWellFormed().charCodeAt(0), 'abc'.isWellFormed());
+console.log('ß'.toUpperCase(), 'İ'.toLowerCase().length);
+console.log('a'.localeCompare('b') < 0, 'a'.localeCompare('a'));
+"##,
+    ),
+    (
+        "d0-symbol-protocols",
+        r##"const splitObj = { [Symbol.split](str) { return [str.length, 'x']; } };
+console.log('abcd'.split(splitObj).join(':'));
+const rep = { [Symbol.replace](s, r) { return s + '|' + r + '|' + arguments[0].length; } };
+console.log('abc'.replace(rep, 'Z'));
+const se = { [Symbol.search](s) { return s.indexOf('b'); } };
+console.log('abc'.search(se));
+const m = { [Symbol.match](s) { return ['M', s.length]; } };
+console.log('abc'.match(m).join('-'));
+const op = { [Symbol.toPrimitive](h) { return h; } };
+console.log(`${op}`, op + '', op * 1);
+const box = { valueOf() { return 10; }, toString() { return 'ten'; } };
+console.log(box + 1, String(box), `${box}`);
+const holey = { length: 2, 0: 'a', [Symbol.isConcatSpreadable]: true };
+console.log([0].concat(holey).join(','));
+console.log(String(Symbol.iterator), Symbol.iterator.toString().slice(0, 20));
+"##,
+    ),
+    (
+        "d0-symbol-wellknown-concat",
+        r##"class Even { static [Symbol.hasInstance](x) { return typeof x === 'number' && x % 2 === 0; } }
+console.log(1 instanceof Even, 2 instanceof Even);
+const o = { [Symbol.toPrimitive](hint) { return hint === 'number' ? 42 : 'str'; } };
+console.log(+o, `${o}`, o + '');
+const tagged = { [Symbol.toStringTag]: 'Custom' };
+console.log(Object.prototype.toString.call(tagged), String(tagged));
+const arr = [1, 2]; arr[Symbol.isConcatSpreadable] = false;
+console.log([0].concat(arr).length, [0].concat(arr)[1]);
+const coll = { [Symbol.iterator]() { let i = 0; return { next() { return i < 2 ? { value: i++, done: false } : { value: undefined, done: true }; } }; } };
+console.log([...coll].join(','), Array.from(coll).join(','));
+const re = /a/g;
+re[Symbol.match] = () => 'custom';
+console.log('aaa'.match(re));
+console.log(Symbol.keyFor(Symbol.for('k')) === 'k', Symbol.keyFor(Symbol('k')), Symbol.for('k') === Symbol.for('k'));
+console.log(typeof Symbol(), String(Symbol('d')), Symbol('d').description, Symbol().description);
+"##,
+    ),
+    (
+        "d0-symbol-wrapper-methods",
+        r##"const s = Symbol('w');
+const w = Object(s);
+console.log(typeof w, w instanceof Symbol, Object.prototype.toString.call(w));
+console.log(w.valueOf() === s, w.description);
+try { console.log(String(w)); } catch (e) { console.log('strw', e.constructor.name); }
+console.log(w == s, w === s);
+let called = 0;
+const s2 = Symbol();
+const o = { [s2]: 7 };
+console.log(s2 in o, o[s2], Object.keys(o).length, Object.getOwnPropertySymbols(o)[0] === s2);
+const w2 = Object(s2);
+console.log(Object.getOwnPropertyDescriptor(Symbol.prototype, 'description').get.call(w2));
+try { +w2; } catch (e) { console.log('unary', e.constructor.name); }
+try { `${s2}`; } catch (e) { console.log('tmpl', e.constructor.name); }
+try { new Symbol('x'); } catch (e) { console.log('new', e.constructor.name); }
+try { Symbol.prototype.toString.call({}); } catch (e) { console.log('call', e.constructor.name); }
+console.log(Symbol.prototype.valueOf.call(w) === s);
+console.log(Symbol.iterator.description, typeof Symbol.asyncIterator, Symbol.matchAll === Symbol.matchAll);
+"##,
+    ),
+    (
+        "d0-typedarray-buffer-slice",
+        r##"const bi = new BigInt64Array([1n, -2n, 3n]);
+console.log(bi.join(','), bi.reduce((a, b) => a + b, 0n), bi.map(x => x * 2n).join(','));
+const bu = new BigUint64Array([1n, 2n]);
+console.log(bu.at(-1), bu.includes(2n), bu.indexOf(3n));
+const ab = new ArrayBuffer(8);
+const views = [new Uint8Array(ab), new Uint16Array(ab), new Int32Array(ab)];
+views[0][0] = 1; views[0][1] = 2; views[0][2] = 3; views[0][3] = 4;
+console.log(views[1][0], views[2][0], ab.byteLength);
+const slice = ab.slice(2, 4);
+console.log(slice.byteLength, new Uint8Array(slice)[0]);
+const ta = new Uint8Array([1, 2, 3, 4]);
+const sub = ta.subarray(1, 3);
+ta[1] = 9;
+console.log(sub.join(','), sub.buffer === ta.buffer, sub.byteOffset, sub.length);
+const withBuf = new Uint8Array([2, 1]);
+console.log(withBuf.buffer === withBuf.buffer, Object.prototype.toString.call(withBuf));
+"##,
+    ),
+    (
+        "d0-typedarray-element-conversion",
+        r##"const u8 = new Uint8Array([255, 256, -1, 1.5, NaN]);
+console.log(u8.join(','));
+const u8c = new Uint8ClampedArray([-2, 2.5, 3.5, 300, NaN]);
+console.log(u8c.join(','));
+const i8 = new Int8Array([128, -129, 127]);
+console.log(i8.join(','));
+const f32 = new Float32Array([0.1, 1 / 3, 1e40, -0]);
+console.log(f32[0], f32[1], f32[2], Object.is(f32[3], -0));
+const f64 = new Float64Array([0.1, NaN, -0]);
+console.log(f64[0], Number.isNaN(f64[1]), Object.is(f64[2], -0));
+const ta = new Int16Array([1, 2, 3]);
+console.log(ta.at(-1), ta.at(-5), ta[5], ta[-1], ta['1']);
+console.log(ta.slice(1).join(','), ta.subarray(-2).join(','), ta.indexOf(2), ta.includes(5));
+console.log(ta.map(x => x * 2).join(','), ta.filter(x => x > 1).join(','), ta.reduce((a, b) => a + b, 0));
+const set = new Int8Array(4);
+set.set([1, 2], 1);
+console.log(set.join(','), set.subarray(1, 3).join(','));
+try { set.set([1, 2], 3); } catch (e) { console.log('set throw', e.constructor.name); }
+console.log(new Uint8Array(3).fill(7, 1).join(','), new Int32Array([3, 1, 2]).sort().join(','));
+console.log(new Uint8Array([1, 2, 3]).reverse().join(','), new Uint8Array([1,2]).toString());
+"##,
+    ),
 ];
 
 const D0_BUILTIN_CASES: &[(&str, &str)] = &[
