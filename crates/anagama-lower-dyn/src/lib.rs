@@ -6686,6 +6686,30 @@ fn sha1_hash(data: &[u8]) -> Vec<u8> {
 
 /// SHA-256 (Batch GJ).
 fn sha256_hash(data: &[u8]) -> Vec<u8> {
+    let h = sha256_core(
+        data,
+        [
+            0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+            0x5be0cd19,
+        ],
+    );
+    h.iter().flat_map(|v| v.to_be_bytes()).collect()
+}
+
+/// SHA-224 shares the SHA-256 compression with a different IV and a
+/// 28-byte truncated output.
+fn sha224_hash(data: &[u8]) -> Vec<u8> {
+    let h = sha256_core(
+        data,
+        [
+            0xc1059ed8, 0x367cd507, 0x3070dd17, 0xf70e5939, 0xffc00b31, 0x68581511, 0x64f98fa7,
+            0xbefa4fa4,
+        ],
+    );
+    h[..7].iter().flat_map(|v| v.to_be_bytes()).collect()
+}
+
+fn sha256_core(data: &[u8], mut h: [u32; 8]) -> [u32; 8] {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
         0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
@@ -6697,10 +6721,6 @@ fn sha256_hash(data: &[u8]) -> Vec<u8> {
         0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
         0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
         0xc67178f2,
-    ];
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
     ];
     let bitlen = (data.len() as u64) * 8;
     let mut msg = data.to_vec();
@@ -6758,15 +6778,235 @@ fn sha256_hash(data: &[u8]) -> Vec<u8> {
         h[6] = h[6].wrapping_add(g);
         h[7] = h[7].wrapping_add(hh);
     }
-    let mut out = Vec::new();
-    for v in h {
-        out.extend_from_slice(&v.to_be_bytes());
+    h
+}
+
+/// SHA-512-family compression (SHA-384/SHA-512 and the truncated
+/// SHA-512/224, SHA-512/256 variants share the same 128-byte block).
+fn sha512_core(data: &[u8], mut h: [u64; 8]) -> [u64; 8] {
+    const K: [u64; 80] = [
+        0x428a2f98d728ae22,
+        0x7137449123ef65cd,
+        0xb5c0fbcfec4d3b2f,
+        0xe9b5dba58189dbbc,
+        0x3956c25bf348b538,
+        0x59f111f1b605d019,
+        0x923f82a4af194f9b,
+        0xab1c5ed5da6d8118,
+        0xd807aa98a3030242,
+        0x12835b0145706fbe,
+        0x243185be4ee4b28c,
+        0x550c7dc3d5ffb4e2,
+        0x72be5d74f27b896f,
+        0x80deb1fe3b1696b1,
+        0x9bdc06a725c71235,
+        0xc19bf174cf692694,
+        0xe49b69c19ef14ad2,
+        0xefbe4786384f25e3,
+        0x0fc19dc68b8cd5b5,
+        0x240ca1cc77ac9c65,
+        0x2de92c6f592b0275,
+        0x4a7484aa6ea6e483,
+        0x5cb0a9dcbd41fbd4,
+        0x76f988da831153b5,
+        0x983e5152ee66dfab,
+        0xa831c66d2db43210,
+        0xb00327c898fb213f,
+        0xbf597fc7beef0ee4,
+        0xc6e00bf33da88fc2,
+        0xd5a79147930aa725,
+        0x06ca6351e003826f,
+        0x142929670a0e6e70,
+        0x27b70a8546d22ffc,
+        0x2e1b21385c26c926,
+        0x4d2c6dfc5ac42aed,
+        0x53380d139d95b3df,
+        0x650a73548baf63de,
+        0x766a0abb3c77b2a8,
+        0x81c2c92e47edaee6,
+        0x92722c851482353b,
+        0xa2bfe8a14cf10364,
+        0xa81a664bbc423001,
+        0xc24b8b70d0f89791,
+        0xc76c51a30654be30,
+        0xd192e819d6ef5218,
+        0xd69906245565a910,
+        0xf40e35855771202a,
+        0x106aa07032bbd1b8,
+        0x19a4c116b8d2d0c8,
+        0x1e376c085141ab53,
+        0x2748774cdf8eeb99,
+        0x34b0bcb5e19b48a8,
+        0x391c0cb3c5c95a63,
+        0x4ed8aa4ae3418acb,
+        0x5b9cca4f7763e373,
+        0x682e6ff3d6b2b8a3,
+        0x748f82ee5defb2fc,
+        0x78a5636f43172f60,
+        0x84c87814a1f0ab72,
+        0x8cc702081a6439ec,
+        0x90befffa23631e28,
+        0xa4506cebde82bde9,
+        0xbef9a3f7b2c67915,
+        0xc67178f2e372532b,
+        0xca273eceea26619c,
+        0xd186b8c721c0c207,
+        0xeada7dd6cde0eb1e,
+        0xf57d4f7fee6ed178,
+        0x06f067aa72176fba,
+        0x0a637dc5a2c898a6,
+        0x113f9804bef90dae,
+        0x1b710b35131c471b,
+        0x28db77f523047d84,
+        0x32caab7b40c72493,
+        0x3c9ebe0a15c9bebc,
+        0x431d67c49c100d4c,
+        0x4cc5d4becb3e42b6,
+        0x597f299cfc657e2a,
+        0x5fcb6fab3ad6faec,
+        0x6c44198c4a475817,
+    ];
+    let bitlen = (data.len() as u128) * 8;
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while msg.len() % 128 != 112 {
+        msg.push(0);
     }
-    out
+    msg.extend_from_slice(&bitlen.to_be_bytes());
+    for chunk in msg.as_chunks::<128>().0 {
+        let mut w = [0u64; 80];
+        for i in 0..16 {
+            w[i] = u64::from_be_bytes([
+                chunk[i * 8],
+                chunk[i * 8 + 1],
+                chunk[i * 8 + 2],
+                chunk[i * 8 + 3],
+                chunk[i * 8 + 4],
+                chunk[i * 8 + 5],
+                chunk[i * 8 + 6],
+                chunk[i * 8 + 7],
+            ]);
+        }
+        for i in 16..80 {
+            let s0 = w[i - 15].rotate_right(1) ^ w[i - 15].rotate_right(8) ^ (w[i - 15] >> 7);
+            let s1 = w[i - 2].rotate_right(19) ^ w[i - 2].rotate_right(61) ^ (w[i - 2] >> 6);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
+            (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+        for i in 0..80 {
+            let s1 = e.rotate_right(14) ^ e.rotate_right(18) ^ e.rotate_right(41);
+            let ch = (e & f) ^ (!e & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(28) ^ a.rotate_right(34) ^ a.rotate_right(39);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+    h
+}
+
+fn sha384_hash(data: &[u8]) -> Vec<u8> {
+    let h = sha512_core(
+        data,
+        [
+            0xcbbb9d5dc1059ed8,
+            0x629a292a367cd507,
+            0x9159015a3070dd17,
+            0x152fecd8f70e5939,
+            0x67332667ffc00b31,
+            0x8eb44a8768581511,
+            0xdb0c2e0d64f98fa7,
+            0x47b5481dbefa4fa4,
+        ],
+    );
+    h[..6].iter().flat_map(|v| v.to_be_bytes()).collect()
+}
+
+fn sha512_hash(data: &[u8]) -> Vec<u8> {
+    let h = sha512_core(
+        data,
+        [
+            0x6a09e667f3bcc908,
+            0xbb67ae8584caa73b,
+            0x3c6ef372fe94f82b,
+            0xa54ff53a5f1d36f1,
+            0x510e527fade682d1,
+            0x9b05688c2b3e6c1f,
+            0x1f83d9abfb41bd6b,
+            0x5be0cd19137e2179,
+        ],
+    );
+    h.iter().flat_map(|v| v.to_be_bytes()).collect()
+}
+
+fn sha512_224_hash(data: &[u8]) -> Vec<u8> {
+    let h = sha512_core(
+        data,
+        [
+            0x8c3d37c819544da2,
+            0x73e1996689dcd4d6,
+            0x1dfab7ae32ff9c82,
+            0x679dd514582f9fcf,
+            0x0f6d2b697bd44da8,
+            0x77e36f7304c48942,
+            0x3f9d85a86a1d36c8,
+            0x1112e6ad91d692a1,
+        ],
+    );
+    h[..3]
+        .iter()
+        .flat_map(|v| v.to_be_bytes())
+        .take(28)
+        .collect()
+}
+
+fn sha512_256_hash(data: &[u8]) -> Vec<u8> {
+    let h = sha512_core(
+        data,
+        [
+            0x22312194fc2bf72c,
+            0x9f555fa3c84c64c2,
+            0x2393b86b6f53b151,
+            0x963877195940eabd,
+            0x96283ee2a88effe3,
+            0xbe5e1e2553863992,
+            0x2b0199fc2c85b8aa,
+            0x0eb72ddc81c52ca2,
+        ],
+    );
+    h[..4].iter().flat_map(|v| v.to_be_bytes()).collect()
 }
 
 fn hmac_hash(algo: &str, key: &[u8], data: &[u8]) -> Vec<u8> {
-    let block = 64usize;
+    let block = if is_sha512_family(algo) {
+        128usize
+    } else {
+        64usize
+    };
     let mut k = if key.len() > block {
         hash_bytes(algo, key)
     } else {
@@ -6774,7 +7014,7 @@ fn hmac_hash(algo: &str, key: &[u8], data: &[u8]) -> Vec<u8> {
     };
     k.resize(block, 0);
     let mut ipad = Vec::with_capacity(block + data.len());
-    let mut opad = Vec::with_capacity(block + 32);
+    let mut opad = Vec::with_capacity(block + 128);
     for b in &k {
         ipad.push(b ^ 0x36);
         opad.push(b ^ 0x5c);
@@ -6783,6 +7023,132 @@ fn hmac_hash(algo: &str, key: &[u8], data: &[u8]) -> Vec<u8> {
     let inner = hash_bytes(algo, &ipad);
     opad.extend_from_slice(&inner);
     hash_bytes(algo, &opad)
+}
+
+fn is_sha512_family(algo: &str) -> bool {
+    matches!(algo, "sha384" | "sha512" | "sha512224" | "sha512256")
+}
+
+/// PKCS#1 v1.5 DigestInfo prefix for each supported digest.
+fn rsa_digest_info_prefix(algo: &str) -> Option<&'static [u8]> {
+    Some(match algo {
+        "md5" => &[
+            0x30, 0x20, 0x30, 0x0c, 0x06, 0x08, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x02, 0x05,
+            0x05, 0x00, 0x04, 0x10,
+        ],
+        "sha1" => &[
+            0x30, 0x21, 0x30, 0x09, 0x06, 0x05, 0x2b, 0x0e, 0x03, 0x02, 0x1a, 0x05, 0x00, 0x04,
+            0x14,
+        ],
+        "sha224" => &[
+            0x30, 0x2d, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02,
+            0x04, 0x05, 0x00, 0x04, 0x1c,
+        ],
+        "sha256" => &[
+            0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02,
+            0x01, 0x05, 0x00, 0x04, 0x20,
+        ],
+        "sha384" => &[
+            0x30, 0x41, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02,
+            0x02, 0x05, 0x00, 0x04, 0x30,
+        ],
+        "sha512" => &[
+            0x30, 0x51, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02,
+            0x03, 0x05, 0x00, 0x04, 0x40,
+        ],
+        "sha512224" => &[
+            0x30, 0x2d, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02,
+            0x05, 0x05, 0x00, 0x04, 0x1c,
+        ],
+        "sha512256" => &[
+            0x30, 0x2d, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02,
+            0x06, 0x05, 0x00, 0x04, 0x20,
+        ],
+        _ => return None,
+    })
+}
+
+fn bi_from_be_bytes(bytes: &[u8]) -> anagama_interp::BigIntVal {
+    use anagama_interp::BigIntVal;
+    let mut acc = BigIntVal::zero();
+    for &b in bytes {
+        acc = acc.shl(8).add(&BigIntVal::from_u64(b as u64));
+    }
+    acc
+}
+
+fn bi_to_be_bytes(n: &anagama_interp::BigIntVal, len: usize) -> Vec<u8> {
+    use anagama_interp::BigIntVal;
+    let mut out = vec![0u8; len];
+    let mut x = n.clone();
+    let mask = BigIntVal::from_u64(0xff);
+    for i in (0..len).rev() {
+        let byte = x.bitand(&mask).to_u64().unwrap_or(0) as u8;
+        out[i] = byte;
+        x = x.shr(8);
+    }
+    out
+}
+
+fn bi_mod_pow(
+    base: &anagama_interp::BigIntVal,
+    exp: &anagama_interp::BigIntVal,
+    modulus: &anagama_interp::BigIntVal,
+) -> anagama_interp::BigIntVal {
+    use anagama_interp::BigIntVal;
+    let one = BigIntVal::from_u64(1);
+    let mut result = one.clone();
+    let mut b = base.rem(modulus).unwrap_or_else(BigIntVal::zero);
+    let mut e = exp.clone();
+    while !e.is_zero() {
+        if e.bitand(&one).to_u64() == Some(1) {
+            result = result.mul(&b).rem(modulus).unwrap_or_else(BigIntVal::zero);
+        }
+        e = e.shr(1);
+        if !e.is_zero() {
+            b = b.mul(&b).rem(modulus).unwrap_or_else(BigIntVal::zero);
+        }
+    }
+    result
+}
+
+/// RSASSA-PKCS1-v1_5 signature over `digest` with the given modulus
+/// size; shared by sign and verify (verify just compares).
+fn rsa_pkcs1_v15_em(algo: &str, data: &[u8], key_bytes: usize) -> Option<Vec<u8>> {
+    let prefix = rsa_digest_info_prefix(algo)?;
+    let digest = hash_bytes(algo, data);
+    let t_len = prefix.len() + digest.len();
+    if key_bytes < t_len + 11 {
+        return None;
+    }
+    let mut em = Vec::with_capacity(key_bytes);
+    em.push(0x00);
+    em.push(0x01);
+    em.resize(key_bytes - t_len - 1, 0xff);
+    em.push(0x00);
+    em.extend_from_slice(prefix);
+    em.extend_from_slice(&digest);
+    Some(em)
+}
+
+/// Canonical lowercase digest name for Node's algorithm aliases
+/// ("SHA-256", "RSA-SHA512", "sha512-256", ...).
+fn normalize_hash_algo(raw: &str) -> Option<String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    let lower = lower.strip_prefix("rsa-").unwrap_or(&lower);
+    let compact = lower.replace('-', "");
+    let canonical = match compact.as_str() {
+        "md5" => "md5",
+        "sha1" => "sha1",
+        "sha224" => "sha224",
+        "sha256" => "sha256",
+        "sha384" => "sha384",
+        "sha512" => "sha512",
+        "sha512224" => "sha512224",
+        "sha512256" => "sha512256",
+        _ => return None,
+    };
+    Some(canonical.to_string())
 }
 
 fn hash_bytes(algo: &str, data: &[u8]) -> Vec<u8> {
@@ -6803,7 +7169,12 @@ fn hash_bytes(algo: &str, data: &[u8]) -> Vec<u8> {
     match algo {
         "md5" => md5_hash(data),
         "sha1" => sha1_hash(data),
+        "sha224" => sha224_hash(data),
         "sha256" => sha256_hash(data),
+        "sha384" => sha384_hash(data),
+        "sha512" => sha512_hash(data),
+        "sha512224" => sha512_224_hash(data),
+        "sha512256" => sha512_256_hash(data),
         _ => Vec::new(),
     }
 }
@@ -7015,6 +7386,13 @@ struct InspectCtx {
     stack: Vec<InspectId>,
     refs: Vec<(InspectId, usize)>,
     indent: usize,
+    depth_limit: usize,
+    break_length: usize,
+    sorted: bool,
+    compact: bool,
+    custom_inspect: bool,
+    max_array_length: usize,
+    in_custom: bool,
 }
 
 impl InspectCtx {
@@ -7023,6 +7401,13 @@ impl InspectCtx {
             stack: Vec::new(),
             refs: Vec::new(),
             indent: 0,
+            depth_limit: INSPECT_DEPTH,
+            break_length: INSPECT_BREAK,
+            sorted: false,
+            compact: true,
+            custom_inspect: true,
+            max_array_length: 100,
+            in_custom: false,
         }
     }
 
@@ -7164,14 +7549,14 @@ fn inspect_pad_end(s: &str, width: usize) -> String {
 }
 
 /// PAH58: Node `isBelowBreakLength` (inspect.js) for the single-line form.
-fn inspect_below_break(output: &[String], start: usize, base: &str) -> bool {
+fn inspect_below_break(output: &[String], start: usize, base: &str, break_len: usize) -> bool {
     let mut total = output.len() + start;
-    if total + output.len() > INSPECT_BREAK {
+    if total + output.len() > break_len {
         return false;
     }
     for o in output {
         total += inspect_width(o);
-        if total > INSPECT_BREAK {
+        if total > break_len {
             return false;
         }
     }
@@ -7185,6 +7570,7 @@ fn group_array_elements(
     indent: usize,
     output: Vec<String>,
     elems: Option<&[Value]>,
+    break_len: usize,
 ) -> Vec<String> {
     let output_length = output.len();
     let mut total_length = 0usize;
@@ -7201,7 +7587,7 @@ fn group_array_elements(
     let actual_max = max_length + separator_space;
     // At least three entries must fit, and the entries must not be wildly
     // different in length (a single long entry among short ones).
-    if actual_max * 3 + indent < INSPECT_BREAK
+    if actual_max * 3 + indent < break_len
         && ((total_length as f64 / actual_max as f64) > 5.0 || max_length <= 6)
     {
         let approx_char_heights = 2.5f64;
@@ -7210,7 +7596,7 @@ fn group_array_elements(
         let columns = (((approx_char_heights * biased_max * output_length as f64).sqrt()
             / biased_max)
             .round() as usize)
-            .min((INSPECT_BREAK - indent) / actual_max)
+            .min((break_len - indent) / actual_max)
             .min(12)
             .min(15);
         if columns <= 1 {
@@ -7281,11 +7667,11 @@ fn inspect_reduce(
 ) -> String {
     let entries = output.len();
     if array_extras && entries > 6 {
-        output = group_array_elements(ctx.indent, output, elems);
+        output = group_array_elements(ctx.indent, output, elems, ctx.break_length);
     }
-    if entries == output.len() {
+    if entries == output.len() && (ctx.compact || entries == 0) {
         let start = output.len() + ctx.indent + braces.0.len() + base.len() + 10;
-        if inspect_below_break(&output, start, base) {
+        if inspect_below_break(&output, start, base, ctx.break_length) {
             let joined = output.join(", ");
             if !joined.contains('\n') {
                 let prefix = if base.is_empty() {
@@ -10325,6 +10711,7 @@ struct StreamState {
     ended: bool,
     ended_emitted: bool,
     dest: Option<Value>,
+    encoding: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -15510,16 +15897,122 @@ impl<'m> DynVm<'m> {
             }
             return Ok(Value::Void);
         }
+        if cl.func == 0xFFFF_FB34 {
+            // Readable.prototype.setEncoding(encoding)
+            let recv = argv.first().cloned().unwrap_or(Value::Void);
+            let enc = argv
+                .get(1)
+                .map(|v| v.to_display())
+                .unwrap_or_else(|| "utf8".to_string());
+            if let Some(k) = Self::obj_key(&recv)
+                && let Some(st) = self.stream_states.get_mut(&k)
+            {
+                st.encoding = Some(enc);
+            }
+            return Ok(recv);
+        }
+        if cl.func == 0xFFFF_FB35 {
+            // Readable.prototype.unpipe([destination])
+            let recv = argv.first().cloned().unwrap_or(Value::Void);
+            if let Some(k) = Self::obj_key(&recv)
+                && let Some(st) = self.stream_states.get_mut(&k)
+            {
+                st.dest = None;
+            }
+            return Ok(recv);
+        }
+        if cl.func == 0xFFFF_FB36 {
+            // Readable.prototype.toArray(): promise of all chunks.
+            let recv = argv.first().cloned().unwrap_or(Value::Void);
+            let Some(k) = Self::obj_key(&recv) else {
+                return Err(self.throw_class_str("TypeError: toArray on non-stream"));
+            };
+            if !self.stream_states.contains_key(&k) {
+                return Err(self.throw_class_str("TypeError: toArray on non-stream"));
+            }
+            let p = self.new_promise();
+            let arr = Self::arr_value(vec![]);
+            let data_cb = Self::fn_with_captures(0xFFFF_FB48, vec![arr.clone()]);
+            let end_cb = Self::fn_with_captures(0xFFFF_FB49, vec![p.clone(), arr.clone()]);
+            self.emitter_push(&recv, ("data".to_string(), data_cb.clone(), data_cb, false));
+            self.emitter_push(&recv, ("end".to_string(), end_cb.clone(), end_cb, true));
+            let (already_done, chunks_empty) = {
+                let st = self.stream_states.get(&k).unwrap();
+                (st.ended && st.ended_emitted, st.chunks.is_empty())
+            };
+            if already_done && chunks_empty {
+                if let Some(pk) = self.promise_key(&p) {
+                    self.resolve_promise(pk, arr);
+                }
+            } else if let Some(st) = self.stream_states.get_mut(&k) {
+                st.flowing = true;
+                st.paused = false;
+                self.microtasks.push_back(Job::StreamPump { key: k });
+            }
+            return Ok(p);
+        }
+        if cl.func == 0xFFFF_FB38 {
+            return Ok(argv.first().cloned().unwrap_or(Value::Void));
+        }
+        if cl.func == 0xFFFF_FB48 {
+            let caps = cl.captures.borrow().clone();
+            if let Some(arr @ Value::Arr(a)) = caps.first() {
+                let chunk = argv.first().cloned().unwrap_or(Value::Void);
+                a.borrow_mut().elems.push(chunk);
+                let _ = arr;
+            }
+            return Ok(Value::Void);
+        }
+        if cl.func == 0xFFFF_FB49 {
+            let caps = cl.captures.borrow().clone();
+            let p = caps.first().cloned().unwrap_or(Value::Void);
+            let arr = caps.get(1).cloned().unwrap_or(Value::Void);
+            if let Some(pk) = self.promise_key(&p) {
+                self.resolve_promise(pk, arr);
+            }
+            return Ok(Value::Void);
+        }
+        if cl.func == 0xFFFF_FB47 {
+            // timers/promises abort listener: captures = [promise,
+            // timer id, signal]. Cancel the timer and reject.
+            let caps = cl.captures.borrow().clone();
+            let p = caps.first().cloned().unwrap_or(Value::Void);
+            let id = caps.get(1).map(to_number_js).unwrap_or(0.0) as u64;
+            let sig = caps.get(2).cloned().unwrap_or(Value::Void);
+            self.timers.retain(|t| t.id != id);
+            let reason = self.field_get_value(&sig, "reason");
+            let err = self.timers_abort_error(reason);
+            if let Some(pk) = self.promise_key(&p) {
+                self.reject_promise(pk, err);
+            }
+            return Ok(Value::Void);
+        }
         if (0xFFFF_FB80..=0xFFFF_FB87).contains(&cl.func) {
             let caps = cl.captures.borrow().clone();
-            let key = caps.first().map(to_number_js).unwrap_or(0.0) as usize;
-            let recv = caps.get(1).cloned().unwrap_or(Value::Void);
+            let (key, recv, args): (usize, Value, Vec<Value>) = if caps.len() >= 2 {
+                let recv = caps.get(1).cloned().unwrap_or(Value::Void);
+                let mut args = argv.to_vec();
+                if args.first().map(|a| dyn_eq(a, &recv)).unwrap_or(false) {
+                    args.remove(0);
+                }
+                (
+                    caps.first().map(to_number_js).unwrap_or(0.0) as usize,
+                    recv,
+                    args,
+                )
+            } else {
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let Some(key) = Self::obj_key(&recv) else {
+                    return Err(self.throw_class_str("TypeError: stream method on non-stream"));
+                };
+                (key, recv.clone(), argv.get(1..).unwrap_or(&[]).to_vec())
+            };
             if !self.stream_states.contains_key(&key) {
                 return Err(self.throw_class_str("TypeError: stream method on non-stream"));
             }
             match cl.func {
                 0xFFFF_FB80 | 0xFFFF_FB81 => {
-                    let chunk = argv.first().cloned().unwrap_or(Value::Void);
+                    let chunk = args.first().cloned().unwrap_or(Value::Void);
                     if matches!(chunk, Value::Null) {
                         if let Some(st) = self.stream_states.get_mut(&key) {
                             st.ended = true;
@@ -15551,6 +16044,7 @@ impl<'m> DynVm<'m> {
                         st.flowing = false;
                         st.paused = true;
                     }
+                    self.set_hidden_field(&recv, "readableFlowing", Value::Bool(false));
                     return Ok(recv);
                 }
                 0xFFFF_FB83 => {
@@ -15558,6 +16052,7 @@ impl<'m> DynVm<'m> {
                         st.flowing = true;
                         st.paused = false;
                     }
+                    self.set_hidden_field(&recv, "readableFlowing", Value::Bool(true));
                     self.microtasks.push_back(Job::StreamPump { key });
                     return Ok(recv);
                 }
@@ -15575,6 +16070,7 @@ impl<'m> DynVm<'m> {
                         st.ended = true;
                         st.flowing = false;
                     }
+                    self.set_hidden_field(&recv, "destroyed", Value::Bool(true));
                     return Ok(recv);
                 }
                 _ => return Ok(Value::Void),
@@ -16287,21 +16783,8 @@ impl<'m> DynVm<'m> {
             }
             0xFFFF_F041 => {
                 let v = argv.first().cloned().unwrap_or(Value::Void);
-                let depth = match argv.get(1) {
-                    Some(Value::Obj { shape, fields }) => {
-                        let names = self.shape_names(shape.get());
-                        match names.iter().position(|n| n == "depth") {
-                            Some(i) => match fields.borrow().get(i) {
-                                Some(Value::Num(n)) => *n as i64,
-                                Some(Value::Null) => 100,
-                                _ => 2,
-                            },
-                            None => 2,
-                        }
-                    }
-                    _ => 2,
-                };
-                return Ok(Value::Str(self.util_inspect_value(&v, depth)));
+                let mut ctx = self.inspect_ctx_from_options(argv.get(1));
+                return Ok(Value::Str(self.inspect_value(&v, &mut ctx, 0, true)));
             }
             0xFFFF_F042..=0xFFFF_F04F | 0xFFFF_FDAC..=0xFFFF_FDBD => {
                 let v = argv.first().cloned().unwrap_or(Value::Void);
@@ -16790,19 +17273,24 @@ impl<'m> DynVm<'m> {
                 let path = argv.first().map(|v| v.to_display()).unwrap_or_default();
                 return match self.fs_stat_value(&path) {
                     Ok(v) => Ok(v),
-                    Err(DynFlow::Error(msg)) => Err(self.throw_class_str(&format!("Error: {msg}"))),
+                    Err(DynFlow::Error(msg)) => Err(DynFlow::Throw(self.fs_make_error(
+                        &msg,
+                        "stat",
+                        Some(&path),
+                    ))),
                     Err(e) => Err(e),
                 };
             }
             0xFFFF_FF5E => {
                 // fs.stat(path, cb) (Batch MJ): callback queued
-                // as a microtask job; error arg is a message string
-                // (Error-object subset, recorded).
+                // as a microtask job with an Error object argument.
                 let path = argv.first().map(|v| v.to_display()).unwrap_or_default();
                 let cb = argv.get(1).cloned().unwrap_or(Value::Void);
                 let (err_v, stat_v) = match self.fs_stat_value(&path) {
                     Ok(v) => (Value::Null, v),
-                    Err(DynFlow::Error(msg)) => (Value::Str(msg), Value::Void),
+                    Err(DynFlow::Error(msg)) => {
+                        (self.fs_make_error(&msg, "stat", Some(&path)), Value::Void)
+                    }
                     Err(e) => return Err(e),
                 };
                 self.microtasks
@@ -16857,10 +17345,11 @@ impl<'m> DynVm<'m> {
                         }
                     }
                     Err(msg) => {
+                        let e = self.fs_make_error(&msg, "open", Some(&path));
                         if promise {
-                            Ok(self.rejected_promise(&msg))
+                            Ok(self.rejected_error_promise(e))
                         } else {
-                            Err(self.throw_class_str(&format!("Error: {msg}")))
+                            Err(DynFlow::Throw(e))
                         }
                     }
                 };
@@ -16891,10 +17380,11 @@ impl<'m> DynVm<'m> {
                         }
                     }
                     Err(msg) => {
+                        let e = self.fs_make_error(&msg, "mkdir", Some(&path));
                         if code == 0xFFFF_F05E {
-                            Ok(self.rejected_promise(&msg))
+                            Ok(self.rejected_error_promise(e))
                         } else {
-                            Err(self.throw_class_str(&format!("Error: {msg}")))
+                            Err(DynFlow::Throw(e))
                         }
                     }
                 };
@@ -16921,10 +17411,11 @@ impl<'m> DynVm<'m> {
                         }
                     }
                     Err(msg) => {
+                        let e = self.fs_make_error(&msg, "scandir", Some(&path));
                         if code == 0xFFFF_F05D {
-                            Ok(self.rejected_promise(&msg))
+                            Ok(self.rejected_error_promise(e))
                         } else {
-                            Err(self.throw_class_str(&format!("Error: {msg}")))
+                            Err(DynFlow::Throw(e))
                         }
                     }
                 };
@@ -16972,10 +17463,16 @@ impl<'m> DynVm<'m> {
                         }
                     }
                     Err(msg) => {
-                        if promise {
-                            Ok(self.rejected_promise(&msg))
+                        let syscall = if code == 0xFFFF_F056 || code == 0xFFFF_F060 {
+                            "unlink"
                         } else {
-                            Err(self.throw_class_str(&format!("Error: {msg}")))
+                            "rm"
+                        };
+                        let e = self.fs_make_error(&msg, syscall, Some(&path));
+                        if promise {
+                            Ok(self.rejected_error_promise(e))
+                        } else {
+                            Err(DynFlow::Throw(e))
                         }
                     }
                 };
@@ -16997,19 +17494,23 @@ impl<'m> DynVm<'m> {
                     Some(h) => h.stat(&path).is_ok() || h.read_file(&path).is_ok(),
                     None => false,
                 };
-                if promise {
-                    return if ok {
+                if ok {
+                    return if promise {
                         Ok(self.resolved_promise(Value::Void))
                     } else {
-                        Ok(self.rejected_promise(&format!("no such file or directory: {path}")))
+                        Ok(Value::Void)
                     };
                 }
-                if ok {
-                    return Ok(Value::Void);
-                }
-                return Err(
-                    self.throw_class_str(&format!("Error: no such file or directory: {path}"))
+                let e = self.fs_make_error(
+                    &format!("no such file or directory: {path}"),
+                    "access",
+                    Some(&path),
                 );
+                return if promise {
+                    Ok(self.rejected_error_promise(e))
+                } else {
+                    Err(DynFlow::Throw(e))
+                };
             }
             0xFFFF_F062 | 0xFFFF_F063 | 0xFFFF_F064 | 0xFFFF_F066 => {
                 // renameSync / copyFileSync / promises.rename / copyFile
@@ -17045,10 +17546,16 @@ impl<'m> DynVm<'m> {
                         }
                     }
                     Err(msg) => {
-                        if promise {
-                            Ok(self.rejected_promise(&msg))
+                        let syscall = if code == 0xFFFF_F062 || code == 0xFFFF_F064 {
+                            "rename"
                         } else {
-                            Err(self.throw_class_str(&format!("Error: {msg}")))
+                            "copyfile"
+                        };
+                        let e = self.fs_make_error(&msg, syscall, Some(&from));
+                        if promise {
+                            Ok(self.rejected_error_promise(e))
+                        } else {
+                            Err(DynFlow::Throw(e))
                         }
                     }
                 };
@@ -17067,7 +17574,11 @@ impl<'m> DynVm<'m> {
                 };
                 return match res {
                     Ok(v) => Ok(self.resolved_promise(v)),
-                    Err(msg) => Ok(self.rejected_promise(&msg)),
+                    Err(msg) => {
+                        let syscall = if code == 0xFFFF_F05A { "open" } else { "stat" };
+                        let e = self.fs_make_error(&msg, syscall, Some(&path));
+                        Ok(self.rejected_error_promise(e))
+                    }
                 };
             }
             0xFFFF_F065 => {
@@ -17079,7 +17590,10 @@ impl<'m> DynVm<'m> {
                 let res = self.fs_read_result(&path, None);
                 let bytes = match res {
                     Ok(v) => Self::byte_bytes(&v).unwrap_or_default(),
-                    Err(msg) => return Err(self.throw_class_str(&format!("Error: {msg}"))),
+                    Err(msg) => {
+                        let e = self.fs_make_error(&msg, "open", Some(&path));
+                        return Err(DynFlow::Throw(e));
+                    }
                 };
                 let chunk = self.make_buffer(&bytes);
                 let inst = self.new_stream(0xFFFF_FFE0);
@@ -17155,10 +17669,11 @@ impl<'m> DynVm<'m> {
                 };
                 if !exists {
                     let msg = format!("realpath {path}: no such file or directory");
+                    let e = self.fs_make_error(&msg, "lstat", Some(&path));
                     return if promise {
-                        Ok(self.rejected_promise(&msg))
+                        Ok(self.rejected_error_promise(e))
                     } else {
-                        Err(self.throw_class_str(&format!("Error: {msg}")))
+                        Err(DynFlow::Throw(e))
                     };
                 }
                 let abs = if path.starts_with('/') {
@@ -17215,10 +17730,11 @@ impl<'m> DynVm<'m> {
                         }
                     }
                     Err(msg) => {
+                        let e = self.fs_make_error(&msg, "rmdir", Some(&path));
                         if promise {
-                            Ok(self.rejected_promise(&msg))
+                            Ok(self.rejected_error_promise(e))
                         } else {
-                            Err(self.throw_class_str(&format!("Error: {msg}")))
+                            Err(DynFlow::Throw(e))
                         }
                     }
                 };
@@ -19037,6 +19553,7 @@ impl<'m> DynVm<'m> {
                 if let Some(st) = self.stream_states.get_mut(&k) {
                     st.ended = true;
                 }
+                self.set_hidden_field(&recv, "writableEnded", Value::Bool(true));
                 self.microtasks.push_back(Job::StreamPump { key: k });
                 return Ok(recv);
             }
@@ -19320,12 +19837,14 @@ impl<'m> DynVm<'m> {
             0xFFFF_FFB0 => {
                 // crypto.createHash(algo)
                 let algo = match argv.first() {
-                    Some(Value::Str(s)) => s.to_lowercase(),
+                    Some(Value::Str(s)) => match normalize_hash_algo(s) {
+                        Some(a) => a,
+                        None => {
+                            return Err(self.throw_class_str("Error: Digest method not supported"));
+                        }
+                    },
                     _ => return Err(self.throw_class_str("TypeError: algorithm must be a string")),
                 };
-                if !matches!(algo.as_str(), "md5" | "sha1" | "sha256") {
-                    return Err(self.throw_class_str("Error: Digest method not supported"));
-                }
                 let proto = self.hash_proto();
                 let inst = self.empty_obj();
                 self.set_proto_link(&inst, proto);
@@ -19378,12 +19897,16 @@ impl<'m> DynVm<'m> {
                 // crypto.createHmac(algorithm, key): reuses the hash
                 // state machine with an "hmac:algo:keyhex" state tag.
                 let algo = match argv.first() {
-                    Some(Value::Str(s)) => s.to_lowercase(),
+                    Some(Value::Str(s)) => match normalize_hash_algo(s) {
+                        Some(a) => a,
+                        None => {
+                            return Err(
+                                self.throw_class_str("TypeError: Digest method not supported")
+                            );
+                        }
+                    },
                     _ => return Err(self.throw_class_str("TypeError: algorithm must be a string")),
                 };
-                if !matches!(algo.as_str(), "md5" | "sha1" | "sha256") {
-                    return Err(self.throw_class_str("TypeError: Digest method not supported"));
-                }
                 let key = match argv.get(1) {
                     Some(Value::Str(s)) => s.clone().into_bytes(),
                     Some(v @ Value::Arr(_)) => match Self::byte_bytes(v) {
@@ -19394,6 +19917,16 @@ impl<'m> DynVm<'m> {
                             ));
                         }
                     },
+                    Some(v @ Value::Obj { .. }) if self.is_key_object(v) => {
+                        match self.key_object_secret_bytes(v) {
+                            Some(b) => b,
+                            None => {
+                                return Err(self.throw_class_str(
+                                    "TypeError: key must be a string, Buffer, TypedArray, DataView, or KeyObject",
+                                ));
+                            }
+                        }
+                    }
                     Some(Value::Obj { .. }) => {
                         return Err(self.throw_class_str(
                             "TypeError: key must be a string, Buffer, TypedArray, DataView, or KeyObject",
@@ -19524,12 +20057,16 @@ impl<'m> DynVm<'m> {
             0xFFFF_FB04 => {
                 // crypto.hash(algorithm, data[, outputEncoding])
                 let algo = match argv.first() {
-                    Some(Value::Str(s)) => s.to_lowercase(),
+                    Some(Value::Str(s)) => match normalize_hash_algo(s) {
+                        Some(a) => a,
+                        None => {
+                            return Err(
+                                self.throw_class_str("TypeError: Digest method not supported")
+                            );
+                        }
+                    },
                     _ => return Err(self.throw_class_str("TypeError: algorithm must be a string")),
                 };
-                if !matches!(algo.as_str(), "md5" | "sha1" | "sha256") {
-                    return Err(self.throw_class_str("TypeError: Digest method not supported"));
-                }
                 let data = match argv.get(1) {
                     Some(Value::Str(s)) => s.clone().into_bytes(),
                     Some(v @ Value::Arr(_)) => match Self::byte_bytes(v) {
@@ -19599,6 +20136,346 @@ impl<'m> DynVm<'m> {
                 }
                 return Ok(Value::Num(value));
             }
+            0xFFFF_FB06 => {
+                // crypto.createSecretKey(key[, encoding])
+                let key_v = argv.first().cloned().unwrap_or(Value::Void);
+                let bytes = match &key_v {
+                    Value::Str(s) => {
+                        let enc = argv
+                            .get(1)
+                            .map(|v| v.to_display())
+                            .unwrap_or_else(|| "utf8".to_string());
+                        encode_bytes(s, &enc).map_err(|e| self.throw_class_str(&e))?
+                    }
+                    Value::Arr(_) => Self::byte_bytes(&key_v).ok_or_else(|| {
+                        self.throw_class_str(
+                            "TypeError: The \"key\" argument must be a string, Buffer, TypedArray, DataView, or KeyObject",
+                        )
+                    })?,
+                    _ => {
+                        return Err(self.throw_class_str(
+                            "TypeError: The \"key\" argument must be a string, Buffer, TypedArray, DataView, or KeyObject",
+                        ));
+                    }
+                };
+                let inst = self.new_key_object("secret");
+                self.set_hidden_field(&inst, "symmetricKeySize", Value::Num(bytes.len() as f64));
+                let buf = self.make_buffer(&bytes);
+                self.set_hidden_field(&inst, "__anagama_key_bytes", buf);
+                return Ok(inst);
+            }
+            0xFFFF_FB07 => {
+                return Err(self.throw_class_str("TypeError: Illegal constructor"));
+            }
+            0xFFFF_FB08 => {
+                // keyObject.export([options])
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                if !self.is_key_object(&recv) {
+                    return Err(self.throw_class_str(
+                        "TypeError: KeyObject.prototype.export called on invalid receiver",
+                    ));
+                }
+                let format = match argv.get(1) {
+                    Some(Value::Obj { shape, fields }) => {
+                        let names = self.shape_names(shape.get());
+                        names.iter().position(|n| n == "format").and_then(|i| {
+                            match fields.borrow().get(i) {
+                                Some(Value::Str(s)) => Some(s.clone()),
+                                _ => None,
+                            }
+                        })
+                    }
+                    _ => None,
+                };
+                let ty = self.key_object_type(&recv);
+                if ty == "secret" {
+                    let Some(bytes) = self.key_object_secret_bytes(&recv) else {
+                        return Err(self.throw_class_str("TypeError: Invalid secret key"));
+                    };
+                    if format.as_deref() == Some("jwk") {
+                        let o = self.empty_obj();
+                        let _ = self.dyn_field_set(&o, "kty", Value::Str("oct".to_string()));
+                        let _ = self.dyn_field_set(
+                            &o,
+                            "k",
+                            Value::Str(base64_encode_opts(&bytes, true, true)),
+                        );
+                        return Ok(o);
+                    }
+                    return Ok(self.make_buffer(&bytes));
+                }
+                if format.as_deref() != Some("jwk") {
+                    return Err(self.throw_class_str(
+                        "TypeError: The \"options.type\" argument must be of type string",
+                    ));
+                }
+                let o = self.empty_obj();
+                let members: &[&str] = if ty == "private" {
+                    &["kty", "n", "e", "d", "p", "q", "dp", "dq", "qi"]
+                } else {
+                    &["kty", "n", "e"]
+                };
+                for member in members {
+                    let val = if *member == "kty" {
+                        Some("RSA".to_string())
+                    } else {
+                        self.key_object_jwk_member(&recv, member)
+                    };
+                    if let Some(val) = val {
+                        let _ = self.dyn_field_set(&o, member, Value::Str(val));
+                    }
+                }
+                return Ok(o);
+            }
+            0xFFFF_FB09 => {
+                // keyObject.equals(otherKeyObject)
+                let a = argv.first().cloned().unwrap_or(Value::Void);
+                let b = argv.get(1).cloned().unwrap_or(Value::Void);
+                if !self.is_key_object(&a) || !self.is_key_object(&b) {
+                    return Err(self.throw_class_str(
+                        "TypeError: The \"otherKeyObject\" argument must be an instance of KeyObject",
+                    ));
+                }
+                let (ta, tb) = (self.key_object_type(&a), self.key_object_type(&b));
+                if ta != tb {
+                    return Ok(Value::Bool(false));
+                }
+                if ta == "secret" {
+                    return Ok(Value::Bool(
+                        self.key_object_secret_bytes(&a) == self.key_object_secret_bytes(&b),
+                    ));
+                }
+                for member in ["n", "e", "d", "p", "q", "dp", "dq", "qi"] {
+                    if self.key_object_jwk_member(&a, member)
+                        != self.key_object_jwk_member(&b, member)
+                    {
+                        return Ok(Value::Bool(false));
+                    }
+                }
+                return Ok(Value::Bool(true));
+            }
+            0xFFFF_FB0A | 0xFFFF_FB0B => {
+                // createPrivateKey / createPublicKey from a JWK object.
+                let is_private = code == 0xFFFF_FB0A;
+                let input = argv.first().cloned().unwrap_or(Value::Void);
+                let has_key_field = !matches!(self.field_get_value(&input, "key"), Value::Void);
+                let jwk_v = if has_key_field {
+                    self.field_get_value(&input, "key")
+                } else {
+                    input
+                };
+                let jwk_v = match jwk_v {
+                    Value::Str(s) => anagama_interp::parse_json(&s)
+                        .ok()
+                        .map(|j| self.dyn_json_to_value(&j))
+                        .unwrap_or(Value::Void),
+                    other => other,
+                };
+                if !matches!(jwk_v, Value::Obj { .. }) {
+                    return Err(
+                        self.throw_class_str("TypeError: The \"key\" argument must be an object")
+                    );
+                }
+                let get = |this: &Self, name: &str| -> Option<String> {
+                    match this.field_get_value(&jwk_v, name) {
+                        Value::Str(s) => Some(s),
+                        _ => None,
+                    }
+                };
+                if get(self, "kty").as_deref() != Some("RSA") {
+                    return Err(self.throw_class_str("TypeError: Invalid key type"));
+                }
+                let Some(n) = get(self, "n") else {
+                    return Err(self.throw_class_str("TypeError: Invalid RSA key"));
+                };
+                let Some(e) = get(self, "e") else {
+                    return Err(self.throw_class_str("TypeError: Invalid RSA key"));
+                };
+                let d = get(self, "d");
+                if is_private && d.is_none() {
+                    return Err(self.throw_class_str("TypeError: Invalid RSA key"));
+                }
+                let inst = self.new_key_object(if is_private { "private" } else { "public" });
+                self.set_hidden_field(&inst, "asymmetricKeyType", Value::Str("rsa".to_string()));
+                self.set_key_object_jwk(&inst, "n", &n);
+                self.set_key_object_jwk(&inst, "e", &e);
+                if is_private {
+                    for member in ["d", "p", "q", "dp", "dq", "qi"] {
+                        if let Some(v) = get(self, member) {
+                            self.set_key_object_jwk(&inst, member, &v);
+                        }
+                    }
+                }
+                return Ok(inst);
+            }
+            0xFFFF_FB0C => {
+                // crypto.sign(algorithm, data, key[, callback])
+                let algo = match argv.first() {
+                    Some(Value::Str(s)) => match normalize_hash_algo(s) {
+                        Some(a) => a,
+                        None => {
+                            return Err(
+                                self.throw_class_str("TypeError: Digest method not supported")
+                            );
+                        }
+                    },
+                    _ => return Err(self.throw_class_str("TypeError: algorithm must be a string")),
+                };
+                let data = self.crypto_data_bytes(argv.get(1))?;
+                let key = argv.get(2).cloned().unwrap_or(Value::Void);
+                let sig = self.rsa_sign_data(&algo, &data, &key)?;
+                let buf = self.make_buffer(&sig);
+                if let Some(cb) = argv.get(3).cloned() {
+                    if !matches!(cb, Value::Fn(_)) {
+                        return Err(self.throw_class_str(
+                            "TypeError: The \"callback\" argument must be of type function",
+                        ));
+                    }
+                    self.microtasks
+                        .push_back(Job::Call(cb, vec![Value::Null, buf]));
+                    return Ok(Value::Void);
+                }
+                return Ok(buf);
+            }
+            0xFFFF_FB0D => {
+                // crypto.verify(algorithm, data, key, signature)
+                let algo = match argv.first() {
+                    Some(Value::Str(s)) => match normalize_hash_algo(s) {
+                        Some(a) => a,
+                        None => {
+                            return Err(
+                                self.throw_class_str("TypeError: Digest method not supported")
+                            );
+                        }
+                    },
+                    _ => return Err(self.throw_class_str("TypeError: algorithm must be a string")),
+                };
+                let data = self.crypto_data_bytes(argv.get(1))?;
+                let key = argv.get(2).cloned().unwrap_or(Value::Void);
+                let sig_v = argv.get(3).cloned().unwrap_or(Value::Void);
+                let Some(sig) = Self::byte_bytes(&sig_v) else {
+                    return Err(self.throw_class_str(
+                        "TypeError: The \"signature\" argument must be an instance of Buffer, TypedArray, or DataView",
+                    ));
+                };
+                return Ok(Value::Bool(self.rsa_verify_data(&algo, &data, &key, &sig)?));
+            }
+            0xFFFF_FB0E | 0xFFFF_FB0F => {
+                // crypto.createSign / createVerify
+                let algo = match argv.first() {
+                    Some(Value::Str(s)) => match normalize_hash_algo(s) {
+                        Some(a) => a,
+                        None => {
+                            return Err(
+                                self.throw_class_str("TypeError: Digest method not supported")
+                            );
+                        }
+                    },
+                    _ => return Err(self.throw_class_str("TypeError: algorithm must be a string")),
+                };
+                let proto = if code == 0xFFFF_FB0E {
+                    self.sign_proto()
+                } else {
+                    self.verify_proto()
+                };
+                let inst = self.empty_obj();
+                self.set_proto_link(&inst, proto);
+                self.set_hidden_field(&inst, "__anagama_sign_algo", Value::Str(algo));
+                let buf = self.make_buffer(&[]);
+                self.set_hidden_field(&inst, "__anagama_sign_data", buf);
+                return Ok(inst);
+            }
+            0xFFFF_FB11 => {
+                // crypto.getHashes()
+                return Ok(Self::arr_value(
+                    [
+                        "md5",
+                        "sha1",
+                        "sha224",
+                        "sha256",
+                        "sha384",
+                        "sha512",
+                        "sha512-224",
+                        "sha512-256",
+                    ]
+                    .iter()
+                    .map(|s| Value::Str((*s).to_string()))
+                    .collect(),
+                ));
+            }
+            0xFFFF_FB13 | 0xFFFF_FB15 => {
+                // Sign/Verify.update(data[, inputEncoding])
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let bytes = match argv.get(1) {
+                    Some(Value::Str(s)) => {
+                        let enc = argv
+                            .get(2)
+                            .map(|v| v.to_display())
+                            .unwrap_or_else(|| "utf8".to_string());
+                        encode_bytes(s, &enc).map_err(|e| self.throw_class_str(&e))?
+                    }
+                    Some(v @ Value::Arr(_)) => Self::byte_bytes(v).unwrap_or_default(),
+                    _ => Vec::new(),
+                };
+                let prev = self.field_get_value(&recv, "__anagama_sign_data");
+                let mut all = Self::byte_bytes(&prev).unwrap_or_default();
+                all.extend_from_slice(&bytes);
+                let buf = self.make_buffer(&all);
+                self.set_hidden_field(&recv, "__anagama_sign_data", buf);
+                return Ok(recv);
+            }
+            0xFFFF_FB14 => {
+                // sign.sign(privateKey[, outputEncoding])
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let key = argv.get(1).cloned().unwrap_or(Value::Void);
+                let algo = match self.field_get_value(&recv, "__anagama_sign_algo") {
+                    Value::Str(s) => s,
+                    _ => return Err(self.throw_class_str("TypeError: Invalid Sign state")),
+                };
+                let data = Self::byte_bytes(&self.field_get_value(&recv, "__anagama_sign_data"))
+                    .unwrap_or_default();
+                let sig = self.rsa_sign_data(&algo, &data, &key)?;
+                return match argv.get(2) {
+                    Some(Value::Str(enc)) => Ok(Value::Str(
+                        decode_bytes(&sig, enc).map_err(|e| self.throw_class_str(&e))?,
+                    )),
+                    _ => Ok(self.make_buffer(&sig)),
+                };
+            }
+            0xFFFF_FB16 => {
+                // verify.verify(object, signature[, signatureEncoding])
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let key = argv.get(1).cloned().unwrap_or(Value::Void);
+                let algo = match self.field_get_value(&recv, "__anagama_sign_algo") {
+                    Value::Str(s) => s,
+                    _ => return Err(self.throw_class_str("TypeError: Invalid Verify state")),
+                };
+                let data = Self::byte_bytes(&self.field_get_value(&recv, "__anagama_sign_data"))
+                    .unwrap_or_default();
+                let sig = match argv.get(2) {
+                    Some(Value::Str(s)) => {
+                        let enc = argv
+                            .get(3)
+                            .map(|v| v.to_display())
+                            .unwrap_or_else(|| "hex".to_string());
+                        encode_bytes(s, &enc).map_err(|e| self.throw_class_str(&e))?
+                    }
+                    Some(v @ Value::Arr(_)) => Self::byte_bytes(v).unwrap_or_default(),
+                    _ => {
+                        return Err(self.throw_class_str(
+                            "TypeError: The \"signature\" argument must be an instance of Buffer, TypedArray, or DataView",
+                        ));
+                    }
+                };
+                return Ok(Value::Bool(self.rsa_verify_data(&algo, &data, &key, &sig)?));
+            }
+            0xFFFF_FB17 => {
+                // KeyObject.from(key): only webcrypto CryptoKey inputs
+                // are accepted by Node (unsupported here).
+                return Err(self.throw_class_str(
+                    "TypeError: The \"key\" argument must be an instance of CryptoKey",
+                ));
+            }
             0xFFFF_FFC1 => {
                 // fs.readFileSync(path[, encoding]) — Buffer or string.
                 let path = match argv.first() {
@@ -19609,7 +20486,16 @@ impl<'m> DynVm<'m> {
                 let res = self.fs_read_result(&path, enc.as_deref());
                 return match res {
                     Ok(v) => Ok(v),
-                    Err(msg) => Err(self.throw_class_str(&format!("Error: {msg}"))),
+                    Err(msg) => {
+                        let is_dir_err = msg.to_ascii_lowercase().contains("is a directory")
+                            || msg.contains("os error 21");
+                        let e = if is_dir_err {
+                            self.fs_make_error(&msg, "read", None)
+                        } else {
+                            self.fs_make_error(&msg, "open", Some(&path))
+                        };
+                        Err(DynFlow::Throw(e))
+                    }
                 };
             }
             0xFFFF_FFC2 => {
@@ -22029,12 +22915,34 @@ impl<'m> DynVm<'m> {
                     delay as i64
                 };
                 let value = argv.get(1).cloned().unwrap_or(Value::Void);
-                let p = self.timer_promise(delay_ms, false, value);
+                let signal = match argv.get(2) {
+                    Some(o @ Value::Obj { .. }) => {
+                        let s = self.field_get_value(o, "signal");
+                        if matches!(s, Value::Void | Value::Null) {
+                            None
+                        } else {
+                            Some(s)
+                        }
+                    }
+                    _ => None,
+                };
+                let p = self.timer_promise_signal(delay_ms, false, value, signal);
                 return Ok(p);
             }
             0xFFFF_FDAB => {
                 let value = argv.first().cloned().unwrap_or(Value::Void);
-                let p = self.timer_promise(0, true, value);
+                let signal = match argv.get(1) {
+                    Some(o @ Value::Obj { .. }) => {
+                        let s = self.field_get_value(o, "signal");
+                        if matches!(s, Value::Void | Value::Null) {
+                            None
+                        } else {
+                            Some(s)
+                        }
+                    }
+                    _ => None,
+                };
+                let p = self.timer_promise_signal(0, true, value, signal);
                 return Ok(p);
             }
             _ => {}
@@ -25110,7 +26018,29 @@ impl<'m> DynVm<'m> {
         let _ = self.dyn_field_set(&m, "format", Self::sentinel_fn(0xFFFF_FF97));
         let _ = self.dyn_field_set(&m, "formatWithOptions", Self::sentinel_fn(0xFFFF_FB12));
         let _ = self.dyn_field_set(&m, "isDeepStrictEqual", Self::sentinel_fn(0xFFFF_FB10));
-        let _ = self.dyn_field_set(&m, "inspect", Self::sentinel_fn(0xFFFF_F041));
+        let custom = self.inspect_custom_symbol();
+        let inspect_val = Self::sentinel_fn(0xFFFF_F041);
+        let _ = self.dyn_field_set(&inspect_val, "custom", custom);
+        self.closure_cache0.insert(0xFFFF_FB5E, inspect_val.clone());
+        let defaults = self.empty_obj();
+        for (name, val) in [
+            ("showHidden", Value::Bool(false)),
+            ("depth", Value::Num(2.0)),
+            ("colors", Value::Bool(false)),
+            ("customInspect", Value::Bool(true)),
+            ("showProxy", Value::Bool(false)),
+            ("maxArrayLength", Value::Num(100.0)),
+            ("maxStringLength", Value::Num(10000.0)),
+            ("breakLength", Value::Num(80.0)),
+            ("compact", Value::Num(3.0)),
+            ("sorted", Value::Bool(false)),
+            ("getters", Value::Bool(false)),
+            ("numericSeparator", Value::Bool(false)),
+        ] {
+            let _ = self.dyn_field_set(&defaults, name, val);
+        }
+        let _ = self.dyn_field_set(&inspect_val, "defaultOptions", defaults);
+        let _ = self.dyn_field_set(&m, "inspect", inspect_val);
         let _ = self.dyn_field_set(&m, "deprecate", Self::sentinel_fn(0xFFFF_FDA0));
         let _ = self.dyn_field_set(&m, "isArray", Self::sentinel_fn(0xFFFF_FB20));
         let types = self.empty_obj();
@@ -25263,6 +26193,7 @@ impl<'m> DynVm<'m> {
                         st.flowing = true;
                         st.paused = false;
                     }
+                    self.set_hidden_field(&recv, "readableFlowing", Value::Bool(true));
                     self.microtasks.push_back(Job::StreamPump { key });
                 }
                 Ok(recv)
@@ -26327,11 +27258,9 @@ impl<'m> DynVm<'m> {
             _ => unreachable!(),
         };
         let proto = self.ensure_proto(&cl);
-        for (name, mcode) in [
-            ("read", 0xFFFF_FFE7u32),
-            ("pipe", 0xFFFF_FFE8),
-            ("write", 0xFFFF_FFE9),
-            ("end", 0xFFFF_FFEA),
+        let readable = matches!(code, 0xFFFF_FFE0 | 0xFFFF_FFE2 | 0xFFFF_FFE3 | 0xFFFF_FFE5);
+        let writable = matches!(code, 0xFFFF_FFE1 | 0xFFFF_FFE2 | 0xFFFF_FFE3 | 0xFFFF_FFE5);
+        let mut methods: Vec<(&str, u32)> = vec![
             ("on", 0xFFFF_FF62),
             ("addListener", 0xFFFF_FF62),
             ("once", 0xFFFF_FF63),
@@ -26342,7 +27271,37 @@ impl<'m> DynVm<'m> {
             ("listenerCount", 0xFFFF_FF67),
             ("listeners", 0xFFFF_FF68),
             ("eventNames", 0xFFFF_F040),
-        ] {
+            ("setMaxListeners", 0xFFFF_FD90),
+            ("getMaxListeners", 0xFFFF_FD91),
+            ("prependListener", 0xFFFF_FD92),
+            ("prependOnceListener", 0xFFFF_FD93),
+            ("rawListeners", 0xFFFF_FD94),
+            ("destroy", 0xFFFF_FB85),
+        ];
+        if readable {
+            methods.extend([
+                ("read", 0xFFFF_FFE7u32),
+                ("pipe", 0xFFFF_FFE8),
+                ("push", 0xFFFF_FB80),
+                ("unshift", 0xFFFF_FB81),
+                ("pause", 0xFFFF_FB82),
+                ("resume", 0xFFFF_FB83),
+                ("isPaused", 0xFFFF_FB84),
+                ("setEncoding", 0xFFFF_FB34),
+                ("unpipe", 0xFFFF_FB35),
+                ("toArray", 0xFFFF_FB36),
+            ]);
+        }
+        if writable {
+            methods.extend([
+                ("write", 0xFFFF_FFE9u32),
+                ("end", 0xFFFF_FFEA),
+                ("cork", 0xFFFF_FB86),
+                ("uncork", 0xFFFF_FB87),
+                ("setDefaultEncoding", 0xFFFF_FB38),
+            ]);
+        }
+        for (name, mcode) in methods {
             let _ = self.dyn_field_set(&proto, name, Self::sentinel_fn(mcode));
         }
         self.closure_cache0
@@ -26367,9 +27326,23 @@ impl<'m> DynVm<'m> {
                     ended: false,
                     ended_emitted: false,
                     dest: None,
+                    encoding: None,
                 },
             );
             self.stream_install_methods(&inst, k);
+            let readable = matches!(code, 0xFFFF_FFE0 | 0xFFFF_FFE2 | 0xFFFF_FFE3 | 0xFFFF_FFE5);
+            let writable = matches!(code, 0xFFFF_FFE1 | 0xFFFF_FFE2 | 0xFFFF_FFE3 | 0xFFFF_FFE5);
+            if readable {
+                self.set_hidden_field(&inst, "readable", Value::Bool(true));
+                self.set_hidden_field(&inst, "readableEnded", Value::Bool(false));
+                self.set_hidden_field(&inst, "readableFlowing", Value::Null);
+            }
+            if writable {
+                self.set_hidden_field(&inst, "writable", Value::Bool(true));
+                self.set_hidden_field(&inst, "writableEnded", Value::Bool(false));
+                self.set_hidden_field(&inst, "writableFinished", Value::Bool(false));
+            }
+            self.set_hidden_field(&inst, "destroyed", Value::Bool(false));
             self.side_ops_since_prune += 1;
         }
         inst
@@ -26406,11 +27379,17 @@ impl<'m> DynVm<'m> {
             ("PassThrough", 0xFFFF_FFE3),
             ("Duplex", 0xFFFF_FFE5),
         ] {
-            let ctor = Self::sentinel_fn(code);
-            self.closure_cache0.insert(code, ctor.clone());
+            self.stream_proto(code);
+            let ctor = self
+                .closure_cache0
+                .get(&code)
+                .cloned()
+                .unwrap_or_else(|| Self::sentinel_fn(code));
             let _ = self.dyn_field_set(&m, name, ctor);
         }
         let readable = self.closure_cache0.get(&0xFFFF_FFE0).unwrap().clone();
+        let readable_proto = self.stream_proto(0xFFFF_FFE0);
+        let _ = self.dyn_field_set(&readable_proto, "from", Self::sentinel_fn(0xFFFF_FFE6));
         let _ = self.dyn_field_set(&readable, "from", Self::sentinel_fn(0xFFFF_FFE6));
         let _ = self.dyn_field_set(&m, "Stream", readable);
         let _ = self.dyn_field_set(&m, "pipeline", Self::sentinel_fn(0xFFFF_F050));
@@ -26467,6 +27446,22 @@ impl<'m> DynVm<'m> {
         let _ = self.dyn_field_set(&m, "randomInt", Self::sentinel_fn(0xFFFF_FB05));
         let _ = self.dyn_field_set(&m, "randomUUID", Self::sentinel_fn(0xFFFF_FFA6));
         let _ = self.dyn_field_set(&m, "getRandomValues", Self::sentinel_fn(0xFFFF_FFDD));
+        let _ = self.dyn_field_set(&m, "createSecretKey", Self::sentinel_fn(0xFFFF_FB06));
+        let _ = self.dyn_field_set(&m, "createPrivateKey", Self::sentinel_fn(0xFFFF_FB0A));
+        let _ = self.dyn_field_set(&m, "createPublicKey", Self::sentinel_fn(0xFFFF_FB0B));
+        let _ = self.dyn_field_set(&m, "sign", Self::sentinel_fn(0xFFFF_FB0C));
+        let _ = self.dyn_field_set(&m, "verify", Self::sentinel_fn(0xFFFF_FB0D));
+        let _ = self.dyn_field_set(&m, "createSign", Self::sentinel_fn(0xFFFF_FB0E));
+        let _ = self.dyn_field_set(&m, "createVerify", Self::sentinel_fn(0xFFFF_FB0F));
+        let _ = self.dyn_field_set(&m, "getHashes", Self::sentinel_fn(0xFFFF_FB11));
+        let _ = self.key_object_proto();
+        let key_object = self
+            .closure_cache0
+            .get(&0xFFFF_FB07)
+            .cloned()
+            .unwrap_or(Value::Void);
+        let _ = self.dyn_field_set(&key_object, "from", Self::sentinel_fn(0xFFFF_FB17));
+        let _ = self.dyn_field_set(&m, "KeyObject", key_object);
         self.closure_cache0.insert(0xFFFF_FF18, m.clone());
         m
     }
@@ -26481,6 +27476,225 @@ impl<'m> DynVm<'m> {
         let _ = self.dyn_field_set(&m, "digest", Self::sentinel_fn(0xFFFF_FFB2));
         self.closure_cache0.insert(0xFFFF_FFB3, m.clone());
         m
+    }
+
+    /// KeyObject prototype (export/equals sentinels). KeyObject
+    /// instances are created by `createSecretKey`/`createPrivateKey`/
+    /// `createPublicKey`; the constructor itself is not user-callable.
+    fn key_object_proto(&mut self) -> Value {
+        const KEY: u32 = 0xFFFF_FB07 ^ 0x1111_1111;
+        if let Some(v) = self.closure_cache0.get(&KEY) {
+            return v.clone();
+        }
+        let ctor = Self::sentinel_fn(0xFFFF_FB07);
+        self.closure_cache0.insert(0xFFFF_FB07, ctor.clone());
+        let cl = match &ctor {
+            Value::Fn(cl) => cl.clone(),
+            _ => unreachable!(),
+        };
+        let proto = self.ensure_proto(&cl);
+        for (name, code) in [("export", 0xFFFF_FB08u32), ("equals", 0xFFFF_FB09)] {
+            let _ = self.dyn_field_set(&proto, name, Self::sentinel_fn(code));
+        }
+        self.closure_cache0.insert(KEY, proto.clone());
+        proto
+    }
+
+    fn new_key_object(&mut self, kind: &str) -> Value {
+        let proto = self.key_object_proto();
+        let inst = self.empty_obj();
+        self.set_proto_link(&inst, proto);
+        self.set_hidden_field(&inst, "__anagama_keyobject", Value::Str(kind.to_string()));
+        self.set_hidden_field(&inst, "type", Value::Str(kind.to_string()));
+        inst
+    }
+
+    fn is_key_object(&self, v: &Value) -> bool {
+        matches!(
+            self.field_get_value(v, "__anagama_keyobject"),
+            Value::Str(_)
+        )
+    }
+
+    fn key_object_type(&self, v: &Value) -> String {
+        match self.field_get_value(v, "__anagama_keyobject") {
+            Value::Str(s) => s,
+            _ => String::new(),
+        }
+    }
+
+    fn key_object_secret_bytes(&self, v: &Value) -> Option<Vec<u8>> {
+        if self.key_object_type(v) != "secret" {
+            return None;
+        }
+        let b = self.field_get_value(v, "__anagama_key_bytes");
+        Self::byte_bytes(&b)
+    }
+
+    fn key_object_jwk_member(&self, v: &Value, member: &str) -> Option<String> {
+        match self.field_get_value(v, &format!("__anagama_jwk_{member}")) {
+            Value::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    fn set_key_object_jwk(&mut self, obj: &Value, member: &str, value: &str) {
+        self.set_hidden_field(
+            obj,
+            &format!("__anagama_jwk_{member}"),
+            Value::Str(value.to_string()),
+        );
+    }
+
+    fn rsa_sign_data(&mut self, algo: &str, data: &[u8], key: &Value) -> Result<Vec<u8>, DynFlow> {
+        if !self.is_key_object(key) {
+            return Err(self.throw_class_str(
+                "TypeError: The \"key\" argument must be an instance of KeyObject",
+            ));
+        }
+        let ty = self.key_object_type(key);
+        if ty != "private" {
+            return Err(self.throw_class_str(&format!(
+                "TypeError: Invalid key object type {ty}, expected private"
+            )));
+        }
+        let (Some(n_s), Some(d_s)) = (
+            self.key_object_jwk_member(key, "n"),
+            self.key_object_jwk_member(key, "d"),
+        ) else {
+            return Err(self.throw_class_str("TypeError: Invalid RSA key"));
+        };
+        let n_bytes = base64_decode(&n_s).map_err(|e| self.throw_class_str(&e))?;
+        let d_bytes = base64_decode(&d_s).map_err(|e| self.throw_class_str(&e))?;
+        let em = rsa_pkcs1_v15_em(algo, data, n_bytes.len())
+            .ok_or_else(|| self.throw_class_str("Error: Data too large for key size"))?;
+        let n = bi_from_be_bytes(&n_bytes);
+        let d = bi_from_be_bytes(&d_bytes);
+        let m = bi_from_be_bytes(&em);
+        let s = bi_mod_pow(&m, &d, &n);
+        Ok(bi_to_be_bytes(&s, n_bytes.len()))
+    }
+
+    fn rsa_verify_data(
+        &mut self,
+        algo: &str,
+        data: &[u8],
+        key: &Value,
+        sig: &[u8],
+    ) -> Result<bool, DynFlow> {
+        if !self.is_key_object(key) {
+            return Err(self.throw_class_str(
+                "TypeError: The \"key\" argument must be an instance of KeyObject",
+            ));
+        }
+        let ty = self.key_object_type(key);
+        if !matches!(ty.as_str(), "public" | "private") {
+            return Err(self.throw_class_str(&format!(
+                "TypeError: Invalid key object type {ty}, expected public"
+            )));
+        }
+        let (Some(n_s), Some(e_s)) = (
+            self.key_object_jwk_member(key, "n"),
+            self.key_object_jwk_member(key, "e"),
+        ) else {
+            return Err(self.throw_class_str("TypeError: Invalid RSA key"));
+        };
+        let n_bytes = base64_decode(&n_s).map_err(|e| self.throw_class_str(&e))?;
+        let e_bytes = base64_decode(&e_s).map_err(|e| self.throw_class_str(&e))?;
+        let Some(em) = rsa_pkcs1_v15_em(algo, data, n_bytes.len()) else {
+            return Ok(false);
+        };
+        if sig.len() != n_bytes.len() {
+            return Ok(false);
+        }
+        let n = bi_from_be_bytes(&n_bytes);
+        let e = bi_from_be_bytes(&e_bytes);
+        let s = bi_from_be_bytes(sig);
+        let m = bi_mod_pow(&s, &e, &n);
+        let got = bi_to_be_bytes(&m, n_bytes.len());
+        Ok(got == em)
+    }
+
+    fn sign_proto(&mut self) -> Value {
+        const KEY: u32 = 0xFFFF_FB0E ^ 0x1111_1111;
+        if let Some(v) = self.closure_cache0.get(&KEY) {
+            return v.clone();
+        }
+        let m = self.empty_obj();
+        let _ = self.dyn_field_set(&m, "update", Self::sentinel_fn(0xFFFF_FB13));
+        let _ = self.dyn_field_set(&m, "sign", Self::sentinel_fn(0xFFFF_FB14));
+        self.closure_cache0.insert(KEY, m.clone());
+        m
+    }
+
+    fn verify_proto(&mut self) -> Value {
+        const KEY: u32 = 0xFFFF_FB0F ^ 0x1111_1111;
+        if let Some(v) = self.closure_cache0.get(&KEY) {
+            return v.clone();
+        }
+        let m = self.empty_obj();
+        let _ = self.dyn_field_set(&m, "update", Self::sentinel_fn(0xFFFF_FB15));
+        let _ = self.dyn_field_set(&m, "verify", Self::sentinel_fn(0xFFFF_FB16));
+        self.closure_cache0.insert(KEY, m.clone());
+        m
+    }
+
+    /// Build an fs error object carrying Node's `.code`/`.syscall`/
+    /// `.path` metadata, classified from the host's OS error text.
+    fn fs_make_error(&mut self, msg: &str, syscall: &str, path: Option<&str>) -> Value {
+        let lower = msg.to_ascii_lowercase();
+        let (code, errno) = if lower.contains("no such file") || lower.contains("(os error 2)") {
+            ("ENOENT", -2i64)
+        } else if lower.contains("file exists") || lower.contains("(os error 17)") {
+            ("EEXIST", -17)
+        } else if lower.contains("not a directory") || lower.contains("(os error 20)") {
+            ("ENOTDIR", -20)
+        } else if lower.contains("is a directory") || lower.contains("(os error 21)") {
+            ("EISDIR", -21)
+        } else if lower.contains("directory not empty") || lower.contains("(os error 39)") {
+            ("ENOTEMPTY", -39)
+        } else if lower.contains("capability denied") || lower.contains("(os error 13)") {
+            ("EACCES", -13)
+        } else if lower.contains("operation not permitted") || lower.contains("(os error 1)") {
+            ("EPERM", -1)
+        } else if lower.contains("invalid argument") || lower.contains("(os error 22)") {
+            ("EINVAL", -22)
+        } else if lower.contains("no space left") || lower.contains("(os error 28)") {
+            ("ENOSPC", -28)
+        } else {
+            ("EIO", -5)
+        };
+        let text = format!("{code}: {msg}");
+        let e = self.make_error(0xFFFF_FF90, &[Value::Str(text)]);
+        self.set_hidden_field(&e, "code", Value::Str(code.to_string()));
+        self.set_hidden_field(&e, "errno", Value::Num(errno as f64));
+        self.set_hidden_field(&e, "syscall", Value::Str(syscall.to_string()));
+        if let Some(p) = path {
+            self.set_hidden_field(&e, "path", Value::Str(p.to_string()));
+        }
+        e
+    }
+
+    fn rejected_error_promise(&mut self, err: Value) -> Value {
+        let p = self.new_promise();
+        if let Some(k) = self.promise_key(&p) {
+            self.reject_promise(k, err);
+        }
+        p
+    }
+
+    fn crypto_data_bytes(&mut self, v: Option<&Value>) -> Result<Vec<u8>, DynFlow> {
+        match v {
+            Some(Value::Str(s)) => encode_bytes(s, "utf8").map_err(|e| self.throw_class_str(&e)),
+            Some(v @ Value::Arr(_)) => Self::byte_bytes(v).ok_or_else(|| {
+                self.throw_class_str(
+                    "TypeError: data must be a string, Buffer, TypedArray, or DataView",
+                )
+            }),
+            _ => Err(self.throw_class_str(
+                "TypeError: data must be a string, Buffer, TypedArray, or DataView",
+            )),
+        }
     }
 
     /// Q13 fs: encoding option (string or {encoding}) subset.
@@ -26844,8 +28058,37 @@ impl<'m> DynVm<'m> {
         }
     }
 
-    fn timer_promise(&mut self, delay_ms: i64, immediate: bool, value: Value) -> Value {
+    fn timers_abort_error(&mut self, reason: Value) -> Value {
+        let e = self.make_error(
+            0xFFFF_FF90,
+            &[Value::Str("The operation was aborted".to_string())],
+        );
+        self.set_hidden_field(&e, "name", Value::Str("AbortError".to_string()));
+        self.set_hidden_field(&e, "code", Value::Str("ABORT_ERR".to_string()));
+        if !matches!(reason, Value::Void | Value::Null) {
+            self.set_hidden_field(&e, "cause", reason);
+        }
+        e
+    }
+
+    fn timer_promise_signal(
+        &mut self,
+        delay_ms: i64,
+        immediate: bool,
+        value: Value,
+        signal: Option<Value>,
+    ) -> Value {
         let p = self.new_promise();
+        if let Some(sig) = &signal
+            && truthy(&self.field_get_value(sig, "aborted"))
+        {
+            let reason = self.field_get_value(sig, "reason");
+            let err = self.timers_abort_error(reason);
+            if let Some(pk) = self.promise_key(&p) {
+                self.reject_promise(pk, err);
+            }
+            return p;
+        }
         let resolve = Self::fn_with_captures(0xFFFF_FFC9, vec![p.clone()]);
         let id = self.next_timer_id;
         self.next_timer_id += 1;
@@ -26867,6 +28110,20 @@ impl<'m> DynVm<'m> {
             args: vec![value],
             immediate,
         });
+        if let Some(sig) = signal {
+            let listener = Self::fn_with_captures(
+                0xFFFF_FB47,
+                vec![p.clone(), Value::Num(id as f64), sig.clone()],
+            );
+            let list = self.field_get_value(&sig, "__anagama_abort_listeners");
+            if let Value::Arr(a) = list {
+                a.borrow_mut().elems.push(Self::arr_value(vec![
+                    Value::Str("abort".to_string()),
+                    listener,
+                    Value::Bool(true),
+                ]));
+            }
+        }
         p
     }
 
@@ -29538,8 +30795,18 @@ impl<'m> DynVm<'m> {
             )
         ) || matches!(
             code,
-            0xFFFF_FF0A | 0xFFFF_FEC0 | 0xFFFF_FEC3 | 0xFFFF_FED1 | 0xFFFF_FED2 | 0xFFFF_FD10
-                ..=0xFFFF_FD17 | 0xFFFF_FD1A | 0xFFFF_FD1B | 0xFFFF_FD58
+            0xFFFF_FF0A
+                | 0xFFFF_FEC0
+                | 0xFFFF_FEC3
+                | 0xFFFF_FED1
+                | 0xFFFF_FED2
+                | 0xFFFF_FD10..=0xFFFF_FD17
+                | 0xFFFF_FD1A
+                | 0xFFFF_FD1B
+                | 0xFFFF_FD58
+                | 0xFFFF_FFE0..=0xFFFF_FFE3
+                | 0xFFFF_FFE5
+                | 0xFFFF_FB07
         )
     }
 
@@ -30319,7 +31586,7 @@ impl<'m> DynVm<'m> {
     /// bracket spacing, depth default 2 and special-value forms for the
     /// shapes common packages log. Non-compact line wrapping beyond 72
     /// columns is not modeled.
-    fn util_inspect_value(&self, v: &Value, depth: i64) -> String {
+    fn util_inspect_value(&mut self, v: &Value, depth: i64) -> String {
         if let Some(desc) = symbol_desc(v) {
             return format!("Symbol({desc})");
         }
@@ -30434,18 +31701,18 @@ impl<'m> DynVm<'m> {
                     return format!("Set({}) {{ {} }}", entries.len(), parts.join(", "));
                 }
                 if let Some(id) = self.promise_key(v) {
-                    let inner = self
+                    let st = self
                         .promises
                         .get(&id)
-                        .map(|st| match st.status {
-                            0 => "<pending>".to_string(),
-                            1 => self.util_inspect_value(&st.value, depth - 1),
-                            _ => format!(
-                                "<rejected> {}",
-                                self.util_inspect_value(&st.value, depth - 1)
-                            ),
-                        })
-                        .unwrap_or_else(|| "<pending>".to_string());
+                        .map(|st| (st.status, st.value.clone()));
+                    let inner = match st {
+                        Some((0, _)) => "<pending>".to_string(),
+                        Some((1, val)) => self.util_inspect_value(&val, depth - 1),
+                        Some((_, val)) => {
+                            format!("<rejected> {}", self.util_inspect_value(&val, depth - 1))
+                        }
+                        None => "<pending>".to_string(),
+                    };
                     return format!("Promise {{ {inner} }}");
                 }
                 let mut parts: Vec<String> = Vec::new();
@@ -30990,16 +32257,177 @@ impl<'m> DynVm<'m> {
     /// breakLength-80 line wrapping. Recorded subset: no extra
     /// named/symbol array properties, no RegExp/Error/Promise tags, no
     /// getter invocation, and `ObjRt` keeps its `[object Object]` form.
-    fn print_display(&self, v: &Value) -> String {
+    fn print_display(&mut self, v: &Value) -> String {
         let mut ctx = InspectCtx::new();
         self.inspect_value(v, &mut ctx, 0, false)
     }
 
+    /// `util.inspect.custom` — the global registry symbol
+    /// `Symbol.for('nodejs.util.inspect.custom')`.
+    fn inspect_custom_symbol(&mut self) -> Value {
+        if let Some(v) = self.symbol_registry.get("nodejs.util.inspect.custom") {
+            return v.clone();
+        }
+        let s = make_symbol_value("nodejs.util.inspect.custom");
+        self.symbol_registry
+            .insert("nodejs.util.inspect.custom".to_string(), s.clone());
+        s
+    }
+
+    fn inspect_custom_fn(&mut self, v: &Value) -> Option<Value> {
+        let sym = self.inspect_custom_symbol();
+        let key = symbol_key(&sym)?;
+        let f = match v {
+            Value::Obj { .. } => self.field_get_value(v, &key),
+            Value::Arr(a) => a
+                .borrow()
+                .prop(&key)
+                .unwrap_or_else(|| self.proto_lookup(v, &key, 0)),
+            Value::Fn(cl) => cl
+                .props
+                .borrow()
+                .iter()
+                .find(|(n, _)| *n == key)
+                .map(|(_, x)| x.clone())
+                .unwrap_or_else(|| self.proto_lookup(v, &key, 0)),
+            Value::Cell(c) => {
+                let inner = c.borrow().clone();
+                return self.inspect_custom_fn(&inner);
+            }
+            _ => Value::Void,
+        };
+        matches!(f, Value::Fn(_)).then_some(f)
+    }
+
+    fn inspect_options_object(&mut self, ctx: &InspectCtx) -> Value {
+        let o = self.empty_obj();
+        let _ = self.dyn_field_set(&o, "showHidden", Value::Bool(false));
+        let _ = self.dyn_field_set(&o, "depth", Value::Num(ctx.depth_limit as f64));
+        let _ = self.dyn_field_set(&o, "colors", Value::Bool(false));
+        let _ = self.dyn_field_set(&o, "customInspect", Value::Bool(ctx.custom_inspect));
+        let _ = self.dyn_field_set(&o, "showProxy", Value::Bool(false));
+        let _ = self.dyn_field_set(
+            &o,
+            "maxArrayLength",
+            Value::Num(ctx.max_array_length as f64),
+        );
+        let _ = self.dyn_field_set(&o, "maxStringLength", Value::Num(10000.0));
+        let _ = self.dyn_field_set(&o, "breakLength", Value::Num(ctx.break_length as f64));
+        let _ = self.dyn_field_set(
+            &o,
+            "compact",
+            Value::Num(if ctx.compact { 3.0 } else { 0.0 }),
+        );
+        let _ = self.dyn_field_set(&o, "sorted", Value::Bool(ctx.sorted));
+        let _ = self.dyn_field_set(&o, "getters", Value::Bool(false));
+        let _ = self.dyn_field_set(&o, "numericSeparator", Value::Bool(false));
+        o
+    }
+
+    fn try_custom_inspect(
+        &mut self,
+        v: &Value,
+        ctx: &mut InspectCtx,
+        depth: usize,
+    ) -> Option<String> {
+        if !ctx.custom_inspect || ctx.in_custom || depth > ctx.depth_limit {
+            return None;
+        }
+        if !matches!(
+            v,
+            Value::Obj { .. } | Value::Arr(_) | Value::Fn(_) | Value::Cell(_)
+        ) {
+            return None;
+        }
+        let f = self.inspect_custom_fn(v)?;
+        let opts = self.inspect_options_object(ctx);
+        let inspect_fn = self
+            .closure_cache0
+            .get(&0xFFFF_FB5E)
+            .cloned()
+            .unwrap_or_else(|| Self::sentinel_fn(0xFFFF_F041));
+        let remaining = ctx.depth_limit.saturating_sub(depth) as f64;
+        match self.call_fn_value(&f, &[Value::Num(remaining), opts, inspect_fn]) {
+            Ok(Value::Str(s)) => Some(s),
+            Ok(rv) => {
+                ctx.in_custom = true;
+                let out = self.inspect_value(&rv, ctx, depth, true);
+                ctx.in_custom = false;
+                Some(out)
+            }
+            Err(_) => None,
+        }
+    }
+
+    fn apply_inspect_options(&self, ctx: &mut InspectCtx, o: &Value) {
+        if !matches!(o, Value::Obj { .. }) {
+            return;
+        }
+        let num = |name: &str| -> Option<f64> {
+            match self.field_get_value(o, name) {
+                Value::Num(n) => Some(n),
+                _ => None,
+            }
+        };
+        let boolean = |name: &str| -> Option<bool> {
+            match self.field_get_value(o, name) {
+                Value::Bool(b) => Some(b),
+                _ => None,
+            }
+        };
+        match self.field_get_value(o, "depth") {
+            Value::Null => ctx.depth_limit = 100,
+            Value::Num(n) => ctx.depth_limit = if n < 0.0 { 0 } else { n as usize },
+            _ => {}
+        }
+        if let Some(b) = num("breakLength") {
+            ctx.break_length = b.max(1.0) as usize;
+        }
+        if let Some(b) = boolean("sorted") {
+            ctx.sorted = b;
+        }
+        if let Some(b) = boolean("customInspect") {
+            ctx.custom_inspect = b;
+        }
+        match self.field_get_value(o, "compact") {
+            Value::Bool(b) => ctx.compact = b,
+            Value::Num(n) => ctx.compact = n > 0.0,
+            _ => {}
+        }
+        match self.field_get_value(o, "maxArrayLength") {
+            Value::Null => ctx.max_array_length = usize::MAX,
+            Value::Num(n) if n >= 0.0 => ctx.max_array_length = n as usize,
+            _ => {}
+        }
+    }
+
+    fn inspect_ctx_from_options(&self, opts: Option<&Value>) -> InspectCtx {
+        let mut ctx = InspectCtx::new();
+        if let Some(util) = self.closure_cache0.get(&0xFFFF_FF14) {
+            let insp = self.field_get_value(util, "inspect");
+            let def = self.field_get_value(&insp, "defaultOptions");
+            self.apply_inspect_options(&mut ctx, &def);
+        }
+        if let Some(o) = opts {
+            self.apply_inspect_options(&mut ctx, o);
+        }
+        ctx
+    }
+
     /// PAH57: one inspect pass. `nested` is false only for the
     /// console.log argument itself, which is where a string prints raw.
-    fn inspect_value(&self, v: &Value, ctx: &mut InspectCtx, depth: usize, nested: bool) -> String {
+    fn inspect_value(
+        &mut self,
+        v: &Value,
+        ctx: &mut InspectCtx,
+        depth: usize,
+        nested: bool,
+    ) -> String {
         if let Some(desc) = symbol_desc(v) {
             return format!("Symbol({desc})");
+        }
+        if let Some(s) = self.try_custom_inspect(v, ctx, depth) {
+            return s;
         }
         match v {
             Value::Str(s) => {
@@ -31079,7 +32507,7 @@ impl<'m> DynVm<'m> {
     /// `Uint8Array(n) [ ... ]` and `<Buffer xx ...>` byte views, with
     /// Node's column grouping and circular markers.
     fn inspect_array(
-        &self,
+        &mut self,
         a: &Rc<RefCell<anagama_interp::ArrVal>>,
         ctx: &mut InspectCtx,
         depth: usize,
@@ -31126,7 +32554,7 @@ impl<'m> DynVm<'m> {
         } else if is_buf {
             Self::inspect_buffer(&elems)
         } else if let Some(tag) = &ta_tag {
-            if depth > INSPECT_DEPTH {
+            if depth > ctx.depth_limit {
                 format!("[{tag}]")
             } else if elems.is_empty() {
                 format!("{tag}(0) []")
@@ -31142,7 +32570,7 @@ impl<'m> DynVm<'m> {
                 inspect_reduce(ctx, parts, "", (&braces.0, &braces.1), true, None)
             }
         } else if is_u8 {
-            if depth > INSPECT_DEPTH {
+            if depth > ctx.depth_limit {
                 "[Uint8Array]".to_string()
             } else if elems.is_empty() {
                 "Uint8Array(0) []".to_string()
@@ -31157,7 +32585,7 @@ impl<'m> DynVm<'m> {
                 let braces = (format!("Uint8Array({}) [", elems.len()), "]".to_string());
                 inspect_reduce(ctx, parts, "", (&braces.0, &braces.1), true, None)
             }
-        } else if depth > INSPECT_DEPTH {
+        } else if depth > ctx.depth_limit {
             "[Array]".to_string()
         } else if elems.is_empty() {
             // PAH60: an empty array can still carry named/symbol props.
@@ -31172,11 +32600,13 @@ impl<'m> DynVm<'m> {
             let saved = ctx.indent;
             ctx.indent += 2;
             let mut parts = Vec::new();
+            let total_len = elems.len();
+            let shown_len = total_len.min(ctx.max_array_length);
             let mut i = 0;
-            while i < elems.len() {
+            while i < shown_len {
                 if matches!(elems[i], Value::Hole) {
                     let start = i;
-                    while i < elems.len() && matches!(elems[i], Value::Hole) {
+                    while i < shown_len && matches!(elems[i], Value::Hole) {
                         i += 1;
                     }
                     let n = i - start;
@@ -31189,6 +32619,13 @@ impl<'m> DynVm<'m> {
                 }
                 parts.push(self.inspect_value(&elems[i], ctx, depth + 1, true));
                 i += 1;
+            }
+            if total_len > shown_len {
+                let rem = total_len - shown_len;
+                parts.push(format!(
+                    "... {rem} more item{}",
+                    if rem == 1 { "" } else { "s" }
+                ));
             }
             // PAH60: extra named/symbol properties follow the elements
             // (strings in insertion order, then symbols), like Node.
@@ -31213,14 +32650,14 @@ impl<'m> DynVm<'m> {
     /// only when `regex`) are omitted; symbol keys render as
     /// `Symbol(desc): value` after the string keys, matching Node.
     fn inspect_array_extras(
-        &self,
+        &mut self,
         v: &Value,
         props: &[(String, Value)],
         ctx: &mut InspectCtx,
         depth: usize,
         regex: bool,
     ) -> Vec<String> {
-        let mut strings = Vec::new();
+        let mut strings: Vec<(String, String)> = Vec::new();
         let mut symbols = Vec::new();
         for (name, val) in props {
             if name.starts_with("__anagama_") || (regex && name == "lastIndex") {
@@ -31238,14 +32675,21 @@ impl<'m> DynVm<'m> {
             if !self.prop_attrs_of(v, name).enumerable {
                 continue;
             }
-            strings.push(format!(
-                "{}: {}",
-                inspect_key(name),
-                self.inspect_value(val, ctx, depth + 1, true)
+            strings.push((
+                name.clone(),
+                format!(
+                    "{}: {}",
+                    inspect_key(name),
+                    self.inspect_value(val, ctx, depth + 1, true)
+                ),
             ));
         }
-        strings.extend(symbols);
-        strings
+        if ctx.sorted {
+            strings.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+        let mut out: Vec<String> = strings.into_iter().map(|(_, s)| s).collect();
+        out.extend(symbols);
+        out
     }
 
     /// PAH58: Buffer inspect (`<Buffer 01 02>`): the first 50 bytes in
@@ -31271,7 +32715,7 @@ impl<'m> DynVm<'m> {
     /// PAH58: object inspect, tracking circular references around the
     /// special (Date/wrapper/Map/Set) and ordinary forms.
     fn inspect_object(
-        &self,
+        &mut self,
         v: &Value,
         shape: u32,
         fields: &Rc<RefCell<Vec<Value>>>,
@@ -31290,7 +32734,7 @@ impl<'m> DynVm<'m> {
     }
 
     fn inspect_object_body(
-        &self,
+        &mut self,
         v: &Value,
         shape: u32,
         fields: &Rc<RefCell<Vec<Value>>>,
@@ -31331,7 +32775,7 @@ impl<'m> DynVm<'m> {
             return self.inspect_with_extras(v, &names, &vals, ctx, depth, base, &consumed);
         }
         if let Some(i) = names.iter().position(|n| n == "__anagama_map_id") {
-            if depth > INSPECT_DEPTH {
+            if depth > ctx.depth_limit {
                 return "[Map]".to_string();
             }
             let id = match vals.get(i) {
@@ -31359,7 +32803,7 @@ impl<'m> DynVm<'m> {
             return inspect_reduce(ctx, parts, "", (&braces, "}"), false, None);
         }
         if let Some(i) = names.iter().position(|n| n == "__anagama_set_id") {
-            if depth > INSPECT_DEPTH {
+            if depth > ctx.depth_limit {
                 return "[Set]".to_string();
             }
             let id = match vals.get(i) {
@@ -31383,7 +32827,7 @@ impl<'m> DynVm<'m> {
         if let Some(key) = self.promise_key(v) {
             // Node keeps `Promise { ... }` (collapsing to `[Promise]`
             // past the depth budget) and shows the settled value.
-            if depth > INSPECT_DEPTH {
+            if depth > ctx.depth_limit {
                 return "[Promise]".to_string();
             }
             let (status, val) = match self.promises.get(&key) {
@@ -31448,7 +32892,7 @@ impl<'m> DynVm<'m> {
             }
             return inspect_reduce(ctx, parts, &head, ("{", "}"), false, None);
         }
-        if depth > INSPECT_DEPTH {
+        if depth > ctx.depth_limit {
             if self.chain_reaches_null_proto(v) {
                 // Node never collapses an empty container.
                 if names.is_empty() {
@@ -31489,7 +32933,7 @@ impl<'m> DynVm<'m> {
     /// enumerable properties, laid out like Node.
     #[allow(clippy::too_many_arguments)]
     fn inspect_with_extras(
-        &self,
+        &mut self,
         v: &Value,
         names: &[String],
         vals: &[Value],
@@ -31512,7 +32956,7 @@ impl<'m> DynVm<'m> {
     /// strings, then symbols) with accessor fields shown as Node's
     /// `[Getter]` / `[Getter/Setter]` / `[Setter]` labels.
     fn inspect_object_parts(
-        &self,
+        &mut self,
         v: &Value,
         names: &[String],
         vals: &[Value],
@@ -31521,7 +32965,7 @@ impl<'m> DynVm<'m> {
         consumed: &[usize],
     ) -> Vec<String> {
         let mut indices: Vec<(u32, String)> = Vec::new();
-        let mut strings: Vec<String> = Vec::new();
+        let mut strings: Vec<(String, String)> = Vec::new();
         let mut symbols: Vec<String> = Vec::new();
         for (i, name) in names.iter().enumerate() {
             // Internal slots (Date/Map/Set/Boxed/...) are not JS-visible
@@ -31559,12 +33003,15 @@ impl<'m> DynVm<'m> {
             let entry = format!("{}: {}", inspect_key(name), rendered);
             match inspect_array_index(name) {
                 Some(n) => indices.push((n, entry)),
-                None => strings.push(entry),
+                None => strings.push((name.clone(), entry)),
             }
         }
         indices.sort_by_key(|(n, _)| *n);
+        if ctx.sorted {
+            strings.sort_by(|a, b| a.0.cmp(&b.0));
+        }
         let mut parts: Vec<String> = indices.into_iter().map(|(_, s)| s).collect();
-        parts.extend(strings);
+        parts.extend(strings.into_iter().map(|(_, s)| s));
         parts.extend(symbols);
         parts
     }
@@ -34071,6 +35518,13 @@ impl<'m> DynVm<'m> {
                 || (0xFFFF_FEB8..=0xFFFF_FEBA).contains(&cl.func)
                 || cl.func == 0xFFFF_FE21
                 || matches!(cl.func, 0xFFFF_FED7 | 0xFFFF_FED8 | 0xFFFF_FEDE)
+                || matches!(cl.func, 0xFFFF_FB08 | 0xFFFF_FB09)
+                || (0xFFFF_FB13..=0xFFFF_FB16).contains(&cl.func)
+                || matches!(
+                    cl.func,
+                    0xFFFF_FB34 | 0xFFFF_FB35 | 0xFFFF_FB36 | 0xFFFF_FB38
+                )
+                || (0xFFFF_FB80..=0xFFFF_FB87).contains(&cl.func)
                 || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
                 || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF1F | 0xFFFF_FF5F | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FFE7..=0xFFFF_FFEA | 0xFFFF_FFED..=0xFFFF_FFFC | 0xFFFF_FFCB..=0xFFFF_FFCD | 0xFFFF_FE43..=0xFFFF_FE44 | 0xFFFF_FE48..=0xFFFF_FE4B | 0xFFFF_FE4D..=0xFFFF_FE51 | 0xFFFF_FE55 | 0xFFFF_FE75 | 0xFFFF_FE77 | 0xFFFF_FE37 | 0xFFFF_FE79..=0xFFFF_FE7B)
                 || (0xFFFF_FE60..=0xFFFF_FE6F).contains(&cl.func)
@@ -34092,7 +35546,12 @@ impl<'m> DynVm<'m> {
                         | 0xFFFF_FE42
                         | 0xFFFF_FD40
                         | 0xFFFF_FD41
+                        | 0xFFFF_FB34
+                        | 0xFFFF_FB35
+                        | 0xFFFF_FB36
+                        | 0xFFFF_FB38
                 ) || (0xFFFF_FECD..=0xFFFF_FED0).contains(&cl.func)
+                    || (0xFFFF_FB80..=0xFFFF_FB87).contains(&cl.func)
                 {
                     self.dispatch_sentinel(cl, &a2)
                 } else {
@@ -34131,6 +35590,7 @@ impl<'m> DynVm<'m> {
         };
         if matches!(cl.func, 0xFFFF_FE30 | 0xFFFF_FE0F)
             || matches!(cl.func, 0xFFFF_FBA0 | 0xFFFF_FBA1)
+            || (0xFFFF_FB47..=0xFFFF_FB49).contains(&cl.func)
             || (0xFFFF_FB80..=0xFFFF_FB87).contains(&cl.func)
             || (0xFFFF_FB90..=0xFFFF_FB94).contains(&cl.func)
         {
@@ -40191,7 +41651,7 @@ impl<'m> DynVm<'m> {
             Job::StreamPump { key } => {
                 // One chunk per job (Batch GR subset): emit data
                 // locally, forward to dest.write, requeue.
-                let (chunk, dest, flowing, ended, obj) = {
+                let (chunk, dest, flowing, ended, obj, encoding) = {
                     let Some(st) = self.stream_states.get_mut(&key) else {
                         return Ok(());
                     };
@@ -40199,11 +41659,25 @@ impl<'m> DynVm<'m> {
                         return Ok(());
                     }
                     let chunk = st.chunks.pop_front();
-                    (chunk, st.dest.clone(), st.flowing, st.ended, st.obj.clone())
+                    (
+                        chunk,
+                        st.dest.clone(),
+                        st.flowing,
+                        st.ended,
+                        st.obj.clone(),
+                        st.encoding.clone(),
+                    )
                 };
                 let _ = flowing;
                 match chunk {
-                    Some(c) => {
+                    Some(mut c) => {
+                        if let Some(enc) = encoding
+                            && let Some(bytes) = Self::byte_bytes(&c)
+                        {
+                            c = Value::Str(
+                                decode_bytes(&bytes, &enc).unwrap_or_else(|_| String::new()),
+                            );
+                        }
                         // local 'data' listeners
                         self.emit_local(&obj, "data", std::slice::from_ref(&c))?;
                         if let Some(d) = dest {
@@ -40240,13 +41714,33 @@ impl<'m> DynVm<'m> {
                                     .unwrap_or(0xFFFF_FFE0);
                                 match kind {
                                     0xFFFF_FFE1 => {
+                                        self.set_hidden_field(
+                                            &obj,
+                                            "writableFinished",
+                                            Value::Bool(true),
+                                        );
                                         self.emit_local(&obj, "finish", &[])?;
                                     }
                                     0xFFFF_FFE2 | 0xFFFF_FFE3 | 0xFFFF_FFE5 => {
+                                        self.set_hidden_field(
+                                            &obj,
+                                            "readableEnded",
+                                            Value::Bool(true),
+                                        );
                                         self.emit_local(&obj, "end", &[])?;
+                                        self.set_hidden_field(
+                                            &obj,
+                                            "writableFinished",
+                                            Value::Bool(true),
+                                        );
                                         self.emit_local(&obj, "finish", &[])?;
                                     }
                                     _ => {
+                                        self.set_hidden_field(
+                                            &obj,
+                                            "readableEnded",
+                                            Value::Bool(true),
+                                        );
                                         self.emit_local(&obj, "end", &[])?;
                                     }
                                 }
@@ -46273,6 +47767,18 @@ impl<'m> DynVm<'m> {
                         stack.push(inst);
                         continue;
                     }
+                    if cl.func == 0xFFFF_FB07 {
+                        unwind(
+                            &mut handlers,
+                            &mut stack,
+                            &mut pc,
+                            self.make_error(
+                                0xFFFF_FF91,
+                                &[Value::Str("Illegal constructor".to_string())],
+                            ),
+                        )?;
+                        continue;
+                    }
                     if cl.func == 0xFFFF_FFE7 {
                         // new fs.ReadStream(): readable placeholder.
                         let inst = self.new_stream(0xFFFF_FFE0);
@@ -46703,6 +48209,13 @@ impl<'m> DynVm<'m> {
                             || cl.func == 0xFFFF_FF72
                             || cl.func == 0xFFFF_FF0B
                             || (0xFFFF_FFE7..=0xFFFF_FFEA).contains(&cl.func)
+                            || matches!(cl.func, 0xFFFF_FB08 | 0xFFFF_FB09)
+                            || (0xFFFF_FB13..=0xFFFF_FB16).contains(&cl.func)
+                            || matches!(
+                                cl.func,
+                                0xFFFF_FB34 | 0xFFFF_FB35 | 0xFFFF_FB36 | 0xFFFF_FB38
+                            )
+                            || (0xFFFF_FB80..=0xFFFF_FB87).contains(&cl.func)
                             || (0xFFFF_FFED..=0xFFFF_FFFC).contains(&cl.func)
                             || matches!(cl.func, 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
                             || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func)
@@ -46726,7 +48239,12 @@ impl<'m> DynVm<'m> {
                                     | 0xFFFF_FE42
                                     | 0xFFFF_FD40
                                     | 0xFFFF_FD41
+                                    | 0xFFFF_FB34
+                                    | 0xFFFF_FB35
+                                    | 0xFFFF_FB36
+                                    | 0xFFFF_FB38
                             ) || (0xFFFF_FECD..=0xFFFF_FED0).contains(&cl.func)
+                                || (0xFFFF_FB80..=0xFFFF_FB87).contains(&cl.func)
                             {
                                 self.dispatch_sentinel(cl, &a2)
                             } else {
@@ -46905,7 +48423,12 @@ impl<'m> DynVm<'m> {
                                     | 0xFFFF_FE42
                                     | 0xFFFF_FD40
                                     | 0xFFFF_FD41
+                                    | 0xFFFF_FB34
+                                    | 0xFFFF_FB35
+                                    | 0xFFFF_FB36
+                                    | 0xFFFF_FB38
                             ) || (0xFFFF_FECD..=0xFFFF_FED0).contains(&cl.func)
+                                || (0xFFFF_FB80..=0xFFFF_FB87).contains(&cl.func)
                             {
                                 self.dispatch_sentinel(cl, &a2)
                             } else {
