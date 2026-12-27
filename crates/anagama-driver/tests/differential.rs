@@ -2156,16 +2156,27 @@ fn d1_globals_tiers_match_node() {
             );
         }
     }
-    // Null|Num globals remain an explicit Err on D1, never a wrong value.
+    // Null|Num globals now use the pair-backed NullNum union.
     let file = dir.join("nullnum.js");
-    std::fs::write(&file, "let g = null;\ng = 5;\nconsole.log(g);\n").unwrap();
+    std::fs::write(
+        &file,
+        "let g = null;\ng = 5;\nconsole.log(g);\nconsole.log(typeof g);\n",
+    )
+    .unwrap();
+    let d1 = run_tier(&file, "d1");
+    let d0 = run_tier(&file, "d0");
+    assert_eq!(d1, "5\nnumber\n");
+    assert_eq!(d1, d0);
+    // A mixed global family with no shared marker still Errs.
+    let file = dir.join("nullstr.js");
+    std::fs::write(&file, "let g = null;\ng = \"x\";\nconsole.log(g);\n").unwrap();
     let out = Command::new(bin)
         .args(["run", file.to_str().unwrap(), "--tier", "d1"])
         .output()
         .unwrap();
     assert!(!out.status.success());
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("global 0 kind conflict"),
+        String::from_utf8_lossy(&out.stderr).contains("kind conflict"),
         "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
@@ -4298,6 +4309,94 @@ rc(true); rc(false);
                 d1,
                 String::from_utf8_lossy(&out.stdout),
                 "wave5 case {i}: d1 vs node"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn d1_residual_wave6_unions_returns_json_arrcall_match_node() {
+    // Residual D1 wave 6: Str|Bool, RegExp|Str and Null|Num capture/call
+    // families, PhiBool function returns, JSON.stringify of every
+    // checked-get element kind (OOB -> undefined), and ArrCall methods
+    // on checked-get array results. D1 must agree with D0 and Node.
+    let bin = env!("CARGO_BIN_EXE_anagama");
+    let dir = std::env::temp_dir().join(format!("anagama-d1-wave6-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sources = [
+        r#"function mk(v) { return () => { console.log(v); console.log(typeof v); console.log(v === "s"); console.log(v === true); console.log(!v); }; }
+mk("s")(); mk(true)(); mk("ab")(); mk(false)();
+function mk2(v) { return () => { console.log(typeof v); console.log(String(v)); console.log(v === "x"); console.log(!v); }; }
+mk2(/a/g)(); mk2("x")();
+function mk3(v) { return () => { console.log(v); console.log(typeof v); console.log(v === null); console.log(Object.is(v, null)); console.log(String(v)); console.log(!v); }; }
+mk3(null)(); mk3(0)(); mk3(5)();
+"#,
+        r#"function r(c){ if(c) return "s"; return true; }
+console.log(r(true)); console.log(typeof r(true)); console.log(r(false)); console.log(typeof r(false));
+function rn(c){ if(c) return null; return 7; }
+console.log(rn(true)); console.log(typeof rn(true)); console.log(rn(false)); console.log(typeof rn(false));
+function rr(c){ return c ? /a/ : "s"; }
+console.log(typeof rr(true)); console.log(String(rr(true))); console.log(rr(false)); console.log(typeof rr(false));
+function s(v) { console.log(v); console.log(typeof v); }
+s("s"); s(true);
+function n(v) { console.log(v); console.log(typeof v); }
+n(null); n(3);
+function rx(v) { console.log(v); console.log(typeof v); }
+rx(/a/); rx("s");
+"#,
+        r#"let g = null; g = 5; console.log(g); console.log(typeof g);
+let h = "s"; h = true; console.log(h); console.log(typeof h);
+let k = "x"; k = /a/; console.log(typeof k); console.log(String(k));
+function reset() { g = null; h = false; k = "z"; }
+reset(); console.log(g); console.log(h); console.log(k);
+"#,
+        r#"function f(c,i){ const a=[true,false]; return c && a[i]; }
+console.log(f(true,0)); console.log(f(true,5)); console.log(f(false,0));
+function g(c,i){ const a=[1,2]; return c && a[i]; }
+console.log(g(true,0)); console.log(g(true,5)); console.log(g(false,0));
+"#,
+        r#"const a=["x","y"]; function f(i){ console.log(JSON.stringify(a[i])); } f(0); f(5);
+const b=[true,false]; function g(i){ console.log(JSON.stringify(b[i])); } g(1); g(5);
+const c=[1,2.5]; function h(i){ console.log(JSON.stringify(c[i])); } h(0); h(5);
+const o=[{x:1},{x:2}]; function k(i){ console.log(JSON.stringify(o[i])); } k(0); k(5);
+"#,
+        r#"const rows=[[3,1],[2]];
+function f(i){ console.log(rows[i].join(",")); console.log(rows[i].indexOf(1)); }
+f(0); f(1);
+try { rows[5].join(","); } catch (e) { console.log(e.name); console.log(e.message); }
+"#,
+    ];
+    let run_tier = |file: &std::path::Path, tier: &str| {
+        let out = Command::new(bin)
+            .args(["run", file.to_str().unwrap(), "--tier", tier])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "--tier {tier} {}: {}",
+            file.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    for (i, src) in sources.iter().enumerate() {
+        let file = dir.join(format!("wave6_{i}.js"));
+        std::fs::write(&file, src).unwrap();
+        let d1 = run_tier(&file, "d1");
+        let d0 = run_tier(&file, "d0");
+        assert_eq!(d1, d0, "wave6 case {i}: d1 vs d0");
+        if let Some(node) = node_path() {
+            let out = Command::new(node).arg(&file).output().unwrap();
+            assert!(
+                out.status.success(),
+                "node wave6 case {i}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                d1,
+                String::from_utf8_lossy(&out.stdout),
+                "wave6 case {i}: d1 vs node"
             );
         }
     }

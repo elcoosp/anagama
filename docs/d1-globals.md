@@ -18,7 +18,8 @@ the explicit Errs that remain.
   rounds converge, then a strict pass enforces them). Num/Bool globals
   use F64 slots; Str/Obj/Arr/Regex globals use Ptr slots.
 - Pair-backed unions use hidden host slots `N + 2i` (flag) and
-  `N + 2i + 1` (element): ArrIdx/PhiBool, ObjNull, NumStr, VoidNum.
+  `N + 2i + 1` (element): ArrIdx/PhiBool, ObjNull, NumStr, VoidNum,
+  StrBool, RegexStr, NullNum.
   Any mix of Void, Num and VoidNum stores synthesizes the VoidNum
   marker (an uninitialized global later assigned a number is a
   Void|Num union), and Num<->Str stores synthesize NumStr regardless
@@ -28,8 +29,6 @@ the explicit Errs that remain.
 
 ## Remaining explicit Errs
 
-- Null|Num globals (no null|num pair marker): kind conflict Err, never
-  a wrong value.
 - Global kind conflicts between unrelated concrete kinds (e.g. Bool
   vs Obj) Err.
 - Top-level function declarations that are used as values, and any
