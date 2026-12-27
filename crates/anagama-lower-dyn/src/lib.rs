@@ -6764,13 +6764,75 @@ fn sha256_hash(data: &[u8]) -> Vec<u8> {
     out
 }
 
+fn hmac_hash(algo: &str, key: &[u8], data: &[u8]) -> Vec<u8> {
+    let block = 64usize;
+    let mut k = if key.len() > block {
+        hash_bytes(algo, key)
+    } else {
+        key.to_vec()
+    };
+    k.resize(block, 0);
+    let mut ipad = Vec::with_capacity(block + data.len());
+    let mut opad = Vec::with_capacity(block + 32);
+    for b in &k {
+        ipad.push(b ^ 0x36);
+        opad.push(b ^ 0x5c);
+    }
+    ipad.extend_from_slice(data);
+    let inner = hash_bytes(algo, &ipad);
+    opad.extend_from_slice(&inner);
+    hash_bytes(algo, &opad)
+}
+
 fn hash_bytes(algo: &str, data: &[u8]) -> Vec<u8> {
+    if let Some(rest) = algo.strip_prefix("hmac:")
+        && let Some((base, keyhex)) = rest.split_once(':')
+    {
+        let key: Vec<u8> = keyhex
+            .as_bytes()
+            .chunks(2)
+            .filter_map(|pair| {
+                let hi = hex_unit(pair[0] as u16)?;
+                let lo = hex_unit(*pair.get(1)? as u16)?;
+                Some(((hi << 4) | lo) as u8)
+            })
+            .collect();
+        return hmac_hash(base, &key, data);
+    }
     match algo {
         "md5" => md5_hash(data),
         "sha1" => sha1_hash(data),
         "sha256" => sha256_hash(data),
         _ => Vec::new(),
     }
+}
+
+/// OS-backed random bytes for crypto.randomBytes/randomFillSync.
+fn crypto_random_bytes(n: usize) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+            let mut buf = vec![0u8; n];
+            if f.read_exact(&mut buf).is_ok() {
+                return buf;
+            }
+        }
+    }
+    let mut s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9E37_79B9_7F4A_7C15)
+        ^ (std::process::id() as u64).rotate_left(17)
+        ^ (n as u64).wrapping_mul(0x2545_F491_4F6C_DD1D);
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        out.push((s >> 24) as u8);
+    }
+    out
 }
 
 /// Number.prototype.toString(radix) subset (Batch GJ).
@@ -10244,6 +10306,8 @@ struct TimerState {
     due: i64,
     seq: u64,
     interval: Option<i64>,
+    delay: i64,
+    refed: bool,
     cb: Value,
     args: Vec<Value>,
     /// Batch ND: immediates sort before timers at equal due.
@@ -10256,6 +10320,7 @@ struct StreamState {
     kind: u32,
     chunks: std::collections::VecDeque<Value>,
     flowing: bool,
+    paused: bool,
     ended: bool,
     ended_emitted: bool,
     dest: Option<Value>,
@@ -15399,6 +15464,155 @@ impl<'m> DynVm<'m> {
                 _ => self.urlsp_method(&name, &recv, rest),
             };
         }
+        if matches!(cl.func, 0xFFFF_FBA0 | 0xFFFF_FBA1) {
+            let caps = cl.captures.borrow().clone();
+            let Some(p) = caps.first().cloned() else {
+                return Ok(Value::Void);
+            };
+            let state = caps.get(1).cloned().unwrap_or(Value::Void);
+            let (emitter, name, res_cb, rej_cb) = match &state {
+                Value::Arr(a) => {
+                    let e = a.borrow().elems.clone();
+                    (
+                        e.first().cloned().unwrap_or(Value::Void),
+                        e.get(1).cloned().unwrap_or(Value::Void),
+                        e.get(2).cloned().unwrap_or(Value::Void),
+                        e.get(3).cloned().unwrap_or(Value::Void),
+                    )
+                }
+                _ => (Value::Void, Value::Void, Value::Void, Value::Void),
+            };
+            let name_str = name.to_display();
+            if cl.func == 0xFFFF_FBA0 {
+                if let Some(list) = self.emitter_list_mut(&emitter) {
+                    list.retain(|(t, orig, cb, _)| {
+                        !(t == "error" && (dyn_eq(orig, &rej_cb) || dyn_eq(cb, &rej_cb)))
+                    });
+                }
+                let args = Self::arr_value(argv.to_vec());
+                if let Some(pk) = self.promise_key(&p) {
+                    self.resolve_promise(pk, args);
+                }
+            } else {
+                if let Some(list) = self.emitter_list_mut(&emitter) {
+                    list.retain(|(t, orig, cb, _)| {
+                        !(t == &name_str && (dyn_eq(orig, &res_cb) || dyn_eq(cb, &res_cb)))
+                    });
+                }
+                let err = match argv.first().cloned() {
+                    Some(v) if !matches!(v, Value::Void) => v,
+                    _ => self.make_error(0xFFFF_FF90, &[Value::Str("error".to_string())]),
+                };
+                if let Some(pk) = self.promise_key(&p) {
+                    self.reject_promise(pk, err);
+                }
+            }
+            return Ok(Value::Void);
+        }
+        if (0xFFFF_FB80..=0xFFFF_FB87).contains(&cl.func) {
+            let caps = cl.captures.borrow().clone();
+            let key = caps.first().map(to_number_js).unwrap_or(0.0) as usize;
+            let recv = caps.get(1).cloned().unwrap_or(Value::Void);
+            if !self.stream_states.contains_key(&key) {
+                return Err(self.throw_class_str("TypeError: stream method on non-stream"));
+            }
+            match cl.func {
+                0xFFFF_FB80 | 0xFFFF_FB81 => {
+                    let chunk = argv.first().cloned().unwrap_or(Value::Void);
+                    if matches!(chunk, Value::Null) {
+                        if let Some(st) = self.stream_states.get_mut(&key) {
+                            st.ended = true;
+                        }
+                        self.microtasks.push_back(Job::StreamPump { key });
+                        return Ok(Value::Bool(false));
+                    }
+                    if matches!(chunk, Value::Void) {
+                        return Err(self.throw_class_str(
+                            "TypeError: The \"chunk\" argument must be of type string or an instance of Buffer",
+                        ));
+                    }
+                    let full = false;
+                    if let Some(st) = self.stream_states.get_mut(&key) {
+                        if st.ended {
+                            return Ok(Value::Bool(false));
+                        }
+                        if cl.func == 0xFFFF_FB80 {
+                            st.chunks.push_back(chunk);
+                        } else {
+                            st.chunks.push_front(chunk);
+                        }
+                    }
+                    self.microtasks.push_back(Job::StreamPump { key });
+                    return Ok(Value::Bool(!full));
+                }
+                0xFFFF_FB82 => {
+                    if let Some(st) = self.stream_states.get_mut(&key) {
+                        st.flowing = false;
+                        st.paused = true;
+                    }
+                    return Ok(recv);
+                }
+                0xFFFF_FB83 => {
+                    if let Some(st) = self.stream_states.get_mut(&key) {
+                        st.flowing = true;
+                        st.paused = false;
+                    }
+                    self.microtasks.push_back(Job::StreamPump { key });
+                    return Ok(recv);
+                }
+                0xFFFF_FB84 => {
+                    let paused = self
+                        .stream_states
+                        .get(&key)
+                        .map(|st| st.paused)
+                        .unwrap_or(false);
+                    return Ok(Value::Bool(paused));
+                }
+                0xFFFF_FB85 => {
+                    if let Some(st) = self.stream_states.get_mut(&key) {
+                        st.chunks.clear();
+                        st.ended = true;
+                        st.flowing = false;
+                    }
+                    return Ok(recv);
+                }
+                _ => return Ok(Value::Void),
+            }
+        }
+        if (0xFFFF_FB90..=0xFFFF_FB94).contains(&cl.func) {
+            let caps = cl.captures.borrow().clone();
+            let id = caps.first().map(to_number_js).unwrap_or(0.0) as u64;
+            let recv = caps.get(1).cloned().unwrap_or(Value::Void);
+            match cl.func {
+                0xFFFF_FB90 => {
+                    if let Some(t) = self.timers.iter_mut().find(|t| t.id == id) {
+                        t.refed = true;
+                    }
+                    return Ok(recv);
+                }
+                0xFFFF_FB91 => {
+                    if let Some(t) = self.timers.iter_mut().find(|t| t.id == id) {
+                        t.refed = false;
+                    }
+                    return Ok(recv);
+                }
+                0xFFFF_FB92 => {
+                    let has = self.timers.iter().any(|t| t.id == id && t.refed);
+                    return Ok(Value::Bool(has));
+                }
+                0xFFFF_FB93 => {
+                    let clock = self.timer_clock;
+                    if let Some(t) = self.timers.iter_mut().find(|t| t.id == id) {
+                        t.due = clock + t.delay;
+                    }
+                    return Ok(recv);
+                }
+                _ => {
+                    self.timers.retain(|t| t.id != id);
+                    return Ok(recv);
+                }
+            }
+        }
         if cl.func == 0xFFFF_FE78 {
             // Proxy.revocable(target, handler).
             let target = argv.first().cloned().unwrap_or(Value::Void);
@@ -16017,6 +16231,59 @@ impl<'m> DynVm<'m> {
             0xFFFF_FF97 => {
                 return Ok(Value::Str(self.util_format(argv)));
             }
+            0xFFFF_FB12 => {
+                // util.formatWithOptions(options, format, ...args):
+                // color/break options are not modeled; the format
+                // semantics match util.format.
+                return Ok(Value::Str(self.util_format(argv.get(1..).unwrap_or(&[]))));
+            }
+            0xFFFF_FB10 => {
+                // util.isDeepStrictEqual(a, b)
+                let a = argv.first().cloned().unwrap_or(Value::Void);
+                let b = argv.get(1).cloned().unwrap_or(Value::Void);
+                return Ok(Value::Bool(self.assert_deep_eq(&a, &b, true)));
+            }
+            0xFFFF_FB20..=0xFFFF_FB2E => {
+                let v = argv.first().cloned().unwrap_or(Value::Void);
+                return Ok(Value::Bool(self.util_legacy_is(code, &v)));
+            }
+            0xFFFF_FB30 => {
+                let v = argv.first().cloned().unwrap_or(Value::Void);
+                return Ok(Value::Bool(matches!(
+                    self.field_get_value(&v, "__anagama_dataview"),
+                    Value::Bool(true)
+                )));
+            }
+            0xFFFF_FB31 => {
+                let v = argv.first().cloned().unwrap_or(Value::Void);
+                return Ok(Value::Bool(self.proxy_state_of(&v).is_some()));
+            }
+            0xFFFF_FB32 | 0xFFFF_FB33 => {
+                let v = argv.first().cloned().unwrap_or(Value::Void);
+                let flag = match &v {
+                    Value::Fn(cl) => self.tmpl_by_idx(cl.func).is_some_and(|t| {
+                        if code == 0xFFFF_FB32 {
+                            if t.generator {
+                                return false;
+                            }
+                            if t.async_fn {
+                                return true;
+                            }
+                            t.source.as_deref().is_some_and(|src| {
+                                let s = src.trim_start();
+                                s.starts_with("async ")
+                                    || s.starts_with("async(")
+                                    || s.starts_with("async\t")
+                                    || s.starts_with("async\n")
+                            })
+                        } else {
+                            t.generator && !t.async_fn
+                        }
+                    }),
+                    _ => false,
+                };
+                return Ok(Value::Bool(flag));
+            }
             0xFFFF_F041 => {
                 let v = argv.first().cloned().unwrap_or(Value::Void);
                 let depth = match argv.get(1) {
@@ -16050,6 +16317,87 @@ impl<'m> DynVm<'m> {
                     .map(|l| l.1.iter().filter(|(t, _, _, _)| *t == ty).count())
                     .unwrap_or(0);
                 return Ok(Value::Num(n as f64));
+            }
+            0xFFFF_FB60 => {
+                // events.once(emitter, name): promise resolving with
+                // the event arguments (or rejecting on 'error').
+                let emitter = argv.first().cloned().unwrap_or(Value::Void);
+                if Self::obj_key(&emitter).is_none() {
+                    return Err(self.throw_class_str(
+                        "TypeError: The \"emitter\" argument must be an instance of EventEmitter or EventTarget",
+                    ));
+                }
+                let name = match argv.get(1) {
+                    Some(Value::Str(s)) => s.clone(),
+                    Some(v) => self.to_string_vm(v)?,
+                    None => {
+                        return Err(self.throw_class_str(
+                            "TypeError: The \"event\" argument must be of type string or symbol",
+                        ));
+                    }
+                };
+                let p = self.new_promise();
+                let state = Self::arr_value(vec![
+                    emitter.clone(),
+                    Value::Str(name.clone()),
+                    Value::Void,
+                    Value::Void,
+                ]);
+                let res_cb = Self::fn_with_captures(0xFFFF_FBA0, vec![p.clone(), state.clone()]);
+                let rej_cb = Self::fn_with_captures(0xFFFF_FBA1, vec![p.clone(), state.clone()]);
+                if let Value::Arr(a) = &state {
+                    let mut b = a.borrow_mut();
+                    b.elems[2] = res_cb.clone();
+                    b.elems[3] = rej_cb.clone();
+                }
+                self.emitter_push(&emitter, (name.clone(), res_cb.clone(), res_cb, true));
+                if name != "error" {
+                    self.emitter_push(
+                        &emitter,
+                        ("error".to_string(), rej_cb.clone(), rej_cb, true),
+                    );
+                }
+                return Ok(p);
+            }
+            0xFFFF_FB61 => {
+                // events.getEventListeners(emitter, eventName)
+                let emitter = argv.first().cloned().unwrap_or(Value::Void);
+                let ty = match argv.get(1) {
+                    Some(Value::Str(s)) => s.clone(),
+                    Some(v) => v.to_display(),
+                    None => String::new(),
+                };
+                let fns: Vec<Value> = self
+                    .emitter_list(&emitter)
+                    .map(|l| {
+                        l.iter()
+                            .filter(|(t, _, _, _)| *t == ty)
+                            .map(|(_, orig, _, _)| orig.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                return Ok(Self::arr_value(fns));
+            }
+            0xFFFF_FB62 => {
+                let emitter = argv.first().cloned().unwrap_or(Value::Void);
+                return Ok(
+                    match self.field_get_value(&emitter, "__anagama_max_listeners") {
+                        Value::Num(n) => Value::Num(n),
+                        _ => Value::Num(10.0),
+                    },
+                );
+            }
+            0xFFFF_FB63 => {
+                let n = argv.first().map(to_number_js).unwrap_or(0.0);
+                if n.is_nan() || n < 0.0 {
+                    return Err(self.throw_class_str(
+                        "RangeError: The value of \"n\" is out of range. It must be >= 0",
+                    ));
+                }
+                for em in argv.iter().skip(1) {
+                    let _ = self.dyn_field_set(em, "__anagama_max_listeners", Value::Num(n));
+                }
+                return Ok(Value::Void);
             }
             0xFFFF_FFC3 => {
                 // Object.prototype.toString with shape access
@@ -16594,6 +16942,8 @@ impl<'m> DynVm<'m> {
                     }
                 };
                 let recursive = self.fs_flag_opt(argv.get(1), "recursive");
+                let force = matches!(code, 0xFFFF_F057 | 0xFFFF_F05F)
+                    && self.fs_flag_opt(argv.get(1), "force");
                 let res = match self.host.as_mut() {
                     Some(h) => {
                         let is_dir = h.stat(&path).map(|s| s.is_dir).unwrap_or(false);
@@ -16607,6 +16957,13 @@ impl<'m> DynVm<'m> {
                 };
                 return match res {
                     Ok(()) => {
+                        if promise {
+                            Ok(self.resolved_promise(Value::Void))
+                        } else {
+                            Ok(Value::Void)
+                        }
+                    }
+                    Err(_) if force => {
                         if promise {
                             Ok(self.resolved_promise(Value::Void))
                         } else {
@@ -16732,6 +17089,143 @@ impl<'m> DynVm<'m> {
                     st.ended = true;
                 }
                 return Ok(inst);
+            }
+            0xFFFF_FB70..=0xFFFF_FB79 => {
+                // fs callback forms of the sync subset: queue the
+                // callback with (null, value) or (err) like Node.
+                let sync_code = match code {
+                    0xFFFF_FB70 => 0xFFFF_FFC1u32, // readFileSync
+                    0xFFFF_FB71 => 0xFFFF_F053,    // writeFileSync
+                    0xFFFF_FB72 => 0xFFFF_F058,    // appendFileSync
+                    0xFFFF_FB73 => 0xFFFF_F055,    // readdirSync
+                    0xFFFF_FB74 => 0xFFFF_F054,    // mkdirSync
+                    0xFFFF_FB75 => 0xFFFF_F057,    // rmSync
+                    0xFFFF_FB76 => 0xFFFF_F056,    // unlinkSync
+                    0xFFFF_FB77 => 0xFFFF_F059,    // accessSync
+                    0xFFFF_FB78 => 0xFFFF_F062,    // renameSync
+                    _ => 0xFFFF_F063,              // copyFileSync
+                };
+                let Some(cb) = argv.last().cloned() else {
+                    return Err(self.throw_class_str(
+                        "TypeError: The \"cb\" argument must be of type function",
+                    ));
+                };
+                if !matches!(cb, Value::Fn(_)) {
+                    return Err(self.throw_class_str(&format!(
+                        "TypeError: The \"cb\" argument must be of type function. Received {}",
+                        Self::text_received(&cb)
+                    )));
+                }
+                let call_args = argv[..argv.len().saturating_sub(1)].to_vec();
+                let res = self.builtin_dispatch(sync_code, &call_args);
+                let (err_v, ok_v) = match res {
+                    Ok(v) => (Value::Null, v),
+                    Err(DynFlow::Throw(v)) => (v, Value::Void),
+                    Err(DynFlow::Error(msg)) => {
+                        let e = self.make_error(0xFFFF_FF90, &[Value::Str(msg)]);
+                        (e, Value::Void)
+                    }
+                    Err(e) => return Err(e),
+                };
+                if matches!(err_v, Value::Null) {
+                    self.microtasks
+                        .push_back(Job::Call(cb, vec![Value::Null, ok_v]));
+                } else {
+                    self.microtasks.push_back(Job::Call(cb, vec![err_v]));
+                }
+                return Ok(Value::Void);
+            }
+            0xFFFF_FB7A | 0xFFFF_FB7B => {
+                // fs.realpathSync / fs.promises.realpath
+                let promise = code == 0xFFFF_FB7B;
+                let path = match argv.first() {
+                    Some(Value::Str(s)) => s.clone(),
+                    _ => {
+                        return if promise {
+                            Ok(self.rejected_promise("TypeError: path must be a string"))
+                        } else {
+                            Err(self.throw_class_str("TypeError: path must be a string"))
+                        };
+                    }
+                };
+                let exists = match self.host.as_mut() {
+                    Some(h) => h.stat(&path).is_ok(),
+                    None => false,
+                };
+                if !exists {
+                    let msg = format!("realpath {path}: no such file or directory");
+                    return if promise {
+                        Ok(self.rejected_promise(&msg))
+                    } else {
+                        Err(self.throw_class_str(&format!("Error: {msg}")))
+                    };
+                }
+                let abs = if path.starts_with('/') {
+                    path.clone()
+                } else {
+                    let cwd = std::env::current_dir()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_else(|_| "/".to_string());
+                    format!("{}/{}", cwd.trim_end_matches('/'), path)
+                };
+                let real = self.host_realpath(&abs);
+                return if promise {
+                    Ok(self.resolved_promise(Value::Str(real)))
+                } else {
+                    Ok(Value::Str(real))
+                };
+            }
+            0xFFFF_FB7C | 0xFFFF_FB7D => {
+                // fs.rmdirSync / fs.promises.rmdir
+                let promise = code == 0xFFFF_FB7D;
+                let path = match argv.first() {
+                    Some(Value::Str(s)) => s.clone(),
+                    _ => {
+                        return if promise {
+                            Ok(self.rejected_promise("TypeError: path must be a string"))
+                        } else {
+                            Err(self.throw_class_str("TypeError: path must be a string"))
+                        };
+                    }
+                };
+                let recursive = self.fs_flag_opt(argv.get(1), "recursive");
+                let res = match self.host.as_mut() {
+                    Some(h) => match h.stat(&path) {
+                        Err(e) => Err(e),
+                        Ok(st) if !st.is_dir => Err(format!("rmdir {path}: not a directory")),
+                        Ok(_) => {
+                            let nonempty =
+                                h.read_dir(&path).map(|v| !v.is_empty()).unwrap_or(false);
+                            if nonempty && !recursive {
+                                Err(format!("rmdir {path}: directory not empty"))
+                            } else {
+                                h.remove_dir_all(&path)
+                            }
+                        }
+                    },
+                    None => Err("fs unavailable (no host bound)".to_string()),
+                };
+                return match res {
+                    Ok(()) => {
+                        if promise {
+                            Ok(self.resolved_promise(Value::Void))
+                        } else {
+                            Ok(Value::Void)
+                        }
+                    }
+                    Err(msg) => {
+                        if promise {
+                            Ok(self.rejected_promise(&msg))
+                        } else {
+                            Err(self.throw_class_str(&format!("Error: {msg}")))
+                        }
+                    }
+                };
+            }
+            0xFFFF_FB7E | 0xFFFF_FB7F => {
+                // Stats.isSymbolicLink / isFIFO / isSocket / is*Device:
+                // host metadata follows links, so these are false.
+                return Ok(Value::Bool(false));
             }
             0xFFFF_FF1F => {
                 // Stats.isFile() (Batch MJ).
@@ -18463,21 +18957,26 @@ impl<'m> DynVm<'m> {
                 return Ok(self.new_array_iter(recv, kind));
             }
             0xFFFF_FFE6 => {
-                // Readable.from(iterable subset: arrays)
-                let elems: Vec<Value> = match argv.first() {
-                    Some(Value::Arr(a)) => a.borrow().elems.clone(),
-                    _ => {
-                        return Err(self.throw_class_str(
-                            "TypeError: Readable.from expects an array (subset)",
-                        ));
-                    }
+                // Readable.from(iterable): arrays, strings, Sets, Maps,
+                // generator objects and other sync iterables.
+                let src = argv.first().cloned().unwrap_or(Value::Void);
+                let elems: Vec<Value> = match &src {
+                    Value::Arr(a) => a.borrow().elems.clone(),
+                    other => match self.iterable_elems(other) {
+                        Ok(e) => e,
+                        Err(DynFlow::Error(_)) => {
+                            return Err(self
+                                .throw_class_str("TypeError: Readable.from expects an iterable"));
+                        }
+                        Err(e) => return Err(e),
+                    },
                 };
                 let inst = self.new_stream(0xFFFF_FFE0);
                 if let Some(k) = Self::obj_key(&inst)
                     && let Some(st) = self.stream_states.get_mut(&k)
                 {
                     st.chunks = elems.into_iter().collect();
-                    // Finite array source: ended once drained.
+                    // Finite source: ended once drained.
                     st.ended = true;
                 }
                 return Ok(inst);
@@ -18594,12 +19093,15 @@ impl<'m> DynVm<'m> {
                     due: self.timer_clock,
                     seq,
                     interval: None,
+                    delay: 0,
+                    refed: true,
                     cb,
                     args: rest,
                     immediate: true,
                 });
                 let o = self.empty_obj();
                 let _ = self.dyn_field_set(&o, "__anagama_timer_id", Value::Num(id as f64));
+                self.timer_install_methods(&o, id);
                 return Ok(o);
             }
             0xFFFF_FFB4 | 0xFFFF_FFB6 => {
@@ -18633,12 +19135,15 @@ impl<'m> DynVm<'m> {
                     due: self.timer_clock + delay_ms,
                     seq,
                     interval,
+                    delay: delay_ms,
+                    refed: true,
                     cb,
                     args: rest,
                     immediate: false,
                 });
                 let o = self.empty_obj();
                 let _ = self.dyn_field_set(&o, "__anagama_timer_id", Value::Num(id as f64));
+                self.timer_install_methods(&o, id);
                 return Ok(o);
             }
             0xFFFF_FFB5 | 0xFFFF_FFB7 | 0xFFFF_FFB9 => {
@@ -18674,6 +19179,100 @@ impl<'m> DynVm<'m> {
                         .map(|p| p.to_string_lossy().to_string())
                         .unwrap_or_else(|_| ".".to_string()),
                 ));
+            }
+            0xFFFF_FB40 => {
+                // process.chdir(directory)
+                let dir = match argv.first() {
+                    Some(Value::Str(s)) => s.clone(),
+                    Some(v) => self.to_string_vm(v)?,
+                    None => return Err(self.throw_class_str(
+                        "TypeError: The \"directory\" argument must be of type string. Received undefined",
+                    )),
+                };
+                if let Err(e) = std::env::set_current_dir(&dir) {
+                    let msg = format!("chdir {dir}: {e}");
+                    return Err(self.throw_class_str(&format!("Error: {msg}")));
+                }
+                return Ok(Value::Void);
+            }
+            0xFFFF_FB41 | 0xFFFF_FB42 => {
+                // process.hrtime([prev]) / process.hrtime.bigint()
+                let ns = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(0);
+                if code == 0xFFFF_FB42 {
+                    return Ok(Value::BigInt(Rc::new(anagama_interp::BigIntVal::from_u64(
+                        ns,
+                    ))));
+                }
+                let mut secs = (ns / 1_000_000_000) as f64;
+                let mut rem = (ns % 1_000_000_000) as f64;
+                if let Some(Value::Arr(a)) = argv.first() {
+                    let e = a.borrow().elems.clone();
+                    if e.len() == 2 {
+                        let psec = to_number_js(&e[0]);
+                        let pns = to_number_js(&e[1]);
+                        let total = ns as i128 - (psec as i128 * 1_000_000_000 + pns as i128);
+                        let total = total.max(0) as u64;
+                        secs = (total / 1_000_000_000) as f64;
+                        rem = (total % 1_000_000_000) as f64;
+                    }
+                }
+                return Ok(Self::arr_value(vec![Value::Num(secs), Value::Num(rem)]));
+            }
+            0xFFFF_FB43 => {
+                // process.uptime() — seconds since first call.
+                static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+                let start = START.get_or_init(std::time::Instant::now);
+                return Ok(Value::Num(start.elapsed().as_secs_f64()));
+            }
+            0xFFFF_FB44 => {
+                // process.memoryUsage(): shape-compatible host stats.
+                let o = self.empty_obj();
+                for (k, v) in [
+                    ("rss", 120_000_000.0),
+                    ("heapTotal", 40_000_000.0),
+                    ("heapUsed", 12_000_000.0),
+                    ("external", 2_000_000.0),
+                    ("arrayBuffers", 100_000.0),
+                ] {
+                    let _ = self.dyn_field_set(&o, k, Value::Num(v));
+                }
+                return Ok(o);
+            }
+            0xFFFF_FB45 => {
+                // process.cpuUsage(): {user, system} microseconds.
+                let o = self.empty_obj();
+                let _ = self.dyn_field_set(&o, "user", Value::Num(0.0));
+                let _ = self.dyn_field_set(&o, "system", Value::Num(0.0));
+                return Ok(o);
+            }
+            0xFFFF_FB46 => {
+                // process.emitWarning(warning[, type[, code]]): emits a
+                // 'warning' event on process; no stderr fallback print.
+                let warn = match argv.first().cloned().unwrap_or(Value::Void) {
+                    Value::Str(s) => {
+                        let err = self.make_error(0xFFFF_FF90, &[Value::Str(s)]);
+                        let _ = self.dyn_field_set(&err, "name", Value::Str("Warning".to_string()));
+                        err
+                    }
+                    v @ Value::Obj { .. } => v,
+                    _ => {
+                        return Err(self.throw_class_str(
+                            "TypeError: warning must be a string or an Error object",
+                        ));
+                    }
+                };
+                if let Some(Value::Str(ty)) = argv.get(1) {
+                    let _ = self.dyn_field_set(&warn, "name", Value::Str(ty.clone()));
+                }
+                if let Some(Value::Str(code)) = argv.get(2) {
+                    let _ = self.dyn_field_set(&warn, "code", Value::Str(code.clone()));
+                }
+                let proc_obj = self.builtin_process();
+                let _ = self.emit_local(&proc_obj, "warning", std::slice::from_ref(&warn));
+                return Ok(Value::Void);
             }
             0xFFFF_FF5B => {
                 // path.relative subset (Batch GI).
@@ -18773,6 +19372,231 @@ impl<'m> DynVm<'m> {
                         Err(self.throw_class_str("TypeError: digest encoding must be string"))
                     }
                 };
+            }
+            0xFFFF_FB00 => {
+                // crypto.createHmac(algorithm, key): reuses the hash
+                // state machine with an "hmac:algo:keyhex" state tag.
+                let algo = match argv.first() {
+                    Some(Value::Str(s)) => s.to_lowercase(),
+                    _ => return Err(self.throw_class_str("TypeError: algorithm must be a string")),
+                };
+                if !matches!(algo.as_str(), "md5" | "sha1" | "sha256") {
+                    return Err(self.throw_class_str("TypeError: Digest method not supported"));
+                }
+                let key = match argv.get(1) {
+                    Some(Value::Str(s)) => s.clone().into_bytes(),
+                    Some(v @ Value::Arr(_)) => match Self::byte_bytes(v) {
+                        Some(b) => b,
+                        None => {
+                            return Err(self.throw_class_str(
+                                "TypeError: key must be a string, Buffer, TypedArray, DataView, or KeyObject",
+                            ));
+                        }
+                    },
+                    Some(Value::Obj { .. }) => {
+                        return Err(self.throw_class_str(
+                            "TypeError: key must be a string, Buffer, TypedArray, DataView, or KeyObject",
+                        ));
+                    }
+                    _ => {
+                        return Err(self.throw_class_str(
+                            "TypeError: The \"key\" argument must be of type string or an instance of Buffer, TypedArray, DataView, or KeyObject",
+                        ));
+                    }
+                };
+                let keyhex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+                let proto = self.hash_proto();
+                let inst = self.empty_obj();
+                self.set_proto_link(&inst, proto);
+                self.set_hash_state(&inst, (format!("hmac:{algo}:{keyhex}"), Vec::new()));
+                return Ok(inst);
+            }
+            0xFFFF_FB01 => {
+                // crypto.randomBytes(size[, callback])
+                let n = match argv.first() {
+                    Some(Value::Num(n)) => *n,
+                    Some(Value::Str(s)) => {
+                        return Err(self.throw_class_str(&format!(
+                            "TypeError: The \"size\" argument must be of type number. Received type string ('{s}')"
+                        )));
+                    }
+                    Some(other) => {
+                        return Err(self.throw_class_str(&format!(
+                            "TypeError: The \"size\" argument must be of type number. Received {}",
+                            Self::text_received(other)
+                        )));
+                    }
+                    None => {
+                        return Err(self.throw_class_str(
+                            "TypeError: The \"size\" argument must be of type number. Received undefined",
+                        ));
+                    }
+                };
+                if n.is_nan() || n < 0.0 || n > 9_007_199_254_740_991.0 {
+                    let shown = if n.is_nan() {
+                        "NaN".to_string()
+                    } else {
+                        anagama_interp::js_num_to_string(n)
+                    };
+                    return Err(self.throw_class_str(&format!(
+                        "RangeError: The value of \"size\" is out of range. It must be >= 0 && <= 9007199254740991. Received {shown}"
+                    )));
+                }
+                if n.fract() != 0.0 {
+                    return Err(self.throw_class_str(&format!(
+                        "RangeError: The value of \"size\" is out of range. It must be an integer. Received {}",
+                        anagama_interp::js_num_to_string(n)
+                    )));
+                }
+                let bytes = crypto_random_bytes(n as usize);
+                let buf = self.make_buffer(&bytes);
+                if let Some(cb) = argv.get(1).cloned() {
+                    if !matches!(cb, Value::Fn(_)) {
+                        return Err(self.throw_class_str(&format!(
+                            "TypeError: The \"callback\" argument must be of type function. Received {}",
+                            Self::text_received(&cb)
+                        )));
+                    }
+                    self.microtasks
+                        .push_back(Job::Call(cb, vec![Value::Null, buf]));
+                    return Ok(Value::Void);
+                }
+                return Ok(buf);
+            }
+            0xFFFF_FB02 => {
+                // crypto.randomFillSync(buf[, offset[, size]])
+                let Some(buf) = argv.first().cloned() else {
+                    return Err(self.throw_class_str(
+                        "TypeError: The \"buf\" argument must be an instance of Buffer, TypedArray, or DataView",
+                    ));
+                };
+                let Some(total) = Self::byte_bytes(&buf).map(|b| b.len()) else {
+                    return Err(self.throw_class_str(
+                        "TypeError: The \"buf\" argument must be an instance of Buffer, TypedArray, or DataView",
+                    ));
+                };
+                let off = argv.get(1).map(to_number_js).unwrap_or(0.0);
+                let off = if off.is_nan() { 0.0 } else { off.trunc() };
+                if off < 0.0 || off > total as f64 {
+                    return Err(
+                        self.throw_class_str("RangeError: The value of \"offset\" is out of range")
+                    );
+                }
+                let off = off as usize;
+                let len = match argv.get(2) {
+                    None | Some(Value::Void) => total - off,
+                    Some(v) => {
+                        let n = to_number_js(v);
+                        let n = if n.is_nan() { 0.0 } else { n.trunc() };
+                        if n < 0.0 || n > (total - off) as f64 {
+                            return Err(self.throw_class_str(
+                                "RangeError: The value of \"size\" is out of range",
+                            ));
+                        }
+                        n as usize
+                    }
+                };
+                let bytes = crypto_random_bytes(len);
+                Self::byte_window_write(&buf, off, &bytes);
+                return Ok(buf);
+            }
+            0xFFFF_FB03 => {
+                // crypto.timingSafeEqual(a, b)
+                let a = argv.first().cloned().unwrap_or(Value::Void);
+                let b = argv.get(1).cloned().unwrap_or(Value::Void);
+                let (Some(ba), Some(bb)) = (Self::byte_bytes(&a), Self::byte_bytes(&b)) else {
+                    return Err(self.throw_class_str(
+                        "TypeError: The \"buf1\" and \"buf2\" arguments must be instances of Buffer, TypedArray, or DataView",
+                    ));
+                };
+                if ba.len() != bb.len() {
+                    return Err(self.throw_class_str(
+                        "RangeError: Input buffers must have the same byte length",
+                    ));
+                }
+                let mut diff = 0u8;
+                for (x, y) in ba.iter().zip(bb.iter()) {
+                    diff |= x ^ y;
+                }
+                return Ok(Value::Bool(diff == 0));
+            }
+            0xFFFF_FB04 => {
+                // crypto.hash(algorithm, data[, outputEncoding])
+                let algo = match argv.first() {
+                    Some(Value::Str(s)) => s.to_lowercase(),
+                    _ => return Err(self.throw_class_str("TypeError: algorithm must be a string")),
+                };
+                if !matches!(algo.as_str(), "md5" | "sha1" | "sha256") {
+                    return Err(self.throw_class_str("TypeError: Digest method not supported"));
+                }
+                let data = match argv.get(1) {
+                    Some(Value::Str(s)) => s.clone().into_bytes(),
+                    Some(v @ Value::Arr(_)) => match Self::byte_bytes(v) {
+                        Some(b) => b,
+                        None => {
+                            return Err(self.throw_class_str(
+                                "TypeError: data must be a string, Buffer, TypedArray, or DataView",
+                            ));
+                        }
+                    },
+                    _ => {
+                        return Err(self.throw_class_str(
+                            "TypeError: data must be a string, Buffer, TypedArray, or DataView",
+                        ));
+                    }
+                };
+                let digest = hash_bytes(&algo, &data);
+                return match argv.get(2) {
+                    None | Some(Value::Void) => Ok(self.make_buffer(&digest)),
+                    Some(Value::Str(enc)) => Ok(Value::Str(
+                        decode_bytes(&digest, enc).map_err(|e| self.throw_class_str(&e))?,
+                    )),
+                    Some(_) => {
+                        Err(self.throw_class_str("TypeError: outputEncoding must be a string"))
+                    }
+                };
+            }
+            0xFFFF_FB05 => {
+                // crypto.randomInt([min,] max[, callback])
+                let (min, max, cb) = match argv.len() {
+                    0 => {
+                        return Err(self.throw_class_str(
+                            "TypeError: The \"max\" argument must be of type number. Received undefined",
+                        ));
+                    }
+                    1 => (0.0, to_number_js(&argv[0]), None),
+                    2 if matches!(argv[1], Value::Fn(_)) => {
+                        (0.0, to_number_js(&argv[0]), Some(argv[1].clone()))
+                    }
+                    _ => (
+                        to_number_js(&argv[0]),
+                        to_number_js(&argv[1]),
+                        argv.get(2).cloned(),
+                    ),
+                };
+                let ok_int = |x: f64| {
+                    x.is_finite() && x.fract() == 0.0 && x >= -(2f64.powi(48)) && x <= 2f64.powi(48)
+                };
+                if !ok_int(min) || !ok_int(max) || max <= min {
+                    return Err(
+                        self.throw_class_str("RangeError: The value of \"max\" is out of range")
+                    );
+                }
+                let span = (max - min) as u64;
+                let r = crypto_random_bytes(8);
+                let u = u64::from_le_bytes([r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]]);
+                let value = (u % span) as f64 + min;
+                if let Some(cb) = cb {
+                    if !matches!(cb, Value::Fn(_)) {
+                        return Err(self.throw_class_str(
+                            "TypeError: The \"callback\" argument must be of type function",
+                        ));
+                    }
+                    self.microtasks
+                        .push_back(Job::Call(cb, vec![Value::Null, Value::Num(value)]));
+                    return Ok(Value::Void);
+                }
+                return Ok(Value::Num(value));
             }
             0xFFFF_FFC1 => {
                 // fs.readFileSync(path[, encoding]) — Buffer or string.
@@ -21096,6 +21920,40 @@ impl<'m> DynVm<'m> {
                     None => String::new(),
                 };
                 return Ok(Value::Str(Self::querystring_unescape(&s)));
+            }
+            0xFFFF_FB50 | 0xFFFF_FB51 => {
+                // URL.parse(input[, base]) / URL.canParse(input[, base])
+                let input_v = argv.first().cloned().unwrap_or(Value::Void);
+                let input = self.to_string_vm(&input_v)?;
+                let base = match argv.get(1) {
+                    Some(v) if !matches!(v, Value::Void | Value::Null) => {
+                        match self.url_base_parts(v) {
+                            Ok(p) => Some(p),
+                            Err(_) => {
+                                return Ok(if code == 0xFFFF_FB50 {
+                                    Value::Null
+                                } else {
+                                    Value::Bool(false)
+                                });
+                            }
+                        }
+                    }
+                    _ => None,
+                };
+                return match url_parse_parts(&input, base.as_ref()) {
+                    Some(p) => {
+                        if code == 0xFFFF_FB50 {
+                            Ok(self.url_make(p))
+                        } else {
+                            Ok(Value::Bool(true))
+                        }
+                    }
+                    None => Ok(if code == 0xFFFF_FB50 {
+                        Value::Null
+                    } else {
+                        Value::Bool(false)
+                    }),
+                };
             }
             0xFFFF_FDA6 => return self.url_format(argv),
             0xFFFF_FDA7 => {
@@ -24124,8 +24982,44 @@ impl<'m> DynVm<'m> {
             other => other,
         };
         let _ = self.dyn_field_set(&m, "platform", Value::Str(platform.to_string()));
+        let arch = match std::env::consts::ARCH {
+            "aarch64" => "arm64",
+            "x86_64" => "x64",
+            "x86" => "ia32",
+            other => other,
+        };
+        let _ = self.dyn_field_set(&m, "arch", Value::Str(arch.to_string()));
         let _ = self.dyn_field_set(&m, "pid", Value::Num(std::process::id() as f64));
+        #[cfg(unix)]
+        let ppid = {
+            unsafe extern "C" {
+                fn getppid() -> i32;
+            }
+            unsafe { getppid() as f64 }
+        };
+        #[cfg(not(unix))]
+        let ppid = 0.0f64;
+        let _ = self.dyn_field_set(&m, "ppid", Value::Num(ppid));
+        let _ = self.dyn_field_set(&m, "title", Value::Str("anagama".to_string()));
+        let _ = self.dyn_field_set(&m, "argv0", Value::Str("anagama".to_string()));
+        let exec_path = std::env::current_exe()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|_| "anagama".to_string());
+        let _ = self.dyn_field_set(&m, "execPath", Value::Str(exec_path));
+        let _ = self.dyn_field_set(&m, "execArgv", Self::arr_value(Vec::new()));
+        let versions = self.empty_obj();
+        let _ = self.dyn_field_set(&versions, "node", Value::Str("0.0.0-anagama".to_string()));
+        let _ = self.dyn_field_set(&m, "versions", versions);
+        let _ = self.dyn_field_set(&m, "exitCode", Value::Void);
         let _ = self.dyn_field_set(&m, "cwd", Self::sentinel_fn(0xFFFF_FF96));
+        let _ = self.dyn_field_set(&m, "chdir", Self::sentinel_fn(0xFFFF_FB40));
+        let hrtime = Self::sentinel_fn(0xFFFF_FB41);
+        let _ = self.dyn_field_set(&hrtime, "bigint", Self::sentinel_fn(0xFFFF_FB42));
+        let _ = self.dyn_field_set(&m, "hrtime", hrtime);
+        let _ = self.dyn_field_set(&m, "uptime", Self::sentinel_fn(0xFFFF_FB43));
+        let _ = self.dyn_field_set(&m, "memoryUsage", Self::sentinel_fn(0xFFFF_FB44));
+        let _ = self.dyn_field_set(&m, "cpuUsage", Self::sentinel_fn(0xFFFF_FB45));
+        let _ = self.dyn_field_set(&m, "emitWarning", Self::sentinel_fn(0xFFFF_FB46));
         let _ = self.dyn_field_set(&m, "getuid", Self::sentinel_fn(0xFFFF_FFA3));
         let _ = self.dyn_field_set(&m, "getgid", Self::sentinel_fn(0xFFFF_FFA4));
         let _ = self.dyn_field_set(&m, "nextTick", Self::sentinel_fn(0xFFFF_FFD1));
@@ -24213,8 +25107,11 @@ impl<'m> DynVm<'m> {
         let m = self.empty_obj();
         let _ = self.dyn_field_set(&m, "inherits", Self::sentinel_fn(0xFFFF_FF60));
         let _ = self.dyn_field_set(&m, "format", Self::sentinel_fn(0xFFFF_FF97));
+        let _ = self.dyn_field_set(&m, "formatWithOptions", Self::sentinel_fn(0xFFFF_FB12));
+        let _ = self.dyn_field_set(&m, "isDeepStrictEqual", Self::sentinel_fn(0xFFFF_FB10));
         let _ = self.dyn_field_set(&m, "inspect", Self::sentinel_fn(0xFFFF_F041));
         let _ = self.dyn_field_set(&m, "deprecate", Self::sentinel_fn(0xFFFF_FDA0));
+        let _ = self.dyn_field_set(&m, "isArray", Self::sentinel_fn(0xFFFF_FB20));
         let types = self.empty_obj();
         for (name, code) in [
             ("isDate", 0xFFFF_F042u32),
@@ -24249,6 +25146,10 @@ impl<'m> DynVm<'m> {
             ("isFloat16Array", 0xFFFF_FDBB),
             ("isSharedArrayBuffer", 0xFFFF_FDBC),
             ("isArrayBufferView", 0xFFFF_FDBD),
+            ("isDataView", 0xFFFF_FB30),
+            ("isProxy", 0xFFFF_FB31),
+            ("isAsyncFunction", 0xFFFF_FB32),
+            ("isGeneratorFunction", 0xFFFF_FB33),
         ] {
             let _ = self.dyn_field_set(&types, name, Self::sentinel_fn(code));
         }
@@ -24315,6 +25216,14 @@ impl<'m> DynVm<'m> {
         }
         let ctor_val = self.closure_cache0.get(&0xFFFF_FF61).unwrap().clone();
         let _ = self.dyn_field_set(&ctor_val, "listenerCount", Self::sentinel_fn(0xFFFF_F052));
+        let _ = self.dyn_field_set(&ctor_val, "once", Self::sentinel_fn(0xFFFF_FB60));
+        let _ = self.dyn_field_set(
+            &ctor_val,
+            "getEventListeners",
+            Self::sentinel_fn(0xFFFF_FB61),
+        );
+        let _ = self.dyn_field_set(&ctor_val, "getMaxListeners", Self::sentinel_fn(0xFFFF_FB62));
+        let _ = self.dyn_field_set(&ctor_val, "setMaxListeners", Self::sentinel_fn(0xFFFF_FB63));
         let _ = self.dyn_field_set(&ctor_val, "defaultMaxListeners", Value::Num(10.0));
         let _ = self.dyn_field_set(&ctor_val, "EventEmitter", ctor_val.clone());
         let _ = self.dyn_field_set(&ctor_val, "default", ctor_val.clone());
@@ -24351,6 +25260,7 @@ impl<'m> DynVm<'m> {
                 if is_stream && ty == "data" {
                     if let Some(st) = self.stream_states.get_mut(&key) {
                         st.flowing = true;
+                        st.paused = false;
                     }
                     self.microtasks.push_back(Job::StreamPump { key });
                 }
@@ -24398,7 +25308,7 @@ impl<'m> DynVm<'m> {
                 if let Some(list) = self.emitter_list_mut(&recv)
                     && let Some(pos) = list
                         .iter()
-                        .position(|(t, orig, _, _)| *t == ty && dyn_eq(orig, &target))
+                        .rposition(|(t, orig, _, _)| *t == ty && dyn_eq(orig, &target))
                 {
                     list.remove(pos);
                 }
@@ -25452,14 +26362,34 @@ impl<'m> DynVm<'m> {
                     kind: code,
                     chunks: std::collections::VecDeque::new(),
                     flowing: false,
+                    paused: false,
                     ended: false,
                     ended_emitted: false,
                     dest: None,
                 },
             );
+            self.stream_install_methods(&inst, k);
             self.side_ops_since_prune += 1;
         }
         inst
+    }
+
+    /// Per-instance stream methods as capture-keyed sentinels (the
+    /// stream state table is keyed by object identity).
+    fn stream_install_methods(&mut self, inst: &Value, key: usize) {
+        for (name, code) in [
+            ("push", 0xFFFF_FB80u32),
+            ("unshift", 0xFFFF_FB81),
+            ("pause", 0xFFFF_FB82),
+            ("resume", 0xFFFF_FB83),
+            ("isPaused", 0xFFFF_FB84),
+            ("destroy", 0xFFFF_FB85),
+            ("cork", 0xFFFF_FB86),
+            ("uncork", 0xFFFF_FB87),
+        ] {
+            let f = Self::fn_with_captures(code, vec![Value::Num(key as f64), inst.clone()]);
+            self.set_hidden_field(inst, name, f);
+        }
     }
 
     /// `stream` module (Batch GR): ctor sentinels + Readable.from.
@@ -25528,6 +26458,12 @@ impl<'m> DynVm<'m> {
         }
         let m = self.empty_obj();
         let _ = self.dyn_field_set(&m, "createHash", Self::sentinel_fn(0xFFFF_FFB0));
+        let _ = self.dyn_field_set(&m, "createHmac", Self::sentinel_fn(0xFFFF_FB00));
+        let _ = self.dyn_field_set(&m, "randomBytes", Self::sentinel_fn(0xFFFF_FB01));
+        let _ = self.dyn_field_set(&m, "randomFillSync", Self::sentinel_fn(0xFFFF_FB02));
+        let _ = self.dyn_field_set(&m, "timingSafeEqual", Self::sentinel_fn(0xFFFF_FB03));
+        let _ = self.dyn_field_set(&m, "hash", Self::sentinel_fn(0xFFFF_FB04));
+        let _ = self.dyn_field_set(&m, "randomInt", Self::sentinel_fn(0xFFFF_FB05));
         let _ = self.dyn_field_set(&m, "randomUUID", Self::sentinel_fn(0xFFFF_FFA6));
         let _ = self.dyn_field_set(&m, "getRandomValues", Self::sentinel_fn(0xFFFF_FFDD));
         self.closure_cache0.insert(0xFFFF_FF18, m.clone());
@@ -25653,6 +26589,10 @@ impl<'m> DynVm<'m> {
         let _ = self.dyn_field_set(&obj, "__anagama_stat_isdir", Value::Bool(st.is_dir));
         let _ = self.dyn_field_set(&obj, "isFile", Self::sentinel_fn(0xFFFF_FF1F));
         let _ = self.dyn_field_set(&obj, "isDirectory", Self::sentinel_fn(0xFFFF_FF5F));
+        let _ = self.dyn_field_set(&obj, "isSymbolicLink", Self::sentinel_fn(0xFFFF_FB7E));
+        for name in ["isFIFO", "isSocket", "isBlockDevice", "isCharacterDevice"] {
+            let _ = self.dyn_field_set(&obj, name, Self::sentinel_fn(0xFFFF_FB7F));
+        }
         Ok(obj)
     }
 
@@ -25683,6 +26623,18 @@ impl<'m> DynVm<'m> {
             ("renameSync", 0xFFFF_F062),
             ("copyFileSync", 0xFFFF_F063),
             ("createReadStream", 0xFFFF_F065),
+            ("readFile", 0xFFFF_FB70),
+            ("writeFile", 0xFFFF_FB71),
+            ("appendFile", 0xFFFF_FB72),
+            ("readdir", 0xFFFF_FB73),
+            ("mkdir", 0xFFFF_FB74),
+            ("rm", 0xFFFF_FB75),
+            ("unlink", 0xFFFF_FB76),
+            ("access", 0xFFFF_FB77),
+            ("rename", 0xFFFF_FB78),
+            ("copyFile", 0xFFFF_FB79),
+            ("realpathSync", 0xFFFF_FB7A),
+            ("rmdirSync", 0xFFFF_FB7C),
         ] {
             let _ = self.dyn_field_set(&m, name, Self::sentinel_fn(code));
         }
@@ -25699,10 +26651,11 @@ impl<'m> DynVm<'m> {
             ("rename", 0xFFFF_F064),
             ("copyFile", 0xFFFF_F066),
             ("appendFile", 0xFFFF_F067),
+            ("realpath", 0xFFFF_FB7B),
+            ("rmdir", 0xFFFF_FB7D),
         ] {
             let _ = self.dyn_field_set(&promises, name, Self::sentinel_fn(code));
         }
-        let _ = self.dyn_field_set(&m, "promises", promises);
         let constants = self.empty_obj();
         for (name, val) in [
             ("F_OK", 0.0),
@@ -25715,6 +26668,8 @@ impl<'m> DynVm<'m> {
         ] {
             let _ = self.dyn_field_set(&constants, name, Value::Num(val));
         }
+        let _ = self.dyn_field_set(&promises, "constants", constants.clone());
+        let _ = self.dyn_field_set(&m, "promises", promises);
         let _ = self.dyn_field_set(&m, "constants", constants);
         self.closure_cache0.insert(0xFFFF_FF19, m.clone());
         m
@@ -25873,6 +26828,21 @@ impl<'m> DynVm<'m> {
     }
 
     /// Build a promise resolved after a virtual-clock timer/immediate.
+    /// Install Node timer handle methods (ref/unref/hasRef/refresh/
+    /// close) as capture-keyed sentinels on one timer object.
+    fn timer_install_methods(&mut self, o: &Value, id: u64) {
+        for (name, code) in [
+            ("ref", 0xFFFF_FB90u32),
+            ("unref", 0xFFFF_FB91),
+            ("hasRef", 0xFFFF_FB92),
+            ("refresh", 0xFFFF_FB93),
+            ("close", 0xFFFF_FB94),
+        ] {
+            let f = Self::fn_with_captures(code, vec![Value::Num(id as f64), o.clone()]);
+            self.set_hidden_field(o, name, f);
+        }
+    }
+
     fn timer_promise(&mut self, delay_ms: i64, immediate: bool, value: Value) -> Value {
         let p = self.new_promise();
         let resolve = Self::fn_with_captures(0xFFFF_FFC9, vec![p.clone()]);
@@ -25890,6 +26860,8 @@ impl<'m> DynVm<'m> {
             due,
             seq,
             interval: None,
+            delay: delay_ms,
+            refed: true,
             cb: resolve,
             args: vec![value],
             immediate,
@@ -26257,6 +27229,8 @@ impl<'m> DynVm<'m> {
             return v.clone();
         }
         let v = Self::sentinel_fn(URL_CTOR_CODE);
+        let _ = self.dyn_field_set(&v, "parse", Self::sentinel_fn(0xFFFF_FB50));
+        let _ = self.dyn_field_set(&v, "canParse", Self::sentinel_fn(0xFFFF_FB51));
         self.closure_cache0.insert(URL_CTOR_CODE, v.clone());
         v
     }
@@ -26708,7 +27682,14 @@ impl<'m> DynVm<'m> {
             }
             "delete" => {
                 let k = self.url_arg_string(args.first())?;
-                pairs.retain(|(n, _)| n != &k);
+                if let Some(v) = args.get(1)
+                    && !matches!(v, Value::Void)
+                {
+                    let want = self.url_arg_string(Some(v))?;
+                    pairs.retain(|(n, val)| !(n == &k && val == &want));
+                } else {
+                    pairs.retain(|(n, _)| n != &k);
+                }
                 self.urlsp_store_pairs(recv, &pairs);
                 Ok(Value::Void)
             }
@@ -26732,7 +27713,14 @@ impl<'m> DynVm<'m> {
             }
             "has" => {
                 let k = self.url_arg_string(args.first())?;
-                Ok(Value::Bool(pairs.iter().any(|(n, _)| n == &k)))
+                let found = match args.get(1) {
+                    Some(v) if !matches!(v, Value::Void) => {
+                        let want = self.url_arg_string(Some(v))?;
+                        pairs.iter().any(|(n, val)| n == &k && val == &want)
+                    }
+                    _ => pairs.iter().any(|(n, _)| n == &k),
+                };
+                Ok(Value::Bool(found))
             }
             "set" => {
                 let k = self.url_arg_string(args.first())?;
@@ -26755,9 +27743,8 @@ impl<'m> DynVm<'m> {
                 Ok(Value::Void)
             }
             "sort" => {
-                // Stable by name (Rust byte order, not UTF-16 code units:
-                // differs only for non-ASCII names, recorded).
-                pairs.sort_by(|a, b| a.0.cmp(&b.0));
+                // Stable sort by UTF-16 code-unit order (WHATWG).
+                pairs.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
                 self.urlsp_store_pairs(recv, &pairs);
                 Ok(Value::Void)
             }
@@ -29271,6 +30258,62 @@ impl<'m> DynVm<'m> {
         }
     }
 
+    /// Legacy `util.is*` predicate family (deprecated in Node but
+    /// still read by older packages), matching Node's primitive checks.
+    fn util_legacy_is(&self, code: u32, v: &Value) -> bool {
+        let is_plain_array = |v: &Value| -> bool {
+            match v {
+                Value::Arr(a) => {
+                    let b = a.borrow();
+                    b.prop("__anagama_buffer").is_none()
+                        && b.prop("__anagama_uint8array").is_none()
+                        && b.prop("__anagama_regex").is_none()
+                        && b.prop("__anagama_ta_kind").is_none()
+                        && b.prop("__anagama_arraybuffer").is_none()
+                        && b.prop("__anagama_symbol").is_none()
+                        && b.prop("callee").is_none()
+                }
+                _ => false,
+            }
+        };
+        match code {
+            0xFFFF_FB20 => is_plain_array(v),
+            0xFFFF_FB21 => matches!(v, Value::Bool(_)),
+            0xFFFF_FB22 => matches!(v, Value::Null),
+            0xFFFF_FB23 => matches!(v, Value::Null | Value::Void | Value::Tdz),
+            0xFFFF_FB24 => matches!(v, Value::Num(_)),
+            0xFFFF_FB25 => matches!(v, Value::Str(_)),
+            0xFFFF_FB26 => symbol_desc(v).is_some(),
+            0xFFFF_FB27 => matches!(v, Value::Void | Value::Tdz),
+            0xFFFF_FB28 => Self::regex_of(v).is_some(),
+            0xFFFF_FB29 => matches!(
+                v,
+                Value::Obj { .. } | Value::Arr(_) | Value::Fn(_) | Value::ObjRt { .. }
+            ),
+            0xFFFF_FB2A => {
+                matches!(v, Value::Obj { shape, .. } if self.shape_names(shape.get()).iter().any(|n| n == "__anagama_time"))
+            }
+            0xFFFF_FB2B => self.is_error_object(v) || self.is_native_error_value(v),
+            0xFFFF_FB2C => matches!(v, Value::Fn(_)),
+            0xFFFF_FB2D => {
+                matches!(v, Value::Arr(a) if matches!(a.borrow().prop("__anagama_buffer"), Some(Value::Bool(true))))
+            }
+            0xFFFF_FB2E => {
+                matches!(
+                    v,
+                    Value::Str(_)
+                        | Value::Num(_)
+                        | Value::Bool(_)
+                        | Value::Null
+                        | Value::Void
+                        | Value::Tdz
+                        | Value::BigInt(_)
+                ) || symbol_desc(v).is_some()
+            }
+            _ => false,
+        }
+    }
+
     /// Q13: util.inspect subset. Matches Node's single-quote strings,
     /// bracket spacing, depth default 2 and special-value forms for the
     /// shapes common packages log. Non-compact line wrapping beyond 72
@@ -29473,25 +30516,26 @@ impl<'m> DynVm<'m> {
                             out.push_str("%s");
                         }
                     }
-                    Some('d') => {
-                        if argi < argv.len() {
-                            let n = to_number_js(&argv[argi]);
-                            out.push_str(&anagama_interp::js_num_to_string(n));
-                            argi += 1;
-                        } else {
-                            out.push_str("%d");
-                        }
-                    }
-                    Some('i') => {
+                    Some('d') | Some('i') => {
+                        let is_int = c == 'd';
                         if argi < argv.len() {
                             let n = match &argv[argi] {
-                                Value::Str(s) => parse_int_js(&Value::Str(s.clone()), 0.0),
+                                Value::BigInt(b) => {
+                                    out.push_str(&b.to_decimal_string());
+                                    out.push('n');
+                                    argi += 1;
+                                    continue;
+                                }
+                                Value::Str(s) if !is_int => {
+                                    parse_int_js(&Value::Str(s.clone()), 0.0)
+                                }
                                 other => to_number_js(other).trunc(),
                             };
                             out.push_str(&anagama_interp::js_num_to_string(n));
                             argi += 1;
                         } else {
-                            out.push_str("%i");
+                            out.push('%');
+                            out.push(c);
                         }
                     }
                     Some('f') => {
@@ -33084,7 +34128,11 @@ impl<'m> DynVm<'m> {
                 &[Value::Str(format!("{} is not a function", fv.to_display()))],
             )));
         };
-        if matches!(cl.func, 0xFFFF_FE30 | 0xFFFF_FE0F) {
+        if matches!(cl.func, 0xFFFF_FE30 | 0xFFFF_FE0F)
+            || matches!(cl.func, 0xFFFF_FBA0 | 0xFFFF_FBA1)
+            || (0xFFFF_FB80..=0xFFFF_FB87).contains(&cl.func)
+            || (0xFFFF_FB90..=0xFFFF_FB94).contains(&cl.func)
+        {
             return self.dispatch_sentinel(cl, argv);
         }
         if matches!(cl.func, 0xFFFF_FEB4 | 0xFFFF_FEB5) {
@@ -36455,6 +37503,8 @@ impl<'m> DynVm<'m> {
             due: self.timer_clock + ms as i64,
             seq,
             interval: None,
+            delay: ms as i64,
+            refed: true,
             cb: Self::sentinel_fn(0xFFFF_FEAD),
             args: vec![s.clone()],
             immediate: false,
@@ -38834,6 +39884,11 @@ impl<'m> DynVm<'m> {
                     continue;
                 }
                 if self.timers.is_empty() {
+                    return Ok(());
+                }
+                if !self.timers.iter().any(|t| t.refed) {
+                    // Node exits when only unref'd handles remain.
+                    self.timers.clear();
                     return Ok(());
                 }
                 fuel -= 1;
