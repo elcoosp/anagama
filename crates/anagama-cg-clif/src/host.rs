@@ -389,6 +389,18 @@ fn arr_join_fmt(ptr: i64, sep: &[u8], aux: i64, top: bool) -> String {
                 }
             }
             3 => "[object Object]".to_string(),
+            7 => {
+                let p = unsafe { arr_slots(v) };
+                if p.len() < 2 {
+                    String::new()
+                } else {
+                    match p[0] {
+                        0 => String::new(),
+                        3 => String::from_utf8_lossy(&unsafe { str_bytes(p[1]) }).into_owned(),
+                        _ => anagama_lir::fmt_join_num(p[1]),
+                    }
+                }
+            }
             // PAH54: RegExp element -> /pattern/flags from its
             // payload [len, lastIndex, pat, flags].
             5 => {
@@ -625,6 +637,21 @@ pub extern "C" fn anagama_print_arr(ptr: i64, kind: i64) {
                 // Void|Num array element: marker is undefined, else number.
                 6 if *v == 0x7ff8_0000_0000_0001i64 => "undefined".to_string(),
                 6 => anagama_lir::fmt_slot_num(*v),
+                // Num|Str|Void element: a [flag, bits] pair pointer.
+                7 => {
+                    if *v == 0 {
+                        String::new()
+                    } else {
+                        let p = *v as *const i64;
+                        let flag = unsafe { *p.add(1) };
+                        let bits = unsafe { *p.add(2) };
+                        match flag {
+                            0 => "undefined".to_string(),
+                            3 => String::from_utf8_lossy(&unsafe { str_bytes(bits) }).into_owned(),
+                            _ => anagama_lir::fmt_slot_num(bits),
+                        }
+                    }
+                }
                 _ => anagama_lir::fmt_slot_num(*v),
             })
             .collect::<Vec<_>>()

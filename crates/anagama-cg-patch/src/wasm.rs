@@ -2838,6 +2838,28 @@ mod wasm_array_tests {
                                                 6 if v == 0x7ff8_0000_0000_0001i64 => {
                                                     "undefined".to_string()
                                                 }
+                                                7 => {
+                                                    if v == 0 {
+                                                        String::new()
+                                                    } else {
+                                                        let flag = rd(v as usize + 8);
+                                                        let bits = rd(v as usize + 16);
+                                                        match flag {
+                                                            0 => "undefined".to_string(),
+                                                            3 => {
+                                                                let l = rd(bits as usize) as usize;
+                                                                String::from_utf8_lossy(
+                                                                    &data[bits as usize + 8
+                                                                        ..bits as usize + 8 + l],
+                                                                )
+                                                                .into_owned()
+                                                            }
+                                                            _ => anagama_lir::fmt_num(
+                                                                f64::from_bits(bits as u64),
+                                                            ),
+                                                        }
+                                                    }
+                                                }
                                                 _ => anagama_lir::fmt_num(f64::from_bits(v as u64)),
                                             }
                                         })
