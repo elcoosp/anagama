@@ -1209,6 +1209,13 @@ fn lower_inst(
                     .into(),
             );
         }
+        T::FieldSetDyn { .. } | T::IndexGetDyn { .. } | T::IndexSetDyn { .. } | T::TruthyDyn(_) => {
+            // T0 dynamic any-typed property access and truthiness use
+            // runtime values; the sealed LIR tier has no such surface.
+            return Err(
+                "dynamic any-typed access is T0-only (run --tier t0; D0 for dynamic tiers)".into(),
+            );
+        }
         T::ObjectIntegrity { .. } | T::ObjectDefineProperties { .. } => {
             // Batch PAH48: the integrity statics own a runtime attribute
             // side table that only the T0 interpreter has; the dynamic
@@ -1321,6 +1328,9 @@ fn lower_inst(
                 anagama_tir::DYN_KIND_UNDEF => {
                     let c = em.const_num(anagama_tir::undef_marker()).plain().0;
                     em.emit(Inst::new(op::COPY, LTy::F64, d, c, 0, 0, 0, 0));
+                }
+                anagama_tir::DYN_KIND_ANY => {
+                    return Err("T0-only dynamic value cannot be boxed in the sealed tier".into());
                 }
                 _ => return Err(format!("unknown DYN_KIND {kind}")),
             }

@@ -1245,6 +1245,22 @@ const T0_CLOSURE_CASES: &[(&str, &str)] = &[
         "t0-typed-fn-constructor-type",
         "type Ctor = new () => number;\nfunction useCtor(c: Ctor, v: number): number { return v + 1; }\nfunction C(): number { return 2; }\nconsole.log(useCtor(C, 4));\n",
     ),
+    (
+        "t0-dyn-fn-any-fields",
+        "const anyObj: any = {};\nanyObj.f = (x: number): number => x + 1;\nconsole.log(anyObj.f(2));\nconst k: string = \"f\";\nconsole.log(anyObj[k](3));\nconst typed: { f: any } = { f: (x: number): number => x * 2 };\nconsole.log(typed.f(4));\ntyped.f = (x: number): number => x * 3;\nconsole.log(typed.f(4));\n",
+    ),
+    (
+        "t0-dyn-fn-any-arrays",
+        "const arr: any[] = [1, (x: number): number => x + 2];\nconsole.log(arr[1](3));\nconst dyn: any = [null, (x: number): number => x * 4];\nconsole.log(dyn[1](5));\ndyn[0] = (x: number): number => x - 1;\nconsole.log(dyn[0](10));\n",
+    ),
+    (
+        "t0-dyn-fn-any-cond",
+        "function apply(cb: any, v: number): any { if (cb) { return cb(v); } return v; }\nconsole.log(apply((x: number): number => x + 1, 5));\nconsole.log(apply(null, 5));\nconst f: any = (x: number): number => x + 2;\nconst g = f || ((x: number): number => x * 2);\nconsole.log(g(3));\nconst p: any = null;\nconst q = p || ((x: number): number => x * 3);\nconsole.log(q(4));\nconst flag: boolean = true;\nconst t: any = flag ? (x: number): number => x + 1 : 5;\nconsole.log(t(5));\n",
+    ),
+    (
+        "t0-dyn-fn-any-union-return",
+        "type UF = ((x: number) => number) | number;\nconst flag: boolean = true;\nconst uf: UF = flag ? (x: number): number => x + 1 : 9;\nconsole.log(uf(2));\nconst u: any | null = (x: number): number => x + 5;\nconsole.log(u(6));\ntype MaybeF2 = ((x: number) => number) | null;\nconst mf: MaybeF2 = (x: number): number => x + 2;\nconsole.log(mf === null ? 0 : mf(3));\n",
+    ),
 ];
 
 const D0_TYPED_SIG_CASES: &[(&str, &str)] = &[
@@ -1267,13 +1283,18 @@ fn erase_ts_annotations(src: &str) -> String {
                     "",
                 )
                 .replace("type MaybeF = ((x: number) => number) | null;", "")
+                .replace("type MaybeF2 = ((x: number) => number) | null;", "")
+                .replace("type UF = ((x: number) => number) | number;", "")
                 .replace("type Ctor = new () => number;", "")
+                .replace(": any | null", "")
                 .replace("type Handler = ((x: number) => number) | null;", "")
                 .replace("type Callable = { (x: number): number };", "")
                 .replace(": { cb: MaybeF; tag: number }", "")
+                .replace(": { f: any }", "")
                 .replace(": { (x: number): number }", "")
                 .replace(": new (x: number) => Point", "")
                 .replace(": MaybeF[]", "")
+                .replace(": MaybeF2", "")
                 .replace(": MaybeF", "")
                 .replace(": Ctor", "")
                 .replace(": Handler", "")
@@ -1288,6 +1309,7 @@ fn erase_ts_annotations(src: &str) -> String {
                 .replace(": (x: number) => void", "")
                 .replace(": (x: number) => number", "")
                 .replace(": F", "")
+                .replace(": UF", "")
                 .replace(": number[]", "")
                 .replace(": string[]", "")
                 .replace(": any[]", "")

@@ -500,6 +500,30 @@ pub enum Op {
         obj: u32,
         name: String,
     },
+    /// T0-only dynamic field write (`any`-typed receiver): the runtime
+    /// resolves the name on the value. The sealed LIR tier rejects it.
+    FieldSetDyn {
+        obj: u32,
+        name: String,
+        val: u32,
+    },
+    /// T0-only dynamic keyed read (`any`-typed receiver): numeric keys
+    /// index arrays/strings, string keys look up object fields and
+    /// properties. The sealed LIR tier rejects it.
+    IndexGetDyn {
+        obj: u32,
+        key: u32,
+    },
+    /// T0-only dynamic keyed write (`any`-typed receiver). The sealed LIR
+    /// tier rejects it.
+    IndexSetDyn {
+        obj: u32,
+        key: u32,
+        val: u32,
+    },
+    /// Runtime JS truthiness of a dynamic (`any`/function-union) value.
+    /// T0 classifies its tagged `Value`; the sealed LIR tier rejects it.
+    TruthyDyn(u32),
     /// T0-only builtin Error identity (`x instanceof Error`): true when
     /// the runtime value is an object carrying the Error shape (the T0
     /// stand-in for the Error prototype). The sealed LIR tier rejects it.
@@ -563,6 +587,10 @@ pub const DYN_KIND_OBJ: u8 = 3;
 pub const DYN_KIND_BOOL: u8 = 4;
 pub const DYN_KIND_NULL: u8 = 5;
 pub const DYN_KIND_UNDEF: u8 = 6;
+/// T0-only dynamic value that already carries its runtime kind (function
+/// values, collections, mixed T0 unions). T0 `BoxDyn` is identity; the
+/// sealed LIR tier rejects this kind explicitly.
+pub const DYN_KIND_ANY: u8 = 7;
 
 /// PAH62: NaN-boxed dynamic value tags. The top 16 bits select the kind and
 /// the low 48 bits carry the payload (heap pointer or bool bit). Ordinary
@@ -1160,6 +1188,10 @@ fn collect_used(op: &Op, out: &mut Vec<u32>) {
             out.push(*obj);
             out.push(*idx);
         }
+        Op::FieldSetDyn { obj, val, .. } => out.extend([*obj, *val]),
+        Op::IndexGetDyn { obj, key } => out.extend([*obj, *key]),
+        Op::IndexSetDyn { obj, key, val } => out.extend([*obj, *key, *val]),
+        Op::TruthyDyn(a) => out.push(*a),
         Op::ObjectKeys { obj, .. } => out.push(*obj),
         Op::ObjectIntegrity { obj, .. } => out.push(*obj),
         Op::UndefNumFlag(a) | Op::CanonNan(a) => out.push(*a),

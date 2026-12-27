@@ -236,6 +236,119 @@ fn map_set_t0_d0_node_parity() {
 }
 
 #[test]
+fn t0_d0_node_dynamic_function_values_parity() {
+    // Any-typed function values through locals, params, object fields,
+    // array elements, returns, conditions and indirect calls. T0's
+    // dynamic lowering must agree with D0 and Node.
+    let ts_src = "const f: any = (x: number): number => x + 1;\n\
+console.log(f(2));\n\
+function apply(cb: any, v: number): any { return cb(v); }\n\
+console.log(apply((x: number): number => x + 3, 4));\n\
+const o: { f: any } = { f: (x: number): number => x * 2 };\n\
+console.log(o.f(5));\n\
+o.f = (x: number): number => x * 3;\n\
+console.log(o.f(5));\n\
+const anyObj: any = {};\n\
+anyObj.g = (x: number): number => x - 1;\n\
+console.log(anyObj.g(10), anyObj[\"g\"](20));\n\
+const arr: any[] = [1, (x: number): number => x + 100];\n\
+console.log(arr[1](2));\n\
+const dynArr: any = [(x: number): number => x + 7, null];\n\
+console.log(dynArr[0](3));\n\
+function mk(): any { return (x: number): number => x + 9; }\n\
+console.log(mk()(10));\n\
+const a: any = mk();\n\
+console.log(a(1));\n\
+const flag: boolean = true;\n\
+const maybe: any = flag ? 5 : (x: number): number => x + 1;\n\
+console.log(maybe);\n\
+const t2: any = flag ? (x: number): number => x + 1 : 5;\n\
+console.log(t2(2));\n\
+const z: any = null;\n\
+const picked = z || ((x: number): number => x * 4);\n\
+console.log(picked(3));\n\
+if (picked) { console.log(\"truthy\"); } else { console.log(\"falsy\"); }\n\
+const nz: any = null;\n\
+if (nz) { console.log(\"truthy\"); } else { console.log(\"falsy\"); }\n\
+const u: any | null = (x: number): number => x + 5;\n\
+console.log(u(6));\n\
+type UF = ((x: number) => number) | number;\n\
+const uf: UF = flag ? (x: number): number => x + 1 : 9;\n\
+console.log(uf(2));\n\
+type MF = ((x: number) => number) | null;\n\
+const mf: MF = (x: number): number => x + 2;\n\
+console.log(mf === null ? 0 : mf(3));\n";
+    let js_src = "const f = (x) => x + 1;\n\
+console.log(f(2));\n\
+function apply(cb, v) { return cb(v); }\n\
+console.log(apply((x) => x + 3, 4));\n\
+const o = { f: (x) => x * 2 };\n\
+console.log(o.f(5));\n\
+o.f = (x) => x * 3;\n\
+console.log(o.f(5));\n\
+const anyObj = {};\n\
+anyObj.g = (x) => x - 1;\n\
+console.log(anyObj.g(10), anyObj[\"g\"](20));\n\
+const arr = [1, (x) => x + 100];\n\
+console.log(arr[1](2));\n\
+const dynArr = [(x) => x + 7, null];\n\
+console.log(dynArr[0](3));\n\
+function mk() { return (x) => x + 9; }\n\
+console.log(mk()(10));\n\
+const a = mk();\n\
+console.log(a(1));\n\
+const flag = true;\n\
+const maybe = flag ? 5 : (x) => x + 1;\n\
+console.log(maybe);\n\
+const t2 = flag ? (x) => x + 1 : 5;\n\
+console.log(t2(2));\n\
+const z = null;\n\
+const picked = z || ((x) => x * 4);\n\
+console.log(picked(3));\n\
+if (picked) { console.log(\"truthy\"); } else { console.log(\"falsy\"); }\n\
+const nz = null;\n\
+if (nz) { console.log(\"truthy\"); } else { console.log(\"falsy\"); }\n\
+const u = (x) => x + 5;\n\
+console.log(u(6));\n\
+const uf = flag ? (x) => x + 1 : 9;\n\
+console.log(uf(2));\n\
+const mf = (x) => x + 2;\n\
+console.log(mf === null ? 0 : mf(3));\n";
+    let bin = env!("CARGO_BIN_EXE_anagama");
+    let dir = std::env::temp_dir().join(format!("anagama-dynfn-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ts_file = dir.join("prog.ts");
+    std::fs::write(&ts_file, ts_src).unwrap();
+    let run_tier = |tier: &str| {
+        let out = Command::new(bin)
+            .args(["run", ts_file.to_str().unwrap(), "--tier", tier])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "--tier {tier}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let t0 = run_tier("t0");
+    let d0 = run_tier("d0");
+    assert_eq!(t0, d0, "T0 vs D0");
+    if let Some(node) = node_path() {
+        let js_file = dir.join("prog.mjs");
+        std::fs::write(&js_file, js_src).unwrap();
+        let out = Command::new(node).arg(&js_file).output().unwrap();
+        assert!(
+            out.status.success(),
+            "node: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(t0, String::from_utf8_lossy(&out.stdout), "T0 vs Node");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn hello_binary_both_tiers() {
     let bin = env!("CARGO_BIN_EXE_anagama");
     let file = format!("{}/examples/ts/hello.ts", env!("CARGO_MANIFEST_DIR"));

@@ -78,6 +78,11 @@ fn resolve_ty(
                 .iter()
                 .map(|m| resolve_ty(sb, module, resolved, m, depth + 1))
                 .collect();
+            // `any` absorbs every union member: at runtime the value is
+            // fully dynamic, so keep the declared type Any.
+            if tys.iter().any(|t| matches!(t, Ty::Any)) {
+                return Ty::Any;
+            }
             if tys.iter().all(|t| matches!(t, Ty::Obj(_))) && tys.len() > 1 {
                 // ADR-36 discriminated union: merged superset shape, tag field first if present.
                 let mut merged: Vec<(String, Ty)> = Vec::new();
@@ -393,6 +398,41 @@ fn is_callable_ty(ty: &Ty) -> bool {
     matches!(ty, Ty::Any) || fn_callable_ty(ty)
 }
 
+/// Is this type `any` (or a union containing `any`)? Such values use the
+/// dynamic T0 property/index ops.
+fn any_like_ty(ty: &Ty) -> bool {
+    match ty {
+        Ty::Any => true,
+        Ty::Union(ms) => ms.iter().any(any_like_ty),
+        _ => false,
+    }
+}
+
+/// A ternary/logical join destination (or branch) that carries `any` or a
+/// T0-only member such as a function value can join heterogeneous branches
+/// dynamically.
+fn dynamic_join_ty(ty: &Ty) -> bool {
+    match ty {
+        Ty::Any => true,
+        Ty::Union(ms) => ms
+            .iter()
+            .any(|m| matches!(m, Ty::Any | Ty::Fn(_) | Ty::Map | Ty::Set | Ty::Iter(_))),
+        _ => false,
+    }
+}
+
+/// Dynamic truthiness (`if (x)`, `&&`, `||`) is needed when a value may be
+/// `any` or a union carrying a T0-only member such as a function value.
+fn dynamic_truthy_ty(ty: &Ty) -> bool {
+    match ty {
+        Ty::Any => true,
+        Ty::Union(ms) => ms
+            .iter()
+            .any(|m| matches!(m, Ty::Any | Ty::Fn(_) | Ty::Map | Ty::Set | Ty::Iter(_))),
+        _ => false,
+    }
+}
+
 /// Return type of a callable type: a single function's return type, or for
 /// a union carrying function members the join of those return types.
 fn callable_return_ty(ty: &Ty) -> Option<Ty> {
@@ -416,11 +456,13 @@ fn callable_return_ty(ty: &Ty) -> Option<Ty> {
 /// type `dst`? Only union destinations used by array literals need this
 /// here; nested unions are flattened.
 fn ty_fits_declared(dst: &Ty, src: &Ty) -> bool {
-    if dst == src {
+    if dst == src || matches!(dst, Ty::Any) {
         return true;
     }
     match dst {
-        Ty::Union(ms) => ms.iter().any(|m| ty_fits_declared(m, src)),
+        Ty::Union(ms) => ms
+            .iter()
+            .any(|m| matches!(m, Ty::Any) || ty_fits_declared(m, src)),
         _ => false,
     }
 }
@@ -432,6 +474,9 @@ fn is_tagged_dyn(ty: &Ty) -> bool {
     match ty {
         Ty::Any => true,
         Ty::Union(ms) => {
+            if ms.iter().any(|m| matches!(m, Ty::Any)) {
+                return true;
+            }
             if numeric_void_union(ty) || str_void_union(ty) {
                 return false;
             }
@@ -2234,6 +2279,22 @@ impl<'a> FnLower<'a> {
                     let ii = self.emit(Op::ToInt(iv), true);
                     return Ok(self.emit(Op::StrChar { src: ov, idx: ii }, true));
                 }
+                if any_like_ty(&oty) {
+                    let key_ty = self.infer(env, idx);
+                    if key_ty == Ty::Num {
+                        Self::check_static_index(idx)?;
+                        let iv = self.lower_expr(env, idx, Some(&Ty::Num))?;
+                        return Ok(self.emit(
+                            Op::DynIndex {
+                                obj: ov,
+                                idx: iv,
+                            },
+                            true,
+                        ));
+                    }
+                    let kv = self.lower_expr(env, idx, None)?;
+                    return Ok(self.emit(Op::IndexGetDyn { obj: ov, key: kv }, true));
+                }
                 if is_tagged_dyn(&oty) {
                     Self::check_static_index(idx)?;
                     let iv = self.lower_expr(env, idx, Some(&Ty::Num))?;
@@ -2268,6 +2329,7 @@ impl<'a> FnLower<'a> {
                     let ft = self.infer(env, first);
                     if elems.iter().any(|e| self.infer(env, e) != ft) {
                         let fits = match expected {
+                            Some(Ty::Any) => true,
                             Some(Ty::Arr(t)) => elems
                                 .iter()
                                 .all(|e| ty_fits_declared(t, &self.infer(env, e))),
@@ -2283,6 +2345,7 @@ impl<'a> FnLower<'a> {
                 }
                 let elem_ty = match expected {
                     Some(Ty::Arr(t)) => Some((**t).clone()),
+                    Some(Ty::Any) => Some(Ty::Any),
                     _ => elems.first().map(|e| self.infer(env, e)),
                 };
                 let mut vals = Vec::new();
@@ -2526,7 +2589,7 @@ impl<'a> FnLower<'a> {
                     let homog = |t: &Ty| match t {
                         Ty::Union(ms) => ms
                             .iter()
-                            .all(|m| matches!(m, Ty::Obj(_) | Ty::Arr(_) | Ty::Null)),
+                            .all(|m| matches!(m, Ty::Obj(_) | Ty::Arr(_) | Ty::Fn(_) | Ty::Null)),
                         _ => false,
                     };
                     if homog(&ta) || homog(&tb) {
@@ -2880,6 +2943,10 @@ impl<'a> FnLower<'a> {
                 let falsy = self.emit(Op::Not(cv), true);
                 Ok(self.emit(Op::Not(falsy), true))
             }
+            t if dynamic_truthy_ty(&t) => {
+                let cv = self.lower_expr(env, cond, None)?;
+                Ok(self.emit(Op::TruthyDyn(cv), true))
+            }
             t => Err(format!("condition on {t:?} unsupported in sealed tier")),
         }
     }
@@ -3032,6 +3099,14 @@ impl<'a> FnLower<'a> {
                     Ok(boxed(self, anagama_tir::DYN_KIND_BOOL, v))
                 } else if union_all(ms, |m| matches!(m, Ty::Void)) {
                     Ok(boxed(self, anagama_tir::DYN_KIND_UNDEF, v))
+                } else if ms
+                    .iter()
+                    .any(|m| matches!(m, Ty::Any | Ty::Fn(_) | Ty::Map | Ty::Set | Ty::Iter(_)))
+                {
+                    // A union carrying `any` or a T0-only kind keeps the
+                    // T0 dynamic value; the sealed LIR tier rejects the
+                    // explicit T0-only box kind.
+                    Ok(boxed(self, anagama_tir::DYN_KIND_ANY, v))
                 } else {
                     Err(format!(
                         "value of type {from:?} cannot flow into a dynamic slot in sealed tier"
@@ -3039,9 +3114,11 @@ impl<'a> FnLower<'a> {
                 }
             }
             // T0-only values (functions, collections) keep T0's dynamic
-            // behaviour; the sealed tiers reject those producers/consumers
-            // at their own explicit Errs.
-            Ty::Fn(_) | Ty::Map | Ty::Set | Ty::Iter(_) => Ok(v),
+            // behaviour; the sealed LIR tier rejects the explicit T0-only
+            // box kind.
+            Ty::Fn(_) | Ty::Map | Ty::Set | Ty::Iter(_) => {
+                Ok(boxed(self, anagama_tir::DYN_KIND_ANY, v))
+            }
         }
     }
 
@@ -3244,19 +3321,37 @@ impl<'a> FnLower<'a> {
         // Ptr/i64, so the join produces verifier-invalid LIR; typing
         // the join as the non-null branch made `q === null` fold false
         // and `q.x` deref null (segfault). A tagged union is needed.
-        if rt != rf {
+        let dyn_join = rt != rf
+            && (expected.map(dynamic_join_ty).unwrap_or(false) || rt == Ty::Any || rf == Ty::Any);
+        if rt != rf && !dyn_join {
             return Err(format!(
                 "ternary branches have different types ({rt:?} vs {rf:?}) (no runtime tags)"
             ));
         }
-        let vt = self.lower_expr(&mut env_t, t, expected)?;
+        let any_ty = Ty::Any;
+        let branch_expected = if dyn_join {
+            expected.or(Some(&any_ty))
+        } else {
+            expected
+        };
+        let mut vt = self.lower_expr(&mut env_t, t, branch_expected)?;
+        if dyn_join {
+            vt = self.box_dyn(vt, &rt)?;
+        }
         let then_end = self.cur;
         self.cur = else_b;
         let mut env_f = pre.clone();
-        let vf = self.lower_expr(&mut env_f, f, expected)?;
+        let mut vf = self.lower_expr(&mut env_f, f, branch_expected)?;
+        if dyn_join {
+            vf = self.box_dyn(vf, &rf)?;
+        }
         let else_end = self.cur;
         let jvars = self.joined_vars(&pre, &env_t, &env_f);
-        let result_ty = expected.cloned().unwrap_or(rt);
+        let result_ty = if dyn_join {
+            expected.cloned().unwrap_or(Ty::Any)
+        } else {
+            expected.cloned().unwrap_or(rt)
+        };
         let mut param_tys: Vec<Ty> = jvars.iter().map(|n| env_get(&pre, n).unwrap().0).collect();
         param_tys.push(result_ty.clone());
         let (join_b, param_ids) = self.new_block(param_tys);
@@ -3309,6 +3404,7 @@ impl<'a> FnLower<'a> {
                 let falsy = self.emit(Op::Not(val), true);
                 Ok(self.emit(Op::Not(falsy), true))
             }
+            t if dynamic_truthy_ty(t) => Ok(self.emit(Op::TruthyDyn(val), true)),
             t => Err(format!(
                 "logical operand of {t:?} unsupported in sealed tier"
             )),
@@ -3332,11 +3428,20 @@ impl<'a> FnLower<'a> {
         let lv = self.lower_expr(env, left, None)?; // evaluated ONCE
         let cond = self.materialize_cond_val(lv, &lt)?;
         let rt = self.infer(&pre, right);
-        if lt != rt {
+        let dyn_join = lt != rt
+            && (expected.map(dynamic_join_ty).unwrap_or(false) || lt == Ty::Any || rt == Ty::Any);
+        if lt != rt && !dyn_join {
             return Err(format!(
                 "logical operands have different types ({lt:?} vs {rt:?}) (no runtime tags)"
             ));
         }
+        let any_ty = Ty::Any;
+        let branch_expected = if dyn_join {
+            expected.or(Some(&any_ty))
+        } else {
+            expected
+        };
+        let lv_join = if dyn_join { self.box_dyn(lv, &lt)? } else { lv };
         let (rhs_b, _) = self.new_block(vec![]);
         let (short_b, _) = self.new_block(vec![]);
         let (then_b, else_b) = if and {
@@ -3357,13 +3462,20 @@ impl<'a> FnLower<'a> {
         });
         self.cur = rhs_b;
         let mut env_r = pre.clone();
-        let rv = self.lower_expr(&mut env_r, right, expected)?;
+        let mut rv = self.lower_expr(&mut env_r, right, branch_expected)?;
+        if dyn_join {
+            rv = self.box_dyn(rv, &rt)?;
+        }
         let rhs_end = self.cur;
         self.cur = short_b;
         let env_s = pre.clone();
         let short_end = self.cur;
         let jvars = self.joined_vars(&pre, &env_r, &env_s);
-        let result_ty = expected.cloned().unwrap_or(lt);
+        let result_ty = if dyn_join {
+            expected.cloned().unwrap_or(Ty::Any)
+        } else {
+            expected.cloned().unwrap_or(lt)
+        };
         let mut param_tys: Vec<Ty> = jvars.iter().map(|n| env_get(&pre, n).unwrap().0).collect();
         param_tys.push(result_ty.clone());
         let (join_b, param_ids) = self.new_block(param_tys);
@@ -3379,7 +3491,7 @@ impl<'a> FnLower<'a> {
             .iter()
             .map(|n| env_get(&env_s, n).unwrap().1)
             .collect();
-        args.push(lv); // kept operand, same SSA value
+        args.push(lv_join); // kept operand, same SSA value
         self.branch_cur(join_b, args);
         self.cur = join_b;
         for (i, n) in jvars.iter().enumerate() {
@@ -3389,7 +3501,7 @@ impl<'a> FnLower<'a> {
             env_set(env, n, env_get(&pre, n).unwrap().0, param_ids[i]);
         }
         let result = *param_ids.last().unwrap();
-        self.note_join_undef(result, &[rv, lv]);
+        self.note_join_undef(result, &[rv, lv_join]);
         Ok(result)
     }
 
@@ -5314,6 +5426,21 @@ impl<'a> FnLower<'a> {
                     }
                     Expr::Member(obj, field) => {
                         let oty = self.infer(env, obj);
+                        if any_like_ty(&oty) {
+                            let ov = self.lower_expr(env, obj, None)?;
+                            let value_ty = self.infer(env, value);
+                            let v = self.lower_expr(env, value, None)?;
+                            let v = self.box_dyn(v, &value_ty)?;
+                            self.emit(
+                                Op::FieldSetDyn {
+                                    obj: ov,
+                                    name: field.clone(),
+                                    val: v,
+                                },
+                                false,
+                            );
+                            return Ok(Flow::Falls);
+                        }
                         let Ty::Obj(sid) = oty else {
                             return Err("field assignment on non-object".into());
                         };
@@ -5347,6 +5474,22 @@ impl<'a> FnLower<'a> {
                     }
                     Expr::Index(obj, idx) => {
                         let oty = self.infer(env, obj);
+                        if any_like_ty(&oty) {
+                            let ov = self.lower_expr(env, obj, None)?;
+                            let kv = self.lower_expr(env, idx, None)?;
+                            let value_ty = self.infer(env, value);
+                            let v = self.lower_expr(env, value, None)?;
+                            let v = self.box_dyn(v, &value_ty)?;
+                            self.emit(
+                                Op::IndexSetDyn {
+                                    obj: ov,
+                                    key: kv,
+                                    val: v,
+                                },
+                                false,
+                            );
+                            return Ok(Flow::Falls);
+                        }
                         let Ty::Arr(elem) = oty else {
                             return Err("index assignment on non-array".into());
                         };
@@ -7657,6 +7800,41 @@ mod tests {
         let union = TyExpr::Union(vec![fn_num.clone(), TyExpr::Named("null".into())]);
         assert_eq!(parse_ty_str("((x: number) => number) | null"), union);
         assert_eq!(parse_ty_str(&union.to_string()), union);
+    }
+
+    #[test]
+    fn dynamic_function_values_lower_to_t0_ops() {
+        // Any-typed function values flow through locals, params, object
+        // fields, array elements, returns and indirect calls using the
+        // T0 dynamic access/truthiness ops.
+        let m = lower(
+            "function top(x: number): number { return x + 1; }\n\
+             const tf: any = top;\n\
+             function apply(cb: any, v: number): any { if (cb) { return cb(v); } return v; }\n\
+             const o: any = {};\n\
+             o.f = (x: number): number => x + 2;\n\
+             const k: string = \"f\";\n\
+             console.log(apply(o.f, 1), o[k](2), tf(3));\n\
+             const a: any = [1, (x: number): number => x + 4];\n\
+             a[1] = (x: number): number => x + 5;\n\
+             const u: any | null = (x: number): number => x + 6;\n\
+             const flag: boolean = true;\n\
+             const t: any = flag ? (x: number): number => x + 7 : 5;\n\
+             console.log(a[1](1), u(2), t(3));\n",
+        );
+        let text = m.to_text();
+        for op in [
+            "FnRef",
+            "ClosureNew",
+            "CallValue",
+            "FieldGetDyn",
+            "FieldSetDyn",
+            "IndexGetDyn",
+            "IndexSetDyn",
+            "TruthyDyn",
+        ] {
+            assert!(text.contains(op), "missing {op} in\n{text}");
+        }
     }
 
     #[test]

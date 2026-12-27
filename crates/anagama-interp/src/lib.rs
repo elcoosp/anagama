@@ -1496,6 +1496,9 @@ pub struct Vm<'m> {
     prop_attrs: HashMap<(usize, String), (ObjToken, PropAttrs)>,
     /// Objects made non-extensible by preventExtensions/freeze/seal.
     non_extensible: HashMap<usize, ObjToken>,
+    /// Dynamic properties added through `any`-typed field assignment on
+    /// objects whose static shape does not declare the field.
+    dyn_fields: HashMap<(usize, String), (ObjToken, Value)>,
     /// PAH53: canonical function values for T0 `FnRef` (identity is
     /// observable: `f === f` must hold for the same function).
     fn_cache: HashMap<u32, Rc<ClosureVal>>,
@@ -1529,6 +1532,7 @@ impl<'m> Vm<'m> {
             rt_side: HashMap::new(),
             prop_attrs: HashMap::new(),
             non_extensible: HashMap::new(),
+            dyn_fields: HashMap::new(),
             fn_cache: HashMap::new(),
             bound_fns: HashMap::new(),
             thrown: None,
@@ -2006,22 +2010,22 @@ impl<'m> Vm<'m> {
         match v {
             Value::Obj { shape, fields } => {
                 let sid = shape.get() as usize;
-                let Some(off) = self.module.shapes.get(sid).and_then(|s| s.offset(name)) else {
-                    return Ok(None);
-                };
-                Ok(fields.borrow().get(off).cloned())
+                if let Some(off) = self.module.shapes.get(sid).and_then(|s| s.offset(name)) {
+                    return Ok(fields.borrow().get(off).cloned());
+                }
+                Ok(self.dyn_field_get(v, name))
             }
             Value::ObjRt { rref, shape, .. } => {
                 let sid = shape.get() as usize;
-                let Some((off, fty)) = self
+                if let Some((off, fty)) = self
                     .module
                     .shapes
                     .get(sid)
                     .and_then(|s| s.offset(name).map(|o| (o, s.fields[o].1.clone())))
-                else {
-                    return Ok(None);
-                };
-                Ok(Some(self.rt_decode(*rref, off as u32, &fty)))
+                {
+                    return Ok(Some(self.rt_decode(*rref, off as u32, &fty)));
+                }
+                Ok(self.dyn_field_get(v, name))
             }
             // PAH60: `.size` on an `any`-typed Map/Set stays dispatched.
             Value::Map(m) if name == "size" => Ok(Some(if m.borrow().weak {
@@ -2047,6 +2051,161 @@ impl<'m> Vm<'m> {
             }
             _ => Ok(None),
         }
+    }
+
+    /// Write an own property by name on a dynamic T0 receiver (`any`
+    /// field assignment). Objects resolve the field through their static
+    /// shape; arrays and function values carry a dynamic property list.
+    fn set_field(&mut self, v: &Value, name: &str, val: Value) -> Result<(), String> {
+        let v = match v {
+            Value::Cell(c) => c.borrow().clone(),
+            other => other.clone(),
+        };
+        if !self.prop_attrs_of(&v, name).writable {
+            return Ok(());
+        }
+        match &v {
+            Value::Obj { shape, fields } => {
+                let sid = shape.get() as usize;
+                if let Some(off) = self.module.shapes.get(sid).and_then(|s| s.offset(name)) {
+                    if off >= fields.borrow().len() {
+                        return Err(format!("field set out of range for field {name}"));
+                    }
+                    fields.borrow_mut()[off] = val;
+                    return Ok(());
+                }
+                self.dyn_field_set(&v, name, val)
+            }
+            Value::ObjRt { rref, shape, .. } => {
+                let sid = shape.get() as usize;
+                if let Some(off) = self.module.shapes.get(sid).and_then(|s| s.offset(name)) {
+                    self.rt_encode(*rref, off as u32, &val);
+                    return Ok(());
+                }
+                self.dyn_field_set(&v, name, val)
+            }
+            Value::Arr(a) => {
+                a.borrow_mut().set_prop(name, val);
+                Ok(())
+            }
+            Value::Fn(cl) => {
+                let mut props = cl.props.borrow_mut();
+                if let Some((_, slot)) = props.iter_mut().find(|(n, _)| n == name) {
+                    *slot = val;
+                } else {
+                    props.push((name.to_string(), val));
+                }
+                Ok(())
+            }
+            other => Err(format!(
+                "field set on non-object {} in sealed tier",
+                other.kind_name()
+            )),
+        }
+    }
+
+    fn dyn_field_get(&self, obj: &Value, name: &str) -> Option<Value> {
+        let k = Self::obj_key(obj)?;
+        let (tok, val) = self.dyn_fields.get(&(k, name.to_string()))?;
+        if Self::token_matches(tok, obj) {
+            Some(val.clone())
+        } else {
+            None
+        }
+    }
+
+    fn dyn_field_set(&mut self, obj: &Value, name: &str, val: Value) -> Result<(), String> {
+        if !self.is_extensible(obj) {
+            return Ok(());
+        }
+        let Some(k) = Self::obj_key(obj) else {
+            return Err(format!(
+                "field set on non-object {} in sealed tier",
+                obj.kind_name()
+            ));
+        };
+        let Some(tok) = Self::obj_token(obj) else {
+            return Err(format!(
+                "field set on non-object {} in sealed tier",
+                obj.kind_name()
+            ));
+        };
+        self.dyn_fields.insert((k, name.to_string()), (tok, val));
+        Ok(())
+    }
+
+    /// Read a dynamic property by runtime key (`any[key]`): numeric keys
+    /// index arrays and strings, string keys resolve object/fn properties.
+    fn dyn_key_get(&mut self, obj: &Value, key: &Value) -> Result<Value, String> {
+        let obj = match obj {
+            Value::Cell(c) => c.borrow().clone(),
+            other => other.clone(),
+        };
+        let key = match key {
+            Value::Cell(c) => c.borrow().clone(),
+            other => other.clone(),
+        };
+        match &key {
+            Value::Num(n) if *n >= 0.0 && n.fract() == 0.0 => {
+                let i = *n as usize;
+                match &obj {
+                    Value::Arr(a) => Ok(a.borrow().elems.get(i).cloned().unwrap_or(Value::Void)),
+                    Value::Str(s) => Ok(utf16_char_at(s, i).map(Value::Str).unwrap_or(Value::Void)),
+                    _ => Ok(Value::Void),
+                }
+            }
+            Value::Str(s) => {
+                if let Value::Str(st) = &obj {
+                    if let Some(i) = array_index_of(&Value::Str(s.clone())) {
+                        return Ok(utf16_char_at(st, i).map(Value::Str).unwrap_or(Value::Void));
+                    }
+                    return Ok(if s == "length" {
+                        Value::Num(utf16_len(st) as f64)
+                    } else {
+                        Value::Void
+                    });
+                }
+                if let Value::Arr(a) = &obj {
+                    if let Some(i) = array_index_of(&Value::Str(s.clone())) {
+                        return Ok(a.borrow().elems.get(i).cloned().unwrap_or(Value::Void));
+                    }
+                    return Ok(a.borrow().prop(s).unwrap_or(Value::Void));
+                }
+                Ok(self.get_field(&obj, s)?.unwrap_or(Value::Void))
+            }
+            _ => Ok(Value::Void),
+        }
+    }
+
+    /// Write a dynamic property by runtime key (`any[key] = v`).
+    fn dyn_key_set(&mut self, obj: &Value, key: &Value, val: Value) -> Result<(), String> {
+        let obj = match obj {
+            Value::Cell(c) => c.borrow().clone(),
+            other => other.clone(),
+        };
+        let key = match key {
+            Value::Cell(c) => c.borrow().clone(),
+            other => other.clone(),
+        };
+        let name = match &key {
+            Value::Str(s) => s.clone(),
+            Value::Num(n) => js_num_to_string(*n),
+            other => other.to_display(),
+        };
+        if let Value::Arr(a) = &obj
+            && let Some(i) = array_index_of(&Value::Str(name.clone()))
+        {
+            let mut b = a.borrow_mut();
+            if i >= b.elems.len() {
+                b.elems.resize(i + 1, Value::Hole);
+            }
+            b.elems[i] = val;
+            return Ok(());
+        }
+        if let Value::Str(_) = &obj {
+            return Err("index set on string".into());
+        }
+        self.set_field(&obj, &name, val)
     }
 
     /// PAH53: call a T0 function value. In T0 a `Value::Fn` carries the
@@ -4408,6 +4567,31 @@ impl<'m> Vm<'m> {
                 };
                 set(r, vals);
             }
+            Op::FieldSetDyn { obj, name, val } => {
+                let ov = vals[*obj as usize].clone();
+                let vv = vals[*val as usize].clone();
+                self.set_field(&ov, name, vv)?;
+            }
+            Op::IndexGetDyn { obj, key } => {
+                let ov = vals[*obj as usize].clone();
+                let kv = vals[*key as usize].clone();
+                let r = self.dyn_key_get(&ov, &kv)?;
+                set(r, vals);
+            }
+            Op::IndexSetDyn { obj, key, val } => {
+                let ov = vals[*obj as usize].clone();
+                let kv = vals[*key as usize].clone();
+                let vv = vals[*val as usize].clone();
+                self.dyn_key_set(&ov, &kv, vv)?;
+            }
+            Op::TruthyDyn(a) => {
+                let mut v = vals[*a as usize].clone();
+                while let Value::Cell(c) = &v {
+                    let inner = c.borrow().clone();
+                    v = inner;
+                }
+                set(Value::Bool(v.truthy()), vals);
+            }
             Op::TypeOfDyn(a) => {
                 let v = &vals[*a as usize];
                 let is_undef = match v {
@@ -5043,6 +5227,27 @@ mod tests {
         );
         assert_eq!(lines, vec!["610"]);
     }
+    #[test]
+    fn dynamic_function_values_through_any_slots() {
+        let (_, lines) = run_src(
+            "const o: any = {};\n\
+             o.f = (x: number): number => x + 1;\n\
+             const k: string = \"f\";\n\
+             console.log(o.f(2), o[k](3));\n\
+             const arr: any[] = [1, (x: number): number => x + 2];\n\
+             console.log(arr[1](3));\n\
+             arr[0] = (x: number): number => x * 4;\n\
+             console.log(arr[0](5));\n\
+             function apply(cb: any, v: number): any { if (cb) { return cb(v); } return v; }\n\
+             console.log(apply((x: number): number => x + 5, 1));\n\
+             console.log(apply(null, 7));\n\
+             const p: any = null;\n\
+             const q = p || ((x: number): number => x * 3);\n\
+             console.log(q(4));\n",
+        );
+        assert_eq!(lines, vec!["3 4", "5", "20", "6", "7", "12"]);
+    }
+
     #[test]
     fn parse_json_surrogate_escapes() {
         // A high/low surrogate escape pair is one supplementary scalar;
