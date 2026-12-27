@@ -734,11 +734,11 @@ fn strip_ts_comments(text: &str) -> String {
     out
 }
 
-fn depth_delta(c: char, depth: &mut i32) {
+fn depth_delta(c: char, prev: char, depth: &mut i32) {
     match c {
         '(' | '[' | '{' | '<' => *depth += 1,
         ')' | ']' | '}' => *depth -= 1,
-        c if c == '>' && *depth > 0 => *depth -= 1,
+        '>' if prev != '=' && *depth > 0 => *depth -= 1,
         _ => {}
     }
 }
@@ -757,7 +757,8 @@ fn split_top_level(s: &str, sep: char) -> Vec<String> {
             i += 1;
             continue;
         }
-        depth_delta(c, &mut depth);
+        let prev = if i == 0 { '\0' } else { chars[i - 1] };
+        depth_delta(c, prev, &mut depth);
         cur.push(c);
         i += 1;
     }
@@ -767,37 +768,106 @@ fn split_top_level(s: &str, sep: char) -> Vec<String> {
 
 fn find_top_level_colon(s: &str) -> Option<usize> {
     let mut depth = 0i32;
+    let mut prev = '\0';
     for (i, c) in s.char_indices() {
         if c == ':' && depth == 0 {
             return Some(i);
         }
-        depth_delta(c, &mut depth);
+        depth_delta(c, prev, &mut depth);
+        prev = c;
     }
     None
 }
 
-fn has_top_level_arrow(s: &str) -> bool {
-    let chars: Vec<char> = s.chars().collect();
+fn split_top_level_arrow(s: &str) -> Option<(&str, &str)> {
+    let chars: Vec<(usize, char)> = s.char_indices().collect();
     let mut depth = 0i32;
     let mut i = 0;
     while i + 1 < chars.len() {
-        let c = chars[i];
-        if depth == 0 && c == '=' && chars[i + 1] == '>' {
-            return true;
+        let c = chars[i].1;
+        if depth == 0 && c == '=' && chars[i + 1].1 == '>' {
+            let at = chars[i].0;
+            return Some((&s[..at], &s[at + 2..]));
         }
-        depth_delta(c, &mut depth);
+        let prev = if i == 0 { '\0' } else { chars[i - 1].1 };
+        depth_delta(c, prev, &mut depth);
         i += 1;
     }
-    false
+    None
+}
+
+fn strip_outer_parens(mut s: &str) -> &str {
+    loop {
+        let t = s.trim();
+        if !(t.starts_with('(') && t.ends_with(')')) {
+            return t;
+        }
+        let mut depth = 0i32;
+        let mut quote: Option<char> = None;
+        let mut closes_early = false;
+        for (i, c) in t.char_indices() {
+            if let Some(q) = quote {
+                if c == q {
+                    quote = None;
+                }
+                continue;
+            }
+            match c {
+                '"' | '\'' => quote = Some(c),
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 && i + 1 < t.len() {
+                        closes_early = true;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if closes_early {
+            return t;
+        }
+        s = &t[1..t.len() - 1];
+    }
+}
+
+fn call_sig_return(part: &str) -> Option<String> {
+    let p = part.trim();
+    let p = p.strip_prefix("abstract").map(str::trim_start).unwrap_or(p);
+    let p = p.strip_prefix("new").map(str::trim_start).unwrap_or(p);
+    if !(p.starts_with('(') || p.starts_with('<')) {
+        return None;
+    }
+    let mut depth = 0i32;
+    let mut close = None;
+    for (i, c) in p.char_indices() {
+        match c {
+            '(' | '<' => depth += 1,
+            ')' | '>' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let close = close?;
+    p[close + 1..]
+        .trim_start()
+        .strip_prefix(':')
+        .map(|r| r.to_string())
 }
 
 fn parse_ts_type(raw: &str) -> Result<TyExpr, String> {
-    let s = raw.trim();
+    let s = strip_outer_parens(raw.trim());
     if s.is_empty() {
         return Err("unsupported type: empty".into());
     }
-    if has_top_level_arrow(s) {
-        return Err(format!("unsupported type: {s}"));
+    if let Some((_, ret)) = split_top_level_arrow(s) {
+        return Ok(TyExpr::Fn(Box::new(parse_ts_type(ret)?)));
     }
     let parts = split_top_level(s, '|');
     if parts.len() > 1 {
@@ -822,23 +892,33 @@ fn parse_ts_type(raw: &str) -> Result<TyExpr, String> {
     }
     if s.starts_with('{') && s.ends_with('}') {
         let inner = &s[1..s.len() - 1];
-        let mut fields = Vec::new();
+        let mut members: Vec<String> = Vec::new();
         for part in split_top_level(inner, ';') {
             for f in split_top_level(&part, ',') {
                 let f = f.trim();
-                if f.is_empty() {
-                    continue;
+                if !f.is_empty() {
+                    members.push(f.to_string());
                 }
-                let Some((name, ty)) = find_top_level_colon(f).map(|i| (&f[..i], &f[i + 1..]))
-                else {
-                    return Err(format!("unsupported type: {s}"));
-                };
-                let name = name.trim().trim_end_matches('?').trim().to_string();
-                if name.is_empty() {
-                    return Err(format!("unsupported type: {s}"));
-                }
-                fields.push((name, parse_ts_type(ty)?));
             }
+        }
+        if members.len() == 1
+            && let Some(ret) = call_sig_return(&members[0])
+        {
+            return Ok(TyExpr::Fn(Box::new(parse_ts_type(ret.trim())?)));
+        }
+        let mut fields = Vec::new();
+        for f in members {
+            if call_sig_return(&f).is_some() {
+                return Err(format!("unsupported type: {s}"));
+            }
+            let Some((name, ty)) = find_top_level_colon(&f).map(|i| (&f[..i], &f[i + 1..])) else {
+                return Err(format!("unsupported type: {s}"));
+            };
+            let name = name.trim().trim_end_matches('?').trim().to_string();
+            if name.is_empty() {
+                return Err(format!("unsupported type: {s}"));
+            }
+            fields.push((name, parse_ts_type(ty)?));
         }
         return Ok(TyExpr::Obj(fields));
     }
@@ -852,7 +932,9 @@ fn parse_ts_type(raw: &str) -> Result<TyExpr, String> {
         "string" => Ok(TyExpr::Str),
         "boolean" | "bool" => Ok(TyExpr::Bool),
         "void" => Ok(TyExpr::Void),
-        "any" => Ok(TyExpr::Any),
+        "any" | "unknown" => Ok(TyExpr::Any),
+        "null" => Ok(TyExpr::Named("null".into())),
+        "undefined" => Ok(TyExpr::Named("undefined".into())),
         _ => Err(format!("unsupported type: {s}")),
     }
 }
@@ -949,7 +1031,8 @@ fn parse_after_function(
         if c == ';' && depth == 0 {
             break;
         }
-        depth_delta(c, &mut depth);
+        let prev = if i == 0 { '\0' } else { chars[i - 1] };
+        depth_delta(c, prev, &mut depth);
         i += 1;
     }
     let ret: String = chars[ret_start..i].iter().collect();
@@ -1428,6 +1511,32 @@ export declare function generic<T>(x: T): T;
         let skipped: Vec<&str> = parsed.skipped.iter().map(|(n, _)| n.as_str()).collect();
         assert!(skipped.contains(&"later"), "{skipped:?}");
         assert!(skipped.contains(&"generic"), "{skipped:?}");
+    }
+
+    #[test]
+    fn parse_declarations_function_types() {
+        let dts = r#"
+declare function use(cb: (x: number) => number): number;
+declare function maybe(cb: ((x: number) => number) | null): void;
+declare function callable(cb: { (v: number): string }): number;
+declare function make(K: new (n: number) => number): number;
+"#;
+        let parsed = parse_declarations(dts).unwrap();
+        let fn_num = TyExpr::Fn(Box::new(TyExpr::Num));
+        assert_eq!(parsed.functions["use"].params, vec![fn_num.clone()]);
+        assert_eq!(parsed.functions["use"].ret, TyExpr::Num);
+        assert_eq!(
+            parsed.functions["maybe"].params,
+            vec![TyExpr::Union(vec![
+                fn_num.clone(),
+                TyExpr::Named("null".into())
+            ])]
+        );
+        assert_eq!(
+            parsed.functions["callable"].params,
+            vec![TyExpr::Fn(Box::new(TyExpr::Str))]
+        );
+        assert_eq!(parsed.functions["make"].params, vec![fn_num]);
     }
 
     #[test]

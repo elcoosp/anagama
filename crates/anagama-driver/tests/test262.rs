@@ -1229,12 +1229,55 @@ const T0_CLOSURE_CASES: &[(&str, &str)] = &[
         "t0-typed-fn-alias",
         "type F = (x: number) => number;\nconst f: F = (x: number) => x + 5;\nconsole.log(f(10) + 1);\n",
     ),
+    (
+        "t0-typed-fn-union-null",
+        "type MaybeF = ((x: number) => number) | null;\nconst field: { cb: MaybeF; tag: number } = { cb: (x: number) => x + 1, tag: 7 };\nconsole.log(field.cb(4), field.tag);\nconst list: MaybeF[] = [(x: number) => x * 2, null];\nconsole.log(list[0](5));\nconst bound: (x: number) => number = field.cb.bind(null, 3);\nconsole.log(bound());\nconst id: MaybeF = field.cb;\nconsole.log(id(10));\nfunction run(f: MaybeF, v: number): number { return f(v) + 2; }\nconsole.log(run((x: number) => x * 3, 4));\n",
+    ),
+    (
+        "t0-typed-fn-union-returns",
+        "type F = ((x: number) => number) | ((x: number) => string);\nfunction pick(flag: boolean): F {\n  if (flag) { return (x: number) => x + 1; }\n  return (x: number) => \"hi\";\n}\nconst a = pick(true);\nconst b = pick(false);\nconsole.log(a(2));\nconsole.log(b(3));\n",
+    ),
+    (
+        "t0-typed-fn-call-signature",
+        "const f: { (x: number): number } = (x: number) => x + 2;\nconsole.log(f(3));\nfunction apply(cb: { (x: number): number }, v: number): number { return cb(v) * 2; }\nconsole.log(apply((x: number) => x + 1, 5));\n",
+    ),
+    (
+        "t0-typed-fn-constructor-type",
+        "type Ctor = new () => number;\nfunction useCtor(c: Ctor, v: number): number { return v + 1; }\nfunction C(): number { return 2; }\nconsole.log(useCtor(C, 4));\n",
+    ),
+];
+
+const D0_TYPED_SIG_CASES: &[(&str, &str)] = &[
+    (
+        "d0-typed-ctor-signature",
+        "class Point {\n  x: number;\n  constructor(x: number) { this.x = x; }\n}\nconst P: new (x: number) => Point = Point;\nconsole.log(new P(7).x);\nfunction build(K: new (x: number) => Point): number { return new K(3).x; }\nconsole.log(build(Point));\n",
+    ),
+    (
+        "d0-typed-union-call-signature",
+        "type Handler = ((x: number) => number) | null;\ntype Callable = { (x: number): number };\nconst h: Handler = (x: number) => x + 1;\nconst c: Callable = (x: number) => x * 2;\nconsole.log(h === null ? 0 : h(5));\nconsole.log(c(5));\nfunction use(cb: Callable, v: number): number { return cb(v) + 1; }\nconsole.log(use((x: number) => x + 10, 4));\n",
+    ),
 ];
 
 fn erase_ts_annotations(src: &str) -> String {
     src.lines()
         .map(|l| {
             l.replace("type F = (x: number) => number;", "")
+                .replace(
+                    "type F = ((x: number) => number) | ((x: number) => string);",
+                    "",
+                )
+                .replace("type MaybeF = ((x: number) => number) | null;", "")
+                .replace("type Ctor = new () => number;", "")
+                .replace("type Handler = ((x: number) => number) | null;", "")
+                .replace("type Callable = { (x: number): number };", "")
+                .replace(": { cb: MaybeF; tag: number }", "")
+                .replace(": { (x: number): number }", "")
+                .replace(": new (x: number) => Point", "")
+                .replace(": MaybeF[]", "")
+                .replace(": MaybeF", "")
+                .replace(": Ctor", "")
+                .replace(": Handler", "")
+                .replace(": Callable", "")
                 .replace(": { cb: (x: number) => number; k: number }", "")
                 .replace(
                     ": { a: (x: number) => number; b: (x: number) => number }",
@@ -7794,6 +7837,43 @@ fn d0_subset_vs_node() {
         let d0_out = vm.output.join("\n");
         let f = dir.join(format!("{name}.mjs"));
         std::fs::write(&f, src).unwrap();
+        let run = Command::new(&node_bin).arg(&f).output().unwrap();
+        assert!(
+            run.status.success(),
+            "{name}: node {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let node_out = String::from_utf8_lossy(&run.stdout).trim().to_string();
+        assert_eq!(d0_out, node_out, "{name}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn d0_typed_signature_edges_vs_node() {
+    let node = node_bin();
+    let Some(node_bin) = node else {
+        eprintln!("node unavailable: D0 typed signature comparison skipped");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("anagama-d0sig-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, src) in D0_TYPED_SIG_CASES {
+        let outcome = anagama_syntax::parse_source_keep_await(src);
+        let hard: Vec<_> = outcome
+            .errors
+            .iter()
+            .filter(|e| !e.contains("ADR-30"))
+            .collect();
+        assert!(hard.is_empty(), "{name}: parse {hard:?}");
+        let m = anagama_lower_dyn::lower_dyn(&outcome.module)
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let mut vm = anagama_lower_dyn::DynVm::new(&m);
+        vm.call("main", &[])
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let d0_out = vm.output.join("\n");
+        let f = dir.join(format!("{name}.mjs"));
+        std::fs::write(&f, erase_ts_annotations(src)).unwrap();
         let run = Command::new(&node_bin).arg(&f).output().unwrap();
         assert!(
             run.status.success(),

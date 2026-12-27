@@ -83,7 +83,11 @@ impl std::fmt::Display for TyExpr {
                     if i > 0 {
                         write!(f, " | ")?;
                     }
-                    write!(f, "{t}")?;
+                    if matches!(t, TyExpr::Fn(_)) {
+                        write!(f, "({t})")?;
+                    } else {
+                        write!(f, "{t}")?;
+                    }
                 }
                 Ok(())
             }
@@ -4956,6 +4960,9 @@ pub(crate) fn convert_ty(ctx: &mut Ctx, t: &TSType<'_>) -> TyExpr {
         TSType::TSFunctionType(f) => {
             TyExpr::Fn(Box::new(convert_ty(ctx, &f.return_type.type_annotation)))
         }
+        TSType::TSConstructorType(c) => {
+            TyExpr::Fn(Box::new(convert_ty(ctx, &c.return_type.type_annotation)))
+        }
         TSType::TSTypeReference(r) => TyExpr::Named(match &r.type_name {
             TSTypeName::IdentifierReference(i) => i.name.to_string(),
             _ => "<qualified>".into(),
@@ -4970,6 +4977,26 @@ pub(crate) fn convert_ty(ctx: &mut Ctx, t: &TSType<'_>) -> TyExpr {
             }
         },
         TSType::TSTypeLiteral(lit) => {
+            if lit.members.len() == 1 {
+                let call_ret = match &lit.members[0] {
+                    TSSignature::TSCallSignatureDeclaration(c) => Some(
+                        c.return_type
+                            .as_ref()
+                            .map(|a| convert_ty(ctx, &a.type_annotation))
+                            .unwrap_or(TyExpr::Any),
+                    ),
+                    TSSignature::TSConstructSignatureDeclaration(c) => Some(
+                        c.return_type
+                            .as_ref()
+                            .map(|a| convert_ty(ctx, &a.type_annotation))
+                            .unwrap_or(TyExpr::Any),
+                    ),
+                    _ => None,
+                };
+                if let Some(ret) = call_ret {
+                    return TyExpr::Fn(Box::new(ret));
+                }
+            }
             let mut fields = Vec::new();
             for m in &lit.members {
                 match m {
@@ -5002,6 +5029,10 @@ pub(crate) fn convert_ty(ctx: &mut Ctx, t: &TSType<'_>) -> TyExpr {
                             .map(|a| TyExpr::Fn(Box::new(convert_ty(ctx, &a.type_annotation))))
                             .unwrap_or(TyExpr::Fn(Box::new(TyExpr::Any)));
                         fields.push((name, ty));
+                    }
+                    TSSignature::TSCallSignatureDeclaration(_)
+                    | TSSignature::TSConstructSignatureDeclaration(_) => {
+                        ctx.err("mixed call-signature type literal unsupported");
                     }
                     _ => ctx.err("unsupported type-literal member"),
                 }

@@ -208,20 +208,54 @@ fn split_arrow_top(s: &str) -> Option<(&str, &str)> {
     None
 }
 
+fn call_sig_return(part: &str) -> Option<String> {
+    let p = part.trim();
+    let p = p.strip_prefix("abstract").map(str::trim_start).unwrap_or(p);
+    let p = p.strip_prefix("new").map(str::trim_start).unwrap_or(p);
+    if !(p.starts_with('(') || p.starts_with('<')) {
+        return None;
+    }
+    let parts = split_top(p, ':');
+    if parts.len() != 2 {
+        return None;
+    }
+    let head = parts[0].trim();
+    if !(head.starts_with('(') || head.starts_with('<')) {
+        return None;
+    }
+    Some(parts[1].trim().to_string())
+}
+
 pub fn parse_ty_str(s: &str) -> TyExpr {
     let s = strip_outer_parens(s.trim());
     if let Some((_, ret)) = split_arrow_top(s) {
         return TyExpr::Fn(Box::new(parse_ty_str(ret)));
     }
     if let Some(inner) = s.strip_prefix('{').and_then(|x| x.strip_suffix('}')) {
-        let mut fields = Vec::new();
+        let mut parts: Vec<String> = Vec::new();
         for part in split_top(inner, ';') {
-            let part = part.trim().trim_matches(',');
-            if part.is_empty() {
+            for p in split_top(&part, ',') {
+                let p = p.trim().to_string();
+                if !p.is_empty() {
+                    parts.push(p);
+                }
+            }
+        }
+        if parts.len() == 1
+            && let Some(ret) = call_sig_return(&parts[0])
+        {
+            return TyExpr::Fn(Box::new(parse_ty_str(&ret)));
+        }
+        let mut fields = Vec::new();
+        for part in parts {
+            if call_sig_return(&part).is_some() {
                 continue;
             }
-            if let Some((n, t)) = part.split_once(':') {
-                fields.push((n.trim().trim_matches('"').to_string(), parse_ty_str(t)));
+            let colons = split_top(&part, ':');
+            if colons.len() >= 2 {
+                let name = colons[0].trim().trim_matches('"').to_string();
+                let ty = colons[1..].join(":").trim().to_string();
+                fields.push((name, parse_ty_str(&ty)));
             }
         }
         return TyExpr::Obj(fields);
@@ -340,6 +374,55 @@ fn f64_num_load(ty: &Ty) -> bool {
 
 fn union_all(ms: &[Ty], f: impl Fn(&Ty) -> bool) -> bool {
     !ms.is_empty() && ms.iter().all(f)
+}
+
+/// A function type, possibly as a member of a union (`((x: number) =>
+/// number) | null`). T0 calls function values dynamically, so any union
+/// carrying a function member is callable/protocol-capable at runtime.
+fn fn_callable_ty(ty: &Ty) -> bool {
+    match ty {
+        Ty::Fn(_) => true,
+        Ty::Union(ms) => ms.iter().any(fn_callable_ty),
+        _ => false,
+    }
+}
+
+/// Is `ty` callable in T0's dynamic function-value protocol (`Any` may
+/// also hold a function value at run time).
+fn is_callable_ty(ty: &Ty) -> bool {
+    matches!(ty, Ty::Any) || fn_callable_ty(ty)
+}
+
+/// Return type of a callable type: a single function's return type, or for
+/// a union carrying function members the join of those return types.
+fn callable_return_ty(ty: &Ty) -> Option<Ty> {
+    match ty {
+        Ty::Fn(r) => Some((**r).clone()),
+        Ty::Union(ms) => {
+            let mut rets: Vec<Ty> = ms.iter().filter_map(callable_return_ty).collect();
+            if rets.is_empty() {
+                None
+            } else if rets.iter().all(|r| r == &rets[0]) {
+                Some(rets.remove(0))
+            } else {
+                Some(Ty::Union(rets))
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Does `src` (an inferred value type) belong to the declared destination
+/// type `dst`? Only union destinations used by array literals need this
+/// here; nested unions are flattened.
+fn ty_fits_declared(dst: &Ty, src: &Ty) -> bool {
+    if dst == src {
+        return true;
+    }
+    match dst {
+        Ty::Union(ms) => ms.iter().any(|m| ty_fits_declared(m, src)),
+        _ => false,
+    }
 }
 
 /// PAH62: dynamic slots (`Any` and mixed scalar unions) use the NaN-boxed
@@ -1068,13 +1151,8 @@ impl<'a> FnLower<'a> {
                 }
                 // T0 `bind` produces a function value: keep the target's
                 // return summary (Any when the receiver was `any`).
-                Expr::Member(obj, m)
-                    if m == "bind" && matches!(self.infer(env, obj), Ty::Fn(_) | Ty::Any) =>
-                {
-                    let ret = match self.infer(env, obj) {
-                        Ty::Fn(r) => *r,
-                        _ => Ty::Any,
-                    };
+                Expr::Member(obj, m) if m == "bind" && is_callable_ty(&self.infer(env, obj)) => {
+                    let ret = callable_return_ty(&self.infer(env, obj)).unwrap_or(Ty::Any);
                     Ty::Fn(Box::new(ret))
                 }
                 // T0-only Map/Set prototype subset result types.
@@ -2189,10 +2267,18 @@ impl<'a> FnLower<'a> {
                 if let Some(first) = elems.first() {
                     let ft = self.infer(env, first);
                     if elems.iter().any(|e| self.infer(env, e) != ft) {
-                        return Err(
-                            "heterogeneous array literal elements unsupported in sealed tier"
-                                .into(),
-                        );
+                        let fits = match expected {
+                            Some(Ty::Arr(t)) => elems
+                                .iter()
+                                .all(|e| ty_fits_declared(t, &self.infer(env, e))),
+                            _ => false,
+                        };
+                        if !fits {
+                            return Err(
+                                "heterogeneous array literal elements unsupported in sealed tier"
+                                    .into(),
+                            );
+                        }
                     }
                 }
                 let elem_ty = match expected {
@@ -3722,7 +3808,7 @@ impl<'a> FnLower<'a> {
             // T0 Function.prototype surface: `.call`/`.apply`/`.bind` on a
             // function value or method (an `any` slot may hold one).
             if matches!(m.as_str(), "call" | "apply" | "bind")
-                && matches!(self.infer(env, obj), Ty::Fn(_) | Ty::Any)
+                && is_callable_ty(&self.infer(env, obj))
             {
                 return self.lower_fn_protocol_call(env, obj, m, args);
             }
@@ -4443,7 +4529,12 @@ impl<'a> FnLower<'a> {
             // treated as callable; anything else keeps the Err below.
             let oty = self.infer(env, obj);
             if let Ty::Obj(sid) = oty
-                && matches!(self.sb.shape(sid).field_ty(m), Some(Ty::Any | Ty::Fn(_)))
+                && self
+                    .sb
+                    .shape(sid)
+                    .field_ty(m)
+                    .map(|t| is_callable_ty(&t))
+                    .unwrap_or(false)
             {
                 let off = self.sb.shape(sid).offset(m).unwrap() as u32;
                 let ov = self.lower_expr(env, obj, None)?;
@@ -7554,6 +7645,18 @@ mod tests {
             "export function f(m: Map<string, number>): number { m.set(\"x\", 1); return m.get(\"x\") as number; }\nconsole.log(f(new Map()));\n",
         );
         assert!(m.to_text().contains("MapSet"));
+    }
+
+    #[test]
+    fn parse_ty_str_function_type_edges() {
+        let fn_num = TyExpr::Fn(Box::new(TyExpr::Num));
+        assert_eq!(parse_ty_str("(x: number) => number"), fn_num);
+        assert_eq!(parse_ty_str("new (x: number) => number"), fn_num);
+        assert_eq!(parse_ty_str("{ (x: number): number }"), fn_num);
+        assert_eq!(parse_ty_str("{ new (x: number): number }"), fn_num);
+        let union = TyExpr::Union(vec![fn_num.clone(), TyExpr::Named("null".into())]);
+        assert_eq!(parse_ty_str("((x: number) => number) | null"), union);
+        assert_eq!(parse_ty_str(&union.to_string()), union);
     }
 
     #[test]
