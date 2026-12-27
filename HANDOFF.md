@@ -3,13 +3,13 @@
 _Last updated 2026-12-27: PAH61 batch, async labeled-jump completion, the
 follow-up defect-fix swarm, the limits-resolution wave, the Q13-D0
 breadth/coverage/fuzz expansion, the D0 feature-completion wave, and corpus
-round 54 on `pah61-async-complete`._
+round 55 (all 496 libs running) on `pah61-async-complete`._
 
 ## 1. Where the project stands
 
 The tree is green. The blocking gate (fmt, clippy `-D warnings`, `cargo check`,
 workspace lib tests 678, docs zero-width check) passes, and the driver
-integration suites pass (test262 39, differential 38, corpus 496).
+integration suites pass (test262 40, differential 39, corpus 496).
 
 PAH61 ran a parallel wave: RegExp look-around/backreferences, D1 Error
 `.cause`, a closure-capture shadowing fix, corpus round 50, test262
@@ -58,7 +58,11 @@ bringing corpus to 490 run / 4 pinned Err / 2 diff (row 1140). A follow-up
 corpus pass added function-object Object.assign copies, string replace
 callbacks, persistent CJS module aliases, custom test/exec dispatch and
 Function.call/apply composition, reaching 494 run / 0 pinned Err / 2 diff
-(row 1141). Workspace lib tests 678; test262 39; differential 38.
+(row 1141). A four-agent final wave added Q concurrency capture isolation,
+lodash.template nested Function-template relocation, a second Node builtins
+depth pass and D1 residual structure/union fixes (rows 1142-1145), reaching
+all 496 corpus libs running with no Err or diff pins (row 1146). Workspace
+lib tests 683; test262 40; differential 39.
 
 ## 1b. Follow-up defect-fix swarm (2026-12-24)
 
@@ -230,8 +234,8 @@ These are deliberate, documented gaps, not regressions:
 
 - Claims: 883 (`LEDGER.json`, 0 dupes, PAH61 closeout + async frames)
 - Crates: 25 in the 27 envelope
-- Corpus: 496 libs (494 run, 0 pinned Err, 2 recorded divergent runs)
-- test262: 39 driver tests (D0 Node-compared cases + typed skeleton + module interop)
-- workspace lib tests: 678 (breadth swarm included)
+- Corpus: 496 libs (496 run, 0 pinned Err, 0 recorded divergent runs)
+- test262: 40 driver tests (D0 Node-compared cases + typed skeleton + module interop)
+- workspace lib tests: 683 (four-agent final wave included)
 - Gate: fmt, clippy `-D warnings`, `whizzler check --workspace`, workspace lib
-  tests, test262 39, differential 38, corpus 1 all pass on this tree.
+  tests, test262 40, differential 39, corpus 1 all pass on this tree.

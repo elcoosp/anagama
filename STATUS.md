@@ -6866,6 +6866,35 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     lodash.template (with/eval interpolation) and q (concurrent fulfilled
     callback skipped).
 
+1142. **Q promise concurrency parity**: nested FnDecl free variables are now
+    resolved against the enclosing bound set instead of leaking into the
+    outer closure's capture set, so concurrent then/catch chains keep
+    separate capture cells. Q's corpus probe now matches Node; added
+    `d0-nested-fn-decl-capture` and `d0-concurrent-then-catch-chains`.
+
+1143. **lodash.template with/eval interpolation**: runtime-compiled nested
+    function templates are relocated into the VM function table with all
+    call/closure indices remapped, fixing lodash template compilation.
+    Added Node-compared nested-with and Function/eval cases; lodash.template
+    now runs and matches Node.
+
+1144. **Node builtins depth round 2**: crypto (createHmac, randomBytes,
+    randomFillSync, timingSafeEqual, hash, randomInt), extended util types/
+    format/isDeepStrictEqual, process metadata/hrtime/warnings, URL.parse/
+    canParse and search-param operations, fs callback forms/realpath/rmdir
+    force handling, events.once/getEventListeners, stream instance controls,
+    and timer handle ref/unref/refresh/close. New test262 host-backed builtin
+    cases added.
+
+1145. **D1 residual wave 2**: try/finally return inference and finally
+    elimination, VoidNum object fields and JSON omission, nested row/caller-
+    local widening, closure/return VoidNum checked-get undefined, and
+    Obj|Null union result transfer slots. Added D1 unit coverage across
+    RefVm/Clif/Patch plus `d1_residual_wave_structure_match_node`.
+
+1146. **Corpus round 55**: all 496 vendored libs now run and match Node
+    (0 pinned Err, 0 recorded diff).
+
 1014. **Class source in toString** (swarm fntostring2): the class
     constructor keeps the whole class source slice; FE0C prefers a stored
     source over the `class Name {}` brand (brand still drives the guard
