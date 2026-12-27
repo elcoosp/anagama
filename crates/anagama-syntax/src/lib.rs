@@ -56,6 +56,9 @@ pub enum TyExpr {
     Obj(Vec<(String, TyExpr)>),
     Union(Vec<TyExpr>),
     Arr(Box<TyExpr>),
+    /// Function type carrying its return type; parameter types are not
+    /// needed by the sealed/T0 tiers (calls are dynamically dispatched).
+    Fn(Box<TyExpr>),
     /// String/numeric literal type, e.g. `"a"` in a tag field.
     Literal(String),
 }
@@ -70,7 +73,11 @@ impl std::fmt::Display for TyExpr {
             TyExpr::Any => write!(f, "any"),
             TyExpr::Named(n) => write!(f, "{n}"),
             TyExpr::Literal(s) => write!(f, "\"{s}\""),
-            TyExpr::Arr(t) => write!(f, "{t}[]"),
+            TyExpr::Arr(t) => match **t {
+                TyExpr::Fn(_) | TyExpr::Union(_) => write!(f, "({t})[]"),
+                _ => write!(f, "{t}[]"),
+            },
+            TyExpr::Fn(ret) => write!(f, "(...) => {ret}"),
             TyExpr::Union(ts) => {
                 for (i, t) in ts.iter().enumerate() {
                     if i > 0 {
@@ -4946,6 +4953,9 @@ pub(crate) fn convert_ty(ctx: &mut Ctx, t: &TSType<'_>) -> TyExpr {
             TyExpr::Union(u.types.iter().map(|x| convert_ty(ctx, x)).collect())
         }
         TSType::TSParenthesizedType(p) => convert_ty(ctx, &p.type_annotation),
+        TSType::TSFunctionType(f) => {
+            TyExpr::Fn(Box::new(convert_ty(ctx, &f.return_type.type_annotation)))
+        }
         TSType::TSTypeReference(r) => TyExpr::Named(match &r.type_name {
             TSTypeName::IdentifierReference(i) => i.name.to_string(),
             _ => "<qualified>".into(),
@@ -4976,6 +4986,21 @@ pub(crate) fn convert_ty(ctx: &mut Ctx, t: &TSType<'_>) -> TyExpr {
                             .as_ref()
                             .map(|a| convert_ty(ctx, &a.type_annotation))
                             .unwrap_or(TyExpr::Any);
+                        fields.push((name, ty));
+                    }
+                    TSSignature::TSMethodSignature(m) => {
+                        let name = match &m.key {
+                            PropertyKey::StaticIdentifier(id) => id.name.to_string(),
+                            PropertyKey::StaticStringLiteral(s) => {
+                                encode_js_literal!(s.value.chars())
+                            }
+                            _ => "?".into(),
+                        };
+                        let ty = m
+                            .return_type
+                            .as_ref()
+                            .map(|a| TyExpr::Fn(Box::new(convert_ty(ctx, &a.type_annotation))))
+                            .unwrap_or(TyExpr::Fn(Box::new(TyExpr::Any)));
                         fields.push((name, ty));
                     }
                     _ => ctx.err("unsupported type-literal member"),

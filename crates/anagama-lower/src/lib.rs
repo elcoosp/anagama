@@ -65,6 +65,7 @@ fn resolve_ty(
         TyExpr::Void => Ty::Void,
         TyExpr::Any => Ty::Any,
         TyExpr::Arr(t) => Ty::Arr(Box::new(resolve_ty(sb, module, resolved, t, depth + 1))),
+        TyExpr::Fn(ret) => Ty::Fn(Box::new(resolve_ty(sb, module, resolved, ret, depth + 1))),
         TyExpr::Obj(fields) => {
             let fs: Vec<(String, Ty)> = fields
                 .iter()
@@ -148,8 +149,70 @@ pub fn resolve_str(sb: &mut ShapeBuilder, module: &SyntaxModule, s: &str, depth:
     )
 }
 
+fn strip_outer_parens(s: &str) -> &str {
+    let mut cur = s.trim();
+    'outer: loop {
+        if !(cur.starts_with('(') && cur.ends_with(')')) {
+            break;
+        }
+        let bytes = cur.as_bytes();
+        let mut depth = 0i32;
+        let mut quote: Option<u8> = None;
+        for (i, &b) in bytes.iter().enumerate() {
+            if let Some(q) = quote {
+                if b == q {
+                    quote = None;
+                }
+                continue;
+            }
+            match b {
+                b'"' | b'\'' => quote = Some(b),
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 && i + 1 < bytes.len() {
+                        break 'outer;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if depth == 0 {
+            cur = cur[1..cur.len() - 1].trim();
+            continue;
+        }
+        break;
+    }
+    cur
+}
+
+fn split_arrow_top(s: &str) -> Option<(&str, &str)> {
+    let bytes = s.as_bytes();
+    let mut depth = 0i32;
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'=' && bytes[i + 1] == b'>' {
+            if depth == 0 {
+                return Some((&s[..i], &s[i + 2..]));
+            }
+            i += 2;
+            continue;
+        }
+        match bytes[i] {
+            b'(' | b'<' | b'[' | b'{' => depth += 1,
+            b')' | b'>' | b']' | b'}' => depth -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
 pub fn parse_ty_str(s: &str) -> TyExpr {
-    let s = s.trim();
+    let s = strip_outer_parens(s.trim());
+    if let Some((_, ret)) = split_arrow_top(s) {
+        return TyExpr::Fn(Box::new(parse_ty_str(ret)));
+    }
     if let Some(inner) = s.strip_prefix('{').and_then(|x| x.strip_suffix('}')) {
         let mut fields = Vec::new();
         for part in split_top(inner, ';') {
@@ -188,7 +251,7 @@ fn split_top(s: &str, sep: char) -> Vec<String> {
     for c in s.chars() {
         match c {
             '{' | '(' | '<' | '[' => depth += 1,
-            '}' | ')' | '>' | ']' => depth -= 1,
+            '}' | ')' | '>' | ']' if !(c == '>' && cur.ends_with('=')) => depth -= 1,
             c2 if c2 == sep && depth == 0 => {
                 out.push(cur.clone());
                 cur.clear();
