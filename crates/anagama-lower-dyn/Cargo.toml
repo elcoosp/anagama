@@ -11,6 +11,7 @@ serde = { version = "=1.0.230", features = ["derive"] }
 anagama-syntax = { path = "../anagama-syntax" }
 anagama-interp = { path = "../anagama-interp" }
 anagama-rt = { path = "../anagama-rt" }
+unicode-normalization = "=0.1.26"
 
 [dev-dependencies]
 anagama-cg = { path = "../anagama-cg" }

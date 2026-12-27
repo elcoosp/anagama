@@ -676,6 +676,9 @@ struct Ctx {
 struct ClassCtx {
     super_name: Option<String>,
     is_static: bool,
+    /// Object-literal method home object: `super` base is the home
+    /// object's prototype rather than a superclass prototype.
+    home_object: bool,
 }
 
 impl Ctx {
@@ -6939,6 +6942,7 @@ fn convert_static_block(
     ctx.class_stack.push(ClassCtx {
         super_name: super_name.clone(),
         is_static: true,
+        home_object: false,
     });
     predeclare_fn_decls(ctx, &b.body);
     let stmts: Vec<Stmt> = b.body.iter().filter_map(|s| convert_stmt(ctx, s)).collect();
@@ -6995,6 +6999,15 @@ fn super_base(ctx: &mut Ctx) -> Option<Expr> {
         ctx.err("'super' in a class without extends");
         return None;
     };
+    if cc.home_object {
+        return Some(Expr::Call(
+            Box::new(Expr::Member(
+                Box::new(Expr::Ident("Object".to_string())),
+                "getPrototypeOf".to_string(),
+            )),
+            vec![Expr::Ident(sup)],
+        ));
+    }
     Some(if cc.is_static {
         Expr::Ident(sup)
     } else {
@@ -7850,6 +7863,7 @@ fn convert_class_inner(
     ctx.class_stack.push(ClassCtx {
         super_name: super_name.clone(),
         is_static: false,
+        home_object: false,
     });
     let private_methods: Vec<&MethodDefinition<'_>> = methods
         .iter()
@@ -8068,6 +8082,7 @@ fn convert_class_inner(
         ctx.class_stack.push(ClassCtx {
             super_name: super_name.clone(),
             is_static: m.r#static,
+            home_object: false,
         });
         let stmts: Option<Vec<Stmt>> = match &m.key {
             PropertyKey::PrivateIdentifier(id) => {
@@ -8196,6 +8211,7 @@ fn convert_class_inner(
                 ctx.class_stack.push(ClassCtx {
                     super_name: super_name.clone(),
                     is_static: true,
+                    home_object: false,
                 });
                 let value = match &p.value {
                     Some(e) => convert_expr(ctx, e)?,
@@ -10239,6 +10255,29 @@ fn convert_template(ctx: &mut Ctx, t: &TemplateLiteral<'_>) -> Option<Expr> {
 /// Object-literal key as a value expression (Batch PAH53): static keys
 /// become their JS property-key string (numeric keys stay numeric and
 /// coerce at the index write), computed keys convert their expression.
+/// Whether source text contains `super` as a standalone identifier.
+fn contains_super_word(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i + 5 <= bytes.len() {
+        if &bytes[i..i + 5] == b"super" {
+            let before_ok = i == 0
+                || !(bytes[i - 1].is_ascii_alphanumeric()
+                    || bytes[i - 1] == b'_'
+                    || bytes[i - 1] == b'$');
+            let after_ok = i + 5 == bytes.len()
+                || !(bytes[i + 5].is_ascii_alphanumeric()
+                    || bytes[i + 5] == b'_'
+                    || bytes[i + 5] == b'$');
+            if before_ok && after_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Static key name when the object-literal field path can represent it
 /// (identifier/string keys; numeric and computed keys desugar already).
 fn static_prop_key_name(key: &PropertyKey<'_>) -> Option<String> {
@@ -11296,8 +11335,16 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                 data.iter().enumerate().any(|(i, k)| data[..i].contains(k))
                     || data.iter().any(|k| accessor.contains(k))
             };
+            let has_method_super = o.properties.iter().any(|p| match p {
+                ObjectPropertyKind::MethodProperty(prop) => ctx
+                    .span_text(prop.span)
+                    .map(|t| contains_super_word(&t))
+                    .unwrap_or(false),
+                _ => false,
+            });
             let needs_desugar = has_dup_data_key
                 || has_proto_literal
+                || has_method_super
                 || o.properties.iter().any(|p| match p {
                     ObjectPropertyKind::SpreadProperty(_) => true,
                     ObjectPropertyKind::ObjectProperty(prop) => {
@@ -11356,8 +11403,14 @@ fn convert_expr_inner(ctx: &mut Ctx, e: &Expression<'_>) -> Option<Expr> {
                         }
                         ObjectPropertyKind::MethodProperty(prop) => {
                             let key = object_key_expr(ctx, &prop.key)?;
-                            let Some(fn_expr) = convert_method_fn(ctx, &prop.value, prop.span)
-                            else {
+                            ctx.class_stack.push(ClassCtx {
+                                super_name: Some(tmp.clone()),
+                                is_static: false,
+                                home_object: true,
+                            });
+                            let maybe_fn = convert_method_fn(ctx, &prop.value, prop.span);
+                            ctx.class_stack.pop();
+                            let Some(fn_expr) = maybe_fn else {
                                 ctx.pop_scope();
                                 return None;
                             };
