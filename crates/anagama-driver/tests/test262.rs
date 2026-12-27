@@ -1201,12 +1201,51 @@ const T0_CLOSURE_CASES: &[(&str, &str)] = &[
         "t0-fn-this-call-apply-bind",
         "function sumThis(a: number): number { return this.base + a; }\nconsole.log(sumThis.call({ base: 10 }, 5));\nconsole.log(sumThis.apply({ base: 20 }, [6]));\nconst b = sumThis.bind({ base: 30 });\nconsole.log(b(7));\nconst f = function(a: number): number { return this.k + a; };\nconsole.log(f.call({ k: 100 }, 1), f.apply({ k: 200 }, [2]));\nconst bf = f.bind({ k: 300 }, 3);\nconsole.log(bf());\nfunction plain(a: number): number { return a * 2; }\nconsole.log(plain(5));\n",
     ),
+    (
+        "t0-typed-fn-local-var",
+        "const inc: (x: number) => number = (x: number) => x + 1;\nconsole.log(inc(41));\nlet f: (x: number) => number = (x: number) => x * 2;\nf = (x: number) => x * 3;\nconsole.log(f(4));\n",
+    ),
+    (
+        "t0-typed-fn-params-returns",
+        "function apply(cb: (x: number) => number, v: number): number { return cb(v) + 1; }\nfunction make(): (x: number) => number { return (x: number) => x + 10; }\nconsole.log(apply(make(), 5));\nconst g = make();\nconsole.log(g(1) + 1);\n",
+    ),
+    (
+        "t0-typed-fn-fields-arrays",
+        "const o: { cb: (x: number) => number; k: number } = { cb: (x: number) => x - 1, k: 3 };\nconsole.log(o.cb(10), o.k);\nconst fs: ((x: number) => number)[] = [(x: number) => x + 1, (x: number) => x * 2];\nconsole.log(fs[0](5), fs[1](5));\nfunction mkFs(): ((x: number) => number)[] { return [(x: number) => x + 2]; }\nconsole.log(mkFs()[0](10) + 1);\n",
+    ),
+    (
+        "t0-typed-fn-two-fields",
+        "const o: { a: (x: number) => number; b: (x: number) => number } = { a: (x: number) => x + 1, b: (x: number) => x * 2 };\nconsole.log(o.a(3), o.b(3));\n",
+    ),
+    (
+        "t0-typed-fn-method-field",
+        "const o: { n: number; add(x: number): number } = { n: 10, add(x: number): number { return this.n + x; } };\nconsole.log(o.add(5));\n",
+    ),
+    (
+        "t0-typed-fn-void-bind",
+        "const noop: (x: number) => void = (x: number) => {};\nnoop(1);\nfunction add(a: number, b: number): number { return a + b; }\nconst bound: (x: number) => number = add.bind(null, 10);\nconsole.log(bound(5) + 1);\n",
+    ),
+    (
+        "t0-typed-fn-alias",
+        "type F = (x: number) => number;\nconst f: F = (x: number) => x + 5;\nconsole.log(f(10) + 1);\n",
+    ),
 ];
 
 fn erase_ts_annotations(src: &str) -> String {
     src.lines()
         .map(|l| {
-            l.replace(": number[]", "")
+            l.replace("type F = (x: number) => number;", "")
+                .replace(": { cb: (x: number) => number; k: number }", "")
+                .replace(
+                    ": { a: (x: number) => number; b: (x: number) => number }",
+                    "",
+                )
+                .replace(": { n: number; add(x: number): number }", "")
+                .replace(": ((x: number) => number)[]", "")
+                .replace(": (x: number) => void", "")
+                .replace(": (x: number) => number", "")
+                .replace(": F", "")
+                .replace(": number[]", "")
                 .replace(": string[]", "")
                 .replace(": any[]", "")
                 .replace(": number", "")
