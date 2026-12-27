@@ -5745,6 +5745,10 @@ pub struct DynVm<'m> {
     cipher_states: std::collections::HashMap<usize, CipherState>,
     /// timers/promises.setInterval async iterator states.
     interval_iters: std::collections::HashMap<usize, IntervalIterState>,
+    /// process.stdout.write bytes not yet terminated by a newline.
+    stdout_pending: String,
+    /// Readable.from async-iterable sources keyed by stream object key.
+    stream_async_sources: std::collections::HashMap<usize, StreamAsyncSource>,
     next_fd: i32,
     /// crypto Hash states (Batch GJ): instance key -> (algo, buffered
     /// bytes). Batch PAH48: token-validated like proto_links.
@@ -7513,6 +7517,269 @@ fn aes_process(
     Ok(out)
 }
 
+fn ghash_mul(x: u128, y: u128) -> u128 {
+    let mut z: u128 = 0;
+    let mut v = y;
+    let r: u128 = 0xe100_0000_0000_0000_0000_0000_0000_0000;
+    for i in 0..128 {
+        if (x >> (127 - i)) & 1 == 1 {
+            z ^= v;
+        }
+        let lsb = v & 1;
+        v >>= 1;
+        if lsb == 1 {
+            v ^= r;
+        }
+    }
+    z
+}
+
+fn ghash_block(y: &mut u128, h: u128, data: &[u8]) {
+    let mut i = 0;
+    while i < data.len() {
+        let mut block = [0u8; 16];
+        let n = (data.len() - i).min(16);
+        block[..n].copy_from_slice(&data[i..i + n]);
+        let x = u128::from_be_bytes(block);
+        *y = ghash_mul(*y ^ x, h);
+        i += 16;
+    }
+}
+
+fn ghash_len_block(aad_len: usize, ct_len: usize) -> [u8; 16] {
+    let mut b = [0u8; 16];
+    b[..8].copy_from_slice(&((aad_len as u64) * 8).to_be_bytes());
+    b[8..].copy_from_slice(&((ct_len as u64) * 8).to_be_bytes());
+    b
+}
+
+fn gcm_h_and_j0(key: &[u8], iv: &[u8]) -> (u128, [u8; 16]) {
+    let (rk, nr) = aes_expand_key(key);
+    let h = u128::from_be_bytes(aes_encrypt_block(&[0u8; 16], &rk, nr));
+    if iv.len() == 12 {
+        let mut j0 = [0u8; 16];
+        j0[..12].copy_from_slice(iv);
+        j0[15] = 1;
+        return (h, j0);
+    }
+    let mut y: u128 = 0;
+    ghash_block(&mut y, h, iv);
+    let mut lb = [0u8; 16];
+    lb[..8].copy_from_slice(&((iv.len() as u64) * 8).to_be_bytes());
+    ghash_block(&mut y, h, &lb);
+    (h, y.to_be_bytes())
+}
+
+fn gctr_aes(key: &[u8], j0: &[u8; 16], data: &[u8]) -> Vec<u8> {
+    let (rk, nr) = aes_expand_key(key);
+    let mut counter = *j0;
+    let inc32 = |c: &mut [u8; 16]| {
+        let mut n = u32::from_be_bytes([c[12], c[13], c[14], c[15]]);
+        n = n.wrapping_add(1);
+        c[12..].copy_from_slice(&n.to_be_bytes());
+    };
+    inc32(&mut counter);
+    let mut out = Vec::with_capacity(data.len());
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let ks = aes_encrypt_block(&counter, &rk, nr);
+        let n = (data.len() - pos).min(16);
+        for i in 0..n {
+            out.push(data[pos + i] ^ ks[i]);
+        }
+        pos += 16;
+        inc32(&mut counter);
+    }
+    out
+}
+
+fn gcm_auth_tag(key: &[u8], j0: &[u8; 16], aad: &[u8], ct: &[u8]) -> [u8; 16] {
+    let (h, _) = gcm_h_and_j0(key, &[0u8; 12]);
+    let _ = h;
+    let (rk, nr) = aes_expand_key(key);
+    let hh = u128::from_be_bytes(aes_encrypt_block(&[0u8; 16], &rk, nr));
+    let mut y: u128 = 0;
+    ghash_block(&mut y, hh, aad);
+    ghash_block(&mut y, hh, ct);
+    ghash_block(&mut y, hh, &ghash_len_block(aad.len(), ct.len()));
+    let e_j0 = u128::from_be_bytes(aes_encrypt_block(j0, &rk, nr));
+    (y ^ e_j0).to_be_bytes()
+}
+
+fn pbkdf2_hmac(
+    algo: &str,
+    password: &[u8],
+    salt: &[u8],
+    iterations: usize,
+    keylen: usize,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(keylen);
+    let mut block_index: u32 = 1;
+    while out.len() < keylen {
+        let mut input = salt.to_vec();
+        input.extend_from_slice(&block_index.to_be_bytes());
+        let mut u = hmac_hash(algo, password, &input);
+        let mut t = u.clone();
+        for _ in 1..iterations {
+            u = hmac_hash(algo, password, &u);
+            for (a, b) in t.iter_mut().zip(u.iter()) {
+                *a ^= *b;
+            }
+        }
+        out.extend_from_slice(&t);
+        block_index += 1;
+    }
+    out.truncate(keylen);
+    out
+}
+
+fn hkdf_derive(algo: &str, ikm: &[u8], salt: &[u8], info: &[u8], len: usize) -> Vec<u8> {
+    let hash_len = hash_bytes(algo, &[]).len().max(1);
+    let salt_owned = if salt.is_empty() {
+        vec![0u8; hash_len]
+    } else {
+        salt.to_vec()
+    };
+    let prk = hmac_hash(algo, &salt_owned, ikm);
+    let mut out = Vec::with_capacity(len);
+    let mut t: Vec<u8> = Vec::new();
+    let mut counter: u8 = 1;
+    while out.len() < len {
+        let mut input = t.clone();
+        input.extend_from_slice(info);
+        input.push(counter);
+        t = hmac_hash(algo, &prk, &input);
+        out.extend_from_slice(&t);
+        counter = counter.wrapping_add(1);
+    }
+    out.truncate(len);
+    out
+}
+
+fn salsa20_8_block(input: &[u8; 64]) -> [u8; 64] {
+    let mut x = [0u32; 16];
+    for i in 0..16 {
+        x[i] = u32::from_le_bytes([
+            input[i * 4],
+            input[i * 4 + 1],
+            input[i * 4 + 2],
+            input[i * 4 + 3],
+        ]);
+    }
+    let orig = x;
+    let mut j = x;
+    let qr = |a: usize, b: usize, c: usize, d: usize, j: &mut [u32; 16]| {
+        j[b] ^= j[a].wrapping_add(j[d]).rotate_left(7);
+        j[c] ^= j[b].wrapping_add(j[a]).rotate_left(9);
+        j[d] ^= j[c].wrapping_add(j[b]).rotate_left(13);
+        j[a] ^= j[d].wrapping_add(j[c]).rotate_left(18);
+    };
+    for _ in 0..4 {
+        qr(0, 4, 8, 12, &mut j);
+        qr(5, 9, 13, 1, &mut j);
+        qr(10, 14, 2, 6, &mut j);
+        qr(15, 3, 7, 11, &mut j);
+        qr(0, 1, 2, 3, &mut j);
+        qr(5, 6, 7, 4, &mut j);
+        qr(10, 11, 8, 9, &mut j);
+        qr(15, 12, 13, 14, &mut j);
+    }
+    for i in 0..16 {
+        x[i] = j[i].wrapping_add(orig[i]);
+    }
+    let mut out = [0u8; 64];
+    for i in 0..16 {
+        out[i * 4..i * 4 + 4].copy_from_slice(&x[i].to_le_bytes());
+    }
+    out
+}
+
+fn scrypt_block_mix(block: &[u8], r: usize) -> Vec<u8> {
+    let block_len = 128 * r;
+    let mut x = [0u8; 64];
+    x.copy_from_slice(&block[block_len - 64..]);
+    let mut out = vec![0u8; block_len];
+    let mut tmp = [0u8; 64];
+    for i in 0..2 * r {
+        for k in 0..64 {
+            tmp[k] = x[k] ^ block[i * 64 + k];
+        }
+        x = salsa20_8_block(&tmp);
+        let dest = if i % 2 == 0 {
+            (i / 2) * 64
+        } else {
+            (r + i / 2) * 64
+        };
+        out[dest..dest + 64].copy_from_slice(&x);
+    }
+    out
+}
+
+fn scrypt_romix(block: &mut [u8], n: usize, r: usize) {
+    let block_len = 128 * r;
+    let mut x = block.to_vec();
+    let mut v = vec![0u8; n * block_len];
+    for i in 0..n {
+        v[i * block_len..(i + 1) * block_len].copy_from_slice(&x);
+        x = scrypt_block_mix(&x, r);
+    }
+    let off = (2 * r - 1) * 64;
+    for _ in 0..n {
+        let idx = u64::from_le_bytes([
+            x[off],
+            x[off + 1],
+            x[off + 2],
+            x[off + 3],
+            x[off + 4],
+            x[off + 5],
+            x[off + 6],
+            x[off + 7],
+        ]) as usize
+            & (n - 1);
+        for k in 0..block_len {
+            x[k] ^= v[idx * block_len + k];
+        }
+        x = scrypt_block_mix(&x, r);
+    }
+    block.copy_from_slice(&x);
+}
+
+fn scrypt_derive(
+    password: &[u8],
+    salt: &[u8],
+    n: usize,
+    r: usize,
+    p: usize,
+    keylen: usize,
+) -> Vec<u8> {
+    let block_len = 128 * r;
+    let mut b = pbkdf2_hmac("sha256", password, salt, 1, p * block_len);
+    for i in 0..p {
+        scrypt_romix(&mut b[i * block_len..(i + 1) * block_len], n, r);
+    }
+    pbkdf2_hmac("sha256", password, &b, 1, keylen)
+}
+
+fn dh_prime_for_bits(bits: usize) -> Option<Vec<u8>> {
+    let hex = match bits {
+        512 => {
+            "eb1a7768f3587c0364a15ea4f9a5b47d31a991db9abe12aa2735a83d098069879d3b9e9841d75be7dfd17ab42d2fecf239d09e2d8916664aa2fbc227d795ebfb"
+        }
+        1024 => {
+            "f58fee63d2df8c11b9bb132f43b4f3b6f5bd6083ca4fc13886a48a194e7d41840c6d5b5002bde6f55556e673079bcab3be64b2d6b4d1ff289f198d2aab757e82b1827086a2bd9b503c6e45f647b53875e018bdcf2d0654d77d2f9c0addd764eb57743716ac05868ec1405dcd07d0ca65424ed779e134e2862d3aba2d33d9024f"
+        }
+        _ => return None,
+    };
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    let bytes = hex.as_bytes();
+    for pair in bytes.chunks(2) {
+        let hi = hex_unit(pair[0] as u16)?;
+        let lo = hex_unit(pair[1] as u16)?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Some(out)
+}
+
 /// Canonical lowercase digest name for Node's algorithm aliases
 /// ("SHA-256", "RSA-SHA512", "sha512-256", ...).
 fn normalize_hash_algo(raw: &str) -> Option<String> {
@@ -8047,6 +8314,40 @@ fn group_array_elements(
 /// PAH58: Node `reduceToSingleString` (inspect.js) for the compact mode
 /// used by console: group long arrays, keep a container on one line when
 /// it fits, otherwise put every entry on its own line at `ctx.indent`.
+/// Maximum container nesting below `v`, capped at `cap` (Node's
+/// `compact` option breaks a container once more than three levels
+/// would share one line).
+fn inspect_container_levels(v: &Value, cap: usize) -> usize {
+    if cap <= 1 {
+        return 1;
+    }
+    let mut max_child = 0usize;
+    let mut visit = |child: &Value| {
+        let n = match child {
+            Value::Arr(_) | Value::Obj { .. } => inspect_container_levels(child, cap - 1),
+            _ => 0,
+        };
+        if n > max_child {
+            max_child = n;
+        }
+    };
+    match v {
+        Value::Arr(a) => {
+            for e in a.borrow().elems.iter() {
+                visit(e);
+            }
+        }
+        Value::Obj { fields, .. } => {
+            for e in fields.borrow().iter() {
+                visit(e);
+            }
+        }
+        _ => {}
+    }
+    1 + max_child
+}
+
+#[allow(clippy::too_many_arguments)]
 fn inspect_reduce(
     ctx: &mut InspectCtx,
     mut output: Vec<String>,
@@ -8054,12 +8355,16 @@ fn inspect_reduce(
     braces: (&str, &str),
     array_extras: bool,
     elems: Option<&[Value]>,
+    depth: usize,
+    levels: usize,
 ) -> String {
     let entries = output.len();
     if array_extras && entries > 6 {
         output = group_array_elements(ctx.indent, output, elems, ctx.break_length);
     }
-    if entries == output.len() && (ctx.compact || entries == 0) {
+    let visible = levels.min(ctx.depth_limit.saturating_sub(depth).saturating_add(1));
+    let compact_ok = ctx.compact && visible <= 3;
+    if entries == output.len() && (compact_ok || entries == 0) {
         let start = output.len() + ctx.indent + braces.0.len() + base.len() + 10;
         if inspect_below_break(&output, start, base, ctx.break_length) {
             let joined = output.join(", ");
@@ -11049,6 +11354,10 @@ enum Job {
     StreamPump {
         key: usize,
     },
+    /// Readable.from async-iterable pull step.
+    StreamFromStep {
+        key: usize,
+    },
     /// Q13: pipeline completion poll (calls cb once the tail stream ends).
     PipelinePoll {
         keys: Vec<usize>,
@@ -11213,6 +11522,9 @@ struct CipherState {
     emitted: usize,
     auto_padding: bool,
     finalized: bool,
+    gcm: bool,
+    aad: Vec<u8>,
+    tag: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone)]
@@ -11225,11 +11537,23 @@ struct IntervalIterState {
 }
 
 #[derive(Debug, Clone)]
+struct StreamAsyncSource {
+    iterator: Value,
+    pending: bool,
+    done: bool,
+}
+
+#[derive(Debug, Clone)]
 struct StreamIterState {
     queue: std::collections::VecDeque<Value>,
     done: bool,
     error: Option<Value>,
     pending: Option<usize>,
+    high_water_mark: Option<usize>,
+    emitter: Option<Value>,
+    attached: Vec<(String, Value)>,
+    abort_signal: Option<Value>,
+    abort_listener: Option<Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -12137,6 +12461,8 @@ impl<'m> DynVm<'m> {
             stream_iters: std::collections::HashMap::new(),
             cipher_states: std::collections::HashMap::new(),
             interval_iters: std::collections::HashMap::new(),
+            stdout_pending: String::new(),
+            stream_async_sources: std::collections::HashMap::new(),
             next_fd: 3,
             microtasks: std::collections::VecDeque::new(),
             next_ticks: std::collections::VecDeque::new(),
@@ -16503,11 +16829,20 @@ impl<'m> DynVm<'m> {
         ) {
             return self.stream_iter_handler(cl, argv);
         }
+        if cl.func == 0xFFFF_FB9B {
+            return self.stream_events_abort(cl, argv);
+        }
+        if cl.func == 0xFFFF_FB9C {
+            return self.interval_abort_handler(cl, argv);
+        }
         if matches!(
             cl.func,
-            0xFFFF_FB6C | 0xFFFF_FB6D | 0xFFFF_FB8B..=0xFFFF_FB8D
+            0xFFFF_FB6C | 0xFFFF_FB6D | 0xFFFF_FB8B..=0xFFFF_FB8D | 0xFFFF_FBC2..=0xFFFF_FBC4
         ) {
             return self.cipher_handler(cl, argv);
+        }
+        if matches!(cl.func, 0xFFFF_FBD0..=0xFFFF_FBD7) {
+            return self.dh_handler(cl, argv);
         }
         if matches!(cl.func, 0xFFFF_FB95..=0xFFFF_FB97) {
             return self.interval_iter_handler(cl, argv);
@@ -16742,6 +17077,48 @@ impl<'m> DynVm<'m> {
             let arr = caps.get(1).cloned().unwrap_or(Value::Void);
             if let Some(pk) = self.promise_key(&p) {
                 self.resolve_promise(pk, arr);
+            }
+            return Ok(Value::Void);
+        }
+        if matches!(cl.func, 0xFFFF_FBC0 | 0xFFFF_FBC1) {
+            let key = cl
+                .captures
+                .borrow()
+                .first()
+                .map(to_number_js)
+                .unwrap_or(0.0) as usize;
+            if let Some(s) = self.stream_async_sources.get_mut(&key) {
+                s.pending = false;
+            }
+            if cl.func == 0xFFFF_FBC1 {
+                let err = argv.first().cloned().unwrap_or(Value::Void);
+                if let Some(s) = self.stream_async_sources.get_mut(&key) {
+                    s.done = true;
+                }
+                if let Some(st) = self.stream_states.get_mut(&key) {
+                    st.destroyed = true;
+                    st.pending_error = Some(err);
+                    st.close_pending = true;
+                }
+                self.microtasks.push_back(Job::StreamPump { key });
+                return Ok(Value::Void);
+            }
+            let res = argv.first().cloned().unwrap_or(Value::Void);
+            let done = truthy(&self.field_get_value(&res, "done"));
+            let value = self.field_get_value(&res, "value");
+            if done {
+                if let Some(s) = self.stream_async_sources.get_mut(&key) {
+                    s.done = true;
+                }
+                if let Some(st) = self.stream_states.get_mut(&key) {
+                    st.ended = true;
+                }
+            } else if let Some(st) = self.stream_states.get_mut(&key) {
+                st.chunks.push_back(value);
+            }
+            self.microtasks.push_back(Job::StreamPump { key });
+            if !done {
+                self.microtasks.push_back(Job::StreamFromStep { key });
             }
             return Ok(Value::Void);
         }
@@ -17502,6 +17879,66 @@ impl<'m> DynVm<'m> {
                 }
                 return Ok(holder);
             }
+            0xFFFF_FBCD | 0xFFFF_FBCE => {
+                let promise = self.new_promise();
+                if code == 0xFFFF_FBCE {
+                    let st_v = argv.first().cloned().unwrap_or(Value::Void);
+                    let Some(k) = Self::obj_key(&st_v) else {
+                        return Err(self.throw_class_str("TypeError: finished expects a stream"));
+                    };
+                    if !self.stream_states.contains_key(&k) {
+                        return Err(self.throw_class_str("TypeError: finished expects a stream"));
+                    }
+                    let resolve = Self::fn_with_captures(0xFFFF_FFC9, vec![promise.clone()]);
+                    self.microtasks.push_back(Job::FinishedPoll {
+                        key: k,
+                        cb: resolve,
+                    });
+                    return Ok(promise);
+                }
+                let mut streams: Vec<Value> = argv.to_vec();
+                if streams.len() == 1
+                    && let Value::Arr(a) = &streams[0]
+                {
+                    let elems = a.borrow().elems.clone();
+                    streams = elems;
+                }
+                if streams.len() < 2 {
+                    return Err(
+                        self.throw_class_str("TypeError: pipeline requires at least two streams")
+                    );
+                }
+                let mut keys: Vec<usize> = Vec::new();
+                for st_v in &streams {
+                    let Some(k) = Self::obj_key(st_v) else {
+                        return Err(
+                            self.throw_class_str("TypeError: pipeline arguments must be streams")
+                        );
+                    };
+                    if !self.stream_states.contains_key(&k) {
+                        return Err(
+                            self.throw_class_str("TypeError: pipeline arguments must be streams")
+                        );
+                    }
+                    keys.push(k);
+                }
+                for (i, k) in keys.iter().enumerate() {
+                    let dest = streams.get(i + 1).cloned();
+                    if let Some(st) = self.stream_states.get_mut(k) {
+                        st.flowing = true;
+                        if dest.is_some() {
+                            st.dest = dest;
+                        }
+                    }
+                }
+                for k in &keys {
+                    self.microtasks.push_back(Job::StreamPump { key: *k });
+                }
+                let resolve = Self::fn_with_captures(0xFFFF_FFC9, vec![promise.clone()]);
+                self.microtasks
+                    .push_back(Job::PipelinePoll { keys, cb: resolve });
+                return Ok(promise);
+            }
             0xFFFF_F050 => {
                 let mut streams: Vec<Value> = argv.to_vec();
                 let mut cb = Value::Void;
@@ -17602,6 +18039,38 @@ impl<'m> DynVm<'m> {
                         ));
                     }
                 };
+                let opts = match argv.get(2) {
+                    Some(o @ Value::Obj { .. }) => Some(o.clone()),
+                    _ => match argv.get(1) {
+                        Some(o @ Value::Obj { .. })
+                            if matches!(argv.first(), Some(Value::Obj { .. })) =>
+                        {
+                            Some(o.clone())
+                        }
+                        _ => None,
+                    },
+                };
+                let mut high_water_mark: Option<usize> = None;
+                let mut signal: Option<Value> = None;
+                if let Some(o) = &opts {
+                    if let Value::Num(n) = self.field_get_value(o, "highWaterMark")
+                        && n.is_finite()
+                        && n >= 0.0
+                    {
+                        high_water_mark = Some(n as usize);
+                    }
+                    let sig = self.field_get_value(o, "signal");
+                    if matches!(sig, Value::Obj { .. }) {
+                        signal = Some(sig);
+                    }
+                }
+                if let Some(sig) = &signal
+                    && truthy(&self.field_get_value(sig, "aborted"))
+                {
+                    let reason = self.field_get_value(sig, "reason");
+                    let err = self.timers_abort_error(reason);
+                    return Err(DynFlow::Throw(err));
+                }
                 let iter = self.empty_obj();
                 let iter_key = Self::obj_key(&iter).unwrap_or(0);
                 self.stream_iters.insert(
@@ -17611,6 +18080,11 @@ impl<'m> DynVm<'m> {
                         done: false,
                         error: None,
                         pending: None,
+                        high_water_mark,
+                        emitter: Some(emitter.clone()),
+                        attached: Vec::new(),
+                        abort_signal: None,
+                        abort_listener: None,
                     },
                 );
                 let next_fn =
@@ -17624,14 +18098,40 @@ impl<'m> DynVm<'m> {
                     let _ = self.dyn_field_set(&iter, &sk, Self::sentinel_fn(0xFFFF_FE44));
                 }
                 let ev_cb = Self::fn_with_captures(0xFFFF_FB69, vec![Value::Num(iter_key as f64)]);
-                self.emitter_push(&emitter, (name.clone(), ev_cb.clone(), ev_cb, false));
+                self.emitter_push(
+                    &emitter,
+                    (name.clone(), ev_cb.clone(), ev_cb.clone(), false),
+                );
+                let mut attached = vec![(name.clone(), ev_cb)];
                 if name != "error" {
                     let err_cb =
                         Self::fn_with_captures(0xFFFF_FB68, vec![Value::Num(iter_key as f64)]);
                     self.emitter_push(
                         &emitter,
-                        ("error".to_string(), err_cb.clone(), err_cb, false),
+                        ("error".to_string(), err_cb.clone(), err_cb.clone(), false),
                     );
+                    attached.push(("error".to_string(), err_cb));
+                }
+                if let Some(sig) = signal {
+                    let listener = Self::fn_with_captures(
+                        0xFFFF_FB9B,
+                        vec![Value::Num(iter_key as f64), sig.clone()],
+                    );
+                    let list = self.field_get_value(&sig, "__anagama_abort_listeners");
+                    if let Value::Arr(a) = &list {
+                        a.borrow_mut().elems.push(Self::arr_value(vec![
+                            Value::Str("abort".to_string()),
+                            listener.clone(),
+                            Value::Bool(true),
+                        ]));
+                    }
+                    if let Some(st) = self.stream_iters.get_mut(&iter_key) {
+                        st.abort_signal = Some(sig);
+                        st.abort_listener = Some(listener);
+                    }
+                }
+                if let Some(st) = self.stream_iters.get_mut(&iter_key) {
+                    st.attached = attached;
                 }
                 return Ok(iter);
             }
@@ -17647,13 +18147,15 @@ impl<'m> DynVm<'m> {
                 };
                 let value = argv.get(1).cloned().unwrap_or(Value::Void);
                 let mut error = None;
+                let mut signal: Option<Value> = None;
                 if let Some(Value::Obj { .. }) = argv.get(2) {
                     let sig = self.field_get_value(argv.get(2).unwrap(), "signal");
-                    if !matches!(sig, Value::Void | Value::Null)
-                        && truthy(&self.field_get_value(&sig, "aborted"))
-                    {
-                        let reason = self.field_get_value(&sig, "reason");
-                        error = Some(self.timers_abort_error(reason));
+                    if matches!(sig, Value::Obj { .. }) {
+                        if truthy(&self.field_get_value(&sig, "aborted")) {
+                            let reason = self.field_get_value(&sig, "reason");
+                            error = Some(self.timers_abort_error(reason));
+                        }
+                        signal = Some(sig);
                     }
                 }
                 let iter = self.empty_obj();
@@ -17668,6 +18170,20 @@ impl<'m> DynVm<'m> {
                         error,
                     },
                 );
+                if let Some(sig) = signal {
+                    let listener = Self::fn_with_captures(
+                        0xFFFF_FB9C,
+                        vec![Value::Num(iter_key as f64), sig.clone()],
+                    );
+                    let list = self.field_get_value(&sig, "__anagama_abort_listeners");
+                    if let Value::Arr(a) = &list {
+                        a.borrow_mut().elems.push(Self::arr_value(vec![
+                            Value::Str("abort".to_string()),
+                            listener,
+                            Value::Bool(true),
+                        ]));
+                    }
+                }
                 let next_fn =
                     Self::fn_with_captures(0xFFFF_FB95, vec![Value::Num(iter_key as f64)]);
                 let ret_fn = Self::fn_with_captures(0xFFFF_FB96, vec![Value::Num(iter_key as f64)]);
@@ -17806,13 +18322,11 @@ impl<'m> DynVm<'m> {
                     argv.first().cloned().unwrap_or(Value::Void)
                 };
                 let text = self.to_string_vm(&text_v).unwrap_or_default();
-                let pieces: Vec<&str> = text.split('\n').collect();
-                let last = pieces.len().saturating_sub(1);
-                for (i, piece) in pieces.into_iter().enumerate() {
-                    if i == last && piece.is_empty() {
-                        continue;
-                    }
-                    self.output.push(piece.to_string());
+                self.stdout_pending.push_str(&text);
+                while let Some(idx) = self.stdout_pending.find('\n') {
+                    let line: String = self.stdout_pending.drain(..=idx).collect();
+                    let line = line.trim_end_matches('\n').to_string();
+                    self.output.push(line);
                 }
                 return Ok(Value::Bool(true));
             }
@@ -20834,8 +21348,32 @@ impl<'m> DynVm<'m> {
             }
             0xFFFF_FFE6 => {
                 // Readable.from(iterable): arrays, strings, Sets, Maps,
-                // generator objects and other sync iterables.
+                // generator objects, async generators and async iterables.
                 let src = argv.first().cloned().unwrap_or(Value::Void);
+                let sc = self.symbol_ctor();
+                let async_sym = self.field_get_value(&sc, "asyncIterator");
+                if let Some(sk) = symbol_key(&async_sym) {
+                    let method = self.field_get_value(&src, &sk);
+                    if matches!(method, Value::Fn(_)) {
+                        let iterator = self.call_fn_value_this(&method, &src, &[])?;
+                        let inst = self.new_stream(0xFFFF_FFE0);
+                        if let Some(k) = Self::obj_key(&inst) {
+                            if let Some(st) = self.stream_states.get_mut(&k) {
+                                st.ended = false;
+                            }
+                            self.stream_async_sources.insert(
+                                k,
+                                StreamAsyncSource {
+                                    iterator,
+                                    pending: false,
+                                    done: false,
+                                },
+                            );
+                            self.microtasks.push_back(Job::StreamFromStep { key: k });
+                        }
+                        return Ok(inst);
+                    }
+                }
                 let elems: Vec<Value> = match &src {
                     Value::Arr(a) => a.borrow().elems.clone(),
                     other => match self.iterable_elems(other) {
@@ -21233,6 +21771,7 @@ impl<'m> DynVm<'m> {
                 let Some(key_id) = Self::obj_key(&stream) else {
                     return Err(self.throw_class_str("TypeError: invalid cipher object"));
                 };
+                let gcm = algo.ends_with("-gcm") || algo == "gcm";
                 self.cipher_states.insert(
                     key_id,
                     CipherState {
@@ -21244,13 +21783,22 @@ impl<'m> DynVm<'m> {
                         emitted: 0,
                         auto_padding: true,
                         finalized: false,
+                        gcm,
+                        aad: Vec::new(),
+                        tag: None,
                     },
                 );
-                for (name, mcode) in [
-                    ("update", 0xFFFF_FB8Bu32),
+                let mut methods: Vec<(&str, u32)> = vec![
+                    ("update", 0xFFFF_FB8B),
                     ("final", 0xFFFF_FB8C),
                     ("setAutoPadding", 0xFFFF_FB8D),
-                ] {
+                ];
+                if gcm {
+                    methods.push(("setAAD", 0xFFFF_FBC2));
+                    methods.push(("getAuthTag", 0xFFFF_FBC3));
+                    methods.push(("setAuthTag", 0xFFFF_FBC4));
+                }
+                for (name, mcode) in methods {
                     let f = Self::fn_with_captures(mcode, vec![Value::Num(key_id as f64)]);
                     self.set_hidden_field(&stream, name, f);
                 }
@@ -21266,6 +21814,10 @@ impl<'m> DynVm<'m> {
                 }
                 return Ok(stream);
             }
+            0xFFFF_FBC2..=0xFFFF_FBC4 => {
+                return Err(format!("D0: unbound cipher method {code:#x}").into());
+            }
+            0xFFFF_FBC5..=0xFFFF_FBCC => return self.crypto_kdf_handler(code, argv),
             0xFFFF_FB4C => {
                 let names: Vec<Value> = [
                     "aes-128-cbc",
@@ -23375,7 +23927,7 @@ impl<'m> DynVm<'m> {
                             || (0xFFFF_FEA6..=0xFFFF_FEA9).contains(&cl.func)
                             || cl.func == 0xFFFF_FFDF || cl.func == 0xFFFF_FE0F || cl.func == 0xFFFF_FE0B || cl.func == 0xFFFF_FE0C || cl.func == 0xFFFF_FE11 || cl.func == 0xFFFF_FE13 || cl.func == 0xFFFF_FE14
                             || cl.func == 0xFFFF_FFDC
-                        || matches!(cl.func, 0xFFFF_FB52..=0xFFFF_FB54 | 0xFFFF_FB56 | 0xFFFF_FB6C | 0xFFFF_FB6D | 0xFFFF_FB6E | 0xFFFF_FB6F | 0xFFFF_FB8A..=0xFFFF_FB8D | 0xFFFF_FB95..=0xFFFF_FB97)
+                        || matches!(cl.func, 0xFFFF_FB52..=0xFFFF_FB54 | 0xFFFF_FB56 | 0xFFFF_FB6C | 0xFFFF_FB6D | 0xFFFF_FB6E | 0xFFFF_FB6F | 0xFFFF_FB8A..=0xFFFF_FB8D | 0xFFFF_FB95..=0xFFFF_FB97 | 0xFFFF_FBC0 | 0xFFFF_FBC1)
                         || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func) || cl.func == 0xFFFF_FE40
                         || cl.func == 0xFFFF_FE30 || cl.func == 0xFFFF_FE42
                         || (0xFFFF_FEB8..=0xFFFF_FEBA).contains(&cl.func)
@@ -23456,7 +24008,7 @@ impl<'m> DynVm<'m> {
                             || (0xFFFF_FEA6..=0xFFFF_FEA9).contains(&cl.func)
                             || cl.func == 0xFFFF_FFDF || cl.func == 0xFFFF_FE0F || cl.func == 0xFFFF_FE0B || cl.func == 0xFFFF_FE0C || cl.func == 0xFFFF_FE11 || cl.func == 0xFFFF_FE13 || cl.func == 0xFFFF_FE14
                             || cl.func == 0xFFFF_FFDC
-                        || matches!(cl.func, 0xFFFF_FB52..=0xFFFF_FB54 | 0xFFFF_FB56 | 0xFFFF_FB6C | 0xFFFF_FB6D | 0xFFFF_FB6E | 0xFFFF_FB6F | 0xFFFF_FB8A..=0xFFFF_FB8D | 0xFFFF_FB95..=0xFFFF_FB97)
+                        || matches!(cl.func, 0xFFFF_FB52..=0xFFFF_FB54 | 0xFFFF_FB56 | 0xFFFF_FB6C | 0xFFFF_FB6D | 0xFFFF_FB6E | 0xFFFF_FB6F | 0xFFFF_FB8A..=0xFFFF_FB8D | 0xFFFF_FB95..=0xFFFF_FB97 | 0xFFFF_FBC0 | 0xFFFF_FBC1)
                         || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func) || cl.func == 0xFFFF_FE40
                         || cl.func == 0xFFFF_FE30 || cl.func == 0xFFFF_FE42
                         || (0xFFFF_FEB8..=0xFFFF_FEBA).contains(&cl.func)
@@ -27511,7 +28063,7 @@ impl<'m> DynVm<'m> {
             let _ = self.dyn_field_set(&env, &k, Value::Str(v));
         }
         let _ = self.dyn_field_set(&m, "env", env);
-        let _ = self.dyn_field_set(&m, "version", Value::Str("v0.0.0-anagama".to_string()));
+        let _ = self.dyn_field_set(&m, "version", Value::Str("v26.15.0".to_string()));
         let platform = match std::env::consts::OS {
             "macos" => "darwin",
             "windows" => "win32",
@@ -27544,7 +28096,7 @@ impl<'m> DynVm<'m> {
         let _ = self.dyn_field_set(&m, "execPath", Value::Str(exec_path));
         let _ = self.dyn_field_set(&m, "execArgv", Self::arr_value(Vec::new()));
         let versions = self.empty_obj();
-        let _ = self.dyn_field_set(&versions, "node", Value::Str("0.0.0-anagama".to_string()));
+        let _ = self.dyn_field_set(&versions, "node", Value::Str("26.15.0".to_string()));
         let _ = self.dyn_field_set(&m, "versions", versions);
         let _ = self.dyn_field_set(&m, "exitCode", Value::Void);
         let release = self.empty_obj();
@@ -27567,11 +28119,15 @@ impl<'m> DynVm<'m> {
         let _ = self.dyn_field_set(&m, "features", features);
         let _ = self.dyn_field_set(&m, "exit", Self::sentinel_fn(0xFFFF_FD96));
         let io_write = Self::sentinel_fn(0xFFFF_FB64);
-        for (name, is_tty) in [("stdout", false), ("stderr", false), ("stdin", false)] {
+        for (name, writable) in [("stdout", true), ("stderr", true), ("stdin", false)] {
             let stream = self.empty_obj();
             let _ = self.dyn_field_set(&stream, "write", io_write.clone());
             let _ = self.dyn_field_set(&stream, "end", Self::sentinel_fn(0xFFFF_FB65));
-            let _ = self.dyn_field_set(&stream, "isTTY", Value::Bool(is_tty));
+            let _ = self.dyn_field_set(&stream, "writable", Value::Bool(writable));
+            let _ = self.dyn_field_set(&stream, "readable", Value::Bool(name == "stdin"));
+            let _ = self.dyn_field_set(&stream, "writableEnded", Value::Bool(false));
+            let _ = self.dyn_field_set(&stream, "destroyed", Value::Bool(false));
+            let _ = self.dyn_field_set(&stream, "isTTY", Value::Void);
             let _ = self.dyn_field_set(&stream, "columns", Value::Num(80.0));
             let _ = self.dyn_field_set(&stream, "rows", Value::Num(24.0));
             let _ = self.dyn_field_set(&m, name, stream);
@@ -29190,6 +29746,35 @@ impl<'m> DynVm<'m> {
         }
     }
 
+    /// Pull one value from a Readable.from async-iterable source.
+    fn stream_from_step(&mut self, key: usize) -> Result<(), DynFlow> {
+        let Some(src) = self.stream_async_sources.get(&key).cloned() else {
+            return Ok(());
+        };
+        if src.done || src.pending {
+            return Ok(());
+        }
+        if let Some(s) = self.stream_async_sources.get_mut(&key) {
+            s.pending = true;
+        }
+        let Some(next) = self.get_method(&src.iterator, "next")? else {
+            if let Some(s) = self.stream_async_sources.get_mut(&key) {
+                s.pending = false;
+                s.done = true;
+            }
+            if let Some(st) = self.stream_states.get_mut(&key) {
+                st.ended = true;
+            }
+            self.microtasks.push_back(Job::StreamPump { key });
+            return Ok(());
+        };
+        let step = self.call_fn_value_this(&next, &src.iterator, &[])?;
+        let ok = Self::fn_with_captures(0xFFFF_FBC0, vec![Value::Num(key as f64)]);
+        let err = Self::fn_with_captures(0xFFFF_FBC1, vec![Value::Num(key as f64)]);
+        self.then_impl(&step, ok, err)?;
+        Ok(())
+    }
+
     fn stream_make_async_iter(&mut self, recv: Value, stream_key: usize) -> Result<Value, DynFlow> {
         let iter = self.empty_obj();
         let iter_key = Self::obj_key(&iter).unwrap_or(0);
@@ -29200,6 +29785,11 @@ impl<'m> DynVm<'m> {
                 done: false,
                 error: None,
                 pending: None,
+                high_water_mark: None,
+                emitter: Some(recv.clone()),
+                attached: Vec::new(),
+                abort_signal: None,
+                abort_listener: None,
             },
         );
         let next_fn = Self::fn_with_captures(0xFFFF_FB53, vec![Value::Num(iter_key as f64)]);
@@ -29224,6 +29814,54 @@ impl<'m> DynVm<'m> {
         self.microtasks
             .push_back(Job::StreamPump { key: stream_key });
         Ok(iter)
+    }
+
+    fn interval_abort_handler(
+        &mut self,
+        cl: &anagama_interp::ClosureVal,
+        _argv: &[Value],
+    ) -> Result<Value, DynFlow> {
+        let caps = cl.captures.borrow().clone();
+        let k = caps.first().map(to_number_js).unwrap_or(0.0) as usize;
+        let sig = caps.get(1).cloned().unwrap_or(Value::Void);
+        let reason = self.field_get_value(&sig, "reason");
+        let err = self.timers_abort_error(reason);
+        let pending = match self.interval_iters.get_mut(&k) {
+            Some(st) => {
+                st.error = Some(err.clone());
+                st.done = true;
+                st.pending.take()
+            }
+            None => None,
+        };
+        if let Some(pk) = pending {
+            self.reject_promise(pk, err);
+        }
+        Ok(Value::Void)
+    }
+
+    fn stream_events_abort(
+        &mut self,
+        cl: &anagama_interp::ClosureVal,
+        _argv: &[Value],
+    ) -> Result<Value, DynFlow> {
+        let caps = cl.captures.borrow().clone();
+        let k = caps.first().map(to_number_js).unwrap_or(0.0) as usize;
+        let sig = caps.get(1).cloned().unwrap_or(Value::Void);
+        let reason = self.field_get_value(&sig, "reason");
+        let err = self.timers_abort_error(reason);
+        let pending = match self.stream_iters.get_mut(&k) {
+            Some(st) => {
+                st.error = Some(err.clone());
+                st.done = true;
+                st.pending.take()
+            }
+            None => None,
+        };
+        if let Some(pk) = pending {
+            self.reject_promise(pk, err);
+        }
+        Ok(Value::Void)
     }
 
     fn interval_iter_handler(
@@ -29313,6 +29951,357 @@ impl<'m> DynVm<'m> {
         }
     }
 
+    fn make_dh_object(&mut self, prime: Vec<u8>, generator: Vec<u8>) -> Value {
+        let obj = self.empty_obj();
+        let prime_buf = self.make_buffer(&prime);
+        let generator_buf = self.make_buffer(&generator);
+        self.set_hidden_field(&obj, "__anagama_dh_prime", prime_buf);
+        self.set_hidden_field(&obj, "__anagama_dh_generator", generator_buf);
+        self.set_hidden_field(&obj, "__anagama_dh_private", Value::Void);
+        self.set_hidden_field(&obj, "__anagama_dh_public", Value::Void);
+        for (name, code) in [
+            ("generateKeys", 0xFFFF_FBD0u32),
+            ("computeSecret", 0xFFFF_FBD1),
+            ("getPrime", 0xFFFF_FBD2),
+            ("getGenerator", 0xFFFF_FBD3),
+            ("getPublicKey", 0xFFFF_FBD4),
+            ("getPrivateKey", 0xFFFF_FBD5),
+            ("setPrivateKey", 0xFFFF_FBD6),
+            ("setPublicKey", 0xFFFF_FBD7),
+        ] {
+            let f = Self::fn_with_captures(code, vec![obj.clone()]);
+            self.set_hidden_field(&obj, name, f);
+        }
+        obj
+    }
+
+    fn dh_value_bytes(&mut self, v: Option<&Value>, enc: Option<&Value>) -> Vec<u8> {
+        let enc_name = match enc {
+            Some(Value::Str(s)) => s.to_ascii_lowercase(),
+            _ => String::new(),
+        };
+        match v {
+            Some(Value::Str(s)) if enc_name == "hex" => {
+                let mut out = Vec::new();
+                let b = s.as_bytes();
+                let mut i = 0;
+                while i + 1 < b.len() {
+                    if let (Some(hi), Some(lo)) = (hex_unit(b[i] as u16), hex_unit(b[i + 1] as u16))
+                    {
+                        out.push(((hi << 4) | lo) as u8);
+                    }
+                    i += 2;
+                }
+                out
+            }
+            Some(v) => Self::byte_bytes(v)
+                .or_else(|| match v {
+                    Value::Str(s) => Some(s.as_bytes().to_vec()),
+                    Value::Num(n) if *n >= 0.0 && *n <= 255.0 => Some(vec![*n as u8]),
+                    _ => None,
+                })
+                .unwrap_or_default(),
+            None => Vec::new(),
+        }
+    }
+
+    fn dh_generate(&mut self, obj: &Value) -> Value {
+        let prime =
+            Self::byte_bytes(&self.field_get_value(obj, "__anagama_dh_prime")).unwrap_or_default();
+        let generator = Self::byte_bytes(&self.field_get_value(obj, "__anagama_dh_generator"))
+            .unwrap_or_else(|| vec![2]);
+        let priv_len = prime.len().max(1);
+        let mut private = crypto_random_bytes(priv_len);
+        // Ensure the private exponent is non-zero and smaller than p.
+        if private.iter().all(|b| *b == 0) {
+            private[priv_len - 1] = 1;
+        }
+        let p = bi_from_be_bytes(&prime);
+        let g = bi_from_be_bytes(&generator);
+        let x = bi_from_be_bytes(&private);
+        let public_val = bi_mod_pow(&g, &x, &p);
+        let public = bi_to_be_bytes(&public_val, prime.len());
+        let priv_buf = self.make_buffer(&private);
+        self.set_hidden_field(obj, "__anagama_dh_private", priv_buf);
+        let pub_buf = self.make_buffer(&public);
+        self.set_hidden_field(obj, "__anagama_dh_public", pub_buf.clone());
+        pub_buf
+    }
+
+    fn dh_handler(
+        &mut self,
+        cl: &anagama_interp::ClosureVal,
+        argv: &[Value],
+    ) -> Result<Value, DynFlow> {
+        let caps = cl.captures.borrow().clone();
+        let obj = caps.first().cloned().unwrap_or(Value::Void);
+        let di = if argv.first().is_some_and(|v| dyn_eq(v, &obj)) {
+            1usize
+        } else {
+            0usize
+        };
+        let prime =
+            Self::byte_bytes(&self.field_get_value(&obj, "__anagama_dh_prime")).unwrap_or_default();
+        match cl.func {
+            0xFFFF_FBD0 => Ok(self.dh_generate(&obj)),
+            0xFFFF_FBD1 => {
+                let other = match argv.get(di) {
+                    Some(v) => self.dh_value_bytes(Some(v), argv.get(di + 1)),
+                    None => Vec::new(),
+                };
+                let private = Self::byte_bytes(&self.field_get_value(&obj, "__anagama_dh_private"))
+                    .or_else(|| {
+                        let _ = self.dh_generate(&obj);
+                        Self::byte_bytes(&self.field_get_value(&obj, "__anagama_dh_private"))
+                    })
+                    .unwrap_or_default();
+                let p = bi_from_be_bytes(&prime);
+                if p.is_zero() {
+                    return Err(self.throw_class_str("Error: Invalid Diffie-Hellman prime"));
+                }
+                let x = bi_from_be_bytes(&private);
+                let y = bi_from_be_bytes(&other);
+                let secret_val = bi_mod_pow(&y, &x, &p);
+                let secret = bi_to_be_bytes(&secret_val, prime.len());
+                let out_enc = match argv.get(di + 2) {
+                    Some(Value::Str(s)) => Some(s.clone()),
+                    _ => None,
+                };
+                match out_enc {
+                    Some(enc) => Ok(Value::Str(
+                        decode_bytes(&secret, &enc).map_err(|e| self.throw_class_str(&e))?,
+                    )),
+                    None => Ok(self.make_buffer(&secret)),
+                }
+            }
+            0xFFFF_FBD2 => Ok(self.make_buffer(&prime)),
+            0xFFFF_FBD3 => {
+                let generator =
+                    Self::byte_bytes(&self.field_get_value(&obj, "__anagama_dh_generator"))
+                        .unwrap_or_else(|| vec![2]);
+                Ok(self.make_buffer(&generator))
+            }
+            0xFFFF_FBD4 => {
+                let pub_v = self.field_get_value(&obj, "__anagama_dh_public");
+                if Self::byte_bytes(&pub_v).is_none() {
+                    Ok(self.dh_generate(&obj))
+                } else {
+                    Ok(pub_v)
+                }
+            }
+            0xFFFF_FBD5 => {
+                let priv_v = self.field_get_value(&obj, "__anagama_dh_private");
+                if Self::byte_bytes(&priv_v).is_none() {
+                    let _ = self.dh_generate(&obj);
+                    Ok(self.field_get_value(&obj, "__anagama_dh_private"))
+                } else {
+                    Ok(priv_v)
+                }
+            }
+            0xFFFF_FBD6 | 0xFFFF_FBD7 => {
+                let raw = match argv.get(di) {
+                    Some(v) => {
+                        if matches!(v, Value::Str(_)) {
+                            self.dh_value_bytes(Some(v), argv.get(di + 1))
+                        } else {
+                            self.dh_value_bytes(Some(v), None)
+                        }
+                    }
+                    None => Vec::new(),
+                };
+                if cl.func == 0xFFFF_FBD6 {
+                    let raw_buf = self.make_buffer(&raw);
+                    self.set_hidden_field(&obj, "__anagama_dh_private", raw_buf);
+                    // Recompute public key from private.
+                    if !prime.is_empty() {
+                        let generator =
+                            Self::byte_bytes(&self.field_get_value(&obj, "__anagama_dh_generator"))
+                                .unwrap_or_else(|| vec![2]);
+                        let p = bi_from_be_bytes(&prime);
+                        let g = bi_from_be_bytes(&generator);
+                        let x = bi_from_be_bytes(&raw);
+                        let pub_val = bi_mod_pow(&g, &x, &p);
+                        let pub_bytes = bi_to_be_bytes(&pub_val, prime.len());
+                        let pub_buf = self.make_buffer(&pub_bytes);
+                        self.set_hidden_field(&obj, "__anagama_dh_public", pub_buf);
+                    }
+                } else {
+                    let raw_buf = self.make_buffer(&raw);
+                    self.set_hidden_field(&obj, "__anagama_dh_public", raw_buf);
+                }
+                Ok(Value::Void)
+            }
+            _ => Ok(Value::Void),
+        }
+    }
+
+    fn crypto_kdf_handler(&mut self, code: u32, argv: &[Value]) -> Result<Value, DynFlow> {
+        let digest_str = |v: Option<&Value>| -> String {
+            match v {
+                Some(Value::Str(s)) => normalize_hash_algo(s).unwrap_or_else(|| s.clone()),
+                _ => "sha256".to_string(),
+            }
+        };
+        match code {
+            0xFFFF_FBC5 | 0xFFFF_FBC6 => {
+                let password = self.crypto_data_bytes(argv.first())?;
+                let salt = self.crypto_data_bytes(argv.get(1))?;
+                let iterations = to_number_js(&argv.get(2).cloned().unwrap_or(Value::Num(1.0)))
+                    .max(1.0) as usize;
+                let keylen = to_number_js(&argv.get(3).cloned().unwrap_or(Value::Num(0.0))).max(0.0)
+                    as usize;
+                let algo = digest_str(argv.get(4));
+                let out = pbkdf2_hmac(&algo, &password, &salt, iterations, keylen);
+                let buf = self.make_buffer(&out);
+                if code == 0xFFFF_FBC6 {
+                    if let Some(cb) = argv
+                        .iter()
+                        .rev()
+                        .find(|v| matches!(v, Value::Fn(_)))
+                        .cloned()
+                    {
+                        self.call_fn_value(&cb, &[Value::Null, buf])?;
+                    }
+                    return Ok(Value::Void);
+                }
+                Ok(buf)
+            }
+            0xFFFF_FBC7 | 0xFFFF_FBC8 => {
+                let password = self.crypto_data_bytes(argv.first())?;
+                let salt = self.crypto_data_bytes(argv.get(1))?;
+                let keylen = to_number_js(&argv.get(2).cloned().unwrap_or(Value::Num(0.0))).max(0.0)
+                    as usize;
+                let mut n = 16384usize;
+                let mut r = 8usize;
+                let mut p = 1usize;
+                for v in argv.iter().skip(3) {
+                    if let Value::Obj { .. } = v {
+                        if let Value::Num(x) = self.field_get_value(v, "N")
+                            && x >= 1.0
+                        {
+                            n = x as usize;
+                        }
+                        if let Value::Num(x) = self.field_get_value(v, "r")
+                            && x >= 1.0
+                        {
+                            r = x as usize;
+                        }
+                        if let Value::Num(x) = self.field_get_value(v, "p")
+                            && x >= 1.0
+                        {
+                            p = x as usize;
+                        }
+                    }
+                }
+                if n == 0 || !n.is_power_of_two() {
+                    return Err(self.throw_class_str("RangeError: Invalid scrypt N parameter"));
+                }
+                let out = scrypt_derive(&password, &salt, n, r, p, keylen);
+                let buf = self.make_buffer(&out);
+                if code == 0xFFFF_FBC8 {
+                    if let Some(cb) = argv
+                        .iter()
+                        .rev()
+                        .find(|v| matches!(v, Value::Fn(_)))
+                        .cloned()
+                    {
+                        self.call_fn_value(&cb, &[Value::Null, buf])?;
+                    }
+                    return Ok(Value::Void);
+                }
+                Ok(buf)
+            }
+            0xFFFF_FBC9 | 0xFFFF_FBCA => {
+                let algo = digest_str(argv.first());
+                let ikm = self.crypto_data_bytes(argv.get(1))?;
+                let salt = self.crypto_data_bytes(argv.get(2))?;
+                let info = self.crypto_data_bytes(argv.get(3))?;
+                let keylen = to_number_js(&argv.get(4).cloned().unwrap_or(Value::Num(0.0))).max(0.0)
+                    as usize;
+                let out = hkdf_derive(&algo, &ikm, &salt, &info, keylen);
+                if code == 0xFFFF_FBCA {
+                    let buf = self.make_buffer(&out);
+                    if let Some(cb) = argv
+                        .iter()
+                        .rev()
+                        .find(|v| matches!(v, Value::Fn(_)))
+                        .cloned()
+                    {
+                        self.call_fn_value(&cb, &[Value::Null, buf])?;
+                    }
+                    return Ok(Value::Void);
+                }
+                let mut av = anagama_interp::ArrVal::new(
+                    out.iter().map(|b| Value::Num(*b as f64)).collect(),
+                );
+                av.set_prop("__anagama_arraybuffer", Value::Bool(true));
+                av.set_prop("byteLength", Value::Num(out.len() as f64));
+                Ok(Value::Arr(Rc::new(RefCell::new(av))))
+            }
+            0xFFFF_FBCB => {
+                let (prime, generator) = match argv.first() {
+                    Some(Value::Num(bits)) => {
+                        let bits = *bits as usize;
+                        let Some(p) = dh_prime_for_bits(bits) else {
+                            return Err(self.throw_class_str(&format!(
+                                "RangeError: Invalid prime length: {bits}"
+                            )));
+                        };
+                        let generator = match argv.get(1) {
+                            Some(v) => self.dh_value_bytes(Some(v), None),
+                            None => vec![2],
+                        };
+                        (p, generator)
+                    }
+                    Some(v) => {
+                        let prime = if matches!(v, Value::Str(_)) {
+                            self.dh_value_bytes(Some(v), argv.get(2))
+                        } else {
+                            self.dh_value_bytes(Some(v), None)
+                        };
+                        let generator = match argv.get(1) {
+                            Some(g) => self.dh_value_bytes(Some(g), None),
+                            None => vec![2],
+                        };
+                        (prime, generator)
+                    }
+                    None => {
+                        return Err(self.throw_class_str(
+                            "TypeError: The \"sizeOrKey\" argument must be of type number or an instance of ArrayBuffer, Buffer, TypedArray, or DataView",
+                        ));
+                    }
+                };
+                Ok(self.make_dh_object(prime, generator))
+            }
+            0xFFFF_FBCC => {
+                let name = match argv.first() {
+                    Some(Value::Str(s)) => s.as_str(),
+                    _ => "",
+                };
+                let (hex, generator) = match name {
+                    "modp5" => (
+                        "ffffffffffffffffc90fdaa22168c234c4c6628b80dc1cd129024e088a67cc74020bbea63b139b22514a08798e3404ddef9519b3cd3a431b302b0a6df25f14374fe1356d6d51c245e485b576625e7ec6f44c42e9a637ed6b0bff5cb6f406b7edee386bfb5a899fa5ae9f24117c4b1fe649286651ece45b3dc2007cb8a163bf0598da48361c55d39a69163fa8fd24cf5f83655d23dca3ad961c62f356208552bb9ed529077096966d670c354e4abc9804f1746c08ca237327ffffffffffffffff",
+                        vec![2u8],
+                    ),
+                    _ => {
+                        return Err(self.throw_class_str(&format!(
+                            "Error: Unknown Diffie-Hellman group: {name}"
+                        )));
+                    }
+                };
+                let mut prime = Vec::with_capacity(hex.len() / 2);
+                let b = hex.as_bytes();
+                for pair in b.chunks(2) {
+                    let hi = hex_unit(pair[0] as u16).unwrap_or(0);
+                    let lo = hex_unit(pair[1] as u16).unwrap_or(0);
+                    prime.push(((hi << 4) | lo) as u8);
+                }
+                Ok(self.make_dh_object(prime, generator))
+            }
+            _ => Ok(Value::Void),
+        }
+    }
+
     fn cipher_handler(
         &mut self,
         cl: &anagama_interp::ClosureVal,
@@ -29324,6 +30313,17 @@ impl<'m> DynVm<'m> {
             .first()
             .map(|v| to_number_js(v) as usize)
             .unwrap_or(0);
+        let arg0 = if argv.first().and_then(Self::obj_key) == Some(key) {
+            1usize
+        } else {
+            0usize
+        };
+        let recv_value = || {
+            self.stream_states
+                .get(&key)
+                .map(|st| st.obj.clone())
+                .unwrap_or(Value::Void)
+        };
         let compute = |vm: &mut DynVm, data: &[u8], final_mode: bool| -> Result<Vec<u8>, DynFlow> {
             let Some(st) = vm.cipher_states.get_mut(&key) else {
                 return Err(vm.throw_class_str("TypeError: cipher state is unavailable"));
@@ -29333,6 +30333,55 @@ impl<'m> DynVm<'m> {
             }
             if !final_mode {
                 st.data.extend_from_slice(data);
+            }
+            if st.gcm {
+                let (h, j0) = gcm_h_and_j0(&st.key, &st.iv);
+                let _ = h;
+                let out = gctr_aes(&st.key, &j0, &st.data);
+                if st.encrypt {
+                    if final_mode {
+                        let tag = gcm_auth_tag(&st.key, &j0, &st.aad, &out);
+                        st.tag = Some(tag.to_vec());
+                        st.finalized = true;
+                        return Ok(Vec::new());
+                    }
+                    let delta = out[st.emitted.min(out.len())..].to_vec();
+                    st.emitted = out.len();
+                    return Ok(delta);
+                }
+                if final_mode {
+                    let expected = match st.tag.clone() {
+                        Some(t) => t,
+                        None => {
+                            return Err(vm.throw_class_str(
+                                "TypeError: Auth tag must be set before finalizing",
+                            ));
+                        }
+                    };
+                    let got = gcm_auth_tag(&st.key, &j0, &st.aad, &st.data);
+                    let ok = got.len() == expected.len()
+                        && got
+                            .iter()
+                            .zip(expected.iter())
+                            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+                            == 0;
+                    if !ok {
+                        let e = vm.make_error(
+                            0xFFFF_FF90,
+                            &[Value::Str(
+                                "Unsupported state or unable to authenticate data".to_string(),
+                            )],
+                        );
+                        return Err(DynFlow::Throw(e));
+                    }
+                    let delta = out[st.emitted.min(out.len())..].to_vec();
+                    st.emitted = out.len();
+                    st.finalized = true;
+                    return Ok(delta);
+                }
+                let delta = out[st.emitted.min(out.len())..].to_vec();
+                st.emitted = out.len();
+                return Ok(delta);
             }
             let res = aes_process(
                 &st.algo,
@@ -29372,7 +30421,7 @@ impl<'m> DynVm<'m> {
         };
         match cl.func {
             0xFFFF_FB8B | 0xFFFF_FB6C => {
-                let data_v = argv.get(1).cloned().unwrap_or(Value::Void);
+                let data_v = argv.get(arg0).cloned().unwrap_or(Value::Void);
                 let (bytes, out_enc) = match &data_v {
                     Value::Str(s) => {
                         let in_enc = argv
@@ -29382,7 +30431,7 @@ impl<'m> DynVm<'m> {
                                 _ => None,
                             })
                             .unwrap_or("utf8");
-                        let out_enc = argv.get(3).and_then(|v| match v {
+                        let out_enc = argv.get(arg0 + 2).and_then(|v| match v {
                             Value::Str(e) if e != "buffer" => Some(e.clone()),
                             _ => None,
                         });
@@ -29393,7 +30442,7 @@ impl<'m> DynVm<'m> {
                     }
                     Value::Arr(_) => (
                         Self::byte_bytes(&data_v).unwrap_or_default(),
-                        argv.get(2).and_then(|v| match v {
+                        argv.get(arg0 + 1).and_then(|v| match v {
                             Value::Str(e) if e != "buffer" => Some(e.clone()),
                             _ => None,
                         }),
@@ -29422,7 +30471,7 @@ impl<'m> DynVm<'m> {
             }
             0xFFFF_FB8C | 0xFFFF_FB6D => {
                 let out_enc = if cl.func == 0xFFFF_FB8C {
-                    argv.get(1).and_then(|v| match v {
+                    argv.get(arg0).and_then(|v| match v {
                         Value::Str(e) => Some(e.clone()),
                         _ => None,
                     })
@@ -29462,9 +30511,38 @@ impl<'m> DynVm<'m> {
                     None => Ok(self.make_buffer(&out)),
                 }
             }
+            0xFFFF_FBC2 => {
+                let data_v = argv.get(arg0).cloned().unwrap_or(Value::Void);
+                let bytes = match &data_v {
+                    Value::Str(s) => s.as_bytes().to_vec(),
+                    _ => Self::byte_bytes(&data_v).unwrap_or_default(),
+                };
+                if let Some(st) = self.cipher_states.get_mut(&key) {
+                    st.aad = bytes;
+                }
+                Ok(recv_value())
+            }
+            0xFFFF_FBC3 => {
+                let tag = self.cipher_states.get(&key).and_then(|st| st.tag.clone());
+                match tag {
+                    Some(t) => Ok(self.make_buffer(&t)),
+                    None => Err(self.throw_class_str("Error: Auth tag not set")),
+                }
+            }
+            0xFFFF_FBC4 => {
+                let data_v = argv.get(arg0).cloned().unwrap_or(Value::Void);
+                let bytes = match &data_v {
+                    Value::Str(s) => s.as_bytes().to_vec(),
+                    _ => Self::byte_bytes(&data_v).unwrap_or_default(),
+                };
+                if let Some(st) = self.cipher_states.get_mut(&key) {
+                    st.tag = Some(bytes);
+                }
+                Ok(recv_value())
+            }
             _ => {
                 // setAutoPadding(bool)
-                let flag = truthy(&argv.get(1).cloned().unwrap_or(Value::Bool(true)));
+                let flag = truthy(&argv.get(arg0).cloned().unwrap_or(Value::Bool(true)));
                 if let Some(st) = self.cipher_states.get_mut(&key) {
                     st.auto_padding = flag;
                 }
@@ -29510,6 +30588,22 @@ impl<'m> DynVm<'m> {
                     return Ok(self.rejected_error_promise(e));
                 }
                 if let Some(v) = chunk {
+                    let resume_emitter = match self.stream_iters.get_mut(&iter_key) {
+                        Some(st) => {
+                            let under = st
+                                .high_water_mark
+                                .map(|h| st.queue.len() < h)
+                                .unwrap_or(false);
+                            if under { st.emitter.clone() } else { None }
+                        }
+                        None => None,
+                    };
+                    if let Some(em) = resume_emitter {
+                        let resume = self.field_get_value(&em, "resume");
+                        if matches!(resume, Value::Fn(_)) {
+                            self.call_fn_value_this(&resume, &em, &[])?;
+                        }
+                    }
                     let res = self.stream_iter_result(v, false);
                     return Ok(self.resolved_promise(res));
                 }
@@ -29528,10 +30622,38 @@ impl<'m> DynVm<'m> {
             }
             0xFFFF_FB54 => {
                 let value = argv.get(1).cloned().unwrap_or(Value::Void);
-                let pending = self.stream_iters.get_mut(&iter_key).and_then(|st| {
-                    st.done = true;
-                    st.pending.take()
-                });
+                let (pending, emitter, attached, abort_signal, abort_listener) =
+                    match self.stream_iters.remove(&iter_key) {
+                        Some(mut st) => {
+                            st.done = true;
+                            (
+                                st.pending.take(),
+                                st.emitter.take(),
+                                std::mem::take(&mut st.attached),
+                                st.abort_signal.take(),
+                                st.abort_listener.take(),
+                            )
+                        }
+                        None => (None, None, Vec::new(), None, None),
+                    };
+                if let Some(em) = emitter
+                    && let Some(list) = self.emitter_list_mut(&em)
+                {
+                    list.retain(|(t, _, cb, _)| {
+                        !attached.iter().any(|(ty, f)| ty == t && dyn_eq(f, cb))
+                    });
+                }
+                if let (Some(sig), Some(l)) = (abort_signal, abort_listener)
+                    && let Value::Arr(a) = self.field_get_value(&sig, "__anagama_abort_listeners")
+                {
+                    a.borrow_mut().elems.retain(|r| match r {
+                        Value::Arr(ra) => {
+                            let e = ra.borrow();
+                            !e.elems.get(1).map(|f| dyn_eq(f, &l)).unwrap_or(false)
+                        }
+                        _ => true,
+                    });
+                }
                 let res = self.stream_iter_result(value, true);
                 if let Some(pk) = pending {
                     self.resolve_promise(pk, res.clone());
@@ -29570,20 +30692,49 @@ impl<'m> DynVm<'m> {
             }
             0xFFFF_FB69 => {
                 let args = Self::arr_value(argv.to_vec());
-                let pending = match self.stream_iters.get_mut(&iter_key) {
+                let (pending, pause_emitter) = match self.stream_iters.get_mut(&iter_key) {
                     Some(st) if !st.done => {
                         if st.pending.is_some() {
-                            st.pending.take()
+                            (st.pending.take(), None)
                         } else {
                             st.queue.push_back(args.clone());
-                            None
+                            let over = st
+                                .high_water_mark
+                                .map(|h| st.queue.len() >= h)
+                                .unwrap_or(false);
+                            (None, if over { st.emitter.clone() } else { None })
                         }
                     }
-                    _ => None,
+                    _ => (None, None),
                 };
+                if let Some(em) = pause_emitter {
+                    let pause = self.field_get_value(&em, "pause");
+                    if matches!(pause, Value::Fn(_)) {
+                        self.call_fn_value_this(&pause, &em, &[])?;
+                    }
+                }
                 if let Some(pk) = pending {
                     let res = self.stream_iter_result(args, false);
                     self.resolve_promise(pk, res);
+                }
+                Ok(Value::Void)
+            }
+            0xFFFF_FB9B => {
+                let caps = cl.captures.borrow().clone();
+                let k = caps.first().map(to_number_js).unwrap_or(0.0) as usize;
+                let sig = caps.get(1).cloned().unwrap_or(Value::Void);
+                let reason = self.field_get_value(&sig, "reason");
+                let err = self.timers_abort_error(reason);
+                let pending = match self.stream_iters.get_mut(&k) {
+                    Some(st) => {
+                        st.error = Some(err.clone());
+                        st.done = true;
+                        st.pending.take()
+                    }
+                    None => None,
+                };
+                if let Some(pk) = pending {
+                    self.reject_promise(pk, err);
                 }
                 Ok(Value::Void)
             }
@@ -29639,6 +30790,18 @@ impl<'m> DynVm<'m> {
         let _ = self.dyn_field_set(&m, "pipeline", Self::sentinel_fn(0xFFFF_F050));
         let _ = self.dyn_field_set(&m, "finished", Self::sentinel_fn(0xFFFF_F051));
         self.closure_cache0.insert(0xFFFF_FF1A, m.clone());
+        m
+    }
+
+    /// Node `stream/promises`: promise-returning pipeline and finished.
+    fn builtin_stream_promises(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FC05) {
+            return v.clone();
+        }
+        let m = self.empty_obj();
+        let _ = self.dyn_field_set(&m, "pipeline", Self::sentinel_fn(0xFFFF_FBCD));
+        let _ = self.dyn_field_set(&m, "finished", Self::sentinel_fn(0xFFFF_FBCE));
+        self.closure_cache0.insert(0xFFFF_FC05, m.clone());
         m
     }
 
@@ -29701,6 +30864,14 @@ impl<'m> DynVm<'m> {
         let _ = self.dyn_field_set(&m, "createCipheriv", Self::sentinel_fn(0xFFFF_FB4A));
         let _ = self.dyn_field_set(&m, "createDecipheriv", Self::sentinel_fn(0xFFFF_FB4B));
         let _ = self.dyn_field_set(&m, "getCiphers", Self::sentinel_fn(0xFFFF_FB4C));
+        let _ = self.dyn_field_set(&m, "pbkdf2Sync", Self::sentinel_fn(0xFFFF_FBC5));
+        let _ = self.dyn_field_set(&m, "pbkdf2", Self::sentinel_fn(0xFFFF_FBC6));
+        let _ = self.dyn_field_set(&m, "scryptSync", Self::sentinel_fn(0xFFFF_FBC7));
+        let _ = self.dyn_field_set(&m, "scrypt", Self::sentinel_fn(0xFFFF_FBC8));
+        let _ = self.dyn_field_set(&m, "hkdfSync", Self::sentinel_fn(0xFFFF_FBC9));
+        let _ = self.dyn_field_set(&m, "hkdf", Self::sentinel_fn(0xFFFF_FBCA));
+        let _ = self.dyn_field_set(&m, "createDiffieHellman", Self::sentinel_fn(0xFFFF_FBCB));
+        let _ = self.dyn_field_set(&m, "getDiffieHellman", Self::sentinel_fn(0xFFFF_FBCC));
         let _ = self.key_object_proto();
         let key_object = self
             .closure_cache0
@@ -31974,6 +33145,14 @@ impl<'m> DynVm<'m> {
                 }
                 Job::FinishTlaModule { value, .. } => {
                     work.push(value.clone());
+                }
+                Job::StreamFromStep { key } => {
+                    if let Some(st) = self.stream_states.get(key) {
+                        work.push(st.obj.clone());
+                    }
+                    if let Some(src) = self.stream_async_sources.get(key) {
+                        work.push(src.iterator.clone());
+                    }
                 }
                 Job::FromAsyncStep { key } => {
                     // The queued step will settle the result promise and
@@ -34605,7 +35784,9 @@ impl<'m> DynVm<'m> {
                             let opts = self.empty_obj();
                             let _ =
                                 self.dyn_field_set(&opts, "showHidden", Value::Bool(kind == 'o'));
-                            let _ = self.dyn_field_set(&opts, "depth", Value::Num(4.0));
+                            if kind == 'o' {
+                                let _ = self.dyn_field_set(&opts, "depth", Value::Num(4.0));
+                            }
                             let mut ctx = self.inspect_ctx_from_options(Some(&opts));
                             out.push_str(&self.inspect_value(&v, &mut ctx, 0, true));
                             argi += 1;
@@ -35337,6 +36518,7 @@ impl<'m> DynVm<'m> {
         depth: usize,
     ) -> String {
         let id = InspectId::Arr(a.borrow().id);
+        let levels = inspect_container_levels(&Value::Arr(a.clone()), 4);
         // Circular wins over the depth collapse, as in Node.
         if let Some(marker) = ctx.enter(id) {
             return marker;
@@ -35374,7 +36556,7 @@ impl<'m> DynVm<'m> {
             if extras.is_empty() {
                 base
             } else {
-                inspect_reduce(ctx, extras, &base, ("{", "}"), false, None)
+                inspect_reduce(ctx, extras, &base, ("{", "}"), false, None, depth, levels)
             }
         } else if is_buf {
             Self::inspect_buffer(&elems)
@@ -35408,7 +36590,16 @@ impl<'m> DynVm<'m> {
                     .collect();
                 ctx.indent = saved;
                 let braces = (format!("{tag}({}) [", elems.len()), "]".to_string());
-                inspect_reduce(ctx, parts, "", (&braces.0, &braces.1), true, None)
+                inspect_reduce(
+                    ctx,
+                    parts,
+                    "",
+                    (&braces.0, &braces.1),
+                    true,
+                    None,
+                    depth,
+                    levels,
+                )
             }
         } else if is_u8 {
             if depth > ctx.depth_limit {
@@ -35424,7 +36615,16 @@ impl<'m> DynVm<'m> {
                     .collect();
                 ctx.indent = saved;
                 let braces = (format!("Uint8Array({}) [", elems.len()), "]".to_string());
-                inspect_reduce(ctx, parts, "", (&braces.0, &braces.1), true, None)
+                inspect_reduce(
+                    ctx,
+                    parts,
+                    "",
+                    (&braces.0, &braces.1),
+                    true,
+                    None,
+                    depth,
+                    levels,
+                )
             }
         } else if depth > ctx.depth_limit {
             "[Array]".to_string()
@@ -35435,7 +36635,16 @@ impl<'m> DynVm<'m> {
             if extras.is_empty() {
                 "[]".to_string()
             } else {
-                inspect_reduce(ctx, extras, "", ("[", "]"), true, Some(&elems))
+                inspect_reduce(
+                    ctx,
+                    extras,
+                    "",
+                    ("[", "]"),
+                    true,
+                    Some(&elems),
+                    depth,
+                    levels,
+                )
             }
         } else {
             let saved = ctx.indent;
@@ -35478,7 +36687,16 @@ impl<'m> DynVm<'m> {
                 false,
             ));
             ctx.indent = saved;
-            inspect_reduce(ctx, parts, "", ("[", "]"), true, Some(&elems))
+            inspect_reduce(
+                ctx,
+                parts,
+                "",
+                ("[", "]"),
+                true,
+                Some(&elems),
+                depth,
+                levels,
+            )
         };
         match ctx.leave(id) {
             Some(r) => format!("{r} {body}"),
@@ -35584,6 +36802,7 @@ impl<'m> DynVm<'m> {
     ) -> String {
         let names = self.shape_names(shape);
         let vals = fields.borrow().clone();
+        let levels = inspect_container_levels(v, 4);
 
         if names.iter().any(|n| n == "__anagama_url_scheme")
             && let Some(p) = self.url_parts_of(v)
@@ -35709,7 +36928,7 @@ impl<'m> DynVm<'m> {
                 .collect();
             ctx.indent = saved;
             let braces = format!("Map({}) {{", entries.len());
-            return inspect_reduce(ctx, parts, "", (&braces, "}"), false, None);
+            return inspect_reduce(ctx, parts, "", (&braces, "}"), false, None, depth, levels);
         }
         if let Some(i) = names.iter().position(|n| n == "__anagama_set_id") {
             if depth > ctx.depth_limit {
@@ -35731,7 +36950,7 @@ impl<'m> DynVm<'m> {
                 .collect();
             ctx.indent = saved;
             let braces = format!("Set({}) {{", vals_set.len());
-            return inspect_reduce(ctx, parts, "", (&braces, "}"), false, None);
+            return inspect_reduce(ctx, parts, "", (&braces, "}"), false, None, depth, levels);
         }
         if let Some(key) = self.promise_key(v) {
             // Node keeps `Promise { ... }` (collapsing to `[Promise]`
@@ -35799,7 +37018,7 @@ impl<'m> DynVm<'m> {
             if parts.is_empty() {
                 return head;
             }
-            return inspect_reduce(ctx, parts, &head, ("{", "}"), false, None);
+            return inspect_reduce(ctx, parts, &head, ("{", "}"), false, None, depth, levels);
         }
         if depth > ctx.depth_limit {
             if self.chain_reaches_null_proto(v) {
@@ -35835,7 +37054,7 @@ impl<'m> DynVm<'m> {
             None if null_proto => "[Object: null prototype] {".to_string(),
             None => "{".to_string(),
         };
-        inspect_reduce(ctx, parts, "", (&braces0, "}"), false, None)
+        inspect_reduce(ctx, parts, "", (&braces0, "}"), false, None, depth, levels)
     }
 
     /// PAH58: a base form (Date/boxed) plus any remaining own
@@ -35858,7 +37077,8 @@ impl<'m> DynVm<'m> {
         if parts.is_empty() {
             return base;
         }
-        inspect_reduce(ctx, parts, &base, ("{", "}"), false, None)
+        let levels = inspect_container_levels(v, 4);
+        inspect_reduce(ctx, parts, &base, ("{", "}"), false, None, depth, levels)
     }
 
     /// PAH58: own enumerable property entries (indices first, then
@@ -36029,6 +37249,11 @@ impl<'m> DynVm<'m> {
     /// or just `Name` when the message is empty), reading `name` from the
     /// prototype chain and the own `message`.
     fn inspect_error_head(&self, v: &Value) -> String {
+        if let Some(Value::Str(stack)) = self.own_field(v, "stack")
+            && !stack.is_empty()
+        {
+            return stack;
+        }
         let mut name = "Error".to_string();
         let mut cur = v.clone();
         for _ in 0..16 {
@@ -38476,7 +39701,7 @@ impl<'m> DynVm<'m> {
                     0xFFFF_FB34 | 0xFFFF_FB35 | 0xFFFF_FB36 | 0xFFFF_FB38
                 )
                 || (0xFFFF_FB80..=0xFFFF_FB87).contains(&cl.func)
-                || matches!(cl.func, 0xFFFF_FB52..=0xFFFF_FB54 | 0xFFFF_FB56 | 0xFFFF_FB6C | 0xFFFF_FB6D | 0xFFFF_FB6E | 0xFFFF_FB6F | 0xFFFF_FB8A..=0xFFFF_FB8D | 0xFFFF_FB95..=0xFFFF_FB97)
+                || matches!(cl.func, 0xFFFF_FB52..=0xFFFF_FB54 | 0xFFFF_FB56 | 0xFFFF_FB6C | 0xFFFF_FB6D | 0xFFFF_FB6E | 0xFFFF_FB6F | 0xFFFF_FB8A..=0xFFFF_FB8D | 0xFFFF_FB95..=0xFFFF_FB97 | 0xFFFF_FBC2..=0xFFFF_FBC4 | 0xFFFF_FBD0..=0xFFFF_FBD7 | 0xFFFF_FB9B | 0xFFFF_FB9C)
                 || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
                 || cl.func == 0xFFFF_FE40
                 || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF1F | 0xFFFF_FF5F | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FFE7..=0xFFFF_FFEA | 0xFFFF_FFED..=0xFFFF_FFFC | 0xFFFF_FFCB..=0xFFFF_FFCD | 0xFFFF_FE43..=0xFFFF_FE44 | 0xFFFF_FE48..=0xFFFF_FE4B | 0xFFFF_FE4D..=0xFFFF_FE51 | 0xFFFF_FE55 | 0xFFFF_FE75 | 0xFFFF_FE77 | 0xFFFF_FE37 | 0xFFFF_FE79..=0xFFFF_FE7B)
@@ -38505,7 +39730,7 @@ impl<'m> DynVm<'m> {
                         | 0xFFFF_FB38
                 ) || (0xFFFF_FECD..=0xFFFF_FED0).contains(&cl.func)
                     || (0xFFFF_FB80..=0xFFFF_FB87).contains(&cl.func)
-                    || matches!(cl.func, 0xFFFF_FB52..=0xFFFF_FB54 | 0xFFFF_FB6C | 0xFFFF_FB6D | 0xFFFF_FB8B..=0xFFFF_FB8D)
+                    || matches!(cl.func, 0xFFFF_FB52..=0xFFFF_FB54 | 0xFFFF_FB6C | 0xFFFF_FB6D | 0xFFFF_FB8B..=0xFFFF_FB8D | 0xFFFF_FBC2..=0xFFFF_FBC4 | 0xFFFF_FBD0..=0xFFFF_FBD7 | 0xFFFF_FB9B | 0xFFFF_FB9C)
                 {
                     self.dispatch_sentinel(cl, &a2)
                 } else {
@@ -38547,8 +39772,13 @@ impl<'m> DynVm<'m> {
             || (0xFFFF_FB47..=0xFFFF_FB49).contains(&cl.func)
             || (0xFFFF_FB80..=0xFFFF_FB87).contains(&cl.func)
             || (0xFFFF_FB90..=0xFFFF_FB94).contains(&cl.func)
-            || matches!(cl.func, 0xFFFF_FB52..=0xFFFF_FB54 | 0xFFFF_FB56 | 0xFFFF_FB6C | 0xFFFF_FB6D | 0xFFFF_FB6E | 0xFFFF_FB6F | 0xFFFF_FB8A..=0xFFFF_FB8D | 0xFFFF_FB95..=0xFFFF_FB97)
-            || matches!(cl.func, 0xFFFF_FB66..=0xFFFF_FB69)
+            || matches!(cl.func, 0xFFFF_FB52..=0xFFFF_FB54 | 0xFFFF_FB56 | 0xFFFF_FB6C | 0xFFFF_FB6D | 0xFFFF_FB6E | 0xFFFF_FB6F | 0xFFFF_FB8A..=0xFFFF_FB8D | 0xFFFF_FB95..=0xFFFF_FB97 | 0xFFFF_FBC2..=0xFFFF_FBC4)
+            || matches!(
+                cl.func,
+                0xFFFF_FB66..=0xFFFF_FB69 | 0xFFFF_FB9B | 0xFFFF_FB9C
+            )
+            || matches!(cl.func, 0xFFFF_FBC0 | 0xFFFF_FBC1)
+            || matches!(cl.func, 0xFFFF_FBD0..=0xFFFF_FBD7)
             || matches!(cl.func, 0xFFFF_FE38 | 0xFFFF_FE3A..=0xFFFF_FE3C)
         {
             return self.dispatch_sentinel(cl, argv);
@@ -44811,6 +46041,7 @@ impl<'m> DynVm<'m> {
                 }
                 Ok(())
             }
+            Job::StreamFromStep { key } => self.stream_from_step(key),
             Job::AllStep {
                 derived_key,
                 index,
@@ -45882,6 +47113,10 @@ impl<'m> DynVm<'m> {
             }
             "stream" => {
                 let m = self.builtin_stream();
+                return self.builtin_module_value(m, mode);
+            }
+            "stream/promises" => {
+                let m = self.builtin_stream_promises();
                 return self.builtin_module_value(m, mode);
             }
             "zlib" => {
@@ -47015,6 +48250,10 @@ impl<'m> DynVm<'m> {
             return Err(format!(
                 "D0: top-level await in entry module did not settle (promise {k})"
             ));
+        }
+        if !self.stdout_pending.is_empty() {
+            let rest = std::mem::take(&mut self.stdout_pending);
+            self.output.push(rest);
         }
         let rejected = self
             .promise_key(&v)
@@ -51414,7 +52653,7 @@ impl<'m> DynVm<'m> {
                                 0xFFFF_FB34 | 0xFFFF_FB35 | 0xFFFF_FB36 | 0xFFFF_FB38
                             )
                             || (0xFFFF_FB80..=0xFFFF_FB87).contains(&cl.func)
-                            || matches!(cl.func, 0xFFFF_FB52..=0xFFFF_FB54 | 0xFFFF_FB56 | 0xFFFF_FB6C | 0xFFFF_FB6D | 0xFFFF_FB6E | 0xFFFF_FB6F | 0xFFFF_FB8A..=0xFFFF_FB8D | 0xFFFF_FB95..=0xFFFF_FB97)
+                            || matches!(cl.func, 0xFFFF_FB52..=0xFFFF_FB54 | 0xFFFF_FB56 | 0xFFFF_FB6C | 0xFFFF_FB6D | 0xFFFF_FB6E | 0xFFFF_FB6F | 0xFFFF_FB8A..=0xFFFF_FB8D | 0xFFFF_FB95..=0xFFFF_FB97 | 0xFFFF_FBC0 | 0xFFFF_FBC1)
                             || (0xFFFF_FFED..=0xFFFF_FFFC).contains(&cl.func)
                             || matches!(cl.func, 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
                             || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func)
@@ -51444,7 +52683,7 @@ impl<'m> DynVm<'m> {
                                     | 0xFFFF_FB38
                             ) || (0xFFFF_FECD..=0xFFFF_FED0).contains(&cl.func)
                                 || (0xFFFF_FB80..=0xFFFF_FB87).contains(&cl.func)
-                                || matches!(cl.func, 0xFFFF_FB52..=0xFFFF_FB54 | 0xFFFF_FB56 | 0xFFFF_FB6C | 0xFFFF_FB6D | 0xFFFF_FB6E | 0xFFFF_FB6F | 0xFFFF_FB8A..=0xFFFF_FB8D | 0xFFFF_FB95..=0xFFFF_FB97)
+                                || matches!(cl.func, 0xFFFF_FB52..=0xFFFF_FB54 | 0xFFFF_FB56 | 0xFFFF_FB6C | 0xFFFF_FB6D | 0xFFFF_FB6E | 0xFFFF_FB6F | 0xFFFF_FB8A..=0xFFFF_FB8D | 0xFFFF_FB95..=0xFFFF_FB97 | 0xFFFF_FBC0 | 0xFFFF_FBC1)
                             {
                                 self.dispatch_sentinel(cl, &a2)
                             } else {
@@ -51630,7 +52869,7 @@ impl<'m> DynVm<'m> {
                                     | 0xFFFF_FB38
                             ) || (0xFFFF_FECD..=0xFFFF_FED0).contains(&cl.func)
                                 || (0xFFFF_FB80..=0xFFFF_FB87).contains(&cl.func)
-                                || matches!(cl.func, 0xFFFF_FB52..=0xFFFF_FB54 | 0xFFFF_FB56 | 0xFFFF_FB6C | 0xFFFF_FB6D | 0xFFFF_FB6E | 0xFFFF_FB6F | 0xFFFF_FB8A..=0xFFFF_FB8D | 0xFFFF_FB95..=0xFFFF_FB97)
+                                || matches!(cl.func, 0xFFFF_FB52..=0xFFFF_FB54 | 0xFFFF_FB56 | 0xFFFF_FB6C | 0xFFFF_FB6D | 0xFFFF_FB6E | 0xFFFF_FB6F | 0xFFFF_FB8A..=0xFFFF_FB8D | 0xFFFF_FB95..=0xFFFF_FB97 | 0xFFFF_FBC0 | 0xFFFF_FBC1)
                             {
                                 self.dispatch_sentinel(cl, &a2)
                             } else {
@@ -54472,6 +55711,19 @@ mod tests {
     use super::*;
     fn run(src: &str) -> (Value, Vec<String>) {
         let out = anagama_syntax::parse_source(src);
+        let hard: Vec<_> = out
+            .errors
+            .iter()
+            .filter(|e| !e.contains("ADR-30"))
+            .collect();
+        assert!(hard.is_empty(), "{:?}", hard);
+        let m = lower_dyn(&out.module).unwrap_or_else(|e| panic!("{e:?}"));
+        let mut vm = DynVm::new(&m);
+        let v = vm.call("main", &[]).unwrap_or_else(|e| panic!("{e}"));
+        (v, vm.output)
+    }
+    fn run_keep_await(src: &str) -> (Value, Vec<String>) {
+        let out = anagama_syntax::parse_source_keep_await(src);
         let hard: Vec<_> = out
             .errors
             .iter()
@@ -62129,10 +63381,8 @@ console.log(new Foo());
     fn d0_console_inspect_node_round3() {
         // PAH60: closes the inspect limits recorded by rounds 1/2 that are
         // reachable in D0. Every expected line is Node v26 util.inspect
-        // output for the same source, except the two Error entries: Node
-        // prints a full stack after the head line, and D0 has no real
-        // trace, so only the head (`Name: message`) is asserted (the
-        // remaining frame lines are recorded). RegExp prints through
+        // output for the same source; Error inspect now carries captured
+        // stack frames after the head line (`Name: message`). RegExp prints through
         // `__anagama_regex` as `/source/flags` (empty source `(?:)`,
         // unescaped `/` and line terminators escaped); arrays append their
         // extra named/symbol properties (strings in insertion order, then
@@ -62141,7 +63391,7 @@ console.log(new Foo());
         // Promise shows its settled value or `<pending>`; generator and
         // iterator objects get Node's tags.
         //
-        // Recorded remaining subset: Error stack frames; Map/Set iterator
+        // Recorded remaining subset: Map/Set iterator
         // entries (`[Map Iterator] { ... }`, `[Map Entries]`, ...) since
         // the iterator state does not record keys/values/entries mode;
         // Promise rejections with multi-line reasons, extra promise props
@@ -62190,8 +63440,8 @@ console.log(new TypeError("bad"));
                 "Object [Generator] {}",
                 "Object [Array Iterator] {}",
                 "Object [String Iterator] {}",
-                "Error: boom",
-                "TypeError: bad",
+                "Error: boom\n    at <anonymous>",
+                "TypeError: bad\n    at <anonymous>",
             ]
         );
     }
@@ -63207,6 +64457,173 @@ console.log(Buffer.from('x').toJSON().type);
                 "/a/b /b/c",
                 "0201",
                 "Buffer",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_depth6_util_inspect_error_stack_and_format() {
+        let (_v, out) = run(r#"const util = require('util');
+function inner() { return new Error('boom'); }
+const e = inner();
+const lines = util.inspect(e).split('\n');
+console.log(lines[0], lines.length >= 2, lines[1].startsWith('    at inner'));
+console.log(util.inspect({a:{b:{c:{d:1}}}}, {depth:1}));
+console.log(util.inspect({a:1,b:2,c:3}, {breakLength:10}));
+console.log(util.format('%O', {a:{b:{c:{d:{e:1}}}}}));
+console.log(util.format('%o', {a:{b:{c:{d:{e:1}}}}}));
+"#);
+        assert_eq!(
+            out,
+            vec![
+                "Error: boom true true",
+                "{ a: { b: [Object] } }",
+                "{\n  a: 1,\n  b: 2,\n  c: 3\n}",
+                "{ a: { b: { c: [Object] } } }",
+                "{\n  a: {\n    b: { c: { d: { e: 1 } } }\n  }\n}",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_depth6_crypto_gcm_and_kdf_vectors() {
+        let (_v, out) = run(r#"const crypto = require('crypto');
+const key = Buffer.alloc(16, 0), iv = Buffer.alloc(12, 0);
+const c = crypto.createCipheriv('aes-128-gcm', key, iv);
+c.setAAD(Buffer.from(''));
+console.log(Buffer.concat([c.update(Buffer.alloc(0)), c.final()]).toString('hex'), c.getAuthTag().toString('hex'));
+const c2 = crypto.createCipheriv('aes-128-gcm', key, iv);
+const ct2 = Buffer.concat([c2.update(Buffer.from('hello')), c2.final()]);
+console.log(ct2.toString('hex'), c2.getAuthTag().toString('hex'));
+const d = crypto.createDecipheriv('aes-128-gcm', key, iv);
+d.setAuthTag(c2.getAuthTag());
+console.log(Buffer.concat([d.update(ct2), d.final()]).toString());
+try {
+  const d2 = crypto.createDecipheriv('aes-128-gcm', key, iv);
+  const bad = Buffer.from(c2.getAuthTag()); bad[0] ^= 1; d2.setAuthTag(bad);
+  d2.update(ct2); d2.final();
+  console.log('no');
+} catch (e) { console.log(e.message); }
+console.log(crypto.pbkdf2Sync('password', 'salt', 1, 20, 'sha1').toString('hex'));
+console.log(crypto.pbkdf2Sync('password', 'salt', 2, 32, 'sha256').toString('hex'));
+console.log(crypto.scryptSync('password', 'salt', 16).toString('hex'));
+console.log(Buffer.from(crypto.hkdfSync('sha256', Buffer.from('key'), Buffer.from('salt'), Buffer.from('info'), 16)).toString('hex'));
+const dh1 = crypto.createDiffieHellman(512);
+const dh2 = crypto.createDiffieHellman(dh1.getPrime(), dh1.getGenerator());
+const k1 = dh1.generateKeys(), k2 = dh2.generateKeys();
+const s1 = dh1.computeSecret(k2), s2 = dh2.computeSecret(k1);
+console.log(s1.equals(s2), s1.length, dh1.getPrime().length, dh1.getGenerator().toString('hex'));
+const modp = crypto.getDiffieHellman('modp5');
+console.log(modp.getPrime().length, modp.getGenerator().toString('hex'));
+"#);
+        assert_eq!(
+            out,
+            vec![
+                " 58e2fccefa7e3061367f1d57a4e7455a",
+                "6bedb6a20f fc05f3475d29034caa1cc8fa3628c39f",
+                "hello",
+                "Unsupported state or unable to authenticate data",
+                "0c60c80f961f0e71f3a9b524af6012062fe037a6",
+                "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43",
+                "745731af4484f323968969eda289aeee",
+                "9ca0d662557439e3b83365f2da4626d3",
+                "true 64 64 02",
+                "192 02",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_depth6_stream_promises_and_async_from() {
+        let (_v, out) = run_keep_await(
+            r#"const { Readable, Writable, PassThrough } = require('stream');
+const { pipeline, finished } = require('stream/promises');
+(async () => {
+  async function* gen() { yield 'a'; yield 'b'; }
+  const seen = [];
+  for await (const c of Readable.from(gen())) seen.push(String(c));
+  console.log('gen', seen.join(','));
+  const ai = { [Symbol.asyncIterator]() { let i = 0; return { next() { i++; return Promise.resolve(i <= 2 ? { value: i * 10, done: false } : { value: undefined, done: true }); } }; } };
+  const seen2 = [];
+  for await (const x of Readable.from(ai)) seen2.push(x);
+  console.log('ai', seen2.join(','));
+  const src = Readable.from(['x', 'y']);
+  const got = [];
+  const dst = new Writable({ write(chunk, enc, cb) { got.push(String(chunk)); cb(); } });
+  await pipeline(src, new PassThrough(), dst);
+  console.log('pipe', got.join(','));
+  let fin = false;
+  const r = Readable.from(['z']);
+  const fp = finished(r).then(() => { fin = true; });
+  for await (const c of r) {}
+  await fp;
+  console.log('fin', fin);
+})();
+"#,
+        );
+        assert_eq!(out, vec!["gen a,b", "ai 10,20", "pipe x,y", "fin true"]);
+    }
+
+    #[test]
+    fn d0_depth6_events_and_interval_abort() {
+        let (_v, out) = run_keep_await(
+            r#"const { EventEmitter, on } = require('events');
+const { setInterval: setIntervalP } = require('timers/promises');
+(async () => {
+  const e = new EventEmitter();
+  const ac = new AbortController();
+  const it = on(e, 'x', { signal: ac.signal })[Symbol.asyncIterator]();
+  const p = it.next();
+  setTimeout(() => ac.abort(new Error('why')), 5);
+  try { await p; } catch (err) { console.log('ev', err.name, err.code, err.cause && err.cause.message); }
+  const e2 = new EventEmitter();
+  const ac2 = new AbortController(); ac2.abort();
+  try { on(e2, 'z', { signal: ac2.signal }); } catch (err) { console.log('pre', err.name, err.code); }
+  const e3 = new EventEmitter();
+  const it3 = on(e3, 'w', { highWaterMark: 2 })[Symbol.asyncIterator]();
+  e3.emit('w', 'a'); e3.emit('w', 'b');
+  console.log('hwm', JSON.stringify(await it3.next()), JSON.stringify(await it3.next()));
+  const ac3 = new AbortController();
+  const it4 = setIntervalP(100, 'tick', { signal: ac3.signal });
+  setTimeout(() => ac3.abort(new Error('stop')), 5);
+  try { await it4.next(); } catch (err) { console.log('tm', err.name, err.code, err.cause && err.cause.message); }
+})();
+"#,
+        );
+        assert_eq!(
+            out,
+            vec![
+                "ev AbortError ABORT_ERR why",
+                "pre AbortError ABORT_ERR",
+                "hwm {\"value\":[\"a\"],\"done\":false} {\"value\":[\"b\"],\"done\":false}",
+                "tm AbortError ABORT_ERR stop",
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_depth6_process_fidelity() {
+        let (_v, out) = run(
+            r#"console.log(process.version.startsWith('v'), process.version.slice(1) === process.versions.node);
+console.log(typeof process.title, process.stdout.writable, process.stdout.readable, process.stdout.writableEnded);
+process.title = 'abc';
+console.log(process.title);
+process.stdout.write('a');
+process.stdout.write('b\n');
+process.stdout.write('c');
+process.stdout.write('d\n');
+console.log('e');
+"#,
+        );
+        assert_eq!(
+            out,
+            vec![
+                "true true",
+                "string true false false",
+                "abc",
+                "ab",
+                "cd",
+                "e",
             ]
         );
     }
