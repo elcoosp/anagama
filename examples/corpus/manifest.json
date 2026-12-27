@@ -9019,13 +9019,9 @@
         "42",
         "boom"
       ],
-      "expected_anagama": "diff",
+      "expected_anagama": "run",
       "expected_err_substrings": [],
-      "losses": "Runs after Function.call/apply composition fixes but still diverges: Q(20).then callback is not invoked when a concurrent rejected promise handler is scheduled (expected 42 before boom).",
-      "expected_anagama_output": [
-        "function function",
-        "boom"
-      ]
+      "losses": "Runs after nested function-declaration capture scoping fix: concurrent then/catch chains match Node."
     },
     {
       "name": "filter-obj",
