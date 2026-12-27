@@ -3,13 +3,14 @@
 _Last updated 2026-12-27: PAH61 batch, async labeled-jump completion, the
 follow-up defect-fix swarm, the limits-resolution wave, the Q13-D0
 breadth/coverage/fuzz expansion, the D0 feature-completion wave, and corpus
-round 55 (all 496 libs running) on `pah61-async-complete`._
+round 55 (all 496 libs running), plus the D1/T0/builtins/conformance wave
+on `pah61-async-complete`._
 
 ## 1. Where the project stands
 
 The tree is green. The blocking gate (fmt, clippy `-D warnings`, `cargo check`,
 workspace lib tests 678, docs zero-width check) passes, and the driver
-integration suites pass (test262 40, differential 39, corpus 496).
+integration suites pass (test262 40, differential 40, corpus 496).
 
 PAH61 ran a parallel wave: RegExp look-around/backreferences, D1 Error
 `.cause`, a closure-capture shadowing fix, corpus round 50, test262
@@ -61,8 +62,12 @@ Function.call/apply composition, reaching 494 run / 0 pinned Err / 2 diff
 (row 1141). A four-agent final wave added Q concurrency capture isolation,
 lodash.template nested Function-template relocation, a second Node builtins
 depth pass and D1 residual structure/union fixes (rows 1142-1145), reaching
-all 496 corpus libs running with no Err or diff pins (row 1146). Workspace
-lib tests 683; test262 40; differential 39.
+all 496 corpus libs running with no Err or diff pins (row 1146). A further
+four-agent wave added D1 throw/exception cell support, T0 concrete function
+type propagation, Node builtins depth 3 (SHA-512/crypto sign/util inspect/fs
+error codes/streams/timer aborts) and 33 D0 conformance cases with Proxy,
+descriptor, class-field and Symbol fixes (rows 1147-1150). Workspace lib
+tests 685; test262 40; differential 40.
 
 ## 1b. Follow-up defect-fix swarm (2026-12-24)
 
@@ -236,6 +241,6 @@ These are deliberate, documented gaps, not regressions:
 - Crates: 25 in the 27 envelope
 - Corpus: 496 libs (496 run, 0 pinned Err, 0 recorded divergent runs)
 - test262: 40 driver tests (D0 Node-compared cases + typed skeleton + module interop)
-- workspace lib tests: 683 (four-agent final wave included)
+- workspace lib tests: 685 (second final wave included)
 - Gate: fmt, clippy `-D warnings`, `whizzler check --workspace`, workspace lib
-  tests, test262 40, differential 39, corpus 1 all pass on this tree.
+  tests, test262 40, differential 40, corpus 1 all pass on this tree.

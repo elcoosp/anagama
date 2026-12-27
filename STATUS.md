@@ -6895,6 +6895,34 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
 1146. **Corpus round 55**: all 496 vendored libs now run and match Node
     (0 pinned Err, 0 recorded diff).
 
+1147. **D1 residual wave 3**: Obj|Null union exceptions travel the pair
+    exception cell (including cross-frame/rethrow/finally), and function-
+    value throws work for fresh closures and memoized declarations with
+    typeof/call/identity/printing coverage. Added RefVm/Clif/Patch unit tests
+    and `d1_residual_wave3_throws_match_node`.
+
+1148. **T0 typed function values**: syntax and lowering now parse/convey
+    concrete function types (`(x: T) => U`, method signatures, function
+    arrays) into T0 function-value propagation through declarations, params,
+    returns, fields and arrays. Added six Node-compared T0 cases.
+
+1149. **Node builtins depth round 3**: SHA-224/384/512 plus aliases and 128-
+    byte HMAC blocks, crypto KeyObject/createSecretKey/JWK/RSA sign/verify
+    and streaming signers, util.inspect options and custom-inspect symbols,
+    fs error code/syscall/errno/path properties, tailored stream prototypes
+    and lifecycle state, and timers/promises abort-signal behavior. Added
+    Node-v26-compared test262 cases.
+
+1150. **D0 conformance expansion**: 33 Node-compared cases covering Proxy
+    invariants/Reflect/revoked traps and proxy array HOF/push, Symbol
+    wrappers/protocols/concat spread, accessor/descriptor transitions,
+    freeze/seal flags, class fields/private/static/computed/super, async
+    iteration/microtasks, and Array/TypedArray/String edges. Fixed proxy
+    method resolution and HOF dispatch, Symbol.isConcatSpreadable, mixed
+    defineProperty descriptor validation and property order, super(...) this
+    returns, class field own-property installation, superclass prototype
+    linkage, ArrayBuffer.slice routing, and Symbol wrapper loose equality.
+
 1014. **Class source in toString** (swarm fntostring2): the class
     constructor keeps the whole class source slice; FE0C prefers a stored
     source over the `class Name {}` brand (brand still drives the guard
