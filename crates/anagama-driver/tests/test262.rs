@@ -7007,7 +7007,7 @@ fn d0_builtin_cases_vs_node() {
     std::fs::create_dir_all(&dir).unwrap();
     let mut failures: Vec<String> = Vec::new();
     for (name, src) in D0_BUILTIN_CASES {
-        let outcome = anagama_syntax::parse_source(src);
+        let outcome = anagama_syntax::parse_source_keep_await(src);
         let hard: Vec<_> = outcome
             .errors
             .iter()
@@ -7064,7 +7064,7 @@ fn d0_builtin_host_cases_vs_node() {
     std::fs::create_dir_all(&dir).unwrap();
     let mut failures: Vec<String> = Vec::new();
     for (name, src) in D0_HOST_CASES {
-        let outcome = anagama_syntax::parse_source(src);
+        let outcome = anagama_syntax::parse_source_keep_await(src);
         let hard: Vec<_> = outcome
             .errors
             .iter()

@@ -6923,6 +6923,29 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     returns, class field own-property installation, superclass prototype
     linkage, ArrayBuffer.slice routing, and Symbol wrapper loose equality.
 
+1151. **D1 residual wave 4**: NumStr arrays, three-way scalar unions, JSON
+    omission and module rows, plus function throws across array/union paths.
+    Added differential coverage
+    `d1_residual_wave4_numstr_arrays_union_rows_throws_match_node`.
+
+1152. **T0 function-type edges**: union function values, constructor types and
+    call-signature edges through T0 propagation, with npm declaration parser
+    support for the added function-type forms.
+
+1153. **Node builtins depth round 4**: events once wrappers, util.inspect
+    expanded options, stream prototype/pipe behavior, crypto error and copy
+    edges, fs callbacks, URL parse and timers scheduler parity. Added
+    Node-compared D0 cases.
+
+1154. **Coverage HTML reports**: added `--coverage=html`, `--coverage-html`
+    and `--coverage-out` for per-file annotated HTML coverage output, with
+    driver comparisons for source annotations and the output file.
+
+1155. **D0 comparison harness alignment**: D0 Node-compared harnesses now use
+    the keep-await parser path matching the real D0 runner, fixing the
+    async-function `util.inspect` label after the depth-4 coverage. Full gate
+    green: workspace lib tests 689, test262 41, differential 42, corpus 496.
+
 1014. **Class source in toString** (swarm fntostring2): the class
     constructor keeps the whole class source slice; FE0C prefers a stored
     source over the `class Name {}` brand (brand still drives the guard
