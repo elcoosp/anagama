@@ -8339,6 +8339,152 @@ console.log(6, Buffer.from('x').toJSON().type, Buffer.from([2,1]).swap16().toStr
 })();
 "#,
     ),
+    (
+        "d0-builtin-stream-async-from-depth6",
+        r#"const { Readable } = require('stream');
+(async () => {
+  async function* gen() { yield 'a'; yield 'b'; yield Buffer.from('c'); }
+  const out = [];
+  for await (const chunk of Readable.from(gen())) out.push(String(chunk));
+  console.log(1, out.join(','));
+  const ai = { [Symbol.asyncIterator]() { let i = 0; return { next() { i++; return Promise.resolve(i <= 2 ? { value: i * 10, done: false } : { value: undefined, done: true }); } }; } };
+  const out2 = [];
+  for await (const x of Readable.from(ai)) out2.push(x);
+  console.log(2, out2.join(','));
+  const sync = [];
+  for await (const x of Readable.from([7, 8])) sync.push(x);
+  console.log(3, sync.join(','));
+})();
+"#,
+    ),
+    (
+        "d0-builtin-stream-promises-depth6",
+        r#"const { Readable, Writable, PassThrough } = require('stream');
+const { pipeline, finished } = require('stream/promises');
+(async () => {
+  const src = Readable.from(['x', 'y']);
+  const pass = new PassThrough();
+  const got = [];
+  const dst = new Writable({ write(chunk, enc, cb) { got.push(String(chunk)); cb(); } });
+  await pipeline(src, pass, dst);
+  console.log(1, got.join(','));
+  let fin = false;
+  const r = Readable.from(['z']);
+  const fp = finished(r).then(() => { fin = true; });
+  const seen = [];
+  for await (const c of r) seen.push(String(c));
+  await fp;
+  console.log(2, seen.join(','), fin);
+})();
+"#,
+    ),
+    (
+        "d0-builtin-events-on-options-depth6",
+        r#"const { EventEmitter, on } = require('events');
+(async () => {
+  const e = new EventEmitter();
+  const ac = new AbortController();
+  const it = on(e, 'x', { signal: ac.signal })[Symbol.asyncIterator]();
+  const p = it.next();
+  setTimeout(() => ac.abort(new Error('why')), 5);
+  try { await p; console.log(1, 'no'); } catch (err) { console.log(1, err.name, err.code, err.cause && err.cause.message); }
+  const e2 = new EventEmitter();
+  const ac2 = new AbortController(); ac2.abort();
+  try { on(e2, 'z', { signal: ac2.signal }); console.log(2, 'no'); } catch (err) { console.log(2, err.name, err.code); }
+  const e3 = new EventEmitter();
+  const it3 = on(e3, 'w', { highWaterMark: 2 })[Symbol.asyncIterator]();
+  e3.emit('w', 'a'); e3.emit('w', 'b');
+  console.log(3, JSON.stringify(await it3.next()));
+  console.log(4, JSON.stringify(await it3.next()));
+})();
+"#,
+    ),
+    (
+        "d0-builtin-timers-interval-abort-depth6",
+        r#"const { setInterval: setIntervalP } = require('timers/promises');
+(async () => {
+  const ac = new AbortController();
+  const it = setIntervalP(100, 'tick', { signal: ac.signal });
+  setTimeout(() => ac.abort(new Error('stop')), 5);
+  try { await it.next(); console.log(1, 'no'); } catch (e) { console.log(1, e.name, e.code, e.cause && e.cause.message); }
+  const ac2 = new AbortController(); ac2.abort();
+  const it2 = setIntervalP(1, 'x', { signal: ac2.signal });
+  try { await it2.next(); console.log(2, 'no'); } catch (e) { console.log(2, e.name, e.code); }
+})();
+"#,
+    ),
+    (
+        "d0-builtin-crypto-gcm-depth6",
+        r#"const crypto = require('crypto');
+const key = Buffer.alloc(16, 0), iv = Buffer.alloc(12, 0);
+const c = crypto.createCipheriv('aes-128-gcm', key, iv);
+c.setAAD(Buffer.from(''));
+const ct = Buffer.concat([c.update(Buffer.alloc(0)), c.final()]);
+console.log(1, ct.toString('hex'), c.getAuthTag().toString('hex'));
+const c2 = crypto.createCipheriv('aes-128-gcm', key, iv);
+const ct2 = Buffer.concat([c2.update(Buffer.from('hello')), c2.final()]);
+console.log(2, ct2.toString('hex'), c2.getAuthTag().toString('hex'));
+const d = crypto.createDecipheriv('aes-128-gcm', key, iv);
+d.setAuthTag(c2.getAuthTag());
+console.log(3, Buffer.concat([d.update(ct2), d.final()]).toString());
+try {
+  const d2 = crypto.createDecipheriv('aes-128-gcm', key, iv);
+  const bad = Buffer.from(c2.getAuthTag()); bad[0] ^= 1; d2.setAuthTag(bad);
+  d2.update(ct2); d2.final();
+  console.log(4, 'no');
+} catch (e) { console.log(4, e.message); }
+const c3 = crypto.createCipheriv('aes-128-gcm', key, iv);
+c3.setAAD(Buffer.from('additional'));
+const ct3 = Buffer.concat([c3.update(Buffer.from('hello')), c3.final()]);
+console.log(5, ct3.toString('hex'), c3.getAuthTag().toString('hex'));
+const d3 = crypto.createDecipheriv('aes-128-gcm', key, iv);
+d3.setAAD(Buffer.from('additional'));
+d3.setAuthTag(c3.getAuthTag());
+console.log(6, Buffer.concat([d3.update(ct3), d3.final()]).toString());
+"#,
+    ),
+    (
+        "d0-builtin-crypto-kdf-dh-depth6",
+        r#"const crypto = require('crypto');
+console.log(1, crypto.pbkdf2Sync('password', 'salt', 1, 20, 'sha1').toString('hex'));
+console.log(2, crypto.pbkdf2Sync('password', 'salt', 2, 32, 'sha256').toString('hex'));
+console.log(3, crypto.scryptSync('password', 'salt', 16).toString('hex'));
+console.log(4, Buffer.from(crypto.hkdfSync('sha256', Buffer.from('key'), Buffer.from('salt'), Buffer.from('info'), 16)).toString('hex'));
+const dh1 = crypto.createDiffieHellman(512);
+const dh2 = crypto.createDiffieHellman(dh1.getPrime(), dh1.getGenerator());
+const k1 = dh1.generateKeys(), k2 = dh2.generateKeys();
+const s1 = dh1.computeSecret(k2), s2 = dh2.computeSecret(k1);
+console.log(5, s1.equals(s2), s1.length, dh1.getPrime().length, dh1.getGenerator().toString('hex'));
+const modp = crypto.getDiffieHellman('modp5');
+console.log(6, modp.getPrime().length, modp.getGenerator().toString('hex'));
+"#,
+    ),
+    (
+        "d0-builtin-util-inspect-depth6",
+        r#"const util = require('util');
+function inner() { return new Error('boom'); }
+const e = inner();
+const insp = util.inspect(e);
+console.log(1, insp.split('\n')[0], insp.split('\n').length >= 2, insp.split('\n')[1].startsWith('    at '));
+console.log(2, util.inspect({a:{b:{c:{d:1}}}}, {depth:1}));
+console.log(3, util.inspect({a:1,b:2,c:3}, {breakLength:10}).replace(/\n/g, '|'));
+console.log(4, util.format('%O', {a:{b:{c:{d:{e:1}}}}}));
+console.log(5, util.format('%o', {a:{b:{c:{d:{e:1}}}}}).replace(/\n/g, '|'));
+"#,
+    ),
+    (
+        "d0-builtin-process-fidelity-depth6",
+        r#"console.log(1, process.version.startsWith('v'), process.version.slice(1) === process.versions.node);
+console.log(2, typeof process.title, process.stdout.writable, process.stdout.readable, process.stdout.writableEnded);
+process.title = 'abc';
+console.log(3, process.title);
+process.stdout.write('a');
+process.stdout.write('b\n');
+process.stdout.write('c');
+process.stdout.write('d\n');
+console.log(4, 'e');
+"#,
+    ),
 ];
 
 #[test]
