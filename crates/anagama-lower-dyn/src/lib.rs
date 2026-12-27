@@ -48390,6 +48390,19 @@ impl<'m> DynVm<'m> {
                         self, stack, method, argv, recv, shape, fields, handlers, pc
                     );
                 }
+                _ if matches!(recv, Value::Void | Value::Null) => {
+                    let word = if matches!(recv, Value::Void) {
+                        "undefined"
+                    } else {
+                        "null"
+                    };
+                    let flow = self.throw_class_str(&format!(
+                        "TypeError: Cannot read properties of {word} (reading '{method}')"
+                    ));
+                    if let DynFlow::Throw(tv) = flow {
+                        unwind(handlers, stack, pc, tv)?;
+                    }
+                }
                 _ => {
                     return Err(format!("D0 array method {method} on non-array value").into());
                 }
