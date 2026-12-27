@@ -6975,6 +6975,36 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     the full gate. Workspace lib tests 696, test262 42, differential 44,
     corpus 496; fmt, clippy `-D warnings` and check clean.
 
+1161. **T0 dynamic function ops 2**: added T0 dynamic arithmetic/comparison,
+    typeof/equality routing, TS optional-parameter `T | undefined` handling,
+    subset-union ternary joins, and `Object.keys`/values/entries over
+    dynamic fields. Fixed object-vs-primitive equality folding. Added
+    T0/D0/Node parity coverage.
+
+1162. **D0 conformance wave 6**: added object-literal `super` methods,
+    String.prototype.normalize (unicode-normalization), RegExp symbol-keyed
+    methods/protocol dispatch, lowering-time invalid regex errors,
+    JSON.rawJSON/isRawJSON, JSON.parse reviver context, and Date extended-year
+    parsing/TimeClip fixes. Added 14 runtime edge cases and 1 module interop
+    case (runtime edge corpus 76).
+
+1163. **D1 residual wave 6**: pair-backed Str|Bool, RegExp|Str and Null|Num
+    families across captures/params/returns/globals/equality/coercion,
+    PhiBool function returns, all checked-get JSON element kinds, and ArrCall
+    join/indexOf on checked-get results now match D0/Node. Added unit and
+    differential coverage.
+
+1164. **Node builtins depth round 6**: Readable.from async iterables, stream
+    promises pipeline/finished, util.inspect Error frames/depth fixes,
+    AES-GCM with AAD/tags, pbkdf2/scrypt/hkdf and Diffie-Hellman APIs,
+    events.on AbortSignal/highWaterMark, interval abort rejection and
+    process version/title/stream flags. Added 8 Node-compared host cases and
+    lower-dyn unit vectors.
+
+1165. **Integration wave 7**: merged the four workstreams cleanly and reran
+    the full gate. Workspace lib tests 705, test262 42, differential 46,
+    corpus 496; fmt, clippy `-D warnings` and check clean.
+
 1014. **Class source in toString** (swarm fntostring2): the class
     constructor keeps the whole class source slice; FE0C prefers a stored
     source over the `class Name {}` brand (brand still drives the guard

@@ -9,8 +9,8 @@ on `pah61-async-complete`._
 ## 1. Where the project stands
 
 The tree is green. The blocking gate (fmt, clippy `-D warnings`, `cargo check`,
-workspace lib tests 696, docs zero-width check) passes, and the driver
-integration suites pass (test262 42, differential 44, corpus 496).
+workspace lib tests 705, docs zero-width check) passes, and the driver
+integration suites pass (test262 42, differential 46, corpus 496).
 
 PAH61 ran a parallel wave: RegExp look-around/backreferences, D1 Error
 `.cause`, a closure-capture shadowing fix, corpus round 50, test262
@@ -79,7 +79,13 @@ test262 41; differential 42. The next four-agent wave added T0 dynamic/`any`
 function values, 62 D0 Node-compared conformance cases plus runtime fixes,
 D1 residual wave 5 row/capture widening, and Node builtins depth 5 with
 util/events/stream/crypto/fs/URL/timers/os extensions (rows 1156-1160).
-Workspace lib tests 696; test262 42; differential 44.
+Workspace lib tests 696; test262 42; differential 44. A further four-agent
+wave added T0 dynamic function arithmetic/comparison/typeof/Object.keys,
+D0 conformance wave 6 (object-literal super, normalize, RegExp symbol methods,
+JSON.rawJSON/reviver context, Date edges), D1 residual wave 6 mixed pair
+families and checked-get JSON/ArrCall, and Node builtins depth 6
+(stream promises/async-from, AES-GCM/KDF/DH, events/timers/process)
+(rows 1161-1165). Workspace lib tests 705; test262 42; differential 46.
 
 ## 1b. Follow-up defect-fix swarm (2026-12-24)
 
@@ -221,8 +227,9 @@ These are deliberate, documented gaps, not regressions:
   default parameters, ordinary-method `this`, `.call`/`.apply`/`.bind`,
   Map/Set construction from user iterators, propagated function-value return
   types, and dynamic `any` function values through locals/params/fields/
-  arrays/returns/indirect calls are supported; arithmetic/relational and most
-  `typeof`/equality on unions containing `Fn` remain explicit Errs.
+  arrays/returns/indirect calls are supported; dynamic arithmetic/comparison,
+  `typeof`/equality, optional-parameter handling and `Object.keys` over
+  dynamic fields use T0-only ops that sealed LIR rejects explicitly.
 - **D1**: mutable/live captures, union capture kinds, VoidNum array leaves
   (including nested literal and local-row widening, indexOf/includes and
   JSON), NumStr closure returns/arguments/throws, object fields, module-global
@@ -255,6 +262,6 @@ These are deliberate, documented gaps, not regressions:
 - Crates: 25 in the 27 envelope
 - Corpus: 496 libs (496 run, 0 pinned Err, 0 recorded divergent runs)
 - test262: 42 driver tests (D0 Node-compared cases + typed skeleton + module interop)
-- workspace lib tests: 696 (latest four-agent wave included)
+- workspace lib tests: 705 (latest four-agent wave included)
 - Gate: fmt, clippy `-D warnings`, `whizzler check --workspace`, workspace lib
-  tests, test262 42, differential 44, corpus 1 all pass on this tree.
+  tests, test262 42, differential 46, corpus 1 all pass on this tree.
