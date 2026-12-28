@@ -19,19 +19,23 @@ the explicit Errs that remain.
   use F64 slots; Str/Obj/Arr/Regex globals use Ptr slots.
 - Pair-backed unions use hidden host slots `N + 2i` (flag) and
   `N + 2i + 1` (element): ArrIdx/PhiBool, ObjNull, NumStr, VoidNum,
-  StrBool, RegexStr, NullNum, StrNull.
-  Any mix of Void, Num and VoidNum stores synthesizes the VoidNum
-  marker (an uninitialized global later assigned a number is a
-  Void|Num union), and Num<->Str stores synthesize NumStr regardless
-  of order. Cross-function reads refresh the pair from the host slots.
+  StrBool, RegexStr, NullNum, StrNull, and the generic tagged union
+  (shared tags: undefined/null/num/str/bool/obj/regex/fn). Any mix of
+  Void, Num and VoidNum stores synthesizes the VoidNum marker (an
+  uninitialized global later assigned a number is a Void|Num union),
+  Num<->Str stores synthesize NumStr regardless of order, and any
+  cross-family combination (e.g. Bool + Obj, Str + Fn, Num+Str+Null)
+  uses the generic tagged pair. Cross-function reads refresh the pair
+  from the host slots.
 - Global stores and loads carry RegExp flag/provenance, exec-shaped
   match provenance and Error constructor identity.
 
 ## Remaining explicit Errs
 
-- Global kind conflicts between unrelated concrete kinds (e.g. Bool
-  vs Obj) Err, as do parameter/capture unions spanning multiple pair
-  families with no shared marker (e.g. Num + Str + Null) and Str|Fn.
+- Kinds that cannot share a tagged pair (arrays, checked-get results,
+  errors, phi-bool markers) still Err when mixed into a union. A
+  generic union === against a function arm is an explicit Err (fresh
+  closure identity is not recoverable from the tagged payload).
 - Top-level function declarations that are used as values, and any
   closure capture of a global (`LoadGlobalCapture`), need closure
   cells: D1 keeps them as unsupported-bytecode Errs.

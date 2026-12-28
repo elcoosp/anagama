@@ -312,6 +312,14 @@ pub(crate) enum Kind {
     /// Str|Null union (pair-backed): flag 0=null / 3=str with the
     /// Ptr payload (0 on the null arm).
     StrNull,
+    /// Generic pair-backed union over any combination of scalar arms
+    /// (undefined/null/num/str/bool/obj/regex/fn). `arms` is the
+    /// bitmask of possible arms; the pair payload is I64 bits and the
+    /// flag is a shared tag (0 undefined, 1 null, 2 num, 3 str,
+    /// 4 bool, 5 obj, 6 regex, 7 fn).
+    Union {
+        arms: u16,
+    },
     /// Object with a static DynModule shape (Batch EE slice):
     /// created by ObjectNew in this fn; field kinds recorded at
     /// the creation site (conflicting sites Err). Cross-function
@@ -434,6 +442,105 @@ fn error_class_id(class: &str) -> i64 {
     }
 }
 
+const ARM_UNDEF: u16 = 1 << 0;
+const ARM_NULL: u16 = 1 << 1;
+const ARM_NUM: u16 = 1 << 2;
+const ARM_STR: u16 = 1 << 3;
+const ARM_BOOL: u16 = 1 << 4;
+const ARM_OBJ: u16 = 1 << 5;
+const ARM_REGEX: u16 = 1 << 6;
+const ARM_FN: u16 = 1 << 7;
+
+const TAG_UNDEF: i64 = 0;
+const TAG_NULL: i64 = 1;
+const TAG_NUM: i64 = 2;
+const TAG_STR: i64 = 3;
+const TAG_BOOL: i64 = 4;
+const TAG_OBJ: i64 = 7;
+const TAG_REGEX: i64 = 8;
+const TAG_FN: i64 = 9;
+
+/// Arm bitmask of a kind that can participate in a generic tagged
+/// union. Returns `None` for shapes/layouts the generic pair cannot
+/// carry (arrays, checked gets, errors, phi bools).
+fn kind_union_arms(k: Kind) -> Option<u16> {
+    Some(match k {
+        Kind::Void => ARM_UNDEF,
+        Kind::Null => ARM_NULL,
+        Kind::Num => ARM_NUM,
+        Kind::Str | Kind::IdxStr => ARM_STR,
+        Kind::Bool => ARM_BOOL,
+        Kind::Obj { .. } => ARM_OBJ,
+        Kind::Regex(_) => ARM_REGEX,
+        Kind::Fn { .. } => ARM_FN,
+        Kind::Union { arms } => arms,
+        Kind::NumStr => ARM_UNDEF | ARM_NUM | ARM_STR,
+        Kind::VoidNum => ARM_UNDEF | ARM_NUM,
+        Kind::StrBool => ARM_STR | ARM_BOOL,
+        Kind::RegexStr => ARM_REGEX | ARM_STR,
+        Kind::NullNum => ARM_NULL | ARM_NUM,
+        Kind::StrNull => ARM_NULL | ARM_STR,
+        Kind::ObjNull { .. } => ARM_NULL | ARM_OBJ,
+        Kind::PhiBool => ARM_UNDEF | ARM_NUM | ARM_BOOL,
+        _ => return None,
+    })
+}
+
+fn generic_union_merge(a: Kind, b: Kind) -> Option<Kind> {
+    let arms = kind_union_arms(a)? | kind_union_arms(b)?;
+    if arms.count_ones() >= 2 {
+        Some(Kind::Union { arms })
+    } else {
+        None
+    }
+}
+
+/// Provenance of an exec-shaped match array: `Exec` arrays (exec and
+/// non-global String.match results) expose `.index`/`.input` metadata
+/// props; `Global` arrays (String.match with the g flag) are plain
+/// arrays whose `.index`/`.input` are undefined.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MatchProv {
+    Exec,
+    Global,
+}
+
+fn merge_match_prov(a: Option<MatchProv>, b: MatchProv) -> MatchProv {
+    match (a, b) {
+        (Some(MatchProv::Exec), _) | (_, MatchProv::Exec) => MatchProv::Exec,
+        _ => MatchProv::Global,
+    }
+}
+
+/// Merge a collected provenance map into the module-wide map.
+fn merge_match_map(dst: &mut HashMap<u32, MatchProv>, src: &HashMap<u32, MatchProv>) -> bool {
+    let mut changed = false;
+    for (k, v) in src {
+        let next = merge_match_prov(dst.get(k).copied(), *v);
+        if dst.get(k).copied() != Some(next) {
+            dst.insert(*k, next);
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Merge a shape-field provenance map into the module-wide map.
+fn merge_field_match_map(
+    dst: &mut HashMap<(u32, u32), MatchProv>,
+    src: &HashMap<(u32, u32), MatchProv>,
+) -> bool {
+    let mut changed = false;
+    for (k, v) in src {
+        let next = merge_match_prov(dst.get(k).copied(), *v);
+        if dst.get(k).copied() != Some(next) {
+            dst.insert(*k, next);
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// Phi materialization slot for one operand-stack position at a leader
 /// merge (Batch AG): `One` for plain SSA values, `Pair` for ArrIdx
 /// flag/elem temp pairs.
@@ -495,7 +602,7 @@ type LowerFullOut = (
     std::collections::HashMap<u32, Kind>,
     Vec<Kind>,
     std::collections::HashMap<u32, Kind>,
-    std::collections::HashSet<u32>,
+    HashMap<u32, MatchProv>,
     CaptureSites,
     std::collections::HashMap<u32, Kind>,
     bool,
@@ -507,6 +614,8 @@ type LowerFullOut = (
     ),
     Vec<(u32, Vec<RowOrigin>)>,
     std::collections::HashMap<u32, u32>,
+    Option<MatchProv>,
+    HashMap<(u32, u32), MatchProv>,
 );
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -791,13 +900,25 @@ struct FnLower {
     /// there (flow-insensitive within a fn, like `global_exec`).
     global_err_ctor: HashMap<u32, &'static str>,
     /// PAH53: SSA ids of exec-shaped match arrays (FieldGet
-    /// `.index`/`.input` provenance).
-    exec_sites: std::collections::HashSet<u32>,
+    /// `.index`/`.input` provenance and global-match distinction).
+    exec_sites: HashMap<u32, MatchProv>,
     /// PAH53: local index -> holds an exec-shaped match array.
-    local_exec: std::collections::HashSet<u32>,
+    local_exec: HashMap<u32, MatchProv>,
     /// PAH54: module-global index -> holds an exec-shaped match array,
     /// so `.index`/`.input` provenance survives a global store/load.
-    global_exec: std::collections::HashSet<u32>,
+    global_exec: HashMap<u32, MatchProv>,
+    /// Match provenance of object fields (shape, field index).
+    field_exec: HashMap<(u32, u32), MatchProv>,
+    /// Per-callee match provenance for array returns.
+    call_ret_exec: HashMap<u32, MatchProv>,
+    /// Object fields observed holding a non-match array (blocks
+    /// provenance from being claimed for the whole shape).
+    field_non_exec: HashSet<(u32, u32)>,
+    /// Provenance collected from this function's Return sites.
+    ret_exec: Option<MatchProv>,
+    /// True when an array return had no match provenance, so the
+    /// callee's array return must not be treated as exec-shaped.
+    ret_exec_bad: bool,
     /// PAH61: Error payload cells allocated in this fn.
     error_cells: Vec<ErrorCell>,
     /// PAH61: SSA id -> Error payload cell it denotes.
@@ -892,7 +1013,11 @@ impl FnLower {
             let default_ek = match k {
                 Kind::ObjNull { shape } => Kind::Obj { shape },
                 Kind::ArrIdx => self.local_arr_elem.get(&i).copied().unwrap_or(Kind::Num),
-                Kind::StrBool | Kind::RegexStr | Kind::NullNum | Kind::StrNull => k,
+                Kind::StrBool
+                | Kind::RegexStr
+                | Kind::NullNum
+                | Kind::StrNull
+                | Kind::Union { .. } => k,
                 _ => Kind::Num,
             };
             let (flag, elem, ek) = if self.cell_locals.contains(&i) {
@@ -953,8 +1078,8 @@ impl FnLower {
             // PAH58: the loaded SSA again denotes the ctor.
             self.err_ctor.insert(v, class);
         }
-        if self.local_exec.contains(&i) {
-            self.exec_sites.insert(v);
+        if let Some(&prov) = self.local_exec.get(&i) {
+            self.exec_sites.insert(v, prov);
         }
         if k == Kind::IdxStr
             && let Some((sslot, islot)) = self.local_charat.get(&i).copied()
@@ -1985,6 +2110,7 @@ impl FnLower {
             Kind::Void => Ok(self.const_str("")),
             Kind::Null => Ok(self.const_str("null")),
             Kind::StrNull => self.strnull_str_value(v),
+            Kind::Union { arms } => self.union_str_value(v, arms),
             Kind::Error => self.display_error(v),
             _ => Err(format!("D1 v0: Error message kind {k:?} unsupported")),
         }
@@ -2022,6 +2148,7 @@ impl FnLower {
             Kind::RegexStr => self.regexstr_str_value(v),
             Kind::NullNum => self.nullnum_str_value(v),
             Kind::StrNull => self.strnull_str_value(v),
+            Kind::Union { arms } => self.union_str_value(v, arms),
             Kind::Regex(_) => Ok(self.regex_display(v)),
             Kind::Error => self.display_error(v),
             Kind::Fn { func, .. } => Ok(self.const_str(&self.fn_display(func))),
@@ -2274,10 +2401,11 @@ impl FnLower {
                 | Kind::RegexStr
                 | Kind::NullNum
                 | Kind::StrNull
+                | Kind::Union { .. }
         )
     }
     fn pair_elem_ty(ek: Kind) -> LTy {
-        if matches!(ek, Kind::NumStr | Kind::StrBool) {
+        if matches!(ek, Kind::NumStr | Kind::StrBool | Kind::Union { .. }) {
             LTy::I64
         } else if matches!(
             ek,
@@ -2375,7 +2503,12 @@ impl FnLower {
     /// Payload marker used for the pair slots of a pair-backed kind.
     fn pair_marker(k: Kind, ek: Kind) -> Kind {
         match k {
-            Kind::StrBool | Kind::RegexStr | Kind::NullNum | Kind::StrNull | Kind::NumStr => k,
+            Kind::StrBool
+            | Kind::RegexStr
+            | Kind::NullNum
+            | Kind::StrNull
+            | Kind::NumStr
+            | Kind::Union { .. } => k,
             _ => ek,
         }
     }
@@ -2388,7 +2521,7 @@ impl FnLower {
                 .get(&v)
                 .ok_or("D1 internal: pair value without slots")?;
             let flag = self.load_local_typed(fs, LTy::I64);
-            let elem_ty = if matches!(k, Kind::NumStr | Kind::StrBool) {
+            let elem_ty = if matches!(k, Kind::NumStr | Kind::StrBool | Kind::Union { .. }) {
                 LTy::I64
             } else {
                 Self::pair_elem_ty(ek)
@@ -2416,11 +2549,18 @@ impl FnLower {
                 Kind::RegexStr => Kind::RegexStr,
                 Kind::NullNum => Kind::NullNum,
                 Kind::StrNull => Kind::StrNull,
+                Kind::Union { .. } => Kind::Union { arms: 0 },
                 Kind::ArrIdx => ek_hint.unwrap_or(Kind::Num),
                 Kind::PhiBool | Kind::VoidNum => Kind::Num,
                 _ => Kind::Num,
             };
-            let cell_ek = if k == Kind::NumStr { Kind::NumStr } else { ek };
+            let cell_ek = if k == Kind::NumStr {
+                Kind::NumStr
+            } else if matches!(k, Kind::Union { .. }) {
+                Kind::Union { arms: 0 }
+            } else {
+                ek
+            };
             let (flag, elem) = self.cell_get_pair(cell, cell_ek);
             let (fs, es) = self.alloc_tmp_pair()?;
             self.store_local(fs, flag);
@@ -2533,6 +2673,10 @@ impl FnLower {
                 let (flag, ptr) = self.strnull_pack_value(v, k)?;
                 self.cell_put_pair(cell, flag, ptr, Kind::StrNull);
             }
+            (Kind::Union { arms }, k) if kind_union_arms(k).is_some_and(|a| a & !arms == 0) => {
+                let (flag, bits) = self.union_pack_value(v, k)?;
+                self.cell_put_pair(cell, flag, bits, Kind::Union { arms });
+            }
             (Kind::PhiBool | Kind::ArrIdx, Kind::ArrIdx) => {
                 let (fs, es, ek) = *self
                     .idx_results
@@ -2604,9 +2748,19 @@ impl FnLower {
         self.stack.push(v);
         self.kinds.push(k);
     }
-    fn new_blocks3(&mut self) -> (usize, usize, usize) {
+    fn new_block(&mut self) -> usize {
         let base = self.blocks.len();
-        for _ in 0..3 {
+        self.blocks.push(LBlock {
+            param_tys: vec![],
+            param_ids: vec![],
+            insts: Vec::new(),
+            term: LTerm::Return(None),
+        });
+        base
+    }
+    fn new_blocks2(&mut self) -> (usize, usize) {
+        let base = self.blocks.len();
+        for _ in 0..2 {
             self.blocks.push(LBlock {
                 param_tys: vec![],
                 param_ids: vec![],
@@ -2614,7 +2768,11 @@ impl FnLower {
                 term: LTerm::Return(None),
             });
         }
-        (base, base + 1, base + 2)
+        (base, base + 1)
+    }
+    fn new_blocks3(&mut self) -> (usize, usize, usize) {
+        let (a, b) = self.new_blocks2();
+        (a, b, self.new_block())
     }
     fn alloc_tmp_pair(&mut self) -> Result<(u32, u32), String> {
         if self.tmp_used + 2 > TEMP_RESERVE {
@@ -2762,7 +2920,7 @@ impl FnLower {
                 ..
             } => (v, LTy::I64, None),
             Kind::Num | Kind::Bool => (v, LTy::F64, None),
-            Kind::StrBool | Kind::RegexStr | Kind::NullNum | Kind::StrNull => {
+            Kind::StrBool | Kind::RegexStr | Kind::NullNum | Kind::StrNull | Kind::Union { .. } => {
                 return Err(format!(
                     "D1 v0: throwing {k:?} union value unsupported in {fname}"
                 ));
@@ -3728,6 +3886,466 @@ impl FnLower {
         Ok(self.load_local_typed(tmp, LTy::Ptr))
     }
 
+    /// Remap an existing union family's flag encoding into the shared
+    /// generic-union tag space.
+    fn remap_union_tag(&mut self, flag: u32, src: Kind) -> u32 {
+        let pairs: &[(i64, i64)] = match src {
+            Kind::NumStr | Kind::VoidNum => &[(1, TAG_NUM)],
+            Kind::StrBool => &[(2, TAG_BOOL)],
+            Kind::RegexStr => &[(1, TAG_REGEX)],
+            Kind::NullNum => &[(0, TAG_NULL), (1, TAG_NUM)],
+            Kind::StrNull => &[(0, TAG_NULL)],
+            Kind::ObjNull { .. } => &[(0, TAG_NULL), (1, TAG_OBJ)],
+            Kind::PhiBool => &[(1, TAG_NUM), (2, TAG_BOOL)],
+            _ => &[],
+        };
+        let one = self.const_i(1);
+        let mut out = flag;
+        for (old, new) in pairs {
+            let old_v = self.const_i(*old);
+            let is = self.fresh(op::CMP_I, LTy::I64, flag, old_v, 0, 0, 0);
+            let nis = self.fresh(op::SUB_I, LTy::I64, one, is, 0, 0, 0);
+            let new_v = self.const_i(*new);
+            let t1 = self.fresh(op::MUL_I, LTy::I64, is, new_v, 0, 0, 0);
+            let t2 = self.fresh(op::MUL_I, LTy::I64, nis, out, 0, 0, 0);
+            out = self.fresh(op::ADD_I, LTy::I64, t1, t2, 0, 0, 0);
+        }
+        out
+    }
+    /// Pack any union arm into the shared tagged pair (flag, I64 bits).
+    fn union_pack_value(&mut self, v: u32, k: Kind) -> Result<(u32, u32), String> {
+        match k {
+            Kind::Union { .. } => self.union_parts(v),
+            Kind::Void => Ok((self.const_i(TAG_UNDEF), self.const_i(0))),
+            Kind::Null => Ok((self.const_i(TAG_NULL), self.const_i(0))),
+            Kind::Num => Ok((self.const_i(TAG_NUM), self.bitcast(v, LTy::I64)?)),
+            Kind::Str | Kind::IdxStr => Ok((self.const_i(TAG_STR), self.bitcast(v, LTy::I64)?)),
+            Kind::Bool => Ok((self.const_i(TAG_BOOL), self.bitcast(v, LTy::I64)?)),
+            Kind::Obj { .. } => Ok((self.const_i(TAG_OBJ), self.bitcast(v, LTy::I64)?)),
+            Kind::Regex(_) => Ok((self.const_i(TAG_REGEX), self.bitcast(v, LTy::I64)?)),
+            Kind::Fn { func, .. } => Ok((self.const_i(TAG_FN), self.const_i(func as i64))),
+            Kind::NumStr
+            | Kind::VoidNum
+            | Kind::StrBool
+            | Kind::RegexStr
+            | Kind::NullNum
+            | Kind::StrNull
+            | Kind::ObjNull { .. }
+            | Kind::PhiBool => {
+                let (fs, es, _) = *self
+                    .idx_results
+                    .get(&v)
+                    .ok_or("D1 internal: union source without slots")?;
+                let flag = self.load_local_typed(fs, LTy::I64);
+                let bits = match k {
+                    Kind::NumStr | Kind::StrBool => self.load_local_typed(es, LTy::I64),
+                    Kind::StrNull | Kind::RegexStr | Kind::ObjNull { .. } => {
+                        let p = self.load_local_typed(es, LTy::Ptr);
+                        self.bitcast(p, LTy::I64)?
+                    }
+                    _ => {
+                        let f = self.load_local_typed(es, LTy::F64);
+                        self.bitcast(f, LTy::I64)?
+                    }
+                };
+                let nf = self.remap_union_tag(flag, k);
+                Ok((nf, bits))
+            }
+            _ => Err(format!(
+                "D1 v0: value kind {k:?} as generic union arm unsupported"
+            )),
+        }
+    }
+    fn union_parts(&mut self, v: u32) -> Result<(u32, u32), String> {
+        let (fs, es, _) = *self
+            .idx_results
+            .get(&v)
+            .ok_or("D1 internal: generic union without slots")?;
+        Ok((
+            self.load_local_typed(fs, LTy::I64),
+            self.load_local_typed(es, LTy::I64),
+        ))
+    }
+    fn arm_tag(arm: u16) -> i64 {
+        match arm {
+            ARM_UNDEF => TAG_UNDEF,
+            ARM_NULL => TAG_NULL,
+            ARM_NUM => TAG_NUM,
+            ARM_STR => TAG_STR,
+            ARM_BOOL => TAG_BOOL,
+            ARM_OBJ => TAG_OBJ,
+            ARM_REGEX => TAG_REGEX,
+            _ => TAG_FN,
+        }
+    }
+    /// Static function display for a generic-union fn payload (the
+    /// payload carries the template index; named declarations print
+    /// `[Function: name]`, anonymous templates `[Function (anonymous)]`).
+    fn union_fn_display_value(&mut self, func_v: u32) -> Result<u32, String> {
+        let tmp = self.alloc_tmp_n(1)?;
+        let join_b = self.new_block();
+        let mut test_b = self.cur_block;
+        let disps: Vec<String> = (0..self.fn_names.len())
+            .map(|i| self.fn_display(i as u32))
+            .collect();
+        for (idx, disp) in disps.iter().enumerate() {
+            let idx_v = self.const_i(idx as i64);
+            let cmp = self.fresh(op::CMP_I, LTy::I64, func_v, idx_v, 0, 0, 0);
+            let (tb, next_b) = self.new_blocks2();
+            self.blocks[test_b].term = LTerm::CondBranch {
+                cond: cmp,
+                then_block: tb,
+                then_args: vec![],
+                else_block: next_b,
+                else_args: vec![],
+            };
+            self.cur_block = tb;
+            let s = self.const_str(disp);
+            self.store_local(tmp, s);
+            self.blocks[tb].term = LTerm::Branch {
+                block: join_b,
+                args: vec![],
+            };
+            self.cur_block = next_b;
+            test_b = next_b;
+        }
+        self.cur_block = test_b;
+        let def = self.const_str("[Function (anonymous)]");
+        self.store_local(tmp, def);
+        self.blocks[test_b].term = LTerm::Branch {
+            block: join_b,
+            args: vec![],
+        };
+        self.cur_block = join_b;
+        Ok(self.load_local_typed(tmp, LTy::Ptr))
+    }
+    /// ToString for a generic union value (tag-dispatched).
+    fn union_str_value(&mut self, v: u32, arms: u16) -> Result<u32, String> {
+        let (flag, bits) = self.union_parts(v)?;
+        let tmp = self.alloc_tmp_n(1)?;
+        let join_b = self.new_block();
+        let mut test_b = self.cur_block;
+        const ORDER: [u16; 8] = [
+            ARM_UNDEF, ARM_NULL, ARM_NUM, ARM_STR, ARM_BOOL, ARM_OBJ, ARM_REGEX, ARM_FN,
+        ];
+        for arm in ORDER {
+            if arms & arm == 0 {
+                continue;
+            }
+            let tag = FnLower::arm_tag(arm);
+            let tag_v = self.const_i(tag);
+            let cmp = self.fresh(op::CMP_I, LTy::I64, flag, tag_v, 0, 0, 0);
+            let (tb, next_b) = self.new_blocks2();
+            self.blocks[test_b].term = LTerm::CondBranch {
+                cond: cmp,
+                then_block: tb,
+                then_args: vec![],
+                else_block: next_b,
+                else_args: vec![],
+            };
+            self.cur_block = tb;
+            let sv = match arm {
+                ARM_UNDEF => self.const_str("undefined"),
+                ARM_NULL => self.const_str("null"),
+                ARM_NUM => {
+                    let f = self.bitcast(bits, LTy::F64)?;
+                    self.fresh(op::NUM_TO_STR, LTy::Ptr, f, 0, 0, 0, 0)
+                }
+                ARM_STR => self.bitcast(bits, LTy::Ptr)?,
+                ARM_BOOL => {
+                    let f = self.bitcast(bits, LTy::F64)?;
+                    let ii = self.fresh(op::TO_INT_F, LTy::I64, f, 0, 0, 0, 0);
+                    self.fresh(op::BOOL_TO_STR, LTy::Ptr, ii, 0, 0, 0, 0)
+                }
+                ARM_OBJ => self.const_str("[object Object]"),
+                ARM_REGEX => {
+                    let p = self.bitcast(bits, LTy::Ptr)?;
+                    self.regex_display(p)
+                }
+                _ => self.union_fn_display_value(bits)?,
+            };
+            let tail = self.cur_block;
+            self.store_local(tmp, sv);
+            self.blocks[tail].term = LTerm::Branch {
+                block: join_b,
+                args: vec![],
+            };
+            self.cur_block = next_b;
+            test_b = next_b;
+        }
+        self.cur_block = test_b;
+        let def = self.const_str("[object Object]");
+        self.store_local(tmp, def);
+        self.blocks[test_b].term = LTerm::Branch {
+            block: join_b,
+            args: vec![],
+        };
+        self.cur_block = join_b;
+        Ok(self.load_local_typed(tmp, LTy::Ptr))
+    }
+    /// typeof for a generic union value (tag-dispatched).
+    fn union_typeof_value(&mut self, v: u32, arms: u16) -> Result<u32, String> {
+        let (flag, _bits) = self.union_parts(v)?;
+        let tmp = self.alloc_tmp_n(1)?;
+        let join_b = self.new_block();
+        let mut test_b = self.cur_block;
+        const ORDER: [u16; 8] = [
+            ARM_UNDEF, ARM_NULL, ARM_NUM, ARM_STR, ARM_BOOL, ARM_OBJ, ARM_REGEX, ARM_FN,
+        ];
+        for arm in ORDER {
+            if arms & arm == 0 {
+                continue;
+            }
+            let tag = FnLower::arm_tag(arm);
+            let tag_v = self.const_i(tag);
+            let cmp = self.fresh(op::CMP_I, LTy::I64, flag, tag_v, 0, 0, 0);
+            let (tb, next_b) = self.new_blocks2();
+            self.blocks[test_b].term = LTerm::CondBranch {
+                cond: cmp,
+                then_block: tb,
+                then_args: vec![],
+                else_block: next_b,
+                else_args: vec![],
+            };
+            self.cur_block = tb;
+            let ty = match arm {
+                ARM_UNDEF => "undefined",
+                ARM_NULL | ARM_OBJ | ARM_REGEX => "object",
+                ARM_NUM => "number",
+                ARM_STR => "string",
+                ARM_BOOL => "boolean",
+                _ => "function",
+            };
+            let sv = self.const_str(ty);
+            let tail = self.cur_block;
+            self.store_local(tmp, sv);
+            self.blocks[tail].term = LTerm::Branch {
+                block: join_b,
+                args: vec![],
+            };
+            self.cur_block = next_b;
+            test_b = next_b;
+        }
+        self.cur_block = test_b;
+        let def = self.const_str("object");
+        self.store_local(tmp, def);
+        self.blocks[test_b].term = LTerm::Branch {
+            block: join_b,
+            args: vec![],
+        };
+        self.cur_block = join_b;
+        Ok(self.load_local_typed(tmp, LTy::Ptr))
+    }
+    /// Truthiness (1/0 I64) for a generic union value.
+    fn union_truthy(&mut self, v: u32, arms: u16) -> Result<u32, String> {
+        let (flag, bits) = self.union_parts(v)?;
+        let tmp = self.alloc_tmp_n(1)?;
+        let join_b = self.new_block();
+        let mut test_b = self.cur_block;
+        let one = self.const_i(1);
+        let zero = self.const_i(0);
+        const ORDER: [u16; 8] = [
+            ARM_UNDEF, ARM_NULL, ARM_NUM, ARM_STR, ARM_BOOL, ARM_OBJ, ARM_REGEX, ARM_FN,
+        ];
+        for arm in ORDER {
+            if arms & arm == 0 {
+                continue;
+            }
+            let tag = FnLower::arm_tag(arm);
+            let tag_v = self.const_i(tag);
+            let cmp = self.fresh(op::CMP_I, LTy::I64, flag, tag_v, 0, 0, 0);
+            let (tb, next_b) = self.new_blocks2();
+            self.blocks[test_b].term = LTerm::CondBranch {
+                cond: cmp,
+                then_block: tb,
+                then_args: vec![],
+                else_block: next_b,
+                else_args: vec![],
+            };
+            self.cur_block = tb;
+            let tv = match arm {
+                ARM_UNDEF | ARM_NULL => zero,
+                ARM_NUM => {
+                    let f = self.bitcast(bits, LTy::F64)?;
+                    let zf = self.const_f(0.0);
+                    let eq0 = self.fresh(op::CMP_F, LTy::I64, f, zf, 0, 0, 0);
+                    let nan = self.fresh(op::CMP_F, LTy::I64, f, f, 0, 0, 1);
+                    let falsy = self.fresh(op::OR_I, LTy::I64, eq0, nan, 0, 0, 0);
+                    self.fresh(op::SUB_I, LTy::I64, one, falsy, 0, 0, 0)
+                }
+                ARM_STR => {
+                    let p = self.bitcast(bits, LTy::Ptr)?;
+                    let len = self.fresh(op::STR_LEN, LTy::I64, p, 0, 0, 0, 0);
+                    self.fresh(op::CMP_I, LTy::I64, len, zero, 0, 0, 1)
+                }
+                ARM_BOOL => {
+                    let f = self.bitcast(bits, LTy::F64)?;
+                    let ii = self.fresh(op::TO_INT_F, LTy::I64, f, 0, 0, 0, 0);
+                    self.fresh(op::CMP_I, LTy::I64, ii, zero, 0, 0, 1)
+                }
+                _ => one,
+            };
+            let tail = self.cur_block;
+            self.store_local(tmp, tv);
+            self.blocks[tail].term = LTerm::Branch {
+                block: join_b,
+                args: vec![],
+            };
+            self.cur_block = next_b;
+            test_b = next_b;
+        }
+        self.cur_block = test_b;
+        self.store_local(tmp, zero);
+        self.blocks[test_b].term = LTerm::Branch {
+            block: join_b,
+            args: vec![],
+        };
+        self.cur_block = join_b;
+        Ok(self.load_local_typed(tmp, LTy::I64))
+    }
+    /// JSON.stringify scalar for a generic union value.
+    fn union_json_value(&mut self, v: u32, arms: u16, fname: &str) -> Result<u32, String> {
+        if arms & (ARM_UNDEF | ARM_FN) != 0 {
+            return Err(format!(
+                "D1 v0: JSON.stringify of generic union with undefined/function arm unsupported in {fname}"
+            ));
+        }
+        let (flag, bits) = self.union_parts(v)?;
+        let tmp = self.alloc_tmp_n(1)?;
+        let join_b = self.new_block();
+        let mut test_b = self.cur_block;
+        const ORDER: [u16; 6] = [ARM_NULL, ARM_NUM, ARM_STR, ARM_BOOL, ARM_OBJ, ARM_REGEX];
+        for arm in ORDER {
+            if arms & arm == 0 {
+                continue;
+            }
+            let tag = FnLower::arm_tag(arm);
+            let tag_v = self.const_i(tag);
+            let cmp = self.fresh(op::CMP_I, LTy::I64, flag, tag_v, 0, 0, 0);
+            let (tb, next_b) = self.new_blocks2();
+            self.blocks[test_b].term = LTerm::CondBranch {
+                cond: cmp,
+                then_block: tb,
+                then_args: vec![],
+                else_block: next_b,
+                else_args: vec![],
+            };
+            self.cur_block = tb;
+            let sv = match arm {
+                ARM_NULL => self.const_str("null"),
+                ARM_NUM => {
+                    let f = self.bitcast(bits, LTy::F64)?;
+                    emit_json_num_str(self, f)?
+                }
+                ARM_STR => {
+                    let p = self.bitcast(bits, LTy::Ptr)?;
+                    self.fresh(op::JSON_ESCAPE_STR, LTy::Ptr, p, 0, 0, 0, 0)
+                }
+                ARM_BOOL => {
+                    let f = self.bitcast(bits, LTy::F64)?;
+                    let ii = self.fresh(op::TO_INT_F, LTy::I64, f, 0, 0, 0, 0);
+                    self.fresh(op::BOOL_TO_STR, LTy::Ptr, ii, 0, 0, 0, 0)
+                }
+                _ => self.const_str("{}"),
+            };
+            let tail = self.cur_block;
+            self.store_local(tmp, sv);
+            self.blocks[tail].term = LTerm::Branch {
+                block: join_b,
+                args: vec![],
+            };
+            self.cur_block = next_b;
+            test_b = next_b;
+        }
+        self.cur_block = test_b;
+        let def = self.const_str("{}");
+        self.store_local(tmp, def);
+        self.blocks[test_b].term = LTerm::Branch {
+            block: join_b,
+            args: vec![],
+        };
+        self.cur_block = join_b;
+        Ok(self.load_local_typed(tmp, LTy::Ptr))
+    }
+    /// Strict equality between a generic union and another value.
+    fn union_eq_value(
+        &mut self,
+        x: u32,
+        kx: Kind,
+        y: u32,
+        ky: Kind,
+        negate: bool,
+    ) -> Result<u32, String> {
+        let arms = match kx {
+            Kind::Union { arms } => arms,
+            _ => match ky {
+                Kind::Union { arms } => arms,
+                _ => return Err("D1 internal: union_eq without union".into()),
+            },
+        };
+        let fn_risk = arms & ARM_FN != 0
+            && (matches!(kx, Kind::Fn { .. })
+                || matches!(ky, Kind::Fn { .. })
+                || (matches!(kx, Kind::Union { .. }) && matches!(ky, Kind::Union { .. })));
+        if fn_risk {
+            return Err("D1 v0: generic union === with function arm unsupported".into());
+        }
+        let (fx, bx) = if matches!(kx, Kind::Union { .. }) {
+            self.union_parts(x)?
+        } else {
+            self.union_pack_value(x, kx)?
+        };
+        let (fy, by) = if matches!(ky, Kind::Union { .. }) {
+            self.union_parts(y)?
+        } else {
+            self.union_pack_value(y, ky)?
+        };
+        let tag_eq = self.fresh(op::CMP_I, LTy::I64, fx, fy, 0, 0, 0);
+        // numeric arm: strict numeric equality (NaN is never equal)
+        let num_tag = self.const_i(TAG_NUM);
+        let is_num = self.fresh(op::CMP_I, LTy::I64, fx, num_tag, 0, 0, 0);
+        let nxf = self.bitcast(bx, LTy::F64)?;
+        let nyf = self.bitcast(by, LTy::F64)?;
+        let num_eq = self.fresh(op::CMP_F, LTy::I64, nxf, nyf, 0, 0, 0);
+        // string arm: content equality with guarded pointers
+        let str_tag = self.const_i(TAG_STR);
+        let is_str_x = self.fresh(op::CMP_I, LTy::I64, fx, str_tag, 0, 0, 0);
+        let is_str_y = self.fresh(op::CMP_I, LTy::I64, fy, str_tag, 0, 0, 0);
+        let is_str = self.fresh(op::AND_I, LTy::I64, is_str_x, is_str_y, 0, 0, 0);
+        let one = self.const_i(1);
+        let nis_str = self.fresh(op::SUB_I, LTy::I64, one, is_str, 0, 0, 0);
+        let empty = self.const_str("");
+        let empty_bits = self.bitcast(empty, LTy::I64)?;
+        let t1 = self.fresh(op::MUL_I, LTy::I64, is_str, bx, 0, 0, 0);
+        let t2 = self.fresh(op::MUL_I, LTy::I64, nis_str, empty_bits, 0, 0, 0);
+        let gx_bits = self.fresh(op::ADD_I, LTy::I64, t1, t2, 0, 0, 0);
+        let u1 = self.fresh(op::MUL_I, LTy::I64, is_str, by, 0, 0, 0);
+        let u2 = self.fresh(op::MUL_I, LTy::I64, nis_str, empty_bits, 0, 0, 0);
+        let gy_bits = self.fresh(op::ADD_I, LTy::I64, u1, u2, 0, 0, 0);
+        let gx = self.bitcast(gx_bits, LTy::Ptr)?;
+        let gy = self.bitcast(gy_bits, LTy::Ptr)?;
+        let str_eq = self.fresh(op::STR_EQ, LTy::I64, gx, gy, 0, 0, 0);
+        // other arms: exact payload bits (null/undefined 0, booleans,
+        // object/regex reference bits)
+        let bits_eq = self.fresh(op::CMP_I, LTy::I64, bx, by, 0, 0, 0);
+        let one2 = self.const_i(1);
+        let is_other = self.fresh(op::SUB_I, LTy::I64, one2, is_str, 0, 0, 0);
+        let is_other = self.fresh(op::SUB_I, LTy::I64, is_other, is_num, 0, 0, 0);
+        let n1 = self.fresh(op::MUL_I, LTy::I64, is_num, num_eq, 0, 0, 0);
+        let n2 = self.fresh(op::MUL_I, LTy::I64, is_str, str_eq, 0, 0, 0);
+        let n3 = self.fresh(op::MUL_I, LTy::I64, is_other, bits_eq, 0, 0, 0);
+        let a1 = self.fresh(op::OR_I, LTy::I64, n1, n2, 0, 0, 0);
+        let dom = self.fresh(op::OR_I, LTy::I64, a1, n3, 0, 0, 0);
+        let eq = self.fresh(op::AND_I, LTy::I64, tag_eq, dom, 0, 0, 0);
+        let out = if negate {
+            let one3 = self.const_i(1);
+            self.fresh(op::SUB_I, LTy::I64, one3, eq, 0, 0, 0)
+        } else {
+            eq
+        };
+        Ok(self.fresh(op::TO_NUM_I, LTy::F64, out, 0, 0, 0, 0))
+    }
+
     /// Pack a Num|Str-family value into a two-slot payload array
     /// `[flag, bits]` stored in an object field (static shape slots are
     /// single-typed, so the pair travels through a Ptr).
@@ -4243,6 +4861,11 @@ impl FnLower {
                 let elem = self.bitcast(bits, LTy::Ptr)?;
                 self.store_local(es, elem);
                 Kind::Obj { shape }
+            }
+            Kind::Union { .. } => {
+                let bits = self.bitcast(v, LTy::I64)?;
+                self.store_local(es, bits);
+                Kind::Union { arms: 0 }
             }
             _ => {
                 self.store_local(es, v);
@@ -4842,6 +5465,15 @@ impl FnLower {
                     let ev = self.load_local_typed(pe, ty);
                     self.store_local(eslot, ev);
                 }
+                (PhiSlot::Pair(fslot, eslot, _, Kind::Union { arms }), k) => {
+                    if kind_union_arms(k).is_none_or(|a| a & !arms != 0) {
+                        self.cur_block = saved;
+                        return Err("D1 v0: generic union kind mismatch at leader merge".into());
+                    }
+                    let (fv, bits) = self.union_pack_value(vals[i], k)?;
+                    self.store_local(fslot, fv);
+                    self.store_local(eslot, bits);
+                }
                 _ => {
                     self.cur_block = saved;
                     return Err(format!(
@@ -5007,6 +5639,37 @@ impl FnLower {
                 && preds
                     .iter()
                     .any(|p| matches!(p.2[i], Kind::Str | Kind::IdxStr | Kind::StrNull));
+            let union_phi_arms: Option<u16> = {
+                let mut arms = 0u16;
+                let mut ok = true;
+                for p in &preds {
+                    match kind_union_arms(p.2[i]) {
+                        Some(a) => arms |= a,
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok && arms.count_ones() >= 2 {
+                    Some(arms)
+                } else {
+                    None
+                }
+            };
+            let union_widening = union_phi_arms.is_some()
+                && !all_same_kind
+                && !mixed_num_widening
+                && !mixed_bool_widening
+                && !str_widening
+                && !objnull_widening
+                && !numstr_widening
+                && !voidnum_widening
+                && !regex_widening
+                && !strbool_widening
+                && !regexstr_widening
+                && !nullnum_widening
+                && !strnull_widening;
             if !all_same_kind
                 && !mixed_num_widening
                 && !mixed_bool_widening
@@ -5019,6 +5682,7 @@ impl FnLower {
                 && !regexstr_widening
                 && !nullnum_widening
                 && !strnull_widening
+                && !union_widening
             {
                 return Err(format!(
                     "D1 v0: stack kind mismatch at leader merge (preds {:?})",
@@ -5084,6 +5748,17 @@ impl FnLower {
             if strnull_widening {
                 let base = self.alloc_tmp_n(2)?;
                 slots.push(PhiSlot::Pair(base, base + 1, Kind::StrNull, Kind::StrNull));
+                continue;
+            }
+            if union_widening {
+                let arms = union_phi_arms.unwrap();
+                let base = self.alloc_tmp_n(2)?;
+                slots.push(PhiSlot::Pair(
+                    base,
+                    base + 1,
+                    Kind::Union { arms },
+                    Kind::Union { arms },
+                ));
                 continue;
             }
             if str_widening || k0 == Kind::IdxStr {
@@ -5503,6 +6178,18 @@ impl FnLower {
                     "D1 v0: Obj|Null union as call argument unsupported in {}",
                     fname
                 ));
+            } else if let Some(Kind::Union { arms }) = self
+                .callee_param_kinds
+                .get(&func)
+                .and_then(|ks| ks.get(pos))
+                .copied()
+                && kind_union_arms(ka).is_some_and(|a| a & !arms == 0)
+            {
+                let (flag_v, bits) = self.union_pack_value(a, ka)?;
+                let payload = self.bitcast(bits, LTy::F64)?;
+                let idx = self.transfer_slot(1 + pos)?;
+                self.store_transfer(idx, flag_v);
+                argv.push(payload);
             } else if self
                 .callee_param_kinds
                 .get(&func)
@@ -5792,6 +6479,7 @@ impl FnLower {
                 | Kind::RegexStr
                 | Kind::NullNum
                 | Kind::StrNull
+                | Kind::Union { .. }
                 | Kind::Regex(_)
                 | Kind::Error
                 | Kind::Fn { .. }
@@ -6008,7 +6696,10 @@ fn union_merge_kind(a: Kind, b: Kind) -> Option<Kind> {
     if let Some(k) = strnull_marker_kind(a, b) {
         return Some(k);
     }
-    objnull_marker_kind(a, b)
+    if let Some(k) = objnull_marker_kind(a, b) {
+        return Some(k);
+    }
+    generic_union_merge(a, b)
 }
 
 fn phibool_marker_kind(a: Kind, b: Kind) -> Option<Kind> {
@@ -6297,6 +6988,8 @@ fn infer_capture_assign(
                         (Kind::Str, Kind::IdxStr) | (Kind::IdxStr, Kind::Str)
                     ) {
                         Some((Kind::Str, None))
+                    } else if let Some(w) = generic_union_merge(prev, *k) {
+                        Some((w, prev_ek))
                     } else if matches!(
                         (prev, *k),
                         (Kind::Bool, Kind::Num)
@@ -6425,11 +7118,13 @@ fn infer_param_assign(
                                 | Kind::RegexStr
                                 | Kind::NullNum
                                 | Kind::StrNull
+                                | Kind::Union { .. }
                                 | Kind::Regex(_)
                                 | Kind::PhiBool
                                 | Kind::Obj { .. }
                                 | Kind::Null
                                 | Kind::ObjNull { .. }
+                                | Kind::Fn { .. }
                         ) =>
                     {
                         match want {
@@ -6614,7 +7309,12 @@ fn unanimous_lenient_ret(f: &DynFn, ret_kinds: &[(usize, Kind)]) -> Option<Kind>
             if ok
                 && matches!(
                     merged,
-                    Kind::StrBool | Kind::RegexStr | Kind::NullNum | Kind::StrNull | Kind::PhiBool
+                    Kind::StrBool
+                        | Kind::RegexStr
+                        | Kind::NullNum
+                        | Kind::StrNull
+                        | Kind::PhiBool
+                        | Kind::Union { .. }
                 )
             {
                 return Some(merged);
@@ -6631,7 +7331,12 @@ fn unanimous_lenient_ret(f: &DynFn, ret_kinds: &[(usize, Kind)]) -> Option<Kind>
         }
         if matches!(
             first,
-            Kind::NumStr | Kind::StrBool | Kind::RegexStr | Kind::NullNum | Kind::StrNull
+            Kind::NumStr
+                | Kind::StrBool
+                | Kind::RegexStr
+                | Kind::NullNum
+                | Kind::StrNull
+                | Kind::Union { .. }
         ) && live.iter().all(|k| *k == first)
         {
             return Some(first);
@@ -7113,7 +7818,9 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
         std::collections::HashMap::new();
     // PAH54: globals holding exec-shaped match arrays (provenance for
     // `.index`/`.input`, merged across functions and rounds).
-    let mut merged_global_exec: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut merged_global_exec: HashMap<u32, MatchProv> = HashMap::new();
+    let mut merged_call_ret_exec: HashMap<u32, MatchProv> = HashMap::new();
+    let mut merged_field_exec: HashMap<(u32, u32), MatchProv> = HashMap::new();
     let mut global_rows_literal: std::collections::HashMap<u32, bool> =
         std::collections::HashMap::new();
     let mut forced_return_widen: std::collections::HashMap<u32, Kind> =
@@ -7175,6 +7882,8 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
             wreqs,
             grows_rows,
             gcr,
+            ret_exec,
+            field_exec,
         ) = lower_fn_full(
             m,
             f,
@@ -7197,6 +7906,8 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                 global_elem_kinds: Vec::new(),
                 regex_lits: &regex_lits,
                 global_exec: &merged_global_exec,
+                call_ret_exec: &merged_call_ret_exec,
+                field_exec: &merged_field_exec,
                 global_literal_rows: &no_global_literal,
                 global_array_rows: &merged_global_rows,
                 global_literal_store: &literal_store_globals,
@@ -7279,6 +7990,16 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                 Some(prev) if *prev != gk && strnull_marker_kind(*prev, gk).is_some() => {
                     merged_global_kinds.insert(gi, Kind::StrNull);
                     merged_global_elem_kinds.insert(gi, Kind::StrNull);
+                }
+                // Generic tagged union: any mix spanning multiple pair
+                // families (or Str|Fn / Bool|Obj) shares one pair.
+                Some(prev)
+                    if *prev != gk
+                        && matches!(generic_union_merge(*prev, gk), Some(Kind::Union { .. })) =>
+                {
+                    let mk = generic_union_merge(*prev, gk).unwrap();
+                    merged_global_kinds.insert(gi, mk);
+                    merged_global_elem_kinds.insert(gi, mk);
                 }
                 // An uninitialized global (Void store) narrows to the
                 // concrete kind stored later.
@@ -7414,7 +8135,11 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
         for (callee, ks) in sites {
             all_sites.push((callee, ks, f.name.clone()));
         }
-        merged_global_exec.extend(gx1);
+        merge_match_map(&mut merged_global_exec, &gx1);
+        if let Some(p) = ret_exec {
+            merged_call_ret_exec.insert(fi as u32, p);
+        }
+        merge_field_match_map(&mut merged_field_exec, &field_exec);
         pass_a.push(func);
     }
     // Unanimous-kind inference (Batch EK/EW): params take the kind
@@ -7595,6 +8320,8 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                     pwreqs,
                     pgrows_rows,
                     pgcr,
+                    ret_exec2,
+                    field_exec2,
                 ) = lower_fn_full(
                     m,
                     f,
@@ -7617,6 +8344,8 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                         global_elem_kinds: elem_seed.clone(),
                         regex_lits: &regex_lits,
                         global_exec: &merged_global_exec,
+                        call_ret_exec: &merged_call_ret_exec,
+                        field_exec: &merged_field_exec,
                         global_literal_rows: &glit,
                         global_array_rows: &merged_global_rows,
                         global_literal_store: &literal_store_globals,
@@ -7787,6 +8516,23 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                                 }
                             }
                         }
+                        Some(prev)
+                            if *prev != *gk
+                                && matches!(
+                                    generic_union_merge(*prev, *gk),
+                                    Some(Kind::Union { .. })
+                                ) =>
+                        {
+                            let mk = generic_union_merge(*prev, *gk).unwrap();
+                            if *prev != mk {
+                                changed = true;
+                                merged_global_kinds.insert(*gi, mk);
+                                merged_global_elem_kinds.insert(*gi, mk);
+                                if let Some(slot) = elem_seed.get_mut(*gi as usize) {
+                                    *slot = mk;
+                                }
+                            }
+                        }
                         // Batch PS: pair markers win (stores convert);
                         // the string-index dummy placeholder ArrIdx is
                         // the same marker, so IdxStr stores pair-convert.
@@ -7895,10 +8641,18 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                     }
                 }
                 // PAH54: merge recollected exec-global provenance.
-                for gi in &gx2 {
-                    if merged_global_exec.insert(*gi) {
+                if merge_match_map(&mut merged_global_exec, &gx2) {
+                    changed = true;
+                }
+                if let Some(p) = ret_exec2 {
+                    let next = merge_match_prov(merged_call_ret_exec.get(&(fi as u32)).copied(), p);
+                    if merged_call_ret_exec.get(&(fi as u32)).copied() != Some(next) {
+                        merged_call_ret_exec.insert(fi as u32, next);
                         changed = true;
                     }
+                }
+                if merge_field_match_map(&mut merged_field_exec, &field_exec2) {
+                    changed = true;
                 }
             }
             let mut thr_changed = false;
@@ -8004,6 +8758,8 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                 _wreqs3,
                 _grows_rows3,
                 _pgcr3,
+                _ret_exec3,
+                _field_exec3,
             ) = lower_fn_full(
                 m,
                 f,
@@ -8026,6 +8782,8 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                     global_elem_kinds: elem_seed.clone(),
                     regex_lits: &regex_lits,
                     global_exec: &merged_global_exec,
+                    call_ret_exec: &merged_call_ret_exec,
+                    field_exec: &merged_field_exec,
                     global_literal_rows: &glit,
                     global_array_rows: &merged_global_rows,
                     global_literal_store: &literal_store_globals,
@@ -8066,7 +8824,7 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
             if let Some(k) = unanimous_ret_kind(f, &ret_kinds)? {
                 new_rets.insert(fi as u32, k);
             }
-            merged_global_exec.extend(gx3);
+            merge_match_map(&mut merged_global_exec, &gx3);
             fns.push(func);
         }
         functions = fns;
@@ -8177,6 +8935,8 @@ pub fn lower_fn_report(module: &DynModule, f: &DynFn) -> Result<(LirFunction, u3
     let empty_capture_eks: std::collections::HashMap<u32, Vec<Option<Kind>>> =
         std::collections::HashMap::new();
     let no_globals = std::collections::HashSet::new();
+    let no_match_prov: HashMap<u32, MatchProv> = HashMap::new();
+    let no_field_prov: HashMap<(u32, u32), MatchProv> = HashMap::new();
     let empty_local_kinds: HashMap<u32, Kind> = HashMap::new();
     let empty_global_cause: HashMap<u32, Kind> = HashMap::new();
     let (
@@ -8198,6 +8958,8 @@ pub fn lower_fn_report(module: &DynModule, f: &DynFn) -> Result<(LirFunction, u3
         _wreqs,
         _grows_rows,
         _gcr,
+        _ret_exec,
+        _field_exec,
     ) = lower_fn_full(
         module,
         f,
@@ -8218,7 +8980,9 @@ pub fn lower_fn_report(module: &DynModule, f: &DynFn) -> Result<(LirFunction, u3
             global_kinds: Vec::new(),
             global_elem_kinds: Vec::new(),
             regex_lits: &[],
-            global_exec: &no_globals,
+            global_exec: &no_match_prov,
+            call_ret_exec: &no_match_prov,
+            field_exec: &no_field_prov,
             global_literal_rows: &no_globals,
             global_array_rows: &std::collections::HashMap::new(),
             global_literal_store: &no_globals,
@@ -8276,7 +9040,11 @@ struct LowerSeeds<'a> {
     regex_lits: &'a [(String, String)],
     /// PAH54: module globals holding exec-shaped match arrays
     /// (`.index`/`.input` provenance across a store/load).
-    global_exec: &'a std::collections::HashSet<u32>,
+    global_exec: &'a HashMap<u32, MatchProv>,
+    /// Per-callee match provenance for array returns (calls keep it).
+    call_ret_exec: &'a HashMap<u32, MatchProv>,
+    /// Match provenance of object fields discovered in earlier rounds.
+    field_exec: &'a HashMap<(u32, u32), MatchProv>,
     /// Globals whose nested rows were all inline literal allocations
     /// (so a nested store in another function can widen the global).
     global_literal_rows: &'a std::collections::HashSet<u32>,
@@ -8564,9 +9332,14 @@ fn lower_fn_full(
         err_ctor: HashMap::new(),
         local_err_ctor: HashMap::new(),
         global_err_ctor: HashMap::new(),
-        exec_sites: std::collections::HashSet::new(),
-        local_exec: std::collections::HashSet::new(),
+        exec_sites: std::collections::HashMap::new(),
+        local_exec: std::collections::HashMap::new(),
         global_exec: seeds.global_exec.clone(),
+        field_exec: seeds.field_exec.clone(),
+        call_ret_exec: seeds.call_ret_exec.clone(),
+        field_non_exec: std::collections::HashSet::new(),
+        ret_exec: None,
+        ret_exec_bad: false,
         error_cells: Vec::new(),
         value_cell: HashMap::new(),
         local_cell: HashMap::new(),
@@ -8681,6 +9454,10 @@ fn lower_fn_full(
                         let ptr = lo.bitcast(bits, LTy::Ptr)?;
                         lo.cell_put_pair(cell, flag, ptr, Kind::StrNull);
                     }
+                    Kind::Union { .. } => {
+                        let bits = lo.bitcast(pv, LTy::I64)?;
+                        lo.cell_put_pair(cell, flag, bits, *k);
+                    }
                     _ => lo.cell_put_pair(cell, flag, pv, Kind::Num),
                 }
             } else {
@@ -8744,7 +9521,7 @@ fn lower_fn_full(
                 .insert(i as u32, (fs, es, Kind::Obj { shape }));
         } else if matches!(
             *k,
-            Kind::StrBool | Kind::RegexStr | Kind::NullNum | Kind::StrNull
+            Kind::StrBool | Kind::RegexStr | Kind::NullNum | Kind::StrNull | Kind::Union { .. }
         ) && !lo.cell_locals.contains(&(i as u32))
         {
             let pv = lo.load_local_typed(i as u32, LTy::F64);
@@ -8753,7 +9530,7 @@ fn lower_fn_full(
             let (fs, es) = lo.alloc_tmp_pair()?;
             lo.store_local(fs, flag);
             let elem = match *k {
-                Kind::StrBool => lo.bitcast(pv, LTy::I64)?,
+                Kind::StrBool | Kind::Union { .. } => lo.bitcast(pv, LTy::I64)?,
                 Kind::RegexStr | Kind::StrNull => {
                     let bits = lo.bitcast(pv, LTy::I64)?;
                     lo.bitcast(bits, LTy::Ptr)?
@@ -8955,8 +9732,8 @@ fn lower_fn_full(
                             lo.local_err_ctor.remove(i);
                         }
                     }
-                    if lo.exec_sites.contains(&v) {
-                        lo.local_exec.insert(*i);
+                    if let Some(&prov) = lo.exec_sites.get(&v) {
+                        lo.local_exec.insert(*i, prov);
                     } else {
                         lo.local_exec.remove(i);
                     }
@@ -9101,11 +9878,30 @@ fn lower_fn_full(
                         && !(strnull_family(prev)
                             && strnull_family(k)
                             && union_merge_kind(prev, k) == Some(Kind::StrNull))
+                        && !matches!(union_merge_kind(prev, k), Some(Kind::Union { .. }))
                     {
                         return Err(format!(
                             "D1 v0: local {i} reassigned with different kind ({prev:?} -> {k:?}) (union local) unsupported in {}",
                             f.name
                         ));
+                    }
+                    // Generic tagged-union local: any scalar-family
+                    // mixture converts into the shared tag/pair.
+                    if let Some(prev) = lo.local_kinds.get(i).copied()
+                        && prev != k
+                        && let Some(mk @ Kind::Union { .. }) = union_merge_kind(prev, k)
+                    {
+                        let (nf, ne) = match lo.local_idx_pairs.get(i) {
+                            Some((f, e, _)) => (*f, *e),
+                            None => lo.alloc_tmp_pair()?,
+                        };
+                        let (flag, bits) = lo.union_pack_value(v, k)?;
+                        lo.store_local(nf, flag);
+                        lo.store_local(ne, bits);
+                        lo.write_local_pair_cell(*i, flag, bits, mk);
+                        lo.local_kinds.insert(*i, mk);
+                        lo.local_idx_pairs.insert(*i, (nf, ne, mk));
+                        continue;
                     }
                     // Batch PT2: concrete Obj/Null store into an
                     // ObjNull-kind local (or Obj<->Null first switch)
@@ -9294,6 +10090,7 @@ fn lower_fn_full(
                             | Kind::RegexStr
                             | Kind::NullNum
                             | Kind::StrNull
+                            | Kind::Union { .. }
                     ) {
                         // Persist the checked-get pair into fresh temp
                         // slots (snapshot semantics, like a JS value copy).
@@ -9311,7 +10108,7 @@ fn lower_fn_full(
                         lo.store_local(nf, flag);
                         let elem = lo.load_local_typed(
                             elem_slot,
-                            if matches!(k, Kind::NumStr | Kind::StrBool) {
+                            if matches!(k, Kind::NumStr | Kind::StrBool | Kind::Union { .. }) {
                                 // Payload bits alternate F64/Ptr: I64
                                 // load/store copies them bit-exactly.
                                 LTy::I64
@@ -10152,10 +10949,10 @@ fn lower_fn_full(
                     // no-match carrier; a match always has >= 1 element).
                     if (*binop == BinOpKind::Eq || *binop == BinOpKind::Ne)
                         && ((matches!(kx, Kind::Arr { .. })
-                            && lo.exec_sites.contains(&x)
+                            && lo.exec_sites.contains_key(&x)
                             && ky == Kind::Null)
                             || (matches!(ky, Kind::Arr { .. })
-                                && lo.exec_sites.contains(&y)
+                                && lo.exec_sites.contains_key(&y)
                                 && kx == Kind::Null))
                     {
                         let av = if matches!(kx, Kind::Arr { .. }) { x } else { y };
@@ -10165,6 +10962,15 @@ fn lower_fn_full(
                         let c = lo.fresh(op::CMP_I, LTy::I64, len, zero, 0, 0, code);
                         let r = lo.fresh(op::TO_NUM_I, LTy::F64, c, 0, 0, 0, 0);
                         lo.push_k(r, Kind::Bool);
+                        continue;
+                    }
+                    // Generic tagged union equality: compare the shared
+                    // tag, then the arm payload in that arm's domain.
+                    if (*binop == BinOpKind::Eq || *binop == BinOpKind::Ne)
+                        && (matches!(kx, Kind::Union { .. }) || matches!(ky, Kind::Union { .. }))
+                    {
+                        let res = lo.union_eq_value(x, kx, y, ky, *binop == BinOpKind::Ne)?;
+                        lo.push_k(res, Kind::Bool);
                         continue;
                     }
                     // Str|Bool union equality: flags must match, then
@@ -10408,6 +11214,7 @@ fn lower_fn_full(
                                 | Kind::RegexStr
                                 | Kind::NullNum
                                 | Kind::StrNull
+                                | Kind::Union { .. }
                         )
                         && !matches!(
                             ky,
@@ -10420,6 +11227,7 @@ fn lower_fn_full(
                                 | Kind::RegexStr
                                 | Kind::NullNum
                                 | Kind::StrNull
+                                | Kind::Union { .. }
                         )
                     {
                         let eq = (kx == Kind::Null && ky == Kind::Null)
@@ -10956,6 +11764,14 @@ fn lower_fn_full(
                         lo.push_k(r, Kind::Bool);
                         continue;
                     }
+                    // Generic union Object.is: same tag, same arm
+                    // payload (SameValue on numbers handled by the
+                    // numeric equality path below).
+                    if matches!(ka, Kind::Union { .. }) || matches!(kb, Kind::Union { .. }) {
+                        let r = lo.union_eq_value(a, ka, b, kb, false)?;
+                        lo.push_k(r, Kind::Bool);
+                        continue;
+                    }
                     // Str|Null Object.is: SameValue matches strict equality
                     // for null and strings.
                     if ka == Kind::StrNull || kb == Kind::StrNull {
@@ -11426,6 +12242,11 @@ fn lower_fn_full(
                         lo.push_k(r, Kind::Str);
                         continue;
                     }
+                    if let Kind::Union { arms } = k {
+                        let r = lo.union_typeof_value(v, arms)?;
+                        lo.push_k(r, Kind::Str);
+                        continue;
+                    }
                     if k == Kind::StrNull {
                         let (flag, _ptr) = lo.strnull_parts(v)?;
                         let three = lo.const_i(3);
@@ -11646,6 +12467,14 @@ fn lower_fn_full(
                         let nan = lo.fresh(op::CMP_F, LTy::I64, elem, elem, 0, 0, 1);
                         let num_not = lo.fresh(op::OR_I, LTy::I64, eq0, nan, 0, 0, 0);
                         let r = lo.fresh(op::OR_I, LTy::I64, is_null, num_not, 0, 0, 0);
+                        let v = lo.fresh(op::TO_NUM_I, LTy::F64, r, 0, 0, 0, 0);
+                        lo.push_k(v, Kind::Bool);
+                        continue;
+                    }
+                    if let Kind::Union { arms } = kx {
+                        let t = lo.union_truthy(x, arms)?;
+                        let one_i = lo.const_i(1);
+                        let r = lo.fresh(op::SUB_I, LTy::I64, one_i, t, 0, 0, 0);
                         let v = lo.fresh(op::TO_NUM_I, LTy::F64, r, 0, 0, 0, 0);
                         lo.push_k(v, Kind::Bool);
                         continue;
@@ -11888,6 +12717,11 @@ fn lower_fn_full(
                             lo.fresh(op::OR_I, LTy::I64, is_null, num_falsy, 0, 0, 0),
                             true,
                         )
+                    } else if let Kind::Union { arms } = kc {
+                        let t = lo.union_truthy(c, arms)?;
+                        let one_i = lo.const_i(1);
+                        let falsy = lo.fresh(op::SUB_I, LTy::I64, one_i, t, 0, 0, 0);
+                        (falsy, true)
                     } else if kc == Kind::StrNull {
                         let (flag, ptr) = lo.strnull_parts(c)?;
                         let three = lo.const_i(3);
@@ -11907,7 +12741,7 @@ fn lower_fn_full(
                     } else if matches!(kc, Kind::Arr { .. }) {
                         // Arrays are always truthy except the no-match exec
                         // carrier, whose empty array is JS null (falsy).
-                        if lo.exec_sites.contains(&c) {
+                        if lo.exec_sites.contains_key(&c) {
                             let len = lo.fresh(op::ARR_LEN, LTy::I64, c, 0, 0, 0, 0);
                             let zero_i = lo.const_i(0);
                             let empty = lo.fresh(op::CMP_I, LTy::I64, len, zero_i, 0, 0, 0);
@@ -12076,6 +12910,7 @@ fn lower_fn_full(
                             | Kind::StrNull
                             | Kind::PhiBool
                             | Kind::ObjNull { .. }
+                            | Kind::Union { .. }
                     );
                     if pair_ret {
                         // Default flag for an implicit fallthrough
@@ -12091,6 +12926,9 @@ fn lower_fn_full(
                     }
                     if matches!(rk, Kind::Arr { .. }) {
                         lo.value_call_func.insert(v, *func);
+                        if let Some(&prov) = lo.call_ret_exec.get(func) {
+                            lo.exec_sites.insert(v, prov);
+                        }
                     }
                     lo.push_k(v, rk);
                     lo.emit_post_call_exception_check(*func, &f.name)?;
@@ -12243,6 +13081,7 @@ fn lower_fn_full(
                                 | Kind::StrNull
                                 | Kind::PhiBool
                                 | Kind::ObjNull { .. }
+                                | Kind::Union { .. }
                         );
                         if pair_ret {
                             let z = lo.const_i(0);
@@ -12263,6 +13102,9 @@ fn lower_fn_full(
                         }
                         if matches!(rk, Kind::Arr { .. }) {
                             lo.value_call_func.insert(v, func);
+                            if let Some(&prov) = lo.call_ret_exec.get(&func) {
+                                lo.exec_sites.insert(v, prov);
+                            }
                         }
                         lo.push_k(v, rk);
                         lo.emit_post_call_exception_check(func, &f.name)?;
@@ -12531,8 +13373,14 @@ fn lower_fn_full(
                             ));
                         }
                         let from = if *argc == 2 { Some(argvk[1]) } else { None };
-                        let v =
-                            emit_array_search(&mut lo, recv, kbase, argvk[0], from, true, &f.name)?;
+                        let skip = if lo.exec_sites.contains_key(&recv) {
+                            2
+                        } else {
+                            0
+                        };
+                        let v = emit_array_search(
+                            &mut lo, recv, kbase, argvk[0], from, true, skip, &f.name,
+                        )?;
                         lo.push_k(v, Kind::Bool);
                         continue;
                     }
@@ -12592,13 +13440,13 @@ fn lower_fn_full(
                             match global {
                                 Some(false) => {
                                     let v = lo.emit_regex(1, rv, recv, None, LTy::Ptr)?;
-                                    lo.exec_sites.insert(v);
+                                    lo.exec_sites.insert(v, MatchProv::Exec);
                                     lo.push_k(v, arr_k);
                                 }
                                 Some(true) => {
                                     let v = lo.emit_regex(2, rv, recv, None, LTy::Ptr)?;
                                     reset_last_index(&mut lo, rv);
-                                    lo.exec_sites.insert(v);
+                                    lo.exec_sites.insert(v, MatchProv::Global);
                                     lo.push_k(v, arr_k);
                                 }
                                 None => {
@@ -12636,7 +13484,7 @@ fn lower_fn_full(
                                     };
                                     lo.cur_block = join_b;
                                     let v = lo.load_local_typed(slot, LTy::Ptr);
-                                    lo.exec_sites.insert(v);
+                                    lo.exec_sites.insert(v, MatchProv::Exec);
                                     lo.push_k(v, arr_k);
                                 }
                             }
@@ -13343,6 +14191,66 @@ fn lower_fn_full(
                             let n = lo.fresh(op::MUL_F, LTy::F64, e, ff, 0, 0, 0);
                             lo.push_k(n, Kind::Num);
                         }
+                        Kind::Union { arms } => {
+                            let (flag, bits) = lo.union_parts(v)?;
+                            let tmp = lo.alloc_tmp_n(1)?;
+                            let join_b = lo.new_block();
+                            let mut test_b = lo.cur_block;
+                            const ORDER: [u16; 8] = [
+                                ARM_UNDEF, ARM_NULL, ARM_NUM, ARM_STR, ARM_BOOL, ARM_OBJ,
+                                ARM_REGEX, ARM_FN,
+                            ];
+                            for arm in ORDER {
+                                if arms & arm == 0 {
+                                    continue;
+                                }
+                                let tag = FnLower::arm_tag(arm);
+                                let tag_v = lo.const_i(tag);
+                                let cmp = lo.fresh(op::CMP_I, LTy::I64, flag, tag_v, 0, 0, 0);
+                                let (tb, next_b) = lo.new_blocks2();
+                                lo.blocks[test_b].term = LTerm::CondBranch {
+                                    cond: cmp,
+                                    then_block: tb,
+                                    then_args: vec![],
+                                    else_block: next_b,
+                                    else_args: vec![],
+                                };
+                                lo.cur_block = tb;
+                                let nv = match arm {
+                                    ARM_NULL => lo.const_f(0.0),
+                                    ARM_NUM => lo.bitcast(bits, LTy::F64)?,
+                                    ARM_STR => {
+                                        let p = lo.bitcast(bits, LTy::Ptr)?;
+                                        let rd = lo.const_i(0);
+                                        let md = lo.const_i(0);
+                                        lo.fresh(op::PARSE_NUM, LTy::F64, p, rd, md, 0, 0)
+                                    }
+                                    ARM_BOOL => {
+                                        let f = lo.bitcast(bits, LTy::F64)?;
+                                        let ii = lo.fresh(op::TO_INT_F, LTy::I64, f, 0, 0, 0, 0);
+                                        lo.fresh(op::TO_NUM_I, LTy::F64, ii, 0, 0, 0, 0)
+                                    }
+                                    _ => lo.const_f(f64::NAN),
+                                };
+                                lo.store_local(tmp, nv);
+                                lo.blocks[tb].term = LTerm::Branch {
+                                    block: join_b,
+                                    args: vec![],
+                                };
+                                lo.cur_block = next_b;
+                                test_b = next_b;
+                            }
+                            lo.cur_block = test_b;
+                            let nan = lo.const_f(f64::NAN);
+                            lo.store_local(tmp, nan);
+                            lo.blocks[test_b].term = LTerm::Branch {
+                                block: join_b,
+                                args: vec![],
+                            };
+                            lo.cur_block = join_b;
+                            let n = lo.load_local_typed(tmp, LTy::F64);
+                            lo.push_k(n, Kind::Num);
+                        }
                         Kind::StrNull => {
                             // null -> 0, string -> ToNumber(parse).
                             let (flag, ptr) = lo.strnull_parts(v)?;
@@ -13441,6 +14349,10 @@ fn lower_fn_full(
                             let s = lo.strnull_str_value(v)?;
                             lo.push_k(s, Kind::Str);
                         }
+                        Kind::Union { arms } => {
+                            let s = lo.union_str_value(v, arms)?;
+                            lo.push_k(s, Kind::Str);
+                        }
                         Kind::Error => {
                             let s = lo.display_error(v)?;
                             lo.push_k(s, Kind::Str);
@@ -13511,7 +14423,7 @@ fn lower_fn_full(
                     }
                     // PAH59: `.length` on a no-match exec result is a
                     // TypeError in JS (the result is null, not []).
-                    let exec_arr = matches!(k, Kind::Arr { .. }) && lo.exec_sites.contains(&v);
+                    let exec_arr = matches!(k, Kind::Arr { .. }) && lo.exec_sites.contains_key(&v);
                     if exec_arr {
                         lo.guard_exec_match(v, "length", &f.name)?;
                     }
@@ -13569,6 +14481,19 @@ fn lower_fn_full(
                         None => kinds.clone(),
                     };
                     lo.obj_kinds.insert(*shape, eff_kinds.clone());
+                    for (i, (v, k)) in vals.iter().enumerate() {
+                        if matches!(k, Kind::Arr { .. }) {
+                            let key = (*shape, i as u32);
+                            if let Some(&prov) = lo.exec_sites.get(v) {
+                                if !lo.field_non_exec.contains(&key) {
+                                    lo.field_exec.insert(key, prov);
+                                }
+                            } else {
+                                lo.field_non_exec.insert(key);
+                                lo.field_exec.remove(&key);
+                            }
+                        }
+                    }
                     let obj = lo.fresh(op::ALLOC_OBJ, LTy::Ptr, 0, 0, 0, *shape as i64, n as u32);
                     for (i, (v, k)) in vals.iter().enumerate() {
                         // Batch OB (agent6 S3): Bool slots are
@@ -13601,15 +14526,21 @@ fn lower_fn_full(
                 }
                 ByteInst::FieldGet(name) => {
                     let (mut obj, mut kobj) = lo.pop_k()?;
-                    if matches!(kobj, Kind::Arr { .. }) && lo.exec_sites.contains(&obj) {
+                    if matches!(kobj, Kind::Arr { .. }) && lo.exec_sites.contains_key(&obj) {
                         // PAH53: exec result exposes .index and .input as
                         // hidden trailing metadata slots [.., index, input]
                         // after the match and its captured groups.
+                        let prov = lo.exec_sites.get(&obj).copied().unwrap_or(MatchProv::Exec);
                         match name.as_str() {
                             "index" => {
                                 // PAH59: `.index` on a no-match exec result
                                 // throws TypeError (null has no properties).
                                 lo.guard_exec_match(obj, "index", &f.name)?;
+                                if prov == MatchProv::Global {
+                                    let z = lo.const_f(0.0);
+                                    lo.push_k(z, Kind::Void);
+                                    continue;
+                                }
                                 let len = lo.fresh(op::ARR_LEN, LTy::I64, obj, 0, 0, 0, 0);
                                 let two = lo.const_i(2);
                                 let mi = lo.fresh(op::SUB_I, LTy::I64, len, two, 0, 0, 0);
@@ -13623,6 +14554,11 @@ fn lower_fn_full(
                             "input" => {
                                 // PAH59: same TypeError for `.input`.
                                 lo.guard_exec_match(obj, "input", &f.name)?;
+                                if prov == MatchProv::Global {
+                                    let z = lo.const_f(0.0);
+                                    lo.push_k(z, Kind::Void);
+                                    continue;
+                                }
                                 let len = lo.fresh(op::ARR_LEN, LTy::I64, obj, 0, 0, 0, 0);
                                 let one = lo.const_i(1);
                                 let mi = lo.fresh(op::SUB_I, LTy::I64, len, one, 0, 0, 0);
@@ -13710,6 +14646,12 @@ fn lower_fn_full(
                         };
                         if let Kind::Arr { depth, .. } = fk {
                             lo.value_field_origin.insert(v, (shape, slot as u32, depth));
+                            let key = (shape, slot as u32);
+                            if !lo.field_non_exec.contains(&key)
+                                && let Some(&prov) = lo.field_exec.get(&key)
+                            {
+                                lo.exec_sites.insert(v, prov);
+                            }
                         }
                         lo.push_k(v, fk);
                         continue;
@@ -13803,6 +14745,12 @@ fn lower_fn_full(
                     };
                     if let Kind::Arr { depth, .. } = fk {
                         lo.value_field_origin.insert(v, (shape, slot as u32, depth));
+                        let key = (shape, slot as u32);
+                        if !lo.field_non_exec.contains(&key)
+                            && let Some(&prov) = lo.field_exec.get(&key)
+                        {
+                            lo.exec_sites.insert(v, prov);
+                        }
                     }
                     lo.push_k(v, fk);
                 }
@@ -13988,6 +14936,17 @@ fn lower_fn_full(
                         let fk = lo.widen_field_for_vn(shape, slot, fk, val, kval);
                         let fk = lo.widen_field_for_ns(shape, slot, fk, kval);
                         let val_id = lo.field_store_value(val, kval, fk, &f.name)?;
+                        if matches!(kval, Kind::Arr { .. }) || matches!(fk, Kind::Arr { .. }) {
+                            let key = (shape, slot as u32);
+                            if let Some(&prov) = lo.exec_sites.get(&val) {
+                                if !lo.field_non_exec.contains(&key) {
+                                    lo.field_exec.insert(key, prov);
+                                }
+                            } else if matches!(kval, Kind::Arr { .. }) {
+                                lo.field_non_exec.insert(key);
+                                lo.field_exec.remove(&key);
+                            }
+                        }
                         let store_id = if fk == Kind::Bool {
                             lo.fresh(op::TO_INT_F, LTy::I64, val_id, 0, 0, 0, 0)
                         } else {
@@ -14039,6 +14998,17 @@ fn lower_fn_full(
                     let fk = lo.widen_field_for_vn(shape, slot, fk, val, kval);
                     let fk = lo.widen_field_for_ns(shape, slot, fk, kval);
                     let val_id = lo.field_store_value(val, kval, fk, &f.name)?;
+                    if matches!(kval, Kind::Arr { .. }) || matches!(fk, Kind::Arr { .. }) {
+                        let key = (shape, slot as u32);
+                        if let Some(&prov) = lo.exec_sites.get(&val) {
+                            if !lo.field_non_exec.contains(&key) {
+                                lo.field_exec.insert(key, prov);
+                            }
+                        } else if matches!(kval, Kind::Arr { .. }) {
+                            lo.field_non_exec.insert(key);
+                            lo.field_exec.remove(&key);
+                        }
+                    }
                     let store_id = if fk == Kind::Bool {
                         lo.fresh(op::TO_INT_F, LTy::I64, val_id, 0, 0, 0, 0)
                     } else {
@@ -14527,8 +15497,43 @@ fn lower_fn_full(
                     if let Kind::Arr { depth, leaf } = kobj {
                         // Array root is JSON.stringify's direct argument;
                         // emit_array_stringify already handles nested
-                        // arrays and the VoidNum leaf.
-                        let s = emit_array_stringify(&mut lo, obj, depth, leaf, 0, &f.name)?;
+                        // arrays and the VoidNum leaf. An exec-shaped
+                        // match array serializes as null when it did not
+                        // match (the empty carrier is JS null).
+                        if lo.exec_sites.contains_key(&obj) {
+                            let len = lo.fresh(op::ARR_LEN, LTy::I64, obj, 0, 0, 0, 0);
+                            let zero = lo.const_i(0);
+                            let empty = lo.fresh(op::CMP_I, LTy::I64, len, zero, 0, 0, 0);
+                            let tmp = lo.alloc_tmp_n(1)?;
+                            let (hit_b, miss_b, join_b) = lo.new_blocks3();
+                            let cur = lo.cur_block;
+                            lo.blocks[cur].term = LTerm::CondBranch {
+                                cond: empty,
+                                then_block: miss_b,
+                                then_args: vec![],
+                                else_block: hit_b,
+                                else_args: vec![],
+                            };
+                            lo.cur_block = hit_b;
+                            let s = emit_array_stringify(&mut lo, obj, depth, leaf, 0, 2, &f.name)?;
+                            lo.store_local(tmp, s);
+                            lo.blocks[lo.cur_block].term = LTerm::Branch {
+                                block: join_b,
+                                args: vec![],
+                            };
+                            lo.cur_block = miss_b;
+                            let nul = lo.const_str("null");
+                            lo.store_local(tmp, nul);
+                            lo.blocks[miss_b].term = LTerm::Branch {
+                                block: join_b,
+                                args: vec![],
+                            };
+                            lo.cur_block = join_b;
+                            let s = lo.load_local_typed(tmp, LTy::Ptr);
+                            lo.push_k(s, Kind::Str);
+                            continue;
+                        }
+                        let s = emit_array_stringify(&mut lo, obj, depth, leaf, 0, 0, &f.name)?;
                         lo.push_k(s, Kind::Str);
                         continue;
                     }
@@ -14729,6 +15734,11 @@ fn lower_fn_full(
                         };
                         lo.cur_block = jb;
                         let s = lo.load_local_typed(tmp, LTy::Ptr);
+                        lo.push_k(s, Kind::Str);
+                        continue;
+                    }
+                    if let Kind::Union { arms } = kobj {
+                        let s = lo.union_json_value(obj, arms, &f.name)?;
                         lo.push_k(s, Kind::Str);
                         continue;
                     }
@@ -15407,7 +16417,7 @@ fn lower_fn_full(
                     } else if matches!(kbase, Kind::Arr { .. }) {
                         // PAH59: element read on a no-match exec result is a
                         // TypeError in JS (null has no indexed properties).
-                        if lo.exec_sites.contains(&base) {
+                        if lo.exec_sites.contains_key(&base) {
                             lo.guard_exec_match(base, "element", &f.name)?;
                         }
                         // B3 print-only checked get (docs/checked-array-get.md):
@@ -15418,7 +16428,7 @@ fn lower_fn_full(
                         let elem_kind = kbase.elem_kind();
                         let (flag_slot, elem_slot) = lo.alloc_tmp_pair()?;
                         let mut len_i = lo.fresh(op::ARR_LEN, LTy::I64, base, 0, 0, 0, 0);
-                        if lo.exec_sites.contains(&base) {
+                        if lo.exec_sites.contains_key(&base) {
                             let two = lo.const_i(2);
                             len_i = lo.fresh(op::SUB_I, LTy::I64, len_i, two, 0, 0, 0);
                         }
@@ -15761,7 +16771,7 @@ fn lower_fn_full(
 
                                 Kind::Arr { .. } => {
                                     let aux = k.arr_aux();
-                                    if lo.exec_sites.contains(&v) {
+                                    if lo.exec_sites.contains_key(&v) {
                                         // PAH54: a no-match exec result is
                                         // null in JS (the D1 array stays the
                                         // carrier: empty means no match).
@@ -16191,6 +17201,19 @@ fn lower_fn_full(
                                         0,
                                     ));
                                 }
+                                Kind::Union { arms } => {
+                                    let s = lo.union_str_value(v, arms)?;
+                                    lo.emit(LInst::new(
+                                        op::PRINT_STR,
+                                        LTy::Void,
+                                        u32::MAX,
+                                        s,
+                                        0,
+                                        0,
+                                        0,
+                                        0,
+                                    ));
+                                }
                                 Kind::ArrIdx => {
                                     // B3 print: branch on the checked-get
                                     // flag slot (see ArrayGet arm).
@@ -16605,8 +17628,8 @@ fn lower_fn_full(
                         if let Some(class) = lo.global_err_ctor.get(i).copied() {
                             lo.err_ctor.insert(v, class);
                         }
-                        if lo.global_exec.contains(i) {
-                            lo.exec_sites.insert(v);
+                        if let Some(&prov) = lo.global_exec.get(i) {
+                            lo.exec_sites.insert(v, prov);
                         }
                         if matches!(k, Kind::Arr { .. }) {
                             let root = lo.global_array_root.get(i).copied().unwrap_or(*i);
@@ -16634,6 +17657,7 @@ fn lower_fn_full(
                             | Kind::RegexStr
                             | Kind::NullNum
                             | Kind::StrNull
+                            | Kind::Union { .. }
                     ) {
                         let ek = lo
                             .global_idx_pairs
@@ -16657,7 +17681,8 @@ fn lower_fn_full(
                         let packed_elem = (lo.globals_id << 16) | elem_idx as u32;
                         let flag_v = lo.fresh(op::LOAD_GLOBAL, LTy::I64, 0, 0, 0, 0, packed_flag);
                         lo.store_local(nf, flag_v);
-                        let ety = if matches!(k, Kind::NumStr | Kind::StrBool) {
+                        let ety = if matches!(k, Kind::NumStr | Kind::StrBool | Kind::Union { .. })
+                        {
                             // Payload bits alternate F64/Ptr: I64 only.
                             LTy::I64
                         } else if matches!(
@@ -16695,8 +17720,8 @@ fn lower_fn_full(
                     if let Some(class) = lo.global_err_ctor.get(i).copied() {
                         lo.err_ctor.insert(v, class);
                     }
-                    if lo.global_exec.contains(i) {
-                        lo.exec_sites.insert(v);
+                    if let Some(&prov) = lo.global_exec.get(i) {
+                        lo.exec_sites.insert(v, prov);
                     }
                     if k == Kind::Error
                         && let Some(c) = lo.global_cell.get(i).copied()
@@ -16731,8 +17756,8 @@ fn lower_fn_full(
                     // stores NaN in the F64 payload).
                     // PAH54: a global holding an exec-shaped match array
                     // keeps `.index`/`.input` provenance across the store.
-                    if lo.exec_sites.contains(&v) {
-                        lo.global_exec.insert(*i);
+                    if let Some(&prov) = lo.exec_sites.get(&v) {
+                        lo.global_exec.insert(*i, prov);
                     }
                     if matches!(k, Kind::Arr { .. }) {
                         if let Some(&root) = lo.value_global_origin.get(&v) {
@@ -16765,6 +17790,7 @@ fn lower_fn_full(
                                 && regexstr_marker_kind(*prev, k).is_none()
                                 && nullnum_marker_kind(*prev, k).is_none()
                                 && strnull_marker_kind(*prev, k).is_none()
+                                && generic_union_merge(*prev, k).is_none()
                             {
                                 return Err(format!(
                                     "D1 v0: global {i} kind conflict ({prev:?} vs {k:?}) in {}",
@@ -16786,6 +17812,7 @@ fn lower_fn_full(
                                 .or_else(|| regexstr_marker_kind(*prev, k))
                                 .or_else(|| nullnum_marker_kind(*prev, k))
                                 .or_else(|| strnull_marker_kind(*prev, k))
+                                .or_else(|| generic_union_merge(*prev, k))
                             {
                                 Some(mk) => mk,
                                 None if *prev == Kind::Num || *prev == Kind::Void => k,
@@ -16822,7 +17849,11 @@ fn lower_fn_full(
                     }
                     if matches!(
                         rec,
-                        Kind::StrBool | Kind::RegexStr | Kind::NullNum | Kind::StrNull
+                        Kind::StrBool
+                            | Kind::RegexStr
+                            | Kind::NullNum
+                            | Kind::StrNull
+                            | Kind::Union { .. }
                     ) {
                         lo.global_store_elem_kinds.insert(*i, rec);
                     }
@@ -16844,6 +17875,7 @@ fn lower_fn_full(
                             | Kind::RegexStr
                             | Kind::NullNum
                             | Kind::StrNull
+                            | Kind::Union { .. }
                     ) {
                         let (flag_slot, elem_slot, ek) = *lo
                             .idx_results
@@ -16857,7 +17889,7 @@ fn lower_fn_full(
                         lo.store_local(nf, flag);
                         let elem = lo.load_local_typed(
                             elem_slot,
-                            if matches!(k, Kind::NumStr | Kind::StrBool) {
+                            if matches!(k, Kind::NumStr | Kind::StrBool | Kind::Union { .. }) {
                                 LTy::I64
                             } else if matches!(
                                 ek,
@@ -16943,6 +17975,7 @@ fn lower_fn_full(
                             .copied()
                             .unwrap_or(Kind::Num);
                         let voidnum_seed = seed_now == Kind::VoidNum;
+                        let seed_union = matches!(seed_now, Kind::Union { .. });
                         if matches!(
                             seed_now,
                             Kind::ArrIdx
@@ -16954,6 +17987,7 @@ fn lower_fn_full(
                                 | Kind::RegexStr
                                 | Kind::NullNum
                                 | Kind::StrNull
+                                | Kind::Union { .. }
                         ) && !matches!(
                             k,
                             Kind::ArrIdx
@@ -16966,6 +18000,7 @@ fn lower_fn_full(
                                 | Kind::NullNum
                                 | Kind::StrNull
                         ) && (!voidnum_seed || matches!(k, Kind::Void | Kind::Num))
+                            && (!seed_union || kind_union_arms(k).is_some())
                         {
                             // Batch PV: NumStr seed — Str stores flag 3,
                             // Num stores flag 1 (the hardcoded-1 trap);
@@ -16998,6 +18033,8 @@ fn lower_fn_full(
                                 lo.nullnum_pack_value(v, k)?
                             } else if seed_now == Kind::StrNull {
                                 lo.strnull_pack_value(v, k)?
+                            } else if matches!(seed_now, Kind::Union { .. }) {
+                                lo.union_pack_value(v, k)?
                             } else if numstr_seed {
                                 let (fl, bits) = lo.numstr_pack_value(v, k)?;
                                 (fl, bits)
@@ -17025,7 +18062,11 @@ fn lower_fn_full(
                                 None if numstr_seed || voidnum_seed => Kind::Num,
                                 None if matches!(
                                     seed_now,
-                                    Kind::StrBool | Kind::RegexStr | Kind::NullNum | Kind::StrNull
+                                    Kind::StrBool
+                                        | Kind::RegexStr
+                                        | Kind::NullNum
+                                        | Kind::StrNull
+                                        | Kind::Union { .. }
                                 ) =>
                                 {
                                     seed_now
@@ -17046,7 +18087,10 @@ fn lower_fn_full(
                                 0,
                                 packed_flag,
                             ));
-                            let ety = if numstr_seed || seed_now == Kind::StrBool {
+                            let ety = if numstr_seed
+                                || seed_now == Kind::StrBool
+                                || matches!(seed_now, Kind::Union { .. })
+                            {
                                 LTy::I64
                             } else if objnull_seed.is_some()
                                 || seed_now == Kind::RegexStr
@@ -17108,6 +18152,13 @@ fn lower_fn_full(
                 ByteInst::Return => {
                     let popped = lo.pop_k();
                     if let Ok((v, rk)) = &popped {
+                        if matches!(rk, Kind::Arr { .. }) {
+                            if let Some(&prov) = lo.exec_sites.get(v) {
+                                lo.ret_exec = Some(merge_match_prov(lo.ret_exec, prov));
+                            } else {
+                                lo.ret_exec_bad = true;
+                            }
+                        }
                         let mut rk = *rk;
                         // A Void|Num checked-get has a pair-backed
                         // result (undefined arm included), not a
@@ -17239,6 +18290,20 @@ fn lower_fn_full(
                             let bits = lo.load_local_typed(es, LTy::I64);
                             let idx = lo.transfer_slot(0)?;
                             lo.store_transfer(idx, out_flag);
+                            lo.bitcast(bits, LTy::F64)?
+                        }
+                        // Generic tagged union return: pack the arm
+                        // into (tag, bits), carrying the tag in the
+                        // transfer slot and payload bits in the slot.
+                        Ok((v, k))
+                            if matches!(lo.own_ret_kind, Kind::Union { .. })
+                                && kind_union_arms(k).is_some_and(|a| {
+                                    matches!(lo.own_ret_kind, Kind::Union { arms } if a & !arms == 0)
+                                }) =>
+                        {
+                            let (flag, bits) = lo.union_pack_value(v, k)?;
+                            let idx = lo.transfer_slot(0)?;
+                            lo.store_transfer(idx, flag);
                             lo.bitcast(bits, LTy::F64)?
                         }
                         // Str|Bool union return.
@@ -17452,7 +18517,8 @@ fn lower_fn_full(
                             | Kind::StrBool
                             | Kind::RegexStr
                             | Kind::NullNum
-                            | Kind::StrNull,
+                            | Kind::StrNull
+                            | Kind::Union { .. },
                         )) if lo.probe_obj => lo.ret_dummy(),
                         Ok((
                             _v,
@@ -17460,7 +18526,8 @@ fn lower_fn_full(
                             | Kind::StrBool
                             | Kind::RegexStr
                             | Kind::NullNum
-                            | Kind::StrNull),
+                            | Kind::StrNull
+                            | Kind::Union { .. }),
                         )) => {
                             return Err(format!("D1 v0: {k:?} return unsupported in {}", f.name));
                         }
@@ -17507,6 +18574,7 @@ fn lower_fn_full(
                             | Kind::Arr { .. }
                             | Kind::Regex(_)
                             | Kind::Fn { .. }
+                            | Kind::Union { .. }
                     ) && lo.return_kinds.last().map(|(_, k)| *k) == Some(Kind::Void)
                     {
                         lo.ret_dummy()
@@ -17596,8 +18664,13 @@ fn lower_fn_full(
                             ));
                         }
                         let from = if *argc == 2 { Some(argvk[1]) } else { None };
+                        let skip = if lo.exec_sites.contains_key(&recv) {
+                            2
+                        } else {
+                            0
+                        };
                         let v = emit_array_search(
-                            &mut lo, recv, rkind, argvk[0], from, false, &f.name,
+                            &mut lo, recv, rkind, argvk[0], from, false, skip, &f.name,
                         )?;
                         lo.push_k(v, Kind::Num);
                     } else if method == "join" && matches!(rkind, Kind::Arr { .. }) {
@@ -17619,7 +18692,7 @@ fn lower_fn_full(
                         } else {
                             lo.const_str(",")
                         };
-                        let skip = if lo.exec_sites.contains(&recv) {
+                        let skip = if lo.exec_sites.contains_key(&recv) {
                             lo.guard_exec_match(recv, "join", &f.name)?;
                             2
                         } else {
@@ -17808,7 +18881,7 @@ fn lower_fn_full(
                         }
                         "exec" => {
                             let v = lo.emit_regex(1, recv, subject, None, LTy::Ptr)?;
-                            lo.exec_sites.insert(v);
+                            lo.exec_sites.insert(v, MatchProv::Exec);
                             lo.push_k(
                                 v,
                                 Kind::Arr {
@@ -17857,6 +18930,7 @@ fn lower_fn_full(
                     | Kind::NullNum
                     | Kind::StrNull
                     | Kind::PhiBool
+                    | Kind::Union { .. }
             ) {
                 let idx = lo.transfer_slot(0)?;
                 let z = lo.const_i(0);
@@ -17949,6 +19023,12 @@ fn lower_fn_full(
         ),
         global_array_rows_out,
         lo.global_call_result,
+        if lo.ret_exec_bad { None } else { lo.ret_exec },
+        lo.field_exec
+            .iter()
+            .filter(|(k, _)| !lo.field_non_exec.contains(k))
+            .map(|(k, v)| (*k, *v))
+            .collect(),
     ))
 }
 
@@ -18011,7 +19091,7 @@ fn emit_stringify_static(
             Kind::Arr {
                 depth: d2,
                 leaf: l2,
-            } => emit_array_stringify(lo, v, *d2, *l2, depth + 1, fname)?,
+            } => emit_array_stringify(lo, v, *d2, *l2, depth + 1, 0, fname)?,
             Kind::NumStr => {
                 let i0 = lo.const_i(0);
                 let flag = lo.fresh(op::LOAD_ARR, LTy::I64, v, i0, 0, 0, 0);
@@ -18270,7 +19350,7 @@ fn emit_stringify(
             Kind::Arr {
                 depth: d2,
                 leaf: l2,
-            } => emit_array_stringify(lo, v, *d2, *l2, depth + 1, fname)?,
+            } => emit_array_stringify(lo, v, *d2, *l2, depth + 1, 0, fname)?,
             Kind::NumStr => {
                 let i0 = lo.const_i(0);
                 let flag = lo.fresh(op::LOAD_ARR, LTy::I64, v, i0, 0, 0, 0);
@@ -18481,7 +19561,7 @@ fn emit_json_value_for_kind(
         Kind::Null => Ok(lo.const_str("null")),
         Kind::Regex(_) => Ok(lo.const_str("{}")),
         Kind::Obj { shape } => emit_stringify(lo, elem, shape, 1, fname),
-        Kind::Arr { depth, leaf } => emit_array_stringify(lo, elem, depth, leaf, 1, fname),
+        Kind::Arr { depth, leaf } => emit_array_stringify(lo, elem, depth, leaf, 1, 0, fname),
         _ => Err(format!(
             "D1 v0: JSON.stringify of element kind {ek:?} unsupported in {fname}"
         )),
@@ -18497,6 +19577,7 @@ fn emit_array_stringify(
     depth: u8,
     leaf: Leaf,
     nest_depth: usize,
+    skip: u32,
     fname: &str,
 ) -> Result<u32, String> {
     if nest_depth > 8 {
@@ -18505,7 +19586,11 @@ fn emit_array_stringify(
     let elem_kind = Kind::Arr { depth, leaf }.elem_kind();
     let slots = lo.alloc_tmp_n(2)?;
     let (acc_slot, idx_slot) = (slots, slots + 1);
-    let len_i = lo.fresh(op::ARR_LEN, LTy::I64, arr, 0, 0, 0, 0);
+    let mut len_i = lo.fresh(op::ARR_LEN, LTy::I64, arr, 0, 0, 0, 0);
+    if skip > 0 {
+        let sk = lo.const_i(skip as i64);
+        len_i = lo.fresh(op::SUB_I, LTy::I64, len_i, sk, 0, 0, 0);
+    }
     let open = lo.const_str("[");
     lo.store_local(acc_slot, open);
     let zero = lo.const_i(0);
@@ -18575,7 +19660,36 @@ fn emit_array_stringify(
             let ii = lo.fresh(op::TO_INT_F, LTy::I64, elem, 0, 0, 0, 0);
             lo.fresh(op::BOOL_TO_STR, LTy::Ptr, ii, 0, 0, 0, 0)
         }
-        Kind::Str | Kind::IdxStr => lo.fresh(op::JSON_ESCAPE_STR, LTy::Ptr, elem, 0, 0, 0, 0),
+        Kind::Str | Kind::IdxStr => {
+            let m1 = lo.const_i(-1);
+            let is_undef = lo.fresh(op::CMP_I, LTy::I64, elem, m1, 0, 0, 0);
+            let eslot = lo.alloc_tmp_n(1)?;
+            let (undef_b, str_b, after_b) = lo.new_blocks3();
+            let cur = lo.cur_block;
+            lo.blocks[cur].term = LTerm::CondBranch {
+                cond: is_undef,
+                then_block: undef_b,
+                then_args: vec![],
+                else_block: str_b,
+                else_args: vec![],
+            };
+            lo.cur_block = undef_b;
+            let nul = lo.const_str("null");
+            lo.store_local(eslot, nul);
+            lo.blocks[undef_b].term = LTerm::Branch {
+                block: after_b,
+                args: vec![],
+            };
+            lo.cur_block = str_b;
+            let esc = lo.fresh(op::JSON_ESCAPE_STR, LTy::Ptr, elem, 0, 0, 0, 0);
+            lo.store_local(eslot, esc);
+            lo.blocks[str_b].term = LTerm::Branch {
+                block: after_b,
+                args: vec![],
+            };
+            lo.cur_block = after_b;
+            lo.load_local_typed(eslot, LTy::Ptr)
+        }
         Kind::Null => lo.const_str("null"),
         Kind::NumStr => {
             let q0 = lo.const_i(0);
@@ -18588,7 +19702,7 @@ fn emit_array_stringify(
         Kind::Arr {
             depth: d2,
             leaf: l2,
-        } => emit_array_stringify(lo, elem, d2, l2, nest_depth + 1, fname)?,
+        } => emit_array_stringify(lo, elem, d2, l2, nest_depth + 1, 0, fname)?,
         _ => {
             return Err(format!(
                 "D1 v0: JSON.stringify array element kind {elem_kind:?} unsupported in {fname}"
@@ -18649,6 +19763,7 @@ fn emit_array_search(
     needle: (u32, Kind),
     from: Option<(u32, Kind)>,
     svz: bool,
+    skip: u32,
     fname: &str,
 ) -> Result<u32, String> {
     let method = if svz { "includes" } else { "indexOf" };
@@ -18684,7 +19799,11 @@ fn emit_array_search(
             "D1 v0: {method} arg kind {nk:?} for element kind {elem_kind:?} unsupported in {fname}"
         ));
     }
-    let len_i = lo.fresh(op::ARR_LEN, LTy::I64, arr, 0, 0, 0, 0);
+    let mut len_i = lo.fresh(op::ARR_LEN, LTy::I64, arr, 0, 0, 0, 0);
+    if skip > 0 {
+        let sk = lo.const_i(skip as i64);
+        len_i = lo.fresh(op::SUB_I, LTy::I64, len_i, sk, 0, 0, 0);
+    }
     let zero = lo.const_i(0);
     let start = match from {
         None => zero,
@@ -26978,5 +28097,97 @@ try { t(5); } catch (e) { console.log(e.name); console.log(e.message); }
             "function f(c) { const fn = () => 1; const v = c ? \"s\" : fn; console.log(v); }\nf(true);\n",
         );
         assert!(!e.is_empty(), "Str|Fn union must stay an explicit Err");
+    }
+    #[test]
+    fn d1_residual_wave8_generic_unions_and_regexp_metadata() {
+        // Str|Fn generic tagged union across captures, params,
+        // returns and globals (Node-verified).
+        d1_string_backends(
+            r#"function mk(c) { const fn = () => 1; const v = c ? "s" : fn; console.log(v); console.log(typeof v); console.log(!v); return v; }
+mk(true); mk(false);
+function show(v) { console.log(v); console.log(typeof v); console.log(v === "s"); }
+show("s"); show(() => 2);
+function ret(c) { if (c) return "x"; return () => 3; }
+console.log(typeof ret(true)); console.log(typeof ret(false)); console.log(typeof ret(false));
+let g = "a"; g = () => 4; console.log(typeof g); console.log(g);
+"#,
+            "s\nstring\nfalse\n[Function: fn]\nfunction\nfalse\ns\nstring\ntrue\n[Function (anonymous)]\nfunction\nfalse\nstring\nfunction\nfunction\nfunction\n[Function: g]\n",
+        );
+        // Num+Str+Null multi-family union through captures, params
+        // and returns.
+        d1_string_backends(
+            r#"function mk(c) { const v = c === 0 ? 1 : c === 1 ? "s" : null; const g = () => { console.log(v); console.log(typeof v); console.log(v === null); console.log(v === "s"); console.log(v === 1); console.log(JSON.stringify(v)); }; g(); }
+mk(0); mk(1); mk(2);
+function show(v) { console.log(v); console.log(typeof v); console.log(v === null); console.log(v === 1); }
+show(1); show("a"); show(null);
+function ret(c) { if (c === 0) return 1; if (c === 1) return "s"; return null; }
+console.log(ret(0)); console.log(ret(1)); console.log(ret(2));
+"#,
+            "1\nnumber\nfalse\nfalse\ntrue\n1\ns\nstring\nfalse\ntrue\nfalse\n\"s\"\nnull\nobject\ntrue\nfalse\nfalse\nnull\n1\nnumber\nfalse\ntrue\na\nstring\nfalse\nfalse\nnull\nobject\ntrue\nfalse\n1\ns\nnull\n",
+        );
+        // Global Bool/Obj conflict uses the same generic tag pair.
+        d1_string_backends(
+            r#"let g = true; g = {a: 1}; console.log(typeof g); console.log(g ? "t" : "f"); g = false; console.log(g); console.log(typeof g);
+"#,
+            "object\nt\nfalse\nboolean\n",
+        );
+        // RegExp hidden metadata: JSON/indexOf/includes skip it,
+        // global match .index/.input are undefined, and field/return
+        // provenance preserves null/property behavior.
+        d1_string_backends(
+            r#"function f() {
+  const m = /(a)(b)?/.exec("xa");
+  console.log(m.length);
+  console.log(JSON.stringify(m));
+  console.log(m.indexOf("a"));
+  console.log(m.includes("a"));
+  console.log(m.includes("x"));
+  console.log(m.indexOf("x"));
+  console.log(m.indexOf("xa"));
+}
+f();
+function g() {
+  const m = "a1b2".match(/\d/g);
+  console.log(m.index);
+  console.log(m.input);
+  console.log(JSON.stringify(m));
+  console.log(m.indexOf("2"));
+  console.log(m.includes("1"));
+}
+g();
+function h() {
+  const z = /q/.exec("ab");
+  console.log(JSON.stringify(z));
+  try { console.log(z.length); } catch (e) { console.log(e.name); }
+}
+h();
+function mk() { return /b/.exec("ab"); }
+function k() {
+  const m = mk();
+  console.log(m.index);
+  console.log(m.input);
+  console.log(JSON.stringify(m));
+  console.log(m[0]);
+}
+k();
+function mkz() { return /q/.exec("ab"); }
+function kz() {
+  const m = mkz();
+  console.log(m === null);
+  try { console.log(m.length); } catch (e) { console.log(e.name); }
+}
+kz();
+function fo() {
+  const o = {m: /b/.exec("ab")};
+  console.log(o.m.index);
+  console.log(JSON.stringify(o.m));
+  const p = {m: /q/.exec("ab")};
+  console.log(p.m === null);
+  try { console.log(p.m.length); } catch (e) { console.log(e.name); }
+}
+fo();
+"#,
+            "3\n[\"a\",\"a\",null]\n0\ntrue\nfalse\n-1\n-1\nundefined\nundefined\n[\"1\",\"2\"]\n1\ntrue\nnull\nTypeError\n1\nab\n[\"b\"]\nb\ntrue\nTypeError\n1\n[\"b\"]\ntrue\nTypeError\n",
+        );
     }
 }
