@@ -13135,7 +13135,7 @@ mod tests {
             'u', 'x',
         ];
         for seed in 0..900u64 {
-            let mut rng = SyntaxFuzzRng::new(seed ^ 0x5FA7_A7E);
+            let mut rng = SyntaxFuzzRng::new(seed ^ 0x05FA_7A7E);
             let mut src = String::new();
             for _ in 0..1 + rng.below(4) {
                 src.push_str(SNIPPETS[rng.below(SNIPPETS.len() as u32) as usize]);

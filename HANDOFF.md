@@ -9,8 +9,8 @@ on `pah61-async-complete`._
 ## 1. Where the project stands
 
 The tree is green. The blocking gate (fmt, clippy `-D warnings`, `cargo check`,
-workspace lib tests 725, docs zero-width check) passes, and the driver
-integration suites pass (test262 42, differential 52, corpus 496).
+workspace lib tests 742, docs zero-width check) passes, and the driver
+integration suites pass (test262 43, differential 53, corpus 496).
 
 PAH61 ran a parallel wave: RegExp look-around/backreferences, D1 Error
 `.cause`, a closure-capture shadowing fix, corpus round 50, test262
@@ -97,7 +97,12 @@ D1 generic tagged unions and RegExp metadata fixes, Node builtins depth 8
 (zlib/Brotli/StringDecoder/punycode/DH/process/stream/tty stubs), and D0
 conformance wave 8 (lazy Array.fromAsync, RegExp groups/flags, Date zones,
 Map getOrInsert, async-generator return/class static fields) (rows 1171-1175).
-Workspace lib tests 725; test262 42; differential 52.
+Workspace lib tests 725; test262 42; differential 52. A fifth wave added D1
+union fn calls/RegExp wave-2 gaps, Node builtins depth 9 (zlib-rs/DH/process/
+stream/readline), D0 conformance wave 9 (RegExp accessors, resizable
+ArrayBuffer, Iterator.concat, Function.length), and security/fuzz hardening
+(parser nesting bound, JSON hook depth bound, new deterministic fuzz coverage)
+(rows 1176-1180). Workspace lib tests 742; test262 43; differential 53.
 
 ## 1b. Follow-up defect-fix swarm (2026-12-24)
 
@@ -273,7 +278,7 @@ These are deliberate, documented gaps, not regressions:
 - Claims: 883 (`LEDGER.json`, 0 dupes, PAH61 closeout + async frames)
 - Crates: 25 in the 27 envelope
 - Corpus: 496 libs (496 run, 0 pinned Err, 0 recorded divergent runs)
-- test262: 42 driver tests (D0 Node-compared cases + typed skeleton + module interop)
-- workspace lib tests: 725 (latest four-agent wave included)
+- test262: 43 driver tests (D0 Node-compared cases + typed skeleton + module interop)
+- workspace lib tests: 742 (latest four-agent wave included)
 - Gate: fmt, clippy `-D warnings`, `whizzler check --workspace`, workspace lib
-  tests, test262 42, differential 52, corpus 1 all pass on this tree.
+  tests, test262 43, differential 53, corpus 1 all pass on this tree.

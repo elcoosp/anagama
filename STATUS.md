@@ -7065,6 +7065,33 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     reran the full gate. Workspace lib tests 725, test262 42, differential 52,
     corpus 496; fmt, clippy `-D warnings` and check clean.
 
+1176. **D1 residual wave 9**: generic tagged unions preserve function
+    templates/payload identities for union calls/equality and JSON
+    undefined/function arms; RegExp named-groups callback argument, runtime
+    single-parameter function replacers, replaceAll non-global TypeError, and
+    u/v empty-match code-point advancement.
+
+1177. **Node builtins depth round 9**: zlib levels/strategies/dictionaries
+    via zlib-rs with validation messages, Diffie-Hellman size/generator
+    validation, process stdout/stderr/stdin fd/TTY/buffering/backpressure,
+    stream pipeline listener cleanup, readline async iterator, and util/events
+    edge helpers.
+
+1178. **D0 conformance wave 9**: 12 Node-compared cases and fixes for
+    RegExp.prototype own accessors/compile, resizable ArrayBuffer APIs,
+    Iterator.concat, Function.length defaults/rest/bound, TypedArray own-key
+    symbol order, Array unscopables, and related Array/JSON/Date/async cases.
+
+1179. **Security and fuzz hardening 2**: fixed parser stack overflow via a
+    bounded nesting pre-scan, bounded JSON hook recursion to a catchable
+    RangeError, and added deterministic fuzz coverage for regex, JSON hooks,
+    module graphs, async/microtasks, D0/D1 lowering and driver security cases.
+
+1180. **Integration wave 10**: merged the four workstreams, fixed a clippy
+    literal-grouping error and a host-dependent TTY assertion, then reran the
+    gate. Workspace lib tests 742, test262 43, differential 53, corpus 496;
+    fmt, clippy `-D warnings` and check clean.
+
 1014. **Class source in toString** (swarm fntostring2): the class
     constructor keeps the whole class source slice; FE0C prefers a stored
     source over the `class Name {}` brand (brand still drives the guard

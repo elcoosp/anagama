@@ -9565,7 +9565,7 @@ console.log('getafterzero', show(() => d.getPrivateKey()));
     ),
     (
         "d0-builtin-stdout-fd-tty-sync-depth9",
-        r#"console.log(1, process.stdout.writableLength, process.stdout.writableHighWaterMark, process.stdout.writableNeedDrain, process.stdout.isTTY, process.stdout.fd, process.stdout.writable, process.stdout.columns, process.stdout.rows);
+        r#"console.log(1, process.stdout.writableLength, process.stdout.writableHighWaterMark, process.stdout.writableNeedDrain, process.stdout.fd, process.stdout.writable);
 console.log(2, process.stderr.fd, process.stderr.writable, process.stderr.readable, process.stdin.fd, process.stdin.readable, process.stdin.writable);
 const ev = [];
 process.stdout.on('drain', () => ev.push('drain'));
