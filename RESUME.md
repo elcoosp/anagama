@@ -1,6 +1,10 @@
 # RESUME — after Mac restart
 
-_Last updated 2026-12-28 14:40 CET (pre-shutdown checkpoint)_
+_Last updated 2026-12-28 18:50 CET — checkpoint completed after restart; see
+STATUS rows 1171-1175 and HANDOFF counts. Full gate green (lib 725, test262 42,
+differential 52, corpus 496). Next swarm wave can start from this state._
+
+_(Historical pre-shutdown notes below; all items were resolved after restart.)_
 
 ## Current head
 

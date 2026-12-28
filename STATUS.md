@@ -7035,6 +7035,36 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     expect success. Workspace lib tests 717, test262 42, differential 49,
     corpus 496; full gate green.
 
+1171. **T0 equality and dynamic Any 3**: T0 dynamic loose equality
+    (`==`/`!=`), safe raw Any arithmetic/comparison coercion, unary plus,
+    function-to-string source coercion, `Object.keys`/values/entries over
+    arrays/strings/Map/Set and dynamic unions, and dynamic array join.
+    Sealed LIR explicitly rejects the T0-only ops.
+
+1172. **D1 residual wave 8**: generic tagged unions for Str|Fn and
+    multi-family unions across captures/params/globals/returns, D0 string
+    Array-method restriction, and D1 RegExp metadata hidden from
+    JSON/indexOf/includes with global match `.index`/`.input` parity. Follow-up
+    fix stabilized union inference and distinguished unsupported union field
+    stores cleanly.
+
+1173. **Node builtins depth round 8**: byte-parity zlib levels 0/6/9,
+    Brotli API/streams, StringDecoder streaming, punycode validation,
+    arbitrary-bit-size Diffie-Hellman with encodings, process stdout
+    backpressure/drain, stream accounting, events.on lowWaterMark, and
+    basic readline/tty/worker_threads surfaces.
+
+1174. **D0 conformance wave 8**: 7 Node-compared cases and fixes for lazy
+    Array.fromAsync sync/iterator stepping, RegExp always-present groups and
+    accessor flags/toString, Date zone names and day-overflow parsing,
+    Map getOrInsert/getOrInsertComputed, async-generator queued return, and
+    class static-field defineProperty behavior.
+
+1175. **Integration wave 9**: merged the four workstreams, applied the D1
+    agent regression-fix commit (`26a3746`), retested the stencil suite, and
+    reran the full gate. Workspace lib tests 725, test262 42, differential 52,
+    corpus 496; fmt, clippy `-D warnings` and check clean.
+
 1014. **Class source in toString** (swarm fntostring2): the class
     constructor keeps the whole class source slice; FE0C prefers a stored
     source over the `class Name {}` brand (brand still drives the guard
