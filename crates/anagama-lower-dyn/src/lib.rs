@@ -384,6 +384,9 @@ pub struct ResolvedLoc {
 pub struct DynFn {
     pub name: String,
     pub params: Vec<String>,
+    /// Declared function `.length`: params before the first default
+    /// initializer (rest and trailing params excluded).
+    pub length: usize,
     pub locals: Vec<String>,
     /// Parallel to locals: true = boxed cell local (live capture).
     pub cell_locals: Vec<bool>,
@@ -1039,6 +1042,17 @@ impl Lower {
                 })
                 .unwrap_or_else(|| format!("__closure_{template_idx}")),
             params: tmpl_params.clone(),
+            length: source
+                .as_deref()
+                .and_then(inspect_source_fn_length)
+                .unwrap_or_else(|| {
+                    let cap = rest.unwrap_or(params.len());
+                    defaults
+                        .iter()
+                        .take(cap)
+                        .position(|d| d.is_some())
+                        .unwrap_or(cap)
+                }),
             locals: sub.locals.clone(),
             cell_locals: sub
                 .locals
@@ -4107,6 +4121,17 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
         } else {
             params.clone()
         };
+        let fn_length = source
+            .as_deref()
+            .and_then(inspect_source_fn_length)
+            .unwrap_or_else(|| {
+                let cap = rest_index.unwrap_or(params.len());
+                defaults
+                    .iter()
+                    .take(cap)
+                    .position(|d| d.is_some())
+                    .unwrap_or(cap)
+            });
         let mut locals: Vec<String> = tmpl_params.clone();
         Lower::collect_locals(body, &mut locals);
         let cell_names = captured_names(body, fn_index);
@@ -4171,6 +4196,7 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
         DynFn {
             name: name.to_string(),
             params: tmpl_params,
+            length: fn_length,
             rest_index: rest_index.map(|r| r + this_offset),
             this_offset,
             non_constructible: false,
@@ -4916,6 +4942,7 @@ enum IterHelperKind {
     Drop,
     FlatMap,
     Wrap,
+    Concat,
 }
 
 /// State of one lazy Iterator helper (PAH59). `iterated`/`next_method`
@@ -4932,6 +4959,8 @@ struct IterHelperSource {
     /// flatMap: the callback index passed as the second argument.
     counter: usize,
     inner: Option<(Value, Value)>,
+    /// Iterator.concat: remaining argument objects to acquire lazily.
+    sources: Vec<Value>,
     /// The record reported done or the helper was closed: every later
     /// step is done without touching the underlying iterator.
     done: bool,
@@ -9202,6 +9231,61 @@ pub(crate) fn inspect_source_fn_name(src: &str) -> Option<String> {
         .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$')
         .collect();
     if name.is_empty() { None } else { Some(name) }
+}
+
+/// Declared `.length` from a function/method source slice: count
+/// top-level parameters before the first default initializer or rest
+/// parameter. Returns None when no parameter list can be found.
+fn inspect_source_fn_length(src: &str) -> Option<usize> {
+    let start = src.find('(')?;
+    let bytes = src.as_bytes();
+    let mut depth = 0i32;
+    let mut count = 0usize;
+    let mut seg_has = false;
+    let mut i = start;
+    while i < bytes.len() {
+        let c = bytes[i] as char;
+        match c {
+            '(' | '[' | '{' if i == start => {
+                depth = 1;
+            }
+            '(' | '[' | '{' => {
+                depth += 1;
+                seg_has = true;
+            }
+            ')' => {
+                if depth == 1 {
+                    if seg_has {
+                        count += 1;
+                    }
+                    return Some(count);
+                }
+                depth -= 1;
+                seg_has = true;
+            }
+            ']' | '}' => {
+                depth -= 1;
+                seg_has = true;
+            }
+            ',' if depth == 1 => {
+                if seg_has {
+                    count += 1;
+                }
+                seg_has = false;
+            }
+            '=' if depth == 1 => return Some(count),
+            '.' if depth == 1
+                && bytes.get(i + 1) == Some(&b'.')
+                && bytes.get(i + 2) == Some(&b'.') =>
+            {
+                return Some(count);
+            }
+            c if depth == 1 && !c.is_whitespace() => seg_has = true,
+            _ => {}
+        }
+        i += 1;
+    }
+    None
 }
 
 fn arr_join_js(a: &Rc<std::cell::RefCell<anagama_interp::ArrVal>>) -> String {
@@ -15708,7 +15792,29 @@ impl<'m> DynVm<'m> {
         match obj {
             Value::Obj { shape, .. } => self.shape_names(shape.get()).iter().any(|n| n == name),
             Value::Arr(a) => {
-                if let Some(i) = anagama_interp::array_index_of(&Value::Str(name.to_string())) {
+                if Self::regex_of(obj).is_some() {
+                    if name == "length"
+                        || name.starts_with("__anagama_")
+                        || anagama_interp::array_index_of(&Value::Str(name.to_string())).is_some()
+                    {
+                        false
+                    } else {
+                        a.borrow().prop(name).is_some()
+                    }
+                } else if Self::is_arraybuffer(obj) {
+                    if name == "byteLength"
+                        || name.starts_with("__anagama_")
+                        || anagama_interp::array_index_of(&Value::Str(name.to_string())).is_some()
+                    {
+                        false
+                    } else {
+                        a.borrow().prop(name).is_some()
+                    }
+                } else if Self::ta_kind_of(obj).is_some() && name == "length" {
+                    false
+                } else if let Some(i) =
+                    anagama_interp::array_index_of(&Value::Str(name.to_string()))
+                {
                     a.borrow().elems.get(i).is_some()
                 } else if name == "length" {
                     true
@@ -15751,21 +15857,34 @@ impl<'m> DynVm<'m> {
                 }
             }
             Value::Arr(a) => {
+                let is_regex = Self::regex_of(target).is_some();
+                let is_ab = Self::is_arraybuffer(target);
+                let is_ta = Self::ta_kind_of(target).is_some();
                 let b = a.borrow();
-                // Batch PAF: holes are not own properties.
-                for (i, v) in b.elems.iter().enumerate() {
-                    if !matches!(v, Value::Hole) {
-                        names.push(i.to_string());
+                if !is_regex && !is_ab {
+                    // Batch PAF: holes are not own properties.
+                    for (i, v) in b.elems.iter().enumerate() {
+                        if !matches!(v, Value::Hole) {
+                            names.push(i.to_string());
+                        }
                     }
                 }
                 // OrdinaryOwnPropertyKeys order: array indices,
                 // then "length" (created with the array), then
                 // later-added named props in insertion order.
-                names.push("length".to_string());
+                // Typed arrays and ArrayBuffers have no own `length`,
+                // and regex/ArrayBuffer internal slots are hidden.
+                if !is_regex && !is_ab && !is_ta {
+                    names.push("length".to_string());
+                }
                 for (n, _) in &b.props {
-                    if !n.starts_with("__sym_") && !n.starts_with("__anagama_") {
-                        names.push(n.clone());
+                    if n.starts_with("__sym_") || n.starts_with("__anagama_") {
+                        continue;
                     }
+                    if is_ab && n == "byteLength" {
+                        continue;
+                    }
+                    names.push(n.clone());
                 }
             }
             // Batch PAH26: string primitives expose their indices
@@ -15967,7 +16086,27 @@ impl<'m> DynVm<'m> {
                 raw.map(|v| self.lazy_stack_read(target, v))
             }
             Value::Arr(a) => {
-                if let Some(i) = anagama_interp::array_index_of(&Value::Str(k.to_string())) {
+                if Self::regex_of(target).is_some() {
+                    if k == "length"
+                        || k.starts_with("__anagama_")
+                        || anagama_interp::array_index_of(&Value::Str(k.to_string())).is_some()
+                    {
+                        None
+                    } else {
+                        a.borrow().prop(k)
+                    }
+                } else if Self::is_arraybuffer(target) {
+                    if k == "byteLength"
+                        || k.starts_with("__anagama_")
+                        || anagama_interp::array_index_of(&Value::Str(k.to_string())).is_some()
+                    {
+                        None
+                    } else {
+                        a.borrow().prop(k)
+                    }
+                } else if Self::ta_kind_of(target).is_some() && k == "length" {
+                    None
+                } else if let Some(i) = anagama_interp::array_index_of(&Value::Str(k.to_string())) {
                     match a.borrow().elems.get(i) {
                         Some(Value::Hole) | None => None,
                         Some(v) => Some(v.clone()),
@@ -17064,8 +17203,33 @@ impl<'m> DynVm<'m> {
             self.set_hidden_field(&v, "message", Value::Str(String::new()));
         }
         if cl.func == 0xFFFF_FF0A {
+            let attrs = PropAttrs {
+                writable: true,
+                enumerable: false,
+                configurable: true,
+            };
+            self.install_accessor_prop(&v, "byteLength", 0xFFFF_FD84, attrs);
             let slice = self.sentinel_cached(0xFFFF_FCF1);
             let _ = self.dyn_field_set(&v, "slice", slice);
+            self.set_prop_attrs(&v, "slice", attrs);
+            self.install_accessor_prop(&v, "maxByteLength", 0xFFFF_FD85, attrs);
+            self.install_accessor_prop(&v, "resizable", 0xFFFF_FD86, attrs);
+            for (name, code) in [
+                ("resize", 0xFFFF_FD88u32),
+                ("transfer", 0xFFFF_FD89),
+                ("transferToFixedLength", 0xFFFF_FD8A),
+            ] {
+                let f = self.sentinel_cached(code);
+                let _ = self.dyn_field_set(&v, name, f);
+                self.set_prop_attrs(&v, name, attrs);
+            }
+            self.install_accessor_prop(&v, "detached", 0xFFFF_FD87, attrs);
+            let sc = self.symbol_ctor();
+            let tt = self.field_get_value(&sc, "toStringTag");
+            if let Some(tk) = symbol_key(&tt) {
+                let _ = self.dyn_field_set(&v, &tk, Value::Str("ArrayBuffer".to_string()));
+                self.set_prop_attrs(&v, &tk, attrs);
+            }
         }
         // Chain to the shared Object.prototype anchor (Batch FP).
         // Batch PAD (S5): Error subtype prototypes chain to
@@ -17217,6 +17381,172 @@ impl<'m> DynVm<'m> {
         v
     }
 
+    fn install_accessor_prop(&mut self, target: &Value, name: &str, code: u32, attrs: PropAttrs) {
+        let f = Self::sentinel_fn(code);
+        let mut av = anagama_interp::ArrVal::new(vec![f, Value::Void]);
+        av.set_prop("__anagama_accessor", Value::Bool(true));
+        let _ = self.dyn_field_set(target, name, Value::Arr(Rc::new(RefCell::new(av))));
+        self.set_prop_attrs(target, name, attrs);
+    }
+
+    /// Build an ArrayBuffer holder from raw byte slots with internal
+    /// resizable/max state. `bytes` length is the initial byteLength.
+    fn ab_from_bytes(&mut self, bytes: Vec<Value>, max: usize, resizable: bool) -> Value {
+        let len = bytes.len();
+        let mut av = anagama_interp::ArrVal::new(bytes);
+        av.set_prop("__anagama_arraybuffer", Value::Bool(true));
+        av.set_prop("byteLength", Value::Num(len as f64));
+        av.set_prop("__anagama_ab_resizable", Value::Bool(resizable));
+        av.set_prop("__anagama_ab_max", Value::Num(max as f64));
+        let holder = Value::Arr(Rc::new(RefCell::new(av)));
+        let ctor = self.arraybuffer_ctor();
+        if let Value::Fn(cl) = &ctor {
+            let proto = self.ensure_proto(cl);
+            self.set_proto_link(&holder, proto);
+        }
+        holder
+    }
+
+    fn ab_byte_len(v: &Value) -> usize {
+        match v {
+            Value::Arr(a) => a.borrow().elems.len(),
+            _ => 0,
+        }
+    }
+
+    fn ab_is_resizable(v: &Value) -> bool {
+        matches!(
+            v,
+            Value::Arr(a) if matches!(
+                a.borrow().prop("__anagama_ab_resizable"),
+                Some(Value::Bool(true))
+            )
+        )
+    }
+
+    fn ab_max_len(v: &Value) -> usize {
+        match v {
+            Value::Arr(a) => match a.borrow().prop("__anagama_ab_max") {
+                Some(Value::Num(n)) if n >= 0.0 => n as usize,
+                _ => a.borrow().elems.len(),
+            },
+            _ => 0,
+        }
+    }
+
+    fn ab_detach(&mut self, v: &Value) {
+        if let Value::Arr(a) = v {
+            let mut b = a.borrow_mut();
+            b.elems.clear();
+            b.set_prop("byteLength", Value::Num(0.0));
+            b.set_prop("__anagama_ab_detached", Value::Bool(true));
+            b.set_prop("__anagama_ab_max", Value::Num(0.0));
+        }
+    }
+
+    fn ab_bad_receiver(&mut self, name: &str) -> DynFlow {
+        self.throw_class_str(&format!(
+            "TypeError: Method {name} called on incompatible receiver"
+        ))
+    }
+
+    fn ab_to_index(&mut self, v: Option<&Value>) -> Result<usize, DynFlow> {
+        let n = self.to_number_vm(v.unwrap_or(&Value::Void))?;
+        let n = if n.is_nan() { 0.0 } else { n.trunc() };
+        if n < 0.0 || n > 9_007_199_254_740_991.0 {
+            return Err(self.throw_class_str("RangeError: Invalid array buffer length"));
+        }
+        Ok(n as usize)
+    }
+
+    fn arraybuffer_get(&mut self, code: u32, recv: &Value) -> Result<Value, DynFlow> {
+        let name = match code {
+            0xFFFF_FD84 => "get ArrayBuffer.prototype.byteLength",
+            0xFFFF_FD85 => "get ArrayBuffer.prototype.maxByteLength",
+            0xFFFF_FD86 => "get ArrayBuffer.prototype.resizable",
+            _ => "get ArrayBuffer.prototype.detached",
+        };
+        if !Self::is_arraybuffer(recv) {
+            return Err(self.ab_bad_receiver(name));
+        }
+        let detached = matches!(
+            recv,
+            Value::Arr(a) if matches!(
+                a.borrow().prop("__anagama_ab_detached"),
+                Some(Value::Bool(true))
+            )
+        );
+        Ok(match code {
+            0xFFFF_FD84 => Value::Num(Self::ab_byte_len(recv) as f64),
+            0xFFFF_FD85 => Value::Num(if detached {
+                0.0
+            } else {
+                Self::ab_max_len(recv) as f64
+            }),
+            0xFFFF_FD86 => Value::Bool(Self::ab_is_resizable(recv)),
+            _ => Value::Bool(detached),
+        })
+    }
+
+    fn arraybuffer_method(&mut self, code: u32, argv: &[Value]) -> Result<Value, DynFlow> {
+        let recv = argv.first().cloned().unwrap_or(Value::Void);
+        let names = ["resize", "transfer", "transferToFixedLength"];
+        let idx = (code - 0xFFFF_FD88) as usize;
+        if !Self::is_arraybuffer(&recv) {
+            return Err(self.ab_bad_receiver(&format!("ArrayBuffer.prototype.{}", names[idx])));
+        }
+        let detached = matches!(
+            &recv,
+            Value::Arr(a) if matches!(
+                a.borrow().prop("__anagama_ab_detached"),
+                Some(Value::Bool(true))
+            )
+        );
+        if code == 0xFFFF_FD88 {
+            if !Self::ab_is_resizable(&recv) || detached {
+                return Err(self.throw_class_str(
+                    "TypeError: Method ArrayBuffer.prototype.resize called on receiver that is not resizable",
+                ));
+            }
+            let n = self.ab_to_index(argv.get(1))?;
+            if n > Self::ab_max_len(&recv) {
+                return Err(self.throw_class_str("RangeError: Invalid array buffer length"));
+            }
+            if let Value::Arr(a) = &recv {
+                let mut b = a.borrow_mut();
+                b.elems.resize(n, Value::Num(0.0));
+                b.set_prop("byteLength", Value::Num(n as f64));
+            }
+            return Ok(recv);
+        }
+        let fixed = code == 0xFFFF_FD8A;
+        let resizable = Self::ab_is_resizable(&recv);
+        let max = Self::ab_max_len(&recv);
+        let old_len = Self::ab_byte_len(&recv);
+        let new_len = match argv.get(1) {
+            Some(Value::Void) | None => old_len,
+            Some(_) => self.ab_to_index(argv.get(1))?,
+        };
+        if resizable && new_len > max {
+            return Err(self.throw_class_str("RangeError: Invalid array buffer length"));
+        }
+        if new_len > 16_000_000 {
+            return Err(self.throw_class_str("RangeError: Invalid array buffer length"));
+        }
+        let mut bytes = vec![Value::Num(0.0); new_len];
+        if let Value::Arr(a) = &recv {
+            let src = a.borrow();
+            let copy = old_len.min(new_len);
+            for (i, slot) in bytes.iter_mut().enumerate().take(copy) {
+                *slot = src.elems.get(i).cloned().unwrap_or(Value::Num(0.0));
+            }
+        }
+        let new_max = if fixed || !resizable { new_len } else { max };
+        let out = self.ab_from_bytes(bytes, new_max, !fixed && resizable);
+        self.ab_detach(&recv);
+        Ok(out)
+    }
+
     fn regexp_ctor(&mut self) -> Value {
         if let Some(v) = self.closure_cache0.get(&0xFFFF_FF87) {
             return v.clone();
@@ -17245,34 +17575,45 @@ impl<'m> DynVm<'m> {
             _ => self.empty_obj(),
         };
         let _ = self.dyn_field_set(&m, "constructor", ctor);
+        let method_attrs = PropAttrs {
+            writable: true,
+            enumerable: false,
+            configurable: true,
+        };
+        self.set_prop_attrs(&m, "constructor", method_attrs);
         let exec = Self::fn_with_captures(0xFFFF_FE30, vec![Value::Str("exec".to_string())]);
-        let test = Self::fn_with_captures(0xFFFF_FE30, vec![Value::Str("test".to_string())]);
         let _ = self.dyn_field_set(&m, "exec", exec);
-        let _ = self.dyn_field_set(&m, "test", test);
+        self.set_prop_attrs(&m, "exec", method_attrs);
+        // Accessor order matches Node: dotAll, flags, global,
+        // hasIndices, ignoreCase, multiline, source, sticky, unicode,
+        // unicodeSets.
+        for (name, code) in [
+            ("dotAll", 0xFFFF_FD8Bu32),
+            ("flags", 0xFFFF_FEAF),
+            ("global", 0xFFFF_FD8C),
+            ("hasIndices", 0xFFFF_FD8D),
+            ("ignoreCase", 0xFFFF_FD8E),
+            ("multiline", 0xFFFF_FD8F),
+            ("source", 0xFFFF_FD44),
+            ("sticky", 0xFFFF_FD45),
+            ("unicode", 0xFFFF_FD46),
+            ("unicodeSets", 0xFFFF_FD47),
+        ] {
+            let getter = self.sentinel_cached(code);
+            let mut acc_val = anagama_interp::ArrVal::new(vec![getter, Value::Void]);
+            acc_val.set_prop("__anagama_accessor", Value::Bool(true));
+            let acc = Value::Arr(Rc::new(RefCell::new(acc_val)));
+            let _ = self.dyn_field_set(&m, name, acc);
+            self.set_prop_attrs(&m, name, method_attrs);
+        }
+        let compile = self.sentinel_cached(0xFFFF_FD48);
+        let _ = self.dyn_field_set(&m, "compile", compile);
+        self.set_prop_attrs(&m, "compile", method_attrs);
         let _ = self.dyn_field_set(&m, "toString", Self::fn_with_captures(0xFFFF_FEB0, vec![]));
-        self.set_prop_attrs(
-            &m,
-            "toString",
-            PropAttrs {
-                writable: true,
-                enumerable: false,
-                configurable: true,
-            },
-        );
-        let flags_getter = Self::fn_with_captures(0xFFFF_FEAF, vec![]);
-        let mut acc_val = anagama_interp::ArrVal::new(vec![flags_getter, Value::Void]);
-        acc_val.set_prop("__anagama_accessor", Value::Bool(true));
-        let flags_acc = Value::Arr(Rc::new(RefCell::new(acc_val)));
-        let _ = self.dyn_field_set(&m, "flags", flags_acc);
-        self.set_prop_attrs(
-            &m,
-            "flags",
-            PropAttrs {
-                writable: true,
-                enumerable: false,
-                configurable: true,
-            },
-        );
+        self.set_prop_attrs(&m, "toString", method_attrs);
+        let test = Self::fn_with_captures(0xFFFF_FE30, vec![Value::Str("test".to_string())]);
+        let _ = self.dyn_field_set(&m, "test", test);
+        self.set_prop_attrs(&m, "test", method_attrs);
         let sc = self.symbol_ctor();
         for sym in ["match", "matchAll", "replace", "search", "split"] {
             let sv = self.field_get_value(&sc, sym);
@@ -17282,11 +17623,84 @@ impl<'m> DynVm<'m> {
                     vec![Value::Str(format!("[Symbol.{sym}]"))],
                 );
                 let _ = self.dyn_field_set(&m, &key, meth);
+                self.set_prop_attrs(&m, &key, method_attrs);
             }
         }
         self.closure_cache0
             .insert(0xFFFF_FF87 ^ 0x1111_1111, m.clone());
         m
+    }
+
+    /// RegExp.prototype flag/source accessors (ES2025): a boxed regex
+    /// reports its own flags/source; RegExp.prototype itself returns
+    /// "(?:)" for `source` and undefined for flag getters; any other
+    /// receiver throws TypeError.
+    fn regexp_flag_get(&mut self, code: u32, recv: &Value) -> Result<Value, DynFlow> {
+        let name = match code {
+            0xFFFF_FD8B => "dotAll",
+            0xFFFF_FD8C => "global",
+            0xFFFF_FD8D => "hasIndices",
+            0xFFFF_FD8E => "ignoreCase",
+            0xFFFF_FD8F => "multiline",
+            0xFFFF_FD44 => "source",
+            0xFFFF_FD45 => "sticky",
+            0xFFFF_FD46 => "unicode",
+            _ => "unicodeSets",
+        };
+        if let Some((pat, flags)) = Self::regex_of(recv) {
+            return Ok(match code {
+                0xFFFF_FD8B => Value::Bool(flags.contains('s')),
+                0xFFFF_FD8C => Value::Bool(flags.contains('g')),
+                0xFFFF_FD8D => Value::Bool(flags.contains('d')),
+                0xFFFF_FD8E => Value::Bool(flags.contains('i')),
+                0xFFFF_FD8F => Value::Bool(flags.contains('m')),
+                0xFFFF_FD44 => Value::Str(inspect_regex_source(&pat)),
+                0xFFFF_FD45 => Value::Bool(flags.contains('y')),
+                0xFFFF_FD46 => Value::Bool(flags.contains('u')),
+                _ => Value::Bool(flags.contains('v')),
+            });
+        }
+        if !Self::is_object_value(recv) {
+            return Err(self.throw_class_str(&format!(
+                "TypeError: Method get RegExp.prototype.{name} called on incompatible receiver"
+            )));
+        }
+        if dyn_eq(&self.regexp_proto(), recv) {
+            return Ok(if code == 0xFFFF_FD44 {
+                Value::Str("(?:)".to_string())
+            } else {
+                Value::Void
+            });
+        }
+        Err(self.throw_class_str(&format!(
+            "TypeError: Method get RegExp.prototype.{name} called on incompatible receiver"
+        )))
+    }
+
+    /// RegExp.prototype.compile(pattern, flags): reinitialize the
+    /// receiver in place; validation is atomic (a bad pattern or flag
+    /// leaves the regexp unchanged).
+    fn regexp_compile_method(&mut self, argv: &[Value]) -> Result<Value, DynFlow> {
+        let recv = argv.first().cloned().unwrap_or(Value::Void);
+        if Self::regex_of(&recv).is_none() {
+            return Err(self.throw_class_str(
+                "TypeError: Method RegExp.prototype.compile called on incompatible receiver",
+            ));
+        }
+        let (pattern, flags) = Self::regexp_ctor_parts(&argv[1..]);
+        let flags = match anagama_interp::regex::normalize_flags(&flags) {
+            Ok(f) => f,
+            Err(e) => return Err(self.throw_class_str(&e)),
+        };
+        if let Err(e) = anagama_interp::regex::compile(&pattern, &flags) {
+            return Err(self.throw_class_str(&e));
+        }
+        if let Value::Arr(a) = &recv {
+            let mut b = a.borrow_mut();
+            b.elems = vec![Value::Str(pattern), Value::Str(flags)];
+            b.set_prop("lastIndex", Value::Num(0.0));
+        }
+        Ok(recv)
     }
 
     fn make_regex_value(&mut self, pattern: &str, flags: &str) -> Value {
@@ -17305,6 +17719,15 @@ impl<'m> DynVm<'m> {
         // for literals, ctor results, and clones alike.
         let proto = self.regexp_proto();
         self.set_proto_link(&v, proto);
+        self.set_prop_attrs(
+            &v,
+            "lastIndex",
+            PropAttrs {
+                writable: true,
+                enumerable: false,
+                configurable: false,
+            },
+        );
         v
     }
 
@@ -18577,7 +19000,11 @@ impl<'m> DynVm<'m> {
                 .unwrap_or_default();
             return self.buffer_numeric_dispatch(&name, argv);
         }
-        if cl.func == 0xFFFF_FE30 || cl.func == 0xFFFF_FEAF || cl.func == 0xFFFF_FEB0 {
+        if cl.func == 0xFFFF_FE30
+            || cl.func == 0xFFFF_FEAF
+            || cl.func == 0xFFFF_FEB0
+            || matches!(cl.func, 0xFFFF_FD44..=0xFFFF_FD48 | 0xFFFF_FD84..=0xFFFF_FD8F)
+        {
             // Batch PAH19: String.prototype method value.
             let name = cl
                 .captures
@@ -18852,6 +19279,23 @@ impl<'m> DynVm<'m> {
     }
 
     fn builtin_dispatch(&mut self, code: u32, argv: &[Value]) -> Result<Value, DynFlow> {
+        if code == 0xFFFF_FD83 {
+            return self.iterator_concat(argv);
+        }
+        if matches!(code, 0xFFFF_FD84..=0xFFFF_FD87) {
+            let recv = argv.first().cloned().unwrap_or(Value::Void);
+            return self.arraybuffer_get(code, &recv);
+        }
+        if matches!(code, 0xFFFF_FD88..=0xFFFF_FD8A) {
+            return self.arraybuffer_method(code, argv);
+        }
+        if matches!(code, 0xFFFF_FD44..=0xFFFF_FD47 | 0xFFFF_FD8B..=0xFFFF_FD8F) {
+            let recv = argv.first().cloned().unwrap_or(Value::Void);
+            return self.regexp_flag_get(code, &recv);
+        }
+        if code == 0xFFFF_FD48 {
+            return self.regexp_compile_method(argv);
+        }
         match code {
             // JSON.stringify / JSON.parse as first-class values
             // (direct calls lower to dedicated bytecode).
@@ -21195,22 +21639,16 @@ impl<'m> DynVm<'m> {
                         out
                     }
                     Value::Arr(a) => {
-                        let b = a.borrow();
-                        // Batch PAF: holes are not own properties.
-                        let mut out: Vec<Value> = b
-                            .elems
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, v)| !matches!(v, Value::Hole))
-                            .map(|(i, _)| Value::Str(i.to_string()))
+                        let mut out: Vec<Value> = self
+                            .own_string_names(&target)
+                            .into_iter()
+                            .map(Value::Str)
                             .collect();
-                        out.push(Value::Str("length".to_string()));
+                        let b = a.borrow();
                         let mut syms: Vec<Value> = Vec::new();
                         for (n, _) in &b.props {
                             if let Some(sym) = symbol_value_from_name(n) {
                                 syms.push(sym);
-                            } else if !n.starts_with("__anagama_") {
-                                out.push(Value::Str(n.clone()));
                             }
                         }
                         out.extend(syms);
@@ -24813,29 +25251,7 @@ impl<'m> DynVm<'m> {
                     },
                     None => "undefined".to_string(),
                 };
-                let has = match &target {
-                    Value::Obj { shape, .. } => {
-                        self.shape_names(shape.get()).iter().any(|n| n == &name)
-                    }
-                    Value::Fn(cl) => cl.props.borrow().iter().any(|(n, _)| n == &name),
-                    Value::Arr(a) => {
-                        let b = a.borrow();
-                        b.prop(&name).is_some()
-                            || name
-                                .parse::<usize>()
-                                .map(|i| matches!(b.elems.get(i), Some(v) if !matches!(v, Value::Hole)))
-                                .unwrap_or(false)
-                            || name == "length"
-                    }
-                    Value::Str(s) => {
-                        name == "length"
-                            || name
-                                .parse::<usize>()
-                                .map(|i| i < anagama_interp::utf16_len(s))
-                                .unwrap_or(false)
-                    }
-                    _ => false,
-                };
+                let has = self.own_prop_exists(&target, &name);
                 return Ok(Value::Bool(has));
             }
             0xFFFF_FFBB => {
@@ -24967,36 +25383,7 @@ impl<'m> DynVm<'m> {
                     let has = self.proxy_own_desc(&recv, &name)?.is_some();
                     return Ok(Value::Bool(has));
                 }
-                let has = match &recv {
-                    Value::Obj { shape, .. } => {
-                        self.shape_names(shape.get()).iter().any(|n| n == &name)
-                    }
-                    Value::Fn(cl) => cl.props.borrow().iter().any(|(n, _)| n == &name),
-                    Value::Arr(a) => {
-                        let b = a.borrow();
-                        // Batch PAF: holes are not own properties.
-                        b.prop(&name).is_some()
-                            || name
-                                .parse::<usize>()
-                                .map(|i| {
-                                    b.elems
-                                        .get(i)
-                                        .map(|v| !matches!(v, Value::Hole))
-                                        .unwrap_or(false)
-                                })
-                                .unwrap_or(false)
-                            || (name == "length" && Self::ta_kind_of(&recv).is_none())
-                    }
-                    // Batch HH: string indices + length are own.
-                    Value::Str(s) => {
-                        name == "length"
-                            || name
-                                .parse::<usize>()
-                                .map(|i| i < anagama_interp::utf16_len(s))
-                                .unwrap_or(false)
-                    }
-                    _ => false,
-                };
+                let has = self.own_prop_exists(&recv, &name);
                 return Ok(Value::Bool(has));
             }
             0xFFFF_FF85 => {
@@ -25318,7 +25705,7 @@ impl<'m> DynVm<'m> {
                             || cl.func == 0xFFFF_FFDC
                         || matches!(cl.func, 0xFFFF_FB52..=0xFFFF_FB54 | 0xFFFF_FB56 | 0xFFFF_FB6C | 0xFFFF_FB6D | 0xFFFF_FB6E | 0xFFFF_FB6F | 0xFFFF_FB8A..=0xFFFF_FB8D | 0xFFFF_FB95..=0xFFFF_FB97 | 0xFFFF_FBC0 | 0xFFFF_FBC1)
                         || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func) || cl.func == 0xFFFF_FE40
-                        || cl.func == 0xFFFF_FE30 || cl.func == 0xFFFF_FEAF || cl.func == 0xFFFF_FEB0 || cl.func == 0xFFFF_FE42
+                        || cl.func == 0xFFFF_FE30 || cl.func == 0xFFFF_FEAF || cl.func == 0xFFFF_FEB0 || matches!(cl.func, 0xFFFF_FD44..=0xFFFF_FD48 | 0xFFFF_FD84..=0xFFFF_FD8F) || cl.func == 0xFFFF_FE42
                         || (0xFFFF_FEB8..=0xFFFF_FEBA).contains(&cl.func)
                         || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF1F | 0xFFFF_FF5F | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FF0F | 0xFFFF_FF31..=0xFFFF_FF3F | 0xFFFF_FE48..=0xFFFF_FE4B | 0xFFFF_FE4D..=0xFFFF_FE51 | 0xFFFF_FE55 | 0xFFFF_FE75 | 0xFFFF_FE37 | 0xFFFF_FF69..=0xFFFF_FF6F | 0xFFFF_FF72 | 0xFFFF_FF73..=0xFFFF_FF7B | 0xFFFF_FF7C..=0xFFFF_FF7F | 0xFFFF_FF9E | 0xFFFF_FF9F | 0xFFFF_FF8D..=0xFFFF_FF8F | 0xFFFF_FF0B | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
                         || (0xFFFF_FFE7..=0xFFFF_FFEA).contains(&cl.func)
@@ -25328,7 +25715,7 @@ impl<'m> DynVm<'m> {
                         || (0xFFFF_FEE2..=0xFFFF_FEEE).contains(&cl.func)
                         || (0xFFFF_FEC7..=0xFFFF_FECC).contains(&cl.func)
                         || (0xFFFF_FE91..=0xFFFF_FE97).contains(&cl.func) || (0xFFFF_FE17..=0xFFFF_FE1F).contains(&cl.func)
-                        || cl.func == 0xFFFF_FE75 || cl.func == 0xFFFF_FE77 || cl.func == 0xFFFF_FE30 || cl.func == 0xFFFF_FEAF || cl.func == 0xFFFF_FEB0
+                        || cl.func == 0xFFFF_FE75 || cl.func == 0xFFFF_FE77 || cl.func == 0xFFFF_FE30 || cl.func == 0xFFFF_FEAF || cl.func == 0xFFFF_FEB0 || matches!(cl.func, 0xFFFF_FD44..=0xFFFF_FD48 | 0xFFFF_FD84..=0xFFFF_FD8F)
                         || (0xFFFF_FE91..=0xFFFF_FE97).contains(&cl.func) || (0xFFFF_FE17..=0xFFFF_FE1F).contains(&cl.func)
                         || cl.func == 0xFFFF_FE75 || cl.func == 0xFFFF_FE77
                         || (0xFFFF_FECD..=0xFFFF_FED0).contains(&cl.func))
@@ -25399,7 +25786,7 @@ impl<'m> DynVm<'m> {
                             || cl.func == 0xFFFF_FFDC
                         || matches!(cl.func, 0xFFFF_FB52..=0xFFFF_FB54 | 0xFFFF_FB56 | 0xFFFF_FB6C | 0xFFFF_FB6D | 0xFFFF_FB6E | 0xFFFF_FB6F | 0xFFFF_FB8A..=0xFFFF_FB8D | 0xFFFF_FB95..=0xFFFF_FB97 | 0xFFFF_FBC0 | 0xFFFF_FBC1)
                         || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func) || cl.func == 0xFFFF_FE40
-                        || cl.func == 0xFFFF_FE30 || cl.func == 0xFFFF_FEAF || cl.func == 0xFFFF_FEB0 || cl.func == 0xFFFF_FE42
+                        || cl.func == 0xFFFF_FE30 || cl.func == 0xFFFF_FEAF || cl.func == 0xFFFF_FEB0 || matches!(cl.func, 0xFFFF_FD44..=0xFFFF_FD48 | 0xFFFF_FD84..=0xFFFF_FD8F) || cl.func == 0xFFFF_FE42
                         || (0xFFFF_FEB8..=0xFFFF_FEBA).contains(&cl.func)
                         || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF1F | 0xFFFF_FF5F | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FF0F | 0xFFFF_FF31..=0xFFFF_FF3F | 0xFFFF_FE48..=0xFFFF_FE4B | 0xFFFF_FE4D..=0xFFFF_FE51 | 0xFFFF_FE55 | 0xFFFF_FE75 | 0xFFFF_FE37 | 0xFFFF_FF69..=0xFFFF_FF6F | 0xFFFF_FF72 | 0xFFFF_FF73..=0xFFFF_FF7B | 0xFFFF_FF7C..=0xFFFF_FF7F | 0xFFFF_FF9E | 0xFFFF_FF9F | 0xFFFF_FF8D..=0xFFFF_FF8F | 0xFFFF_FF0B | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
                         || (0xFFFF_FFE7..=0xFFFF_FFEA).contains(&cl.func)
@@ -25409,7 +25796,7 @@ impl<'m> DynVm<'m> {
                         || (0xFFFF_FEE2..=0xFFFF_FEEE).contains(&cl.func)
                         || (0xFFFF_FEC7..=0xFFFF_FECC).contains(&cl.func)
                         || (0xFFFF_FE91..=0xFFFF_FE97).contains(&cl.func) || (0xFFFF_FE17..=0xFFFF_FE1F).contains(&cl.func)
-                        || cl.func == 0xFFFF_FE75 || cl.func == 0xFFFF_FE77 || cl.func == 0xFFFF_FE30 || cl.func == 0xFFFF_FEAF || cl.func == 0xFFFF_FEB0
+                        || cl.func == 0xFFFF_FE75 || cl.func == 0xFFFF_FE77 || cl.func == 0xFFFF_FE30 || cl.func == 0xFFFF_FEAF || cl.func == 0xFFFF_FEB0 || matches!(cl.func, 0xFFFF_FD44..=0xFFFF_FD48 | 0xFFFF_FD84..=0xFFFF_FD8F)
                         || (0xFFFF_FE91..=0xFFFF_FE97).contains(&cl.func) || (0xFFFF_FE17..=0xFFFF_FE1F).contains(&cl.func)
                         || cl.func == 0xFFFF_FE75 || cl.func == 0xFFFF_FE77
                         || (0xFFFF_FECD..=0xFFFF_FED0).contains(&cl.func))
@@ -36537,6 +36924,24 @@ impl<'m> DynVm<'m> {
             // PAH59: Iterator constructor, statics and prototype methods.
             0xFFFF_FE80 => "Iterator",
             0xFFFF_FE81 => "from",
+            0xFFFF_FD83 => "concat",
+            0xFFFF_FD84 => "get byteLength",
+            0xFFFF_FD85 => "get maxByteLength",
+            0xFFFF_FD86 => "get resizable",
+            0xFFFF_FD87 => "get detached",
+            0xFFFF_FD88 => "resize",
+            0xFFFF_FD89 => "transfer",
+            0xFFFF_FD8A => "transferToFixedLength",
+            0xFFFF_FD8B => "get dotAll",
+            0xFFFF_FD8C => "get global",
+            0xFFFF_FD8D => "get hasIndices",
+            0xFFFF_FD8E => "get ignoreCase",
+            0xFFFF_FD8F => "get multiline",
+            0xFFFF_FD44 => "get source",
+            0xFFFF_FD45 => "get sticky",
+            0xFFFF_FD46 => "get unicode",
+            0xFFFF_FD47 => "get unicodeSets",
+            0xFFFF_FD48 => "compile",
             0xFFFF_FE82 => "map",
             0xFFFF_FE83 => "filter",
             0xFFFF_FE84 => "take",
@@ -37111,7 +37516,7 @@ impl<'m> DynVm<'m> {
             return Some(str_method_arity(&name));
         }
         if let Some(t) = self.tmpl_by_idx(cl.func) {
-            return Some(t.params.len().saturating_sub(t.this_offset));
+            return Some(t.length);
         }
         Some(Self::sentinel_arity(cl.func))
     }
@@ -37145,6 +37550,8 @@ impl<'m> DynVm<'m> {
             | 0xFFFF_FD1C
             | 0xFFFF_FD58 => 3,
             0xFFFF_FD1D => 0,
+            0xFFFF_FD48 => 2,
+            0xFFFF_FD88 => 1,
             0xFFFF_FD18 | 0xFFFF_FD19 | 0xFFFF_FD50 => 1,
             0xFFFF_FD20..=0xFFFF_FD22 => 2,
             0xFFFF_FD23 => 3,
@@ -37201,7 +37608,8 @@ impl<'m> DynVm<'m> {
             0xFFFF_FF52 => 1,
             0xFFFF_FE4D => 1,
             0xFFFF_FE4E => 2,
-            0xFFFF_FE60 | 0xFFFF_FE61 | 0xFFFF_FE64..=0xFFFF_FE6F | 0xFFFF_FE75 => 1,
+            0xFFFF_FE60 | 0xFFFF_FE61 | 0xFFFF_FE64..=0xFFFF_FE6F => 1,
+            0xFFFF_FE75 => 2,
             0xFFFF_FE63 => 2,
             // String.prototype methods are FE30 captures (see fn_arity).
             // JSON / console.
@@ -37401,6 +37809,45 @@ impl<'m> DynVm<'m> {
                 let f = self.sentinel_cached(code);
                 let _ = self.dyn_field_set(&proto, name, f);
             }
+        }
+        // Array.prototype[@@unscopables]: null-prototype map of the
+        // ES2025 method names hidden from `with` statements.
+        let sc = self.symbol_ctor();
+        let uns = self.field_get_value(&sc, "unscopables");
+        if let Some(uk) = symbol_key(&uns) {
+            let obj = self.empty_obj();
+            for name in [
+                "at",
+                "copyWithin",
+                "entries",
+                "fill",
+                "find",
+                "findIndex",
+                "findLast",
+                "findLastIndex",
+                "flat",
+                "flatMap",
+                "includes",
+                "keys",
+                "toReversed",
+                "toSorted",
+                "toSpliced",
+                "values",
+            ] {
+                let _ = self.dyn_field_set(&obj, name, Value::Bool(true));
+            }
+            let np = self.null_proto();
+            self.set_proto_link(&obj, np);
+            let _ = self.dyn_field_set(&proto, &uk, obj);
+            self.set_prop_attrs(
+                &proto,
+                &uk,
+                PropAttrs {
+                    writable: false,
+                    enumerable: false,
+                    configurable: true,
+                },
+            );
         }
         self.closure_cache0.insert(0xFFFF_FF11, a.clone());
         a
@@ -42429,6 +42876,15 @@ impl<'m> DynVm<'m> {
             ) {
                 return self.promise_static(cl.func, Some(&this_v), &args);
             }
+            if matches!(
+                cl.func,
+                0xFFFF_FD44..=0xFFFF_FD48 | 0xFFFF_FD84..=0xFFFF_FD8F
+            ) {
+                let this_v = self.this_arg_or_global(&this_v);
+                let mut a2 = vec![this_v];
+                a2.extend(args);
+                return self.builtin_dispatch(cl.func, &a2);
+            }
             let recv_prefixed = ((0xFFFF_FF62..=0xFFFF_FF68).contains(&cl.func)
                 || cl.func == 0xFFFF_F040
                 || (0xFFFF_FD90..=0xFFFF_FD94).contains(&cl.func))
@@ -42450,6 +42906,7 @@ impl<'m> DynVm<'m> {
                 || cl.func == 0xFFFF_FE30
                 || cl.func == 0xFFFF_FEAF
                 || cl.func == 0xFFFF_FEB0
+                || matches!(cl.func, 0xFFFF_FD44..=0xFFFF_FD48 | 0xFFFF_FD84..=0xFFFF_FD8F)
                 || cl.func == 0xFFFF_FE42
                 || (0xFFFF_FEB8..=0xFFFF_FEBA).contains(&cl.func)
                 || cl.func == 0xFFFF_FE21
@@ -43629,7 +44086,16 @@ impl<'m> DynVm<'m> {
             return v.clone();
         }
         let v = Self::sentinel_fn(CODE);
+        let static_attrs = PropAttrs {
+            writable: true,
+            enumerable: false,
+            configurable: true,
+        };
         let _ = self.dyn_field_set(&v, "from", Self::sentinel_fn(0xFFFF_FE81));
+        self.set_prop_attrs(&v, "from", static_attrs);
+        let concat = self.sentinel_cached(0xFFFF_FD83);
+        let _ = self.dyn_field_set(&v, "concat", concat);
+        self.set_prop_attrs(&v, "concat", static_attrs);
         // `Iterator.prototype` is materialized eagerly so the helper
         // prototypes below always find the same object.
         let proto = {
@@ -44769,6 +45235,7 @@ impl<'m> DynVm<'m> {
                         callback,
                         counter,
                         inner: None,
+                        sources: Vec::new(),
                         done: false,
                         running: false,
                     }),
@@ -44955,6 +45422,27 @@ impl<'m> DynVm<'m> {
                     (v, false)
                 })
             }
+            IterHelperKind::Concat => loop {
+                if h.inner.is_none() {
+                    let Some(item) = h.sources.first().cloned() else {
+                        self.save_helper(key, &h);
+                        return Ok((Value::Void, true));
+                    };
+                    h.sources.remove(0);
+                    let it = self.get_iterator_flat(&item)?;
+                    let next_method = self.field_get_value(&it, "next");
+                    h.inner = Some((it, next_method));
+                }
+                let (inner, next_method) = h.inner.clone().expect("concat inner set above");
+                match self.iter_record_step(&inner, &next_method) {
+                    Ok((v, false)) => {
+                        self.save_helper(key, &h);
+                        return Ok((v, false));
+                    }
+                    Ok((_, true)) => h.inner = None,
+                    Err(e) => return Err(e),
+                }
+            },
             IterHelperKind::FlatMap => loop {
                 if let Some((inner, inner_next)) = h.inner.clone() {
                     match self.iter_record_step(&inner, &inner_next) {
@@ -45243,6 +45731,7 @@ impl<'m> DynVm<'m> {
                         callback: Value::Void,
                         counter: 0,
                         inner: None,
+                        sources: Vec::new(),
                         done: false,
                         running: false,
                     }),
@@ -45253,6 +45742,51 @@ impl<'m> DynVm<'m> {
         }
         let proto = self.iterator_wrapper_proto();
         self.set_proto_link(&obj, proto);
+        Ok(obj)
+    }
+
+    /// `Iterator.concat(...items)` (ES2025): eagerly obtain every
+    /// argument's iterator (primitives throw), then lazily drain each
+    /// one in order through an Iterator Helper.
+    fn iterator_concat(&mut self, argv: &[Value]) -> Result<Value, DynFlow> {
+        let mut sources: Vec<Value> = Vec::new();
+        let iter_sym = symbol_key(&self.iterator_symbol());
+        for item in argv {
+            if !Self::is_object_value(item) {
+                return Err(self.throw_class_str("TypeError: Iterator.concat called on non-object"));
+            }
+            // Validate the @@iterator method eagerly (Node): plain
+            // objects without one throw at call time, while an actual
+            // iterator method is only invoked when its turn is reached.
+            if !matches!(item, Value::Arr(_)) {
+                let ok = iter_sym
+                    .as_ref()
+                    .map(|sk| matches!(self.field_get_value(item, sk), Value::Fn(_)))
+                    .unwrap_or(false);
+                if !ok {
+                    return Err(self.throw_class_str(&format!(
+                        "TypeError: {} is not iterable",
+                        item.to_display()
+                    )));
+                }
+            }
+            sources.push(item.clone());
+        }
+        let obj = self.new_iter_helper(
+            IterHelperKind::Concat,
+            Value::Void,
+            Value::Void,
+            Value::Void,
+            0,
+        );
+        if let Some(key) = Self::obj_key(&obj)
+            && let Some(h) = self
+                .iter_states
+                .get_mut(&key)
+                .and_then(|st| st.helper.as_mut())
+        {
+            h.sources = sources;
+        }
         Ok(obj)
     }
 
@@ -45348,7 +45882,7 @@ impl<'m> DynVm<'m> {
                     n.trunc() as usize
                 };
             }
-            IterHelperKind::Wrap => {}
+            IterHelperKind::Wrap | IterHelperKind::Concat => {}
         }
         let next = self.field_get_value(&recv, "next");
         Ok(self.new_iter_helper(kind, recv, next, fn_arg, counter))
@@ -47836,6 +48370,12 @@ impl<'m> DynVm<'m> {
         if cl.func == 0xFFFF_FEAF {
             return self.regexp_flags_get(recv);
         }
+        if matches!(cl.func, 0xFFFF_FD44..=0xFFFF_FD47 | 0xFFFF_FD8B..=0xFFFF_FD8F) {
+            return self.regexp_flag_get(cl.func, recv);
+        }
+        if matches!(cl.func, 0xFFFF_FD84..=0xFFFF_FD87) {
+            return self.arraybuffer_get(cl.func, recv);
+        }
         if cl.func >= 0xFFFF_F000 {
             // URL and Object.prototype.__proto__ accessors need the
             // receiver prefix and their captures.
@@ -49876,6 +50416,7 @@ impl<'m> DynVm<'m> {
         self.extra_fns.push(DynFn {
             name: format!("__export_get_{field}"),
             params: Vec::new(),
+            length: 0,
             locals: vec!["__esm_source".to_string()],
             cell_locals: Vec::new(),
             rest_index: None,
@@ -49911,6 +50452,7 @@ impl<'m> DynVm<'m> {
         self.extra_fns.push(DynFn {
             name: format!("__export_ns_{field}"),
             params: Vec::new(),
+            length: 0,
             locals: vec!["__esm_ns".to_string()],
             cell_locals: Vec::new(),
             rest_index: None,
@@ -49989,6 +50531,7 @@ impl<'m> DynVm<'m> {
         self.extra_fns.push(DynFn {
             name: format!("__export_get_{name}"),
             params: Vec::new(),
+            length: 0,
             locals: Vec::new(),
             cell_locals: Vec::new(),
             rest_index: None,
@@ -52049,6 +52592,28 @@ impl<'m> DynVm<'m> {
             // array-like.
             if direct_receiver && stack.len() > argc as usize {
                 let recv = stack[stack.len() - argc as usize - 1].clone();
+                if method == "concat" && matches!(&recv, Value::Fn(_)) {
+                    let m = self.get_method(&recv, "concat")?.unwrap_or(Value::Void);
+                    if matches!(m, Value::Fn(_)) {
+                        let mut argv = Vec::new();
+                        for _ in 0..argc {
+                            argv.push(stack.pop().ok_or("D0 stack underflow")?);
+                        }
+                        argv.reverse();
+                        let _ = stack.pop().ok_or("D0 stack underflow")?;
+                        match self.call_fn_value_this(&m, &recv, &argv) {
+                            Ok(v) => {
+                                stack.push(v);
+                                return Ok(());
+                            }
+                            Err(DynFlow::Throw(tv)) => {
+                                unwind(handlers, stack, pc, tv)?;
+                                return Ok(());
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
                 let buffer_concat =
                     method == "concat" && matches!(&recv, Value::Fn(cl) if cl.func == 0xFFFF_FFAF);
                 let keep = Self::regex_of(&recv).is_none()
@@ -55631,8 +56196,8 @@ impl<'m> DynVm<'m> {
                     }
                     if cl.func == 0xFFFF_FF0A {
                         // Batch JH: minimal ArrayBuffer holder
-                        // (byteLength-tagged Arr; DataView/typed
-                        // array views remain unsupported, recorded).
+                        // (byteLength-tagged Arr; views honor the
+                        // shared backing bytes).
                         let n = to_number_js(&argv.first().cloned().unwrap_or(Value::Num(0.0)));
                         let len = if n.is_nan() { 0.0 } else { n.trunc() };
                         if len < 0.0 || len > 16_000_000.0 {
@@ -55648,14 +56213,47 @@ impl<'m> DynVm<'m> {
                             )?;
                             continue;
                         }
-                        let mut av =
-                            anagama_interp::ArrVal::new(vec![Value::Num(0.0); len as usize]);
-                        av.set_prop("__anagama_arraybuffer", Value::Bool(true));
-                        av.set_prop("byteLength", Value::Num(len));
-                        let holder = Value::Arr(Rc::new(RefCell::new(av)));
-                        // Batch NT: link ArrayBuffer.prototype.
-                        let proto = self.ensure_proto(cl);
-                        self.set_proto_link(&holder, proto);
+                        let mut max_len = len;
+                        let mut resizable = false;
+                        if let Some(opts) = argv.get(1)
+                            && Self::is_object_value(opts)
+                        {
+                            let mv = match self
+                                .async_source_get(opts, &Value::Str("maxByteLength".to_string()))
+                            {
+                                Ok(v) => v,
+                                Err(DynFlow::Throw(tv)) => {
+                                    unwind(&mut handlers, &mut stack, &mut pc, tv)?;
+                                    continue;
+                                }
+                                Err(e) => return Err(e),
+                            };
+                            if !matches!(mv, Value::Void) {
+                                let m = self.to_number_vm(&mv)?;
+                                let m = if m.is_nan() { 0.0 } else { m.trunc() };
+                                if m < 0.0 || m > 9_007_199_254_740_991.0 || m < len {
+                                    unwind(
+                                        &mut handlers,
+                                        &mut stack,
+                                        &mut pc,
+                                        self.make_error(
+                                            0xFFFF_FF92,
+                                            &[Value::Str(
+                                                "Invalid array buffer length".to_string(),
+                                            )],
+                                        ),
+                                    )?;
+                                    continue;
+                                }
+                                max_len = m;
+                                resizable = true;
+                            }
+                        }
+                        let holder = self.ab_from_bytes(
+                            vec![Value::Num(0.0); len as usize],
+                            max_len as usize,
+                            resizable,
+                        );
                         stack.push(holder);
                         continue;
                     }
@@ -55983,6 +56581,7 @@ impl<'m> DynVm<'m> {
                             || cl.func == 0xFFFF_FE30
                             || cl.func == 0xFFFF_FEAF
                             || cl.func == 0xFFFF_FEB0
+                            || matches!(cl.func, 0xFFFF_FD44..=0xFFFF_FD48 | 0xFFFF_FD84..=0xFFFF_FD8F)
                             || cl.func == 0xFFFF_FE42
                             || (0xFFFF_FE43..=0xFFFF_FE44).contains(&cl.func)
                             || (0xFFFF_FE79..=0xFFFF_FE7B).contains(&cl.func)
@@ -56171,6 +56770,7 @@ impl<'m> DynVm<'m> {
                             || cl.func == 0xFFFF_FE30
                             || cl.func == 0xFFFF_FEAF
                             || cl.func == 0xFFFF_FEB0
+                            || matches!(cl.func, 0xFFFF_FD44..=0xFFFF_FD48 | 0xFFFF_FD84..=0xFFFF_FD8F)
                             || cl.func == 0xFFFF_FE42
                             || (0xFFFF_FE43..=0xFFFF_FE44).contains(&cl.func)
                             || (0xFFFF_FE79..=0xFFFF_FE7B).contains(&cl.func)
@@ -58318,6 +58918,28 @@ impl<'m> DynVm<'m> {
                                 continue;
                             }
                         }
+                        let ab_prop = if Self::is_arraybuffer(&obj) {
+                            let detached = matches!(
+                                &obj,
+                                Value::Arr(a) if matches!(
+                                    a.borrow().prop("__anagama_ab_detached"),
+                                    Some(Value::Bool(true))
+                                )
+                            );
+                            match name.as_str() {
+                                "byteLength" => Some(Value::Num(Self::ab_byte_len(&obj) as f64)),
+                                "maxByteLength" => Some(Value::Num(if detached {
+                                    0.0
+                                } else {
+                                    Self::ab_max_len(&obj) as f64
+                                })),
+                                "resizable" => Some(Value::Bool(Self::ab_is_resizable(&obj))),
+                                "detached" => Some(Value::Bool(detached)),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
                         let regex_prop =
                             Self::regex_of(&obj).and_then(|(pat, flags)| match name.as_str() {
                                 "source" => Some(Value::Str(inspect_regex_source(&pat))),
@@ -58332,7 +58954,9 @@ impl<'m> DynVm<'m> {
                                 "unicodeSets" => Some(Value::Bool(flags.contains('v'))),
                                 _ => None,
                             });
-                        let v = if let Some(rv) = regex_prop {
+                        let v = if let Some(rv) = ab_prop {
+                            rv
+                        } else if let Some(rv) = regex_prop {
                             rv
                         } else if let Value::Arr(a) = &obj {
                             match a.borrow().prop(&name) {
@@ -63329,6 +63953,7 @@ console.log(r.w);
             functions: vec![DynFn {
                 name: "main".into(),
                 params: vec![],
+                length: 0,
                 locals: vec![],
                 cell_locals: vec![],
                 rest_index: None,
@@ -63363,6 +63988,7 @@ console.log(r.w);
             functions: vec![DynFn {
                 name: "main".into(),
                 params: vec!["x".into()],
+                length: 1,
                 locals: vec!["x".into()],
                 cell_locals: vec![],
                 rest_index: None,
@@ -63402,6 +64028,7 @@ console.log(r.w);
             functions: vec![DynFn {
                 name: "main".into(),
                 params: vec!["x".into()],
+                length: 1,
                 locals: vec!["x".into()],
                 cell_locals: vec![],
                 rest_index: None,

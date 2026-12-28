@@ -2824,6 +2824,309 @@ console.log('foo'.match(/(o)/g).join(','), 'foo'.search(/o/));
 const sticky = /a/y; sticky.lastIndex = 0; console.log(sticky.test('a'), sticky.lastIndex, sticky.test('a'));
 "#,
     ),
+    (
+        "d0-edge-regexp-proto-accessors-compile",
+        r#"const p = RegExp.prototype;
+console.log(Reflect.ownKeys(p).map(k => typeof k === 'symbol' ? 'sym' : k).join(','));
+for (const k of ['dotAll','flags','global','hasIndices','ignoreCase','multiline','source','sticky','unicode','unicodeSets']) {
+  const d = Object.getOwnPropertyDescriptor(p, k);
+  console.log(k, typeof d.get, d.get.name, d.get.length, d.set, d.enumerable, d.configurable);
+}
+const show = (l, f) => { try { console.log(l, JSON.stringify(f())); } catch (e) { console.log(l, e.name); } };
+const srcGet = Object.getOwnPropertyDescriptor(p, 'source').get;
+const globGet = Object.getOwnPropertyDescriptor(p, 'global').get;
+const flagsGet = Object.getOwnPropertyDescriptor(p, 'flags').get;
+console.log(srcGet.call(p), globGet.call(p), JSON.stringify(flagsGet.call(p)));
+console.log(srcGet.call(/a\/b/g), globGet.call(/a/g), flagsGet.call(/ab/gim));
+show('src-obj', () => srcGet.call({}));
+show('glob-obj', () => globGet.call({}));
+show('src-null', () => srcGet.call(null));
+console.log(JSON.stringify(flagsGet.call({})));
+const r = /a/g; r.lastIndex = 2;
+console.log(r.compile('b', 'i') === r, r.source, r.flags, r.lastIndex, r.test('B'));
+const r2 = /a/; r2.compile(/c/g); console.log(r2.source, r2.flags);
+const r3 = /a/;
+show('badpat', () => { r3.compile('['); });
+show('badflag', () => { r3.compile('b', 'gg'); });
+console.log([r3.source, r3.flags].join('|'));
+show('recv', () => RegExp.prototype.compile.call({}, 'a'));
+const dc = Object.getOwnPropertyDescriptor(p, 'compile');
+console.log(dc.writable, dc.enumerable, dc.configurable, dc.value.name, dc.value.length);
+const re = /a/g;
+console.log(Reflect.ownKeys(re).map(String).join(','), Object.prototype.hasOwnProperty.call(re, '0'), Object.prototype.hasOwnProperty.call(re, 'length'));
+const ld = Object.getOwnPropertyDescriptor(re, 'lastIndex');
+console.log(ld.writable, ld.enumerable, ld.configurable, ld.value);
+"#,
+    ),
+    (
+        "d0-edge-arraybuffer-resizable",
+        r#"const show = (l, f) => { try { console.log(l, JSON.stringify(f())); } catch (e) { console.log(l, e.name); } };
+const b = new ArrayBuffer(8, { maxByteLength: 16 });
+console.log(b.byteLength, b.maxByteLength, b.resizable, b.detached, typeof b.resize, typeof b.transfer, typeof b.transferToFixedLength);
+b.resize(4); console.log(b.byteLength, b.maxByteLength, b.resizable);
+b.resize(12); console.log(b.byteLength);
+const b2 = b.transfer();
+console.log(b.byteLength, b.detached, b.resizable, b.maxByteLength, b2.byteLength, b2.resizable, b2.maxByteLength);
+const b3 = new ArrayBuffer(8, { maxByteLength: 16 });
+const b4 = b3.transferToFixedLength();
+console.log(b3.byteLength, b3.detached, b4.byteLength, b4.resizable, b4.maxByteLength);
+const b5 = new ArrayBuffer(4);
+console.log(b5.resizable, b5.maxByteLength, b5.detached);
+show('maxlt', () => new ArrayBuffer(8, { maxByteLength: 4 }));
+show('resizefixed', () => new ArrayBuffer(4).resize(8));
+show('resizebig', () => new ArrayBuffer(4, { maxByteLength: 8 }).resize(9));
+show('neg', () => new ArrayBuffer(-1));
+console.log(Reflect.ownKeys(ArrayBuffer.prototype).map(k => typeof k === 'symbol' ? 'sym' : k).join(','));
+const d = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'resizable');
+console.log(typeof d.get, d.get.name, d.get.length, d.enumerable, d.configurable);
+show('getterproto', () => d.get.call({}));
+const t = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'transfer');
+console.log(t.value.name, t.value.length, t.writable, t.enumerable, t.configurable);
+const bl = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength').get;
+console.log(bl.call(new ArrayBuffer(6)), bl.call(b4));
+const ab = new ArrayBuffer(4);
+console.log(Reflect.ownKeys(ab).length, Object.getOwnPropertyNames(ab).length, Object.prototype.hasOwnProperty.call(ab, 'byteLength'), Object.getOwnPropertyDescriptor(ab, 'byteLength'));
+"#,
+    ),
+    (
+        "d0-edge-iterator-concat",
+        r#"console.log(typeof Iterator.concat, Iterator.concat.name, Iterator.concat.length);
+const d = Object.getOwnPropertyDescriptor(Iterator, 'concat');
+console.log(d.writable, d.enumerable, d.configurable);
+console.log([...Iterator.concat([1,2],[3],new Set([4]))].join(','));
+console.log([...Iterator.concat([1],['a','b'])].join(','));
+const it = Iterator.concat([1,2],[3]);
+console.log(it[Symbol.toStringTag], Object.prototype.toString.call(it));
+console.log(JSON.stringify(it.next()), JSON.stringify(it.next()), JSON.stringify(it.next()), JSON.stringify(it.next()));
+const show = (l, f) => { try { console.log(l, JSON.stringify(f())); } catch (e) { console.log(l, e.name); } };
+show('prim', () => Iterator.concat([1], 5));
+show('obj', () => Iterator.concat({}));
+console.log(Reflect.ownKeys(Iterator).map(k => typeof k === 'symbol' ? 'sym' : k).join(','));
+const log = [];
+const src = { [Symbol.iterator]() { log.push('iter'); return [7,8].values(); } };
+const c = Iterator.concat([0], src);
+log.push('created');
+c.next(); log.push('after1');
+c.next(); c.next(); c.next(); log.push('afterdone');
+console.log(log.join(','));
+const rlog = [];
+const it2 = Iterator.concat({ [Symbol.iterator]() { let i = 0; return { next() { return { value: i++, done: false }; }, return() { rlog.push('return'); return { done: true }; } }; } });
+console.log(it2.next().value);
+console.log(JSON.stringify(it2.return()));
+console.log(rlog.join(','));
+"#,
+    ),
+    (
+        "d0-edge-function-length-defaults-rest",
+        r#"function f(a, b = 1, c) {}
+function g(a, ...r) {}
+function h(a, b, c) {}
+const bnd = h.bind(null, 1, 2);
+console.log(f.length, g.length, h.length, bnd.length, ((a, b = 2) => {}).length, ((...x) => {}).length, (function(){}).length, bnd.bind(null, 1, 2, 3).length);
+console.log((function(a, b=1, c) {}).length);
+console.log((function(a, {b}, c = 1, ...d) {}).length);
+const obj = { m(a, b = 2) {}, get p() { return 1; }, set p(v) {} };
+console.log(obj.m.length, Object.getOwnPropertyDescriptor(obj, 'p').get.length, Object.getOwnPropertyDescriptor(obj, 'p').set.length);
+class C { constructor(a, b = 1) {} static s(a, ...b) {} m(a, b) {} }
+console.log(C.length, C.s.length, C.prototype.m.length);
+console.log(Function.prototype.bind.call(function(a,b,c){}, null, 1).length);
+console.log((function(a,b,c=1){return a}).length, (function(a,b=1,c){return a}).length, (function(a=1,...rest){}).length);
+console.log((async function(a, b=1){}).length, (async function*(a, b){}).length, (function*(a, b=1){}).length);
+console.log((function({a}, [b]) {}).length, (function({a = 1}, b) {}).length);
+const arrow = (x, y = 1) => x + y; console.log(arrow.length, arrow.name);
+const dl = Object.getOwnPropertyDescriptor(f, 'length');
+console.log(dl.writable, dl.enumerable, dl.configurable, dl.value);
+"#,
+    ),
+    (
+        "d0-edge-typedarray-own-keys-symbols",
+        r#"const u = new Uint8Array([1,2,3]);
+u[Symbol.for('x')] = 1;
+console.log(Reflect.ownKeys(u).map(k => typeof k === 'symbol' ? 'sym' : k).join(','));
+console.log(Object.keys(u).join(','), Object.getOwnPropertyNames(u).join(','));
+console.log(Object.prototype.hasOwnProperty.call(u, 'length'), 'length' in u, u.length, Object.getOwnPropertyDescriptor(u, 'length'));
+const d0 = Object.getOwnPropertyDescriptor(u, '0');
+console.log(d0.writable, d0.enumerable, d0.configurable, d0.value);
+console.log(Object.prototype.hasOwnProperty.call(u, '5'), Object.getOwnPropertyDescriptor(u, '5'));
+const ab = new ArrayBuffer(4);
+console.log(Reflect.ownKeys(ab).length, Object.getOwnPropertyNames(ab).length, Object.prototype.hasOwnProperty.call(ab, 'byteLength'), Object.getOwnPropertyDescriptor(ab, 'byteLength'));
+const re = /a/g;
+console.log(Reflect.ownKeys(re).length, Reflect.ownKeys(re).map(String).join(','), Object.prototype.hasOwnProperty.call(re, '0'), Object.prototype.hasOwnProperty.call(re, 'length'));
+const ld = Object.getOwnPropertyDescriptor(re, 'lastIndex');
+console.log(ld.writable, ld.enumerable, ld.configurable);
+const K = Uint8Array;
+const a = new K(2);
+console.log(K.name, K.BYTES_PER_ELEMENT, K.length, a.length, a.byteLength, a.byteOffset, a.buffer.byteLength, a.BYTES_PER_ELEMENT);
+const f = new Float16Array([1.5, 65504, 1e5, -0]);
+console.log(f.length, f[0], f[1], f[2], Object.is(f[3], -0));
+"#,
+    ),
+    (
+        "d0-edge-error-own-descriptors",
+        r#"const e = new Error('m', { cause: 5 });
+const md = Object.getOwnPropertyDescriptor(e, 'message');
+console.log(md.enumerable, md.writable, md.configurable, md.value);
+const cd = Object.getOwnPropertyDescriptor(e, 'cause');
+console.log(cd.enumerable, cd.writable, cd.configurable, cd.value);
+console.log(Object.keys(e).length, Object.getOwnPropertyNames(e).sort().join(','));
+console.log(Error.isError(e), Error.isError({ name: 'Error' }), Error.isError(new Proxy(new Error('z'), {})));
+const ae = new AggregateError([new Error('a')], 'all', { cause: 1 });
+console.log(ae.name, ae.message, ae.errors.length, ae.cause, ae instanceof Error);
+class MyErr extends Error { constructor(m) { super(m); this.name = 'MyErr'; } }
+const me = new MyErr('z');
+console.log(me instanceof MyErr, me instanceof Error, me.message, me.name, String(me));
+const e2 = new Error('x'); console.log(Object.prototype.hasOwnProperty.call(e2, 'cause'), Object.prototype.hasOwnProperty.call(new Error('x', { cause: undefined }), 'cause'));
+console.log(new TypeError('t') instanceof Error, new RangeError('r') instanceof TypeError, Error.prototype.name, Error.prototype.message.length);
+"#,
+    ),
+    (
+        "d0-edge-array-more-corners",
+        r#"console.log(Array.prototype[Symbol.unscopables].findLast, Array.prototype[Symbol.unscopables].toSpliced);
+const ud = Object.getOwnPropertyDescriptor(Array.prototype, Symbol.unscopables);
+console.log(ud.enumerable, ud.writable, ud.configurable, Object.getPrototypeOf(Array.prototype[Symbol.unscopables]));
+try { [1,2].with(5, 0); } catch (e) { console.log(e.name); }
+const holes = [1,,3];
+holes.forEach((x,i)=>console.log('fe',i,x));
+console.log(holes.map(x=>x).length, holes.length, 1 in holes, Object.keys(holes).join(','), JSON.stringify(holes));
+console.log([1,2,3].reduceRight((a,b)=>a+'-'+b));
+console.log(Array.prototype.copyWithin.length, Array.prototype.toSorted.length, Array.prototype.toReversed.length, Array.prototype.with.length, Array.prototype.toSpliced.length, Array.prototype.findLast.length);
+console.log([1,2,3].with(-1, 7).join(','), [1,2,3].toSpliced(-2, 1, 9).join(','), [1,2,3].at(-2), [3,1,2].toSorted().join(','));
+console.log([1,[2,[3]]].flat(2).join(','), [1,2].flatMap(x=>[x,x*2]).join(','));
+console.log(Array.of(7).join(','), Array.from({length:3}, (_,i)=>i).join(','));
+console.log([NaN].includes(NaN), [NaN].indexOf(NaN));
+const s=[1,2,3]; s.splice(1,1,8,9); console.log(s.join(','));
+console.log([1,2,3].findLast(x=>x<3), [1,2,3].findLastIndex(x=>x>1), [1,2,3].entries().next().value.join(':'));
+console.log(Object.keys(Array.prototype[Symbol.unscopables]).join(','));
+"#,
+    ),
+    (
+        "d0-edge-json-object-more",
+        r#"const o = { a: 1, b: [2, 3], c: { d: 'x' } };
+console.log(JSON.stringify(o), JSON.stringify(o, null, 2));
+console.log(JSON.stringify(o, ['a', 'c']), JSON.stringify(o, (k, v) => typeof v === 'number' ? v * 2 : v));
+console.log(JSON.parse('{"a":1}', (k, v) => v), JSON.parse('{"a":1,"b":2}', (k, v, ctx) => k === 'a' ? v : v * 2));
+console.log(JSON.stringify({ toJSON() { return { x: 1 }; } }), JSON.stringify(undefined), JSON.stringify('a\n'));
+console.log(JSON.stringify([1, undefined, function(){}, Symbol('x')]));
+console.log(JSON.stringify(-0), JSON.stringify(NaN), JSON.stringify(Infinity));
+console.log(JSON.rawJSON('123').rawJSON, JSON.stringify({ x: JSON.rawJSON('123') }), JSON.isRawJSON(JSON.rawJSON('1')));
+try { JSON.parse('{bad}'); } catch (e) { console.log(e.name); }
+console.log(Object.hasOwn({ a: 1 }, 'a'), Object.hasOwn({}, 'toString'), Object.hasOwn([1], '0'));
+console.log(Object.getOwnPropertyDescriptors({ a: 1 }).a.enumerable);
+console.log(JSON.stringify(Object.fromEntries([['a', 1], ['b', 2]])));
+console.log(Object.entries({ b: 1, a: 2 }).flat().join(','));
+console.log(Object.values({ b: 1, a: 2 }).join(','));
+const frozen = Object.freeze({ a: 1 });
+console.log(Object.isFrozen(frozen), Object.isSealed(frozen), Object.isExtensible(frozen));
+const { a, ...rest } = { a: 1, b: 2, c: 3 };
+console.log(a, rest.b, rest.c);
+const sym = Symbol('k');
+const withSym = { [sym]: 1, x: 2 };
+console.log(JSON.stringify(Object.keys(withSym)), Object.getOwnPropertySymbols(withSym).length);
+console.log(JSON.stringify([1, { a: [2] }], null, 1));
+"#,
+    ),
+    (
+        "d0-edge-date-more-corners",
+        r#"const d = new Date(Date.UTC(2024, 0, 31, 23, 59, 58, 123));
+console.log(d.getTime(), d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), d.getUTCHours(), d.getUTCMinutes(), d.getUTCSeconds(), d.getUTCMilliseconds());
+console.log(d.getUTCDay(), d.toISOString(), d.toJSON(), d.valueOf());
+console.log(new Date('2024-01-31').toISOString(), Date.parse('2024-01-31T23:59:58.123Z'));
+console.log(new Date('2024-01-31T23:59:58+02:00').toISOString());
+console.log(Date.UTC(2024, 0, 31, 25, 0, 0), new Date(Date.UTC(2024, 12, 1)).toISOString());
+console.log(String(new Date(NaN)), new Date(NaN).getTime(), JSON.stringify(new Date(NaN)));
+console.log(new Date(Date.UTC(275760, 8, 13)).toISOString(), new Date(8.64e15 + 1).getTime());
+console.log(Date.parse('+010000-01-01T00:00:00.000Z'), Date.parse('-000001-01-01T00:00:00.000Z'));
+console.log(new Date(Date.UTC(2024, 1, 29)).toISOString(), new Date(Date.UTC(2024, 1, 30)).toISOString());
+console.log(Date.now() > 0, new Date(0).getTime(), Object.prototype.toString.call(new Date(0)));
+console.log(new Date(2024, 0, 1).getFullYear(), new Date(2024, 0, 1).getHours());
+"#,
+    ),
+    (
+        "d0-edge-generator-async-more",
+        r#"function* g() { yield 1; yield 2; return 3; }
+console.log([...g()].join(','));
+const it = g(); console.log(it.next().value, it.next().value, JSON.stringify(it.next()));
+function* h() { const x = yield* [4,5]; return x + 1; }
+const hi = h(); console.log(hi.next().value, hi.next().value, JSON.stringify(hi.next(10)));
+function* fin() { try { yield 1; yield 2; } finally { console.log('finally'); } }
+const fi = fin(); console.log(fi.next().value); console.log(JSON.stringify(fi.return(9)));
+function* thr() { try { yield 1; } catch (e) { console.log('caught', e); } }
+const ti = thr(); ti.next(); ti.throw('boom');
+const gen = g(); console.log([...gen].length, gen[Symbol.iterator]() === gen, Object.prototype.toString.call(gen));
+(async () => {
+  const results = await Promise.all([1, Promise.resolve(2)]);
+  console.log('all', results.join(','));
+  const settled = await Promise.allSettled([Promise.resolve(1), Promise.reject(new Error('no'))]);
+  console.log('settled', settled.map(s=>s.status).join(','));
+  const race = await Promise.race([Promise.resolve('a'), new Promise(()=>{})]);
+  console.log('race', race);
+  const any = await Promise.any([Promise.reject(1), Promise.resolve(2)]);
+  console.log('any', any);
+  const seq = [];
+  for await (const x of [Promise.resolve(1), 2]) seq.push(x);
+  console.log('fa', seq.join(','));
+  const ag = async function*() { yield 1; yield await Promise.resolve(2); };
+  const out = [];
+  for await (const x of ag()) out.push(x);
+  console.log('ag', out.join(','));
+})();
+console.log('sync');
+"#,
+    ),
+    (
+        "d0-edge-regexp-more-corners",
+        r#"const m = /(?<year>\d{4})-(?<month>\d{2})/d.exec('2024-12');
+console.log(m[0], m.index, m.input, m.groups.year, m.groups.month, m.indices[0].join(':'), m.indices.groups.year.join(':'));
+console.log(/(?<=a)b/.test('ab'), /(?<!a)b/.test('cb'));
+console.log(/\p{Script=Greek}/u.test('α'), /\p{L}/u.test('a'));
+console.log(/a/gi.flags, /a/gi.source, new RegExp('a/b').source, new RegExp('').source);
+console.log(/^a$/m.test('x\na'), /a.b/s.test('a\nb'));
+console.log(/a/y.exec('ba'), (() => { const r = /a/y; r.lastIndex = 1; return r.exec('ba'); })());
+console.log('a1b2'.replace(/\d/g, d => '[' + d + ']'));
+console.log('a1b2'.match(/\d/g).join(','));
+console.log([...'a1b2'.matchAll(/(?<d>\d)/g)].map(x=>x.groups.d).join(','));
+const r = /a/g; console.log(r.test('a'), r.lastIndex, r.test('a'), r.lastIndex);
+console.log(/[\q{ab|c}&&\q{ab|d}]/v.test('ab'), RegExp.escape('a+b'));
+console.log(/a/.exec('ba').index, RegExp.prototype.exec.call(/a/, 'ba')[0]);
+console.log(/(a)|(b)/.exec('b')[1]);
+console.log(new RegExp('(?<x>a)').exec('a').groups.x);
+console.log('aaa'.split(/a/).length, 'a1b2'.split(/(\d)/).join('|'));
+console.log(/a/.toString(), /a/gi.toString());
+"#,
+    ),
+    (
+        "d0-edge-proxy-class-more",
+        r#"const log = [];
+const p = new Proxy({ a: 1, b: 2 }, {
+  get(t, k, r) { log.push('get:' + String(k)); return Reflect.get(t, k, r); },
+  set(t, k, v, r) { log.push('set:' + String(k) + '=' + v); return Reflect.set(t, k, v, r); },
+  has(t, k) { log.push('has:' + String(k)); return Reflect.has(t, k); },
+  ownKeys(t) { log.push('keys'); return Reflect.ownKeys(t); },
+  getOwnPropertyDescriptor(t, k) { log.push('desc:' + String(k)); return Reflect.getOwnPropertyDescriptor(t, k); },
+  deleteProperty(t, k) { log.push('del:' + String(k)); return Reflect.deleteProperty(t, k); },
+});
+console.log(p.a); p.c = 3; console.log('a' in p, Object.keys(p).join(','), delete p.a, p.a);
+console.log(log.join('|'));
+const f = new Proxy(function(x, y) { return x + y; }, { apply(t, thisArg, args) { return t(...args) * 2; }, construct(t, args, nt) { return { made: args[0] }; } });
+console.log(f(2, 3), new f(9).made, f.name, f.length, typeof f);
+const { proxy, revoke } = Proxy.revocable({ x: 1 }, {});
+console.log(proxy.x); revoke();
+try { proxy.x; } catch (e) { console.log(e.name); }
+try { Object.keys(new Proxy({}, { ownKeys() { return ['a']; } })); } catch (e) { console.log('inv', e.name); }
+console.log(new Proxy([1,2], {}).length, Array.isArray(new Proxy([], {})));
+class A { static s = 1; x = 2; #p = 3; constructor(y) { this.y = y; } getP() { return this.#p; } static m() { return 'sm'; } }
+class B extends A { constructor(y) { super(y); this.z = 4; } getP() { return super.getP() + 1; } }
+const b = new B(7);
+console.log(b.x, b.y, b.z, b.getP(), A.s, A.m(), b instanceof A, Object.getPrototypeOf(B) === A);
+function Old() {}
+class New extends Old {}
+console.log(Object.getPrototypeOf(New) === Old);
+class D { static #priv = 5; static getPriv() { return D.#priv; } }
+console.log(D.getPriv());
+class E { static { this.v = 9; } }
+console.log(E.v);
+"#,
+    ),
 ];
 
 const D0_CASES: &[(&str, &str)] = &[

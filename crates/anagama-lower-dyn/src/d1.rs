@@ -26361,6 +26361,7 @@ f();
         let f = crate::DynFn {
             name: "f".into(),
             params: vec![],
+            length: 0,
             locals: vec![],
             cell_locals: vec![],
             rest_index: None,
@@ -26409,6 +26410,7 @@ f();
         let tmpl = crate::DynFn {
             name: "tmpl".into(),
             params: vec![],
+            length: 0,
             locals: vec!["x".into()],
             cell_locals: vec![],
             rest_index: None,
@@ -26427,6 +26429,7 @@ f();
         let main = crate::DynFn {
             name: "main".into(),
             params: vec![],
+            length: 0,
             locals: vec![],
             cell_locals: vec![],
             rest_index: None,
@@ -26543,6 +26546,7 @@ two(true); two(false); field(true); field(false); causesub();
         let tmpl = crate::DynFn {
             name: "tmpl".into(),
             params: vec![],
+            length: 0,
             locals: vec!["x".into()],
             cell_locals: vec![],
             rest_index: None,
@@ -26561,6 +26565,7 @@ two(true); two(false); field(true); field(false); causesub();
         let main = crate::DynFn {
             name: "main".into(),
             params: vec![],
+            length: 0,
             locals: vec![],
             cell_locals: vec![],
             rest_index: None,
@@ -26616,6 +26621,7 @@ two(true); two(false); field(true); field(false); causesub();
         let tmpl = crate::DynFn {
             name: "tmpl".into(),
             params: vec![],
+            length: 0,
             locals: vec!["x".into()],
             cell_locals: vec![],
             rest_index: None,
@@ -26634,6 +26640,7 @@ two(true); two(false); field(true); field(false); causesub();
         let main = crate::DynFn {
             name: "main".into(),
             params: vec![],
+            length: 0,
             locals: vec![],
             cell_locals: vec![],
             rest_index: None,
