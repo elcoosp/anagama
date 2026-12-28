@@ -13778,7 +13778,7 @@ impl<'m> DynVm<'m> {
     ) -> Result<Option<String>, DynFlow> {
         // Batch NK: real cycle detection via ancestors (below);
         // this is only a recursion fuel bound.
-        if depth > 10_000 {
+        if depth > 512 {
             return Err(DynFlow::Throw(self.make_error(
                 0xFFFF_FF92,
                 &[Value::Str("Maximum call stack size exceeded".to_string())],
@@ -68903,6 +68903,497 @@ f(1); f(false);
                 "TypeError",
                 "TypeError",
             ]
+        );
+    }
+
+    fn sim_host(files: &[(String, String)], links: &[(String, String)]) -> anagama_host::SimHost {
+        let mut h = anagama_host::SimHost::new(0);
+        for (path, content) in files {
+            h = h.with_file(path, content);
+        }
+        for (path, target) in links {
+            h = h.with_link(path, target);
+        }
+        h
+    }
+
+    fn run_d0_d1_with_host(
+        src: &str,
+        files: &[(String, String)],
+        links: &[(String, String)],
+        label: &str,
+    ) -> (Option<Vec<String>>, Option<Vec<String>>) {
+        let outcome = anagama_syntax::parse_source(src);
+        let hard = parse_hard_errors(&outcome);
+        assert!(
+            hard.is_empty(),
+            "{label}: generated program failed parse: {hard:?}\n{src}"
+        );
+        let d0 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            match lower_dyn(&outcome.module) {
+                Ok(m) => {
+                    let mut vm = DynVm::new(&m)
+                        .with_host(Box::new(sim_host(files, links)))
+                        .with_base_dir(std::path::PathBuf::from("/modtest"));
+                    let _ = vm.call("main", &[]);
+                    Some(vm.output)
+                }
+                Err(_) => None,
+            }
+        }));
+        let d0 = d0.unwrap_or_else(|_| panic!("{label}: D0 panicked\n{src}"));
+        let d1 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if let Ok(m) = lower_dyn(&outcome.module)
+                && let Ok(lir) = crate::d1::lower_dyn_to_lir(&m)
+            {
+                anagama_lir::validate(&lir)
+                    .unwrap_or_else(|e| panic!("{label}: D1 emitted invalid LIR: {e:?}"));
+                let mut vm = anagama_lir::RefVm::new(&lir)
+                    .with_host(Box::new(sim_host(files, links)))
+                    .with_step_limit(4000);
+                let _ = vm.call("main", &[]);
+                Some(vm.output)
+            } else {
+                None
+            }
+        }));
+        let d1 = d1.unwrap_or_else(|_| panic!("{label}: D1 panicked\n{src}"));
+        (d0, d1)
+    }
+
+    fn parity_d0_d1(src: &str, label: &str) {
+        let outcome = anagama_syntax::parse_source(src);
+        let hard = parse_hard_errors(&outcome);
+        assert!(
+            hard.is_empty(),
+            "{label}: generated program failed parse: {hard:?}\n{src}"
+        );
+        let Ok(m) = lower_dyn(&outcome.module) else {
+            return;
+        };
+        let mut d0 = DynVm::new(&m);
+        let _ = d0.call("main", &[]);
+        let Ok(lir) = crate::d1::lower_dyn_to_lir(&m) else {
+            return;
+        };
+        anagama_lir::validate(&lir)
+            .unwrap_or_else(|e| panic!("{label}: D1 emitted invalid LIR: {e:?}"));
+        let mut d1 = anagama_lir::RefVm::new(&lir).with_step_limit(4000);
+        let _ = d1.call("main", &[]);
+        assert_eq!(
+            d0.output, d1.output,
+            "{label}: D0/D1 output mismatch\n{src}\nD0={:?}\nD1={:?}",
+            d0.output, d1.output
+        );
+    }
+
+    fn gen_json_value(rng: &mut FuzzRng, depth: u32) -> String {
+        if depth == 0 {
+            const ATOMS: &[&str] = &[
+                "1",
+                "-0",
+                "1.5",
+                "1e21",
+                "NaN",
+                "Infinity",
+                "true",
+                "null",
+                "undefined",
+                "\"a\"",
+                "\"\"",
+                "\"\\uD83D\\uDCA5\"",
+                "\"line\\nbreak\"",
+                "10n",
+                "[1, 2]",
+                "{a: 1}",
+            ];
+            return ATOMS[rng.below(ATOMS.len() as u32) as usize].to_string();
+        }
+        let a = gen_json_value(rng, depth - 1);
+        let b = gen_json_value(rng, depth - 1);
+        match rng.below(10) {
+            0 => format!("[{a}, {b}]"),
+            1 => format!("({{a: {a}, b: {b}}})"),
+            2 => format!("({{a: {a}, b: {b}, c: 0}})"),
+            3 => format!("({{toJSON() {{ return {a}; }}}})"),
+            4 => format!("({{get a() {{ return {a}; }}, b: {b}}})"),
+            5 => format!(
+                "Object.defineProperty({{}}, \"a\", {{value: {a}, enumerable: true, configurable: true}})"
+            ),
+            6 => format!(
+                "new Proxy({{a: {a}}}, {{ get(t, k) {{ return k === \"b\" ? {b} : t[k]; }}, ownKeys(t) {{ return [\"a\", \"b\"]; }}, getOwnPropertyDescriptor(t, k) {{ return {{value: 1, enumerable: true, configurable: true}}; }} }})"
+            ),
+            7 => format!("[1, {a}, {b}, undefined, function() {{}}]"),
+            8 => format!("Object.assign({{a: {a}}}, {{b: {b}}})"),
+            _ => format!("({{a: {a}, b: {b}, toJSON(k) {{ return [k, {a}]; }} }})"),
+        }
+    }
+
+    fn gen_json_hook_program(rng: &mut FuzzRng) -> String {
+        const ROOTS: &[&str] = &[
+            "const root = {a: 1, b: [2, 3], c: {d: \"x\"}};",
+            "const root = [1, {a: 2, toJSON() { return 7; }}, undefined, () => 1];",
+            "const root = {a: 1, get b() { return 2; }, toJSON() { return {a: 9}; }};",
+            "const cyc = {a: 1}; cyc.self = cyc; const root = cyc;",
+            "const root = 10n;",
+            "const root = new Proxy({a: 1}, { ownKeys() { return [\"a\"]; }, getOwnPropertyDescriptor() { return {value: 1, enumerable: true, configurable: true}; } });",
+            "const root = Object.defineProperty({}, \"a\", {get(){ return 5; }, enumerable: true});",
+        ];
+        const REPLACER_BODIES: &[&str] = &[
+            "return v;",
+            "if (k === \"a\") return v + 1; return v;",
+            "if (typeof v === \"number\") return v * 2; return v;",
+            "if (k === \"b\") return undefined; return v;",
+            "return typeof v === \"object\" && v !== null ? {...v} : v;",
+            "return this[k] === v ? v : [v];",
+            "throw new Error(\"replacer\");",
+        ];
+        const REVIVER_BODIES: &[&str] = &[
+            "return v;",
+            "if (k === \"a\") return v + 1; return v;",
+            "if (typeof v === \"number\") return v * 3; return v;",
+            "if (k === \"b\") return undefined; return v;",
+            "delete this[k]; return v;",
+            "throw new Error(\"reviver\");",
+        ];
+        const SPACES: &[&str] = &[
+            "null",
+            "0",
+            "2",
+            "12",
+            "-1",
+            "true",
+            "\"ab\"",
+            "\"abcdefghijklmno\"",
+            "new Number(3)",
+            "new String(\"xy\")",
+        ];
+        let root = if rng.coin() {
+            let depth = 1 + rng.below(3);
+            format!("const root = {};", gen_json_value(rng, depth))
+        } else {
+            ROOTS[rng.below(ROOTS.len() as u32) as usize].to_string()
+        };
+        let rb = REPLACER_BODIES[rng.below(REPLACER_BODIES.len() as u32) as usize];
+        let vb = REVIVER_BODIES[rng.below(REVIVER_BODIES.len() as u32) as usize];
+        let space = SPACES[rng.below(SPACES.len() as u32) as usize];
+        let replacer = match rng.below(5) {
+            0 => "null".to_string(),
+            1 => "function replacer(k, v) { ".to_string() + rb + " }",
+            2 => "[\"a\", \"b\", \"a\", 1, \"c\"]".to_string(),
+            3 => "[]".to_string(),
+            _ => "function replacer(k, v) { ".to_string() + rb + " }",
+        };
+        let payload = format!("{root}\n");
+        let (repl, hook_defs) = if replacer.starts_with("function") {
+            ("replacer".to_string(), format!("{replacer}\n"))
+        } else {
+            (replacer.clone(), String::new())
+        };
+        let json_literal = match rng.below(4) {
+            0 => "\"{\\\"a\\\":1,\\\"b\\\":[true,null,\\\"x\\\"],\\\"c\\\":{\\\"d\\\":2}}\"",
+            1 => "\"[1,2,{\\\"a\\\":3}]\"",
+            2 => "\"{\\\"a\\\":1e999,\\\"b\\\":-0}\"",
+            _ => "\"\\\"\\uD83D\\uDCA5\\\"\"",
+        };
+        format!(
+            "{payload}{hook_defs}function reviver(k, v) {{ {vb} }}\n\
+             try {{ console.log(JSON.stringify(root, {repl}, {space})); }} catch (e) {{ console.log(\"S\", e.name); }}\n\
+             try {{ const p = JSON.parse({json_literal}, reviver); console.log(JSON.stringify(p)); }} catch (e) {{ console.log(\"P\", e.name); }}\n"
+        )
+    }
+
+    #[test]
+    fn fuzz_json_stringify_and_parse_hooks_no_panic() {
+        for seed in 0..240u64 {
+            let mut rng = FuzzRng::new(seed ^ 0x1504_0A0B);
+            let src = gen_json_hook_program(&mut rng);
+            run_d0_and_d1(&src, &format!("json hook seed {seed}"));
+        }
+    }
+
+    fn gen_async_microtask_program(rng: &mut FuzzRng) -> String {
+        let n = 1 + rng.below(4);
+        let track = "const log = []; const emit = (x) => log.push(x);\n";
+        match rng.below(9) {
+            0 => "console.log(\"s\");\nqueueMicrotask(() => console.log(\"q\"));\nPromise.resolve().then(() => console.log(\"p\"));\nPromise.resolve().then(() => console.log(\"p2\")).then(() => console.log(\"p3\"));\nconsole.log(\"e\");\n".to_string(),
+            1 => "Promise.all([1, Promise.resolve(2), { then(r) { r(3); } }]).then(v => console.log(v.join(\",\")));\nPromise.allSettled([Promise.resolve(1), Promise.reject(\"e\")]).then(v => console.log(v.map(x => x.status + \":\" + x.value + \":\" + x.reason).join(\",\")));\nPromise.race([Promise.resolve(\"a\"), new Promise(() => {})]).then(v => console.log(v));\nPromise.any([Promise.reject(1), Promise.resolve(2)]).then(v => console.log(v));\n".to_string(),
+            2 => format!(
+                "new Promise((res, rej) => {{ res({n}); }}).then(v => {{ console.log(v); return v + 1; }}).finally(() => console.log(\"f\")).then(v => console.log(v));\nnew Promise((res, rej) => {{ rej(new Error(\"r\")); }}).catch(e => console.log(e.message));\n"
+            ),
+            3 => format!(
+                "async function f() {{ {track} for (let i = 0; i < {n}; i++) {{ log.push(i); if (i % 2 === 0) await Promise.resolve(); else await 0; }} return log.join(\",\"); }}\nf().then(v => console.log(v));\n"
+            ),
+            4 => format!(
+                "Promise.resolve([1, 2, {n}]).then(async (arr) => {{ let s = 0; for (const x of arr) {{ s += await Promise.resolve(x); }} console.log(s); }});\n"
+            ),
+            5 => format!(
+                "const thenable = {{ then(resolve, reject) {{ resolve({n}); }} }};\nPromise.resolve(thenable).then(v => console.log(\"t\", v));\nqueueMicrotask(() => console.log(\"q\"));\nconsole.log(\"sync\");\n"
+            ),
+            6 => format!(
+                "async function f() {{ let s = 0; try {{ for (let i = 0; i < {n}; i++) {{ await Promise.resolve(i); s += i; if (i === 1) throw new Error(\"x\"); }} }} catch (e) {{ s += 10; }} finally {{ await 0; s += 1; }} return s; }}\nf().then(v => console.log(v));\n"
+            ),
+            7 => format!(
+                "async function f(x) {{ return await x + 1; }}\nf(Promise.resolve({n})).then(v => console.log(v));\nPromise.reject(new Error(\"caught\")).catch(e => {{ console.log(e.message); return \"r\"; }}).then(v => console.log(v));\n"
+            ),
+            _ => format!(
+                "const a = async () => {{ await Promise.resolve(); return {n}; }};\na().then(v => {{ console.log(v); queueMicrotask(() => console.log(\"q2\")); }});\nPromise.resolve().then(() => console.log(\"p\"));\nconsole.log(\"s\");\n"
+            ),
+        }
+    }
+
+    #[test]
+    fn fuzz_async_microtask_ordering_d0_d1_parity() {
+        for seed in 0..160u64 {
+            let mut rng = FuzzRng::new(seed ^ 0xA5A5_1234);
+            let src = gen_async_microtask_program(&mut rng);
+            parity_d0_d1(&src, &format!("async order seed {seed}"));
+        }
+    }
+
+    fn gen_module_graph(rng: &mut FuzzRng) -> (String, Vec<(String, String)>) {
+        let count = 2 + rng.below(3);
+        let mut names: Vec<String> = Vec::new();
+        for i in 0..count {
+            let ext = if rng.coin() { "mjs" } else { "cjs" };
+            names.push(format!("m{i}.{ext}"));
+        }
+        let mut files: Vec<(String, String)> = Vec::new();
+        for i in 0..count as usize {
+            let path = format!("/modtest/{}", names[i]);
+            let is_mjs = names[i].ends_with(".mjs");
+            let j = if count > 1 {
+                let mut j = rng.below(count);
+                if j as usize == i {
+                    j = (j + 1) % count;
+                }
+                j as usize
+            } else {
+                i
+            };
+            let dep = &names[j];
+            let content = if is_mjs {
+                let import = match rng.below(4) {
+                    0 => format!("import {{ v{j} }} from \"./{dep}\";\n"),
+                    1 => format!("import d{j} from \"./{dep}\";\n"),
+                    2 => format!("import * as ns{j} from \"./{dep}\";\n"),
+                    _ => format!("import \"./{dep}\";\n"),
+                };
+                let val = format!("({} + {})", i + 1, rng.below(5));
+                let use_dep = match rng.below(4) {
+                    0 => format!("v{j}"),
+                    1 => format!("d{j}"),
+                    2 => format!("(ns{j} && (ns{j}.v === undefined ? 0 : ns{j}.v))"),
+                    _ => "0".to_string(),
+                };
+                format!(
+                    "{import}export const v{i} = {val};\nexport default {use_dep};\nexport function f{i}() {{ return {val} + 1; }}\n"
+                )
+            } else {
+                let req = match rng.below(4) {
+                    0 => format!("const dep = require(\"./{dep}\");\n"),
+                    1 => format!(
+                        "let dep = null; try {{ dep = require(\"./{dep}\"); }} catch (e) {{ dep = {{v: 1}}; }}\n"
+                    ),
+                    2 => format!("const {{ v: depv }} = require(\"./{dep}\");\n"),
+                    _ => String::new(),
+                };
+                let dep_expr = match rng.below(3) {
+                    0 => "dep && dep.v !== undefined ? dep.v : 1".to_string(),
+                    1 => "dep && dep.default !== undefined ? dep.default : 2".to_string(),
+                    _ => "depv === undefined ? 3 : depv".to_string(),
+                };
+                format!(
+                    "{req}module.exports = {{ v: {}, c: {}, f: function () {{ return {}; }} }};\n",
+                    i + 1,
+                    rng.below(9),
+                    dep_expr
+                )
+            };
+            files.push((path, content));
+        }
+        let entry_path = &names[0];
+        let entry = match rng.below(5) {
+            0 => format!(
+                "try {{ const m = require(\"./{entry_path}\"); console.log(m.v, m.default, m.c, typeof m.f); }} catch (e) {{ console.log(\"E\", e.name); }}\n"
+            ),
+            1 => format!(
+                "import(\"./{entry_path}\").then(m => console.log(m.v, m.default)).catch(e => console.log(\"E\", e.name));\n"
+            ),
+            2 => format!(
+                "import(\"./{entry_path}\").then(m => {{ try {{ console.log(m.v, m.f && m.f()); }} catch (e) {{ console.log(\"I\", e.name); }} }}).catch(e => console.log(\"E\", e.name));\n"
+            ),
+            3 => format!(
+                "const ns = require(\"./{entry_path}\");\nconsole.log(typeof ns, Object.keys(ns).length);\n"
+            ),
+            _ => format!(
+                "require(\"./{entry_path}\");\nrequire(\"./{entry_path}\");\nconsole.log(\"done\");\n"
+            ),
+        };
+        (entry, files)
+    }
+
+    #[test]
+    fn fuzz_module_interop_graphs_no_panic() {
+        for seed in 0..180u64 {
+            let mut rng = FuzzRng::new(seed ^ 0x30D_1E57);
+            let (entry, files) = gen_module_graph(&mut rng);
+            let (_d0, _d1) =
+                run_d0_d1_with_host(&entry, &files, &[], &format!("module graph seed {seed}"));
+        }
+    }
+
+    #[test]
+    fn fuzz_module_resolution_and_package_json_no_panic() {
+        const SPECS: &[&str] = &[
+            "./m0.mjs",
+            "./m0.cjs",
+            "./missing.js",
+            "../outside.mjs",
+            "pkg",
+            "pkg/sub",
+            "#imp",
+            "",
+            ".",
+            "/modtest/m0.mjs",
+        ];
+        const PKGS: &[&str] = &[
+            "{\"type\":\"module\"}",
+            "{\"type\":\"commonjs\"}",
+            "{\"imports\":{\"#imp\":\"./m0.mjs\"}}",
+            "{\"main\":\"./m0.cjs\"}",
+            "{ not json",
+            "[]",
+            "{\"type\":7}",
+        ];
+        for seed in 0..200u64 {
+            let mut rng = FuzzRng::new(seed ^ 0x09E2_05E7);
+            let spec = SPECS[rng.below(SPECS.len() as u32) as usize];
+            let pkg = PKGS[rng.below(PKGS.len() as u32) as usize];
+            let mut files = vec![
+                (
+                    "/modtest/m0.mjs".to_string(),
+                    "export const v = 1; export default 2;\n".to_string(),
+                ),
+                (
+                    "/modtest/m0.cjs".to_string(),
+                    "module.exports = { v: 3 };\n".to_string(),
+                ),
+                ("/modtest/package.json".to_string(), pkg.to_string()),
+            ];
+            if rng.coin() {
+                files.push((
+                    "/modtest/node_modules/pkg/package.json".to_string(),
+                    pkg.to_string(),
+                ));
+                files.push((
+                    "/modtest/node_modules/pkg/index.js".to_string(),
+                    "module.exports = { v: 4 };\n".to_string(),
+                ));
+                files.push((
+                    "/modtest/node_modules/pkg/sub.js".to_string(),
+                    "exports.v = 5;\n".to_string(),
+                ));
+            }
+            let src = match rng.below(3) {
+                0 => format!(
+                    "try {{ const m = require({spec:?}); console.log(typeof m, m && m.v); }} catch (e) {{ console.log(\"E\", e.name); }}\n"
+                ),
+                1 => format!(
+                    "import({spec:?}).then(m => console.log(typeof m, m && (m.v ?? m.default))).catch(e => console.log(\"E\", e.name));\n"
+                ),
+                _ => format!(
+                    "try {{ console.log(require.resolve ? \"r\" : \"n\"); }} catch (e) {{ console.log(\"E\"); }}\nrequire({spec:?});\n"
+                ),
+            };
+            let _ = run_d0_d1_with_host(&src, &files, &[], &format!("resolution seed {seed}"));
+        }
+    }
+
+    fn gen_feature_program(rng: &mut FuzzRng) -> String {
+        let a = 1 + rng.below(9);
+        let b = 1 + rng.below(9);
+        match rng.below(12) {
+            0 => format!(
+                "const o = {{a: {a}, b: {b}, c: {{d: 3}}}};\nconst {{a, b: bb = 5, ...rest}} = o;\nconst [x, , y = 7, ...zs] = [10, 20, 30, 40];\nconsole.log(a, bb, Object.keys(rest).length, x, y, zs.length);\n"
+            ),
+            1 => format!(
+                "class A {{ constructor(x) {{ this.x = x; }} get y() {{ return this.x + 1; }} static s() {{ return {a}; }} m(z) {{ return this.y + z; }} }}\nclass B extends A {{ constructor() {{ super({b}); }} m(z) {{ return super.m(z) * 2; }} }}\nconst b = new B();\nconsole.log(b.x, b.y, A.s(), b.m(4), b instanceof A, b instanceof B);\n"
+            ),
+            2 => format!(
+                "const o = {{a: {{b: {a}}}}}; const n = null;\nconsole.log(o?.a?.b, n?.a?.b, o.a?.c ?? {b}, 0 ?? 9, false ?? 7);\n"
+            ),
+            3 => format!(
+                "let s = 0;\nfor (let i = 0; i < {a}; i++) {{\n  switch (i % 3) {{\n    case 0: s += 1; break;\n    case 1: s += 2;\n    default: s += 3;\n  }}\n}}\nconsole.log(s);\n"
+            ),
+            4 => format!(
+                "const a = [1, 2, {a}]; const o = {{x: {b}}};\nconsole.log(`${{a.length}}-${{o.x}}`, [...a, 3].join(\",\"), JSON.stringify({{...o, y: 2}}), Math.max(...[1, 2, 3]));\n"
+            ),
+            5 => format!(
+                "function f(n) {{ try {{ if (n % 2) throw n; return n + {a}; }} catch (e) {{ return e + {b}; }} finally {{ console.log(\"f\", n); }} }}\nconsole.log(f(1), f(2));\n"
+            ),
+            6 => format!(
+                "const f = (a, b = {b}, ...r) => a + b + r.length;\nfunction g({{x = {a}}} = {{}}) {{ return x; }}\nconsole.log(f(1), f(1, 2, 3, 4), g(), g({{x: 5}}));\n"
+            ),
+            7 => format!(
+                "const k = \"z\"; const o = {{ [k]: {a}, a: {b} }};\nconsole.log(\"z\" in o, delete o.a, (\"a\" in o), Object.keys(o).join(\",\"));\n"
+            ),
+            8 => format!(
+                "let s = 0; for (const x of [1, 2, {a}]) s += x;\nfor (const k in {{a: 1, b: 2}}) s += 1;\nlet i = 0; do {{ i++; s += i; }} while (i < {b});\nconsole.log(s);\n"
+            ),
+            9 => format!(
+                "let s = 0; outer: for (let i = 0; i < {a}; i++) {{ for (let j = 0; j < {b}; j++) {{ if (j === 1) continue outer; if (i === 2) break outer; s += i + j; }} s += 10; }} console.log(s);\n"
+            ),
+            10 => format!(
+                "const s = \"a{b}c\";\nconsole.log(s.toUpperCase(), s.split(\"\").length, s.slice(1, 3), s.replace(\"a\", \"z\"), [1,2,3].map(x => x * {a}).join(\",\"));\n"
+            ),
+            _ => format!(
+                "const o = {{a: {a}, b: {b}}};\nconst p = Object.assign({{}}, o);\nconsole.log(JSON.stringify(p), Object.values(p).reduce((x, y) => x + y, 0), Object.entries(o).length);\n"
+            ),
+        }
+    }
+
+    #[test]
+    fn fuzz_lowering_features_d0_d1_parity() {
+        for seed in 0..240u64 {
+            let mut rng = FuzzRng::new(seed ^ 0x0FEA_70E5);
+            let src = gen_feature_program(&mut rng);
+            parity_d0_d1(&src, &format!("feature seed {seed}"));
+        }
+    }
+
+    #[test]
+    fn fuzz_lowering_features_d0_d1_no_panic() {
+        for seed in 0..240u64 {
+            let mut rng = FuzzRng::new(seed ^ 0x0FEA_71E5);
+            let src = gen_feature_program(&mut rng);
+            run_d0_and_d1(&src, &format!("feature no-panic seed {seed}"));
+        }
+    }
+
+    #[test]
+    fn json_stringify_and_parse_hook_recursion_is_bounded() {
+        let src = r#"
+function replacer(k, v) { return [v]; }
+try { JSON.stringify({a: 1}, replacer); console.log("replacer-no-throw"); } catch (e) { console.log(e.name); }
+let deep = 0;
+for (let i = 0; i < 1200; i++) deep = {a: deep};
+try { JSON.stringify(deep); console.log("deep-no-throw"); } catch (e) { console.log("deep", e.name); }
+try {
+  const text = "[".repeat(500) + "1" + "]".repeat(500);
+  const parsed = JSON.parse(text, function (k, v) { return v; });
+  console.log("parsed", Array.isArray(parsed));
+} catch (e) { console.log("parse", e.name); }
+"#;
+        let outcome = anagama_syntax::parse_source(src);
+        let hard = parse_hard_errors(&outcome);
+        assert!(hard.is_empty(), "parse {hard:?}");
+        let m = lower_dyn(&outcome.module).unwrap();
+        let mut vm = DynVm::new(&m);
+        vm.call("main", &[]).unwrap();
+        assert_eq!(
+            vm.output,
+            vec!["RangeError", "deep RangeError", "parsed true"]
         );
     }
 }

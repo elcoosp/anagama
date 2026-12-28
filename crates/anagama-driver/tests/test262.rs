@@ -10856,3 +10856,157 @@ fn q14_d0_deep_json_parse_is_bounded() {
         .expect("deep JSON must throw, not abort");
     assert_eq!(vm.output, vec!["threw".to_string()]);
 }
+
+/// Q14 extension: deterministic structured fuzz smoke for regex,
+/// JSON hooks, microtask ordering and module interop through the D0/D1
+/// pipelines. Each case is bounded and any panic or invalid LIR fails
+/// with the case number.
+#[test]
+fn q14_security_fuzz_regex_json_async_modules() {
+    struct Rng(u64);
+    impl Rng {
+        fn new(seed: u64) -> Self {
+            Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+        }
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn below(&mut self, n: u32) -> u32 {
+            (self.next() % u64::from(n)) as u32
+        }
+        fn coin(&mut self) -> bool {
+            self.next() & 1 == 1
+        }
+    }
+    const REGEX_PATTERNS: &[&str] = &[
+        "(a+)+$",
+        "(a|aa)+$",
+        "(?<x>a+)\\k<x>",
+        "(?<=a)b",
+        "[\\u{1F600}-\\u{1F64F}]+",
+        "(?:ab|a)*?c",
+        "(?i:a)(?=B)",
+        "\\p{Letter}+",
+        "",
+        "(",
+    ];
+    const SUBJECTS: &[&str] = &["", "a", "aaaab", "a😀b", "abc123", "A\nB"];
+    let mut rng = Rng::new(0x51F0_5EC0_2026);
+    for case in 0..96u32 {
+        let (src, files) = match case % 4 {
+            0 => {
+                let pat = REGEX_PATTERNS[rng.below(REGEX_PATTERNS.len() as u32) as usize];
+                let subj = SUBJECTS[rng.below(SUBJECTS.len() as u32) as usize];
+                let pat_lit = serde_json::to_string(pat).unwrap();
+                let subj_lit = serde_json::to_string(subj).unwrap();
+                let flags = ["", "g", "u", "gu", "i", "y"][rng.below(6) as usize];
+                (
+                    format!(
+                        "try {{ const r = new RegExp({pat_lit}, {flags:?}); console.log(r.test({subj_lit}), r.exec({subj_lit})); }} catch (e) {{ console.log(e.name); }}\n\
+                         try {{ console.log({subj_lit}.replace(new RegExp({pat_lit}, {flags:?}), \"$1x\")); }} catch (e) {{ console.log(e.name); }}\n"
+                    ),
+                    vec![],
+                )
+            }
+            1 => {
+                let keys = ["\"a\"", "\"b\"", "\"a\", \"b\", \"a\"", "[]"];
+                let space =
+                    ["undefined", "0", "2", "12", "\"abcdefghijkl\""][rng.below(5) as usize];
+                let src = format!(
+                    "const root = {{a: {case}, b: [1, 2, {{c: 3}}]}};\n\
+                     function replacer(k, v) {{ return {}; }}\n\
+                     function reviver(k, v) {{ return {}; }}\n\
+                     try {{ console.log(JSON.stringify(root, {}, {space})); }} catch (e) {{ console.log(e.name); }}\n\
+                     try {{ const p = JSON.parse(\"{{\\\"a\\\":1,\\\"b\\\":[true,null]}}\", reviver); console.log(JSON.stringify(p)); }} catch (e) {{ console.log(e.name); }}\n",
+                    if rng.coin() {
+                        "v"
+                    } else {
+                        "typeof v === \"number\" ? v * 2 : v"
+                    },
+                    if rng.coin() {
+                        "v"
+                    } else {
+                        "typeof v === \"number\" ? v + 1 : v"
+                    },
+                    keys[rng.below(keys.len() as u32) as usize],
+                );
+                (src, vec![])
+            }
+            2 => {
+                let n = 1 + rng.below(3);
+                let src = format!(
+                    "console.log(\"sync\");\nqueueMicrotask(() => console.log(\"q\"));\n\
+                     Promise.resolve({n}).then(v => console.log(\"p\", v));\n\
+                     Promise.all([1, Promise.resolve(2)]).then(v => console.log(v.join(\",\")));\n\
+                     Promise.allSettled([Promise.resolve(1), Promise.reject(\"e\")]).then(v => console.log(v.length));\n\
+                     Promise.any([Promise.reject(1), Promise.resolve(2)]).then(v => console.log(v));\n\
+                     new Promise((res, rej) => {{ if ({n} % 2 === 0) res({n}); else rej(\"r\"); }}).then(v => console.log(\"t\", v)).catch(e => console.log(\"c\", e));\n\
+                     async function f() {{ try {{ await 0; if ({n} > 1) throw new Error(\"x\"); return 1; }} catch (e) {{ return 2; }} finally {{ console.log(\"finally\"); }} }}\n\
+                     f().then(v => console.log(\"f\", v));\n"
+                );
+                (src, vec![])
+            }
+            _ => {
+                let n = 2 + rng.below(2);
+                let mut files = Vec::new();
+                for i in 0..n {
+                    let next = (i + 1) % n;
+                    let ext = if i % 2 == 0 { "mjs" } else { "cjs" };
+                    let next_ext = if next.is_multiple_of(2) { "mjs" } else { "cjs" };
+                    let content = if ext == "mjs" {
+                        format!(
+                            "import {{ v{next} }} from \"./m{next}.{next_ext}\";\nexport const v{i} = {i} + (typeof v{next} === \"number\" ? v{next} : 0);\nexport default v{i};\n"
+                        )
+                    } else {
+                        format!(
+                            "const d = require(\"./m{next}.{next_ext}\");\nmodule.exports = {{ v: {i}, d: d && d.v }};\n"
+                        )
+                    };
+                    files.push((format!("/modtest/m{i}.{ext}"), content));
+                }
+                let entry = if rng.coin() {
+                    "try { const m = require(\"./m0.mjs\"); console.log(m.v, m.d); } catch (e) { console.log(\"E\", e.name); }\n".to_string()
+                } else {
+                    "import(\"./m0.mjs\").then(m => console.log(m.v, m.default)).catch(e => console.log(\"E\", e.name));\n".to_string()
+                };
+                (entry, files)
+            }
+        };
+        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let outcome = anagama_syntax::parse_source(&src);
+            let hard: Vec<_> = outcome
+                .errors
+                .iter()
+                .filter(|e| !e.contains("ADR-30"))
+                .collect();
+            assert!(hard.is_empty(), "case {case}: parse {hard:?}\n{src}");
+            if let Ok(m) = anagama_lower_dyn::lower_dyn(&outcome.module) {
+                let mk_host = || {
+                    let mut h = anagama_host::SimHost::new(0);
+                    for (p, c) in &files {
+                        h = h.with_file(p, c);
+                    }
+                    h
+                };
+                let mut vm = anagama_lower_dyn::DynVm::new(&m)
+                    .with_host(Box::new(mk_host()))
+                    .with_base_dir(std::path::PathBuf::from("/modtest"));
+                let _ = vm.call("main", &[]);
+                if let Ok(lir) = anagama_lower_dyn::d1::lower_dyn_to_lir(&m) {
+                    anagama_lir::validate(&lir)
+                        .unwrap_or_else(|e| panic!("case {case}: D1 invalid LIR {e:?}\n{src}"));
+                    let mut rvm = anagama_lir::RefVm::new(&lir)
+                        .with_host(Box::new(mk_host()))
+                        .with_step_limit(4000);
+                    let _ = rvm.call("main", &[]);
+                }
+            }
+        }));
+        assert!(run.is_ok(), "case {case}: D0/D1 panicked\n{src}");
+    }
+}

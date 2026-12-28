@@ -6533,4 +6533,248 @@ mod tests {
         assert!(!host_test("[^\\q{a}]", "v", "a").unwrap());
         assert!(host_test("[^\\q{a}]", "v", "b").unwrap());
     }
+
+    struct RegexFuzzRng(u64);
+
+    impl RegexFuzzRng {
+        fn new(seed: u64) -> Self {
+            Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+        }
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn below(&mut self, n: u32) -> u32 {
+            (self.next() % u64::from(n)) as u32
+        }
+        fn coin(&mut self) -> bool {
+            self.next() & 1 == 1
+        }
+    }
+
+    fn gen_regex_atom(rng: &mut RegexFuzzRng, depth: u32) -> String {
+        if depth == 0 {
+            const ATOMS: &[&str] = &[
+                "a",
+                "b",
+                "0",
+                ".",
+                "\\d",
+                "\\w",
+                "\\s",
+                "\\D",
+                "\\W",
+                "\\S",
+                "\\b",
+                "\\B",
+                "^",
+                "$",
+                "[a-c]",
+                "[^b]",
+                "[\\u0041-\\u005A]",
+                "[\\u{1F600}-\\u{1F64F}]",
+                "😀",
+                "é",
+                "\\u0041",
+                "\\x41",
+                "\\0",
+                "\\1",
+                "(?:)",
+                "(?=a)",
+                "(?!b)",
+                "(?<=a)",
+                "(?<!b)",
+            ];
+            return ATOMS[rng.below(ATOMS.len() as u32) as usize].to_string();
+        }
+        let inner = gen_regex_pattern(rng, depth - 1);
+        let body = match rng.below(7) {
+            0 => format!("(?:{inner})"),
+            1 => format!("({inner})"),
+            2 => format!("(?<g{depth}>{inner})"),
+            3 => format!("(?:{inner}|{})", gen_regex_atom(rng, depth - 1)),
+            4 => format!("(?i:{inner})"),
+            5 => format!("(?={inner})"),
+            _ => format!("(?!{inner})"),
+        };
+        const QUANT: &[&str] = &["", "", "?", "*", "+", "{0,2}", "{1,3}", "??", "*?", "+?"];
+        format!("{body}{}", QUANT[rng.below(QUANT.len() as u32) as usize])
+    }
+
+    fn gen_regex_pattern(rng: &mut RegexFuzzRng, depth: u32) -> String {
+        let parts = 1 + rng.below(3);
+        let mut out = String::new();
+        for _ in 0..parts {
+            out.push_str(&gen_regex_atom(rng, depth));
+            if rng.below(4) == 0 {
+                out.push('|');
+            }
+        }
+        if rng.below(6) == 0 {
+            out.push('\\');
+            out.push_str(&format!("{}", rng.below(3)));
+        }
+        out
+    }
+
+    fn regex_fuzz_subject(rng: &mut RegexFuzzRng) -> String {
+        const SEEDS: &[&str] = &[
+            "",
+            "a",
+            "ab",
+            "aaa",
+            "abc123",
+            "A",
+            "a😀b",
+            "😀😀",
+            "a\nb",
+            "\0a",
+            "éé",
+            "xxxxxxxxxxxx",
+        ];
+        if rng.coin() {
+            return SEEDS[rng.below(SEEDS.len() as u32) as usize].to_string();
+        }
+        const CHARS: &[char] = &['a', 'b', 'c', '0', '1', 'A', ' ', '\n', '\0', 'é', '😀'];
+        let len = rng.below(10);
+        (0..len)
+            .map(|_| CHARS[rng.below(CHARS.len() as u32) as usize])
+            .collect()
+    }
+
+    fn regex_fuzz_replacement(rng: &mut RegexFuzzRng) -> String {
+        const PARTS: &[&str] = &["", "x", "$&", "$1", "$<g1>", "$$", "$`", "$'", "\\$1", "💥"];
+        let n = rng.below(3);
+        (0..n)
+            .map(|_| PARTS[rng.below(PARTS.len() as u32) as usize])
+            .collect()
+    }
+
+    #[test]
+    fn fuzz_regex_compile_and_match_never_panics() {
+        const FLAG_CHARS: &[&str] = &[
+            "", "g", "i", "m", "s", "u", "v", "y", "d", "gi", "gu", "gv", "misy", "dgimsuy", "uu",
+            "uv", "x", "gg",
+        ];
+        for seed in 0..350u64 {
+            let mut rng = RegexFuzzRng::new(seed ^ 0xBE60_1A5E);
+            let depth = 1 + rng.below(2);
+            let pattern = gen_regex_pattern(&mut rng, depth);
+            let raw_flags = FLAG_CHARS[rng.below(FLAG_CHARS.len() as u32) as usize];
+            let subject = regex_fuzz_subject(&mut rng);
+            let replacement = regex_fuzz_replacement(&mut rng);
+            let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let normalized = match normalize_flags(raw_flags) {
+                    Ok(f) => f,
+                    Err(_) => {
+                        assert!(compile(&pattern, raw_flags).is_err());
+                        return;
+                    }
+                };
+                let Ok(re) = compile(&pattern, &normalized) else {
+                    return;
+                };
+                let _ = re.capture_count();
+                let _ = re.is_unicode();
+                let _ = re.captures_at(&subject, rng.below(4) as usize);
+                let _ = re.is_match(&subject);
+                let _ = re.find_iter(&subject);
+                let _ = host_test(&pattern, &normalized, &subject);
+                let _ = host_exec(&pattern, &normalized, &subject);
+                let _ = host_match(&pattern, &normalized, &subject);
+                let _ = host_search(&pattern, &normalized, &subject);
+                let _ = host_split(&pattern, &normalized, &subject, rng.below(6) as i64);
+                let _ = host_replace(&pattern, &normalized, &subject, &replacement, rng.coin());
+                let _ = exec_at(&pattern, &normalized, &subject, rng.below(6) as i64);
+                let _ = test_at(&pattern, &normalized, &subject, rng.below(6) as i64);
+            }));
+            assert!(
+                run.is_ok(),
+                "seed {seed}: regex panicked on pattern {pattern:?} flags {raw_flags:?} subject {subject:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fuzz_regex_mutated_patterns_never_panic() {
+        const SEEDS: &[&str] = &[
+            "(a+)+b",
+            "(?<x>a)\\k<x>",
+            "(?<=a)b",
+            "[\\u{1F600}-\\u{1F64F}]",
+            "(?:a|b)*?c",
+            "(?i:a)(?=B)",
+            "\\p{Letter}+",
+            "[^\\q{a}]",
+        ];
+        const CHARS: &[char] = &[
+            '(', ')', '[', ']', '{', '}', '\\', '/', '?', '<', '>', '=', '!', ':', '|', '*', '+',
+            '-', '^', '$', '.', ',', 'a', 'b', '0', '1', 'u', 'd', 'w', 's', 'k', 'p', 'q', 'é',
+            '💥', '\0',
+        ];
+        for seed in 0..500u64 {
+            let mut rng = RegexFuzzRng::new(seed ^ 0xBAD_5EED);
+            let base = SEEDS[(seed as usize) % SEEDS.len()];
+            let mut chars: Vec<char> = base.chars().collect();
+            for _ in 0..1 + rng.below(5) {
+                match rng.below(3) {
+                    0 => {
+                        let at = rng.below(chars.len() as u32 + 1) as usize;
+                        chars.insert(at, CHARS[rng.below(CHARS.len() as u32) as usize]);
+                    }
+                    1 if !chars.is_empty() => {
+                        let at = rng.below(chars.len() as u32) as usize;
+                        chars.remove(at);
+                    }
+                    _ if !chars.is_empty() => {
+                        let at = rng.below(chars.len() as u32) as usize;
+                        chars[at] = CHARS[rng.below(CHARS.len() as u32) as usize];
+                    }
+                    _ => {}
+                }
+            }
+            let pattern: String = chars.into_iter().collect();
+            let subject = regex_fuzz_subject(&mut rng);
+            let flags = if rng.coin() { "u" } else { "" };
+            let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if compile(&pattern, flags).is_ok() {
+                    let _ = host_exec(&pattern, flags, &subject);
+                    let _ = host_replace(&pattern, flags, &subject, "$1$x$", true);
+                    let _ = host_split(&pattern, flags, &subject, 8);
+                }
+            }));
+            assert!(
+                run.is_ok(),
+                "seed {seed}: mutated regex panicked on pattern {pattern:?} flags {flags:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn backtracking_quantifier_bombs_are_budget_bounded() {
+        // Patterns that would take super-linear backtracking on a long
+        // non-matching subject must return promptly via the step budget.
+        let subject = format!("{}!", "a".repeat(5000));
+        for pat in [
+            "(a+)+$",
+            "(a|aa)+$",
+            "(a*)*b",
+            "(a+)+b",
+            "((a+)+)+$",
+            "(?=(a+)+$)",
+            "(a+\\1?){1,2}b",
+        ] {
+            let r = host_exec(pat, "", &subject).unwrap();
+            assert!(r.is_none(), "pattern {pat:?} unexpectedly matched");
+        }
+        // Same bomb with a backreference on a shorter non-matching subject.
+        let short = format!("{}!", "a".repeat(61));
+        assert!(host_exec("(a+)\\1$", "", &short).unwrap().is_none());
+        // A normal backtracking match still works after the bomb paths.
+        assert!(host_exec("(a+)+$", "", &"a".repeat(40)).unwrap().is_some());
+    }
 }

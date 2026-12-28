@@ -991,11 +991,13 @@ impl Ctx {
 ///
 /// Stack contract: the oxc parser and this converter recurse
 /// with AST nesting depth. The converter Errs cleanly past
-/// 512 nesting levels (MAX_NESTING_DEPTH), but the parser runs
-/// first — extremely deep nesting (10^4+ parens) can overflow
-/// small caller threads before conversion starts. Callers on
-/// constrained threads should run parsing on a thread with a
-/// large stack (the CLI does; see anagama_lower_dyn::on_big_stack
+/// 512 nesting levels (MAX_NESTING_DEPTH), and a lexical pre-scan
+/// rejects sources whose delimiter/prefix/ternary nesting exceeds
+/// the same bound before oxc runs, so deep inputs cannot overflow
+/// the caller's stack. Statements with huge flat expression trees
+/// (e.g. very long left-deep binop chains) are still bounded by the
+/// converter's depth guard; callers on constrained threads may also
+/// use a large stack (the CLI does; see anagama_lower_dyn::on_big_stack
 /// for the D0 execution analogue).
 /// `module.exports.<exported> = <local>` statement (Batch FW:
 /// ESM named exports materialize on the CJS exports object so
@@ -1547,6 +1549,172 @@ fn parse_source_with_type(
     parse_source_with_type_opts(source, source_type, for_of, AsyncLowering::Desugar, None)
 }
 
+/// Conservative lexical pre-scan for constructs that make the oxc
+/// parser recurse deeply before the converter's depth guard can run:
+/// nested delimiters, unary/prefix chains and conditional chains.
+/// Runs in O(source length); any bracket or operator inside strings,
+/// comments and template raw text is ignored.
+fn source_nesting_exceeds(src: &str, limit: usize) -> bool {
+    #[derive(Clone, Copy, PartialEq)]
+    enum ScanMode {
+        Code(Option<usize>),
+        Template,
+    }
+    let b = src.as_bytes();
+    let n = b.len();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    let mut prefix = 0usize;
+    let mut ternary = 0usize;
+    let mut modes = vec![ScanMode::Code(None)];
+    while i < n {
+        let c = b[i];
+        match *modes.last().unwrap() {
+            ScanMode::Template => {
+                if c == b'\\' {
+                    i = (i + 2).min(n);
+                } else if c == b'`' {
+                    modes.pop();
+                    i += 1;
+                } else if c == b'$' && i + 1 < n && b[i + 1] == b'{' {
+                    modes.push(ScanMode::Code(Some(depth)));
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            ScanMode::Code(expr_base) => {
+                if c == b'/' && i + 1 < n && b[i + 1] == b'/' {
+                    i += 2;
+                    while i < n && b[i] != b'\n' {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if c == b'/' && i + 1 < n && b[i + 1] == b'*' {
+                    i += 2;
+                    while i + 1 < n && !(b[i] == b'*' && b[i + 1] == b'/') {
+                        i += 1;
+                    }
+                    i = (i + 2).min(n);
+                    continue;
+                }
+                if c == b'\'' || c == b'"' {
+                    let q = c;
+                    i += 1;
+                    while i < n {
+                        if b[i] == b'\\' {
+                            i = (i + 2).min(n);
+                        } else if b[i] == q {
+                            i += 1;
+                            break;
+                        } else if b[i] == b'\n' {
+                            break;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    prefix = 0;
+                    continue;
+                }
+                if c == b'`' {
+                    modes.push(ScanMode::Template);
+                    i += 1;
+                    prefix = 0;
+                    continue;
+                }
+                if c.is_ascii_whitespace() {
+                    i += 1;
+                    continue;
+                }
+                if c == b'(' || c == b'[' || c == b'{' {
+                    depth += 1;
+                    if depth > limit {
+                        return true;
+                    }
+                    prefix = 0;
+                    i += 1;
+                    continue;
+                }
+                if c == b')' || c == b']' || c == b'}' {
+                    if c == b'}'
+                        && let Some(base) = expr_base
+                        && depth == base
+                    {
+                        modes.pop();
+                        i += 1;
+                        prefix = 0;
+                        continue;
+                    }
+                    depth = depth.saturating_sub(1);
+                    prefix = 0;
+                    i += 1;
+                    continue;
+                }
+                if c.is_ascii_alphabetic() || c == b'_' || c == b'$' || c >= 0x80 {
+                    let start = i;
+                    i += 1;
+                    while i < n {
+                        let d = b[i];
+                        if d.is_ascii_alphanumeric() || d == b'_' || d == b'$' || d >= 0x80 {
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    let w = &src[start..i];
+                    if matches!(w, "typeof" | "void" | "delete" | "await" | "yield" | "new") {
+                        prefix += 1;
+                        if prefix > limit {
+                            return true;
+                        }
+                    } else {
+                        prefix = 0;
+                    }
+                    continue;
+                }
+                if c.is_ascii_digit() {
+                    while i < n && (b[i].is_ascii_alphanumeric() || b[i] == b'.' || b[i] == b'_') {
+                        i += 1;
+                    }
+                    prefix = 0;
+                    continue;
+                }
+                if c == b'!' || c == b'~' || c == b'+' || c == b'-' {
+                    prefix += 1;
+                    if prefix > limit {
+                        return true;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if c == b'?' {
+                    if i + 1 < n && b[i + 1] == b'?' {
+                        i += 2;
+                        continue;
+                    }
+                    if i + 1 < n && b[i + 1] == b'.' {
+                        i += 2;
+                        continue;
+                    }
+                    ternary += 1;
+                    if ternary > limit {
+                        return true;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if c == b';' || c == b',' {
+                    ternary = 0;
+                }
+                prefix = 0;
+                i += 1;
+            }
+        }
+    }
+    false
+}
+
 fn parse_source_with_type_opts(
     source: &str,
     source_type: SourceType,
@@ -1554,6 +1722,18 @@ fn parse_source_with_type_opts(
     async_lowering: AsyncLowering,
     module_path: Option<String>,
 ) -> ParseOutcome {
+    if source_nesting_exceeds(source, MAX_NESTING_DEPTH) {
+        return ParseOutcome {
+            module: SyntaxModule {
+                module_path: module_path.clone(),
+                ..SyntaxModule::default()
+            },
+            semantic_diagnostics: Vec::new(),
+            errors: vec![format!(
+                "parse: source nested too deeply (max {MAX_NESTING_DEPTH})"
+            )],
+        };
+    }
     let allocator = Allocator::default();
     let ret = Parser::new(&allocator, source, source_type).parse();
     let mut ctx = Ctx {
@@ -12906,5 +13086,142 @@ mod tests {
         assert!(dbg.contains("__anagama_template_object__"), "{dbg}");
         // `\unicode` has cooked None, emitted as the `undefined` ident.
         assert!(dbg.contains("undefined"), "{dbg}");
+    }
+
+    struct SyntaxFuzzRng(u64);
+
+    impl SyntaxFuzzRng {
+        fn new(seed: u64) -> Self {
+            Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+        }
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn below(&mut self, n: u32) -> u32 {
+            (self.next() % u64::from(n)) as u32
+        }
+    }
+
+    #[test]
+    fn fuzz_parser_structured_constructs_never_panics() {
+        const SNIPPETS: &[&str] = &[
+            "const x = /a(?:b|c)*?[\\u{1F600}-\\u{1F64F}]/giu;",
+            "const r = /(?<name>a+)\\k<name>/; r.test(\"aa\");",
+            "const s = `a${1 + 2}${`nested${3}`}b`;",
+            "const t = String.raw`a\\nb\\u{41}`;",
+            "function f({a = 1, ...rest} = {}) { return a; }",
+            "const [a, , b = 2, ...r] = [1, 2, 3, 4];",
+            "class A extends Object { static k = 1; #p = 2; get x() { return this.#p; } }",
+            "async function g() { await Promise.resolve(1); return 2; }",
+            "function* g() { yield* [1, 2, 3]; }",
+            "try { throw new Error(\"x\"); } catch ({message}) { message; } finally {}",
+            "import {x as y} from \"./m.mjs\"; export {y}; export default 1;",
+            "const o = {[k]: 1, ...other, m() {}, get g() { return 1; }};",
+            "label: for (let i = 0; i < 3; i++) { switch (i) { case 0: continue label; default: break label; } }",
+            "const f = (a, ...r) => a?.b ?? r.length;",
+            "try { null.x; } catch (e) { e?.message; }",
+            "const n = 0x1_0000 + 1e-3 + 10n;",
+            "export * from \"./a.mjs\";",
+            "const re = /[/\\]]/v;",
+        ];
+        const CHARS: &[char] = &[
+            '{', '}', '(', ')', '[', ']', '`', '\\', '/', '$', '#', '?', '=', ';', ',', '.', ':',
+            '@', '*', '+', '-', '<', '>', '!', ' ', '\n', '\0', '\u{feff}', 'é', '💥', '0', 'a',
+            'u', 'x',
+        ];
+        for seed in 0..900u64 {
+            let mut rng = SyntaxFuzzRng::new(seed ^ 0x5FA7_A7E);
+            let mut src = String::new();
+            for _ in 0..1 + rng.below(4) {
+                src.push_str(SNIPPETS[rng.below(SNIPPETS.len() as u32) as usize]);
+                src.push('\n');
+            }
+            if rng.below(2) == 0 {
+                let mut chars: Vec<char> = src.chars().collect();
+                for _ in 0..1 + rng.below(5) {
+                    match rng.below(3) {
+                        0 => {
+                            let at = rng.below(chars.len() as u32 + 1) as usize;
+                            chars.insert(at, CHARS[rng.below(CHARS.len() as u32) as usize]);
+                        }
+                        1 if !chars.is_empty() => {
+                            let at = rng.below(chars.len() as u32) as usize;
+                            chars.remove(at);
+                        }
+                        _ if !chars.is_empty() => {
+                            let at = rng.below(chars.len() as u32) as usize;
+                            chars[at] = CHARS[rng.below(CHARS.len() as u32) as usize];
+                        }
+                        _ => {}
+                    }
+                }
+                src = chars.into_iter().collect();
+            }
+            let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = parse_source(&src);
+                let _ = parse_source_keep_await(&src);
+                let _ = parse_source_with_module_kind(
+                    &src,
+                    PathModuleKind::Module,
+                    ForOfLowering::IteratorProtocol,
+                );
+                let _ = parse_source_with_path(&src, std::path::Path::new("fuzz.mjs"));
+            }));
+            assert!(
+                run.is_ok(),
+                "seed {seed}: syntax parser panicked on input {src:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fuzz_parser_deep_nesting_is_bounded() {
+        for (label, src) in [
+            (
+                "parens",
+                format!("{}1{}", "(".repeat(4000), ")".repeat(4000)),
+            ),
+            (
+                "arrays",
+                format!("{}1{}", "[".repeat(4000), "]".repeat(4000)),
+            ),
+            (
+                "objects",
+                format!("{}1{}", "({a:".repeat(2000), "})".repeat(2000)),
+            ),
+            ("unary", format!("{}1", "!".repeat(4000))),
+            (
+                "destructure",
+                format!("const {}x{} = [];", "[".repeat(2000), "]".repeat(2000)),
+            ),
+            ("ternary", format!("1{}", "?1:1".repeat(1000))),
+            ("typeof", format!("{}x", "typeof ".repeat(1000))),
+        ] {
+            let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let out = parse_source(&src);
+                let out2 = parse_source_keep_await(&src);
+                (out, out2)
+            }));
+            let (out, out2) =
+                run.unwrap_or_else(|_| panic!("{label}: deep nesting parser panicked"));
+            assert!(
+                out.errors.iter().any(|e| e.contains("nested too deeply")),
+                "{label}: expected a bounded-depth parse error, got {:?}",
+                out.errors
+            );
+            assert!(
+                out2.errors.iter().any(|e| e.contains("nested too deeply")),
+                "{label}: expected a bounded-depth parse error (await), got {:?}",
+                out2.errors
+            );
+        }
+        // Reasonable nesting still parses.
+        let ok = format!("{}1{}", "(".repeat(100), ")".repeat(100));
+        assert!(parse_source(&ok).errors.is_empty());
     }
 }
