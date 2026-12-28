@@ -8902,6 +8902,214 @@ zlib.gzip(raw, (err, buf) => {
 });
 "#,
     ),
+    (
+        "d0-builtin-zlib-options-depth8",
+        r#"const zlib = require('zlib');
+const raw = Buffer.from('hello world hello world');
+for (const lvl of [0, 6, 9]) {
+  const gz = zlib.gzipSync(raw, { level: lvl });
+  console.log('gz', lvl, gz.toString('hex'));
+  const df = zlib.deflateSync(raw, { level: lvl });
+  console.log('df', lvl, df.toString('hex'));
+  const dr = zlib.deflateRawSync(raw, { level: lvl });
+  console.log('dr', lvl, dr.toString('hex'));
+}
+const wb = zlib.deflateSync(raw, { windowBits: 9 });
+console.log('wb', wb.toString('hex'), zlib.inflateSync(wb).toString());
+const br = zlib.brotliCompressSync(raw);
+console.log('brotli', br.toString('hex'), zlib.brotliDecompressSync(br).toString());
+console.log('brotli-q0', zlib.brotliCompressSync(raw, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 0 } }).toString('hex'));
+console.log('crc', zlib.crc32(raw, 123), zlib.crc32('hello'));
+const show = (fn) => { try { fn(); return 'ok'; } catch (e) { return [e.name, e.code, e.errno, e.message].join('|'); } };
+console.log('err1', show(() => zlib.gunzipSync(Buffer.from('not zlib'))));
+console.log('err2', show(() => zlib.inflateSync(Buffer.alloc(0))));
+console.log('err3', show(() => zlib.gzipSync('x', { level: 99 })));
+console.log('err4', show(() => zlib.gzipSync('x', { level: 'x' })));
+zlib.gzip(raw, (err, buf) => console.log('async', err === null, zlib.gunzipSync(buf).equals(raw)));
+"#,
+    ),
+    (
+        "d0-builtin-string-decoder-edges-depth8",
+        r#"const { StringDecoder } = require('string_decoder');
+const show = (enc, chunks) => {
+  const d = new StringDecoder(enc);
+  const out = [];
+  for (const c of chunks) out.push(JSON.stringify(d.write(Buffer.from(c))));
+  out.push(JSON.stringify(d.end()));
+  console.log(enc, out.join('|'));
+};
+show('utf8', [[0xF0, 0x9F], [0x98, 0x80]]);
+show('utf8', [[0xC0, 0x80], [0x41]]);
+show('utf16le', [[0x3D, 0xD8], [0x00, 0xDE]]);
+show('ascii', [[0x41, 0x80, 0xFF]]);
+show('base64', [[0x66], [0x6F, 0x6F], [0x62, 0x61]]);
+show('base64url', [[0x66], [0x6F, 0x6F], [0x62, 0x61, 0xFF]]);
+show('hex', [[0x0A], [0xFF], [0x00, 0x01]]);
+show('utf16le', [[0x41, 0x00, 0x42], [0x00, 0x43]]);
+const d = new StringDecoder('utf8');
+console.log('prop', d.encoding, JSON.stringify(d.write('hello')));
+const showErr = (fn) => { try { fn(); return 'ok'; } catch (e) { return e.name + '|' + e.code; } };
+console.log('err', showErr(() => new StringDecoder('utf16be')), showErr(() => new StringDecoder('bogus')));
+console.log('err2', showErr(() => new StringDecoder('utf8').write()), showErr(() => new StringDecoder('utf8').write(123)));
+console.log('end2', JSON.stringify(d.end()), JSON.stringify(d.end()));
+"#,
+    ),
+    (
+        "d0-builtin-punycode-validation-depth8",
+        r#"const p = require('punycode');
+const show = (fn) => { try { const r = fn(); return typeof r === 'string' ? JSON.stringify(r) : r; } catch (e) { return e.name + '|' + (e.code === undefined ? 'u' : e.code) + '|' + e.message; } };
+console.log(1, show(() => p.decode('-')));
+console.log(2, show(() => p.decode('9999999999')));
+console.log(3, show(() => p.ucs2.encode([-1])));
+console.log(4, show(() => p.ucs2.encode([0x110000])));
+console.log(5, show(() => p.ucs2.encode([0x1F600, 65])));
+console.log(6, show(() => p.ucs2.decode('😀').join(',')));
+console.log(7, show(() => p.toASCII('☃-⌘.com')));
+console.log(8, show(() => p.decode('invalid-')));
+"#,
+    ),
+    (
+        "d0-builtin-crypto-dh-keys-depth8",
+        r#"const crypto = require('crypto');
+for (const bits of [512, 513, 520, 768, 1024]) {
+  const dh = crypto.createDiffieHellman(bits);
+  console.log('bits', bits, dh.getPrime().length, dh.getGenerator().toString('hex'));
+}
+const dh1 = crypto.createDiffieHellman(520);
+const dh2 = crypto.createDiffieHellman(dh1.getPrime('base64url'), 'base64url', dh1.getGenerator(), 'buffer');
+dh1.generateKeys();
+dh2.generateKeys();
+console.log('keys', dh1.getPublicKey('base64url').length, dh2.getPublicKey('base64url').length);
+const s1 = dh1.computeSecret(dh2.getPublicKey(), null, 'base64url');
+const s2 = dh2.computeSecret(dh1.getPublicKey('base64url'), 'base64url', 'base64url');
+console.log('secret', s1.length, s1 === s2);
+const show = (fn) => { try { const r = fn(); const v = (typeof r === 'object' && r !== null && r.length !== undefined) ? r.length : String(r); return 'ok:' + v; } catch (e) { return e.name + '|' + e.code + '|' + e.message; } };
+console.log('enc', show(() => dh1.getPrime('bogus')), show(() => dh1.getPublicKey('pem')));
+console.log('bad', show(() => crypto.createDiffieHellman(512).computeSecret(Buffer.alloc(64, 0))));
+console.log('small', show(() => crypto.createDiffieHellman(512).computeSecret(Buffer.alloc(1))));
+console.log('large', show(() => crypto.createDiffieHellman(512).computeSecret(Buffer.alloc(64, 255))));
+const dhx = crypto.createDiffieHellman(512);
+console.log('nopriv', show(() => dhx.computeSecret(Buffer.alloc(64, 1))));
+console.log('setkeys', show(() => { const y = crypto.createDiffieHellman(512); y.setPrivateKey('01', 'hex'); return y.getPrivateKey().length; }));
+"#,
+    ),
+    (
+        "d0-builtin-events-on-lowwater-depth8",
+        r#"const { EventEmitter, on } = require('events');
+(async () => {
+  const e = new EventEmitter();
+  const log = [];
+  e.pause = () => log.push('P');
+  e.resume = () => log.push('R');
+  const it = on(e, 'x', { highWaterMark: 3, lowWaterMark: 2 })[Symbol.asyncIterator]();
+  for (let i = 1; i <= 5; i++) e.emit('x', i);
+  const marks = [log.join('') || '-'];
+  for (let i = 0; i < 4; i++) { await it.next(); marks.push(log.join('') || '-'); }
+  console.log(1, marks.join('|'));
+  const e2 = new EventEmitter();
+  const it2 = on(e2, 'y', { highWaterMark: 1 })[Symbol.asyncIterator]();
+  const l2 = [];
+  e2.pause = () => l2.push('P'); e2.resume = () => l2.push('R');
+  e2.emit('y', 'a');
+  console.log(2, l2.join('') || '-');
+  console.log(3, JSON.stringify(await it2.next()), l2.join('') || '-');
+  const show = (fn) => { try { fn(); return 'ok'; } catch (e) { return e.name + '|' + e.code; } };
+  console.log(4, show(() => on(e2, 'z', { highWaterMark: -1 })), show(() => on(e2, 'z', { lowWaterMark: -1 })));
+  console.log(5, show(() => on(e2, 'z', { highWaterMark: 1, lowWaterMark: 3 })));
+})();
+"#,
+    ),
+    (
+        "d0-builtin-stream-flow-depth8",
+        r#"const { Readable, Writable, PassThrough, pipeline } = require('stream');
+(async () => {
+  const r = new Readable({ read() {} });
+  console.log(1, r.readableFlowing, r.readableLength, r.readableHighWaterMark);
+  r.on('data', () => {});
+  console.log(2, r.readableFlowing);
+  r.removeAllListeners('data');
+  console.log(3, r.readableFlowing);
+  r.pause(); console.log(4, r.readableFlowing);
+  r.resume(); console.log(5, r.readableFlowing);
+  const r2 = new Readable({ read() {} });
+  console.log(6, r2.push('a'), r2.readableLength, r2.push('b'), r2.readableLength);
+  const p = new PassThrough({ highWaterMark: 2 });
+  console.log(7, p.writableHighWaterMark, p.readableHighWaterMark);
+  console.log(8, p.write('abc'), p.writableLength);
+  const chunks = [];
+  p.on('data', (c) => chunks.push(String(c)));
+  p.end();
+  await new Promise((res) => p.on('end', res));
+  console.log(9, chunks.join(','), p.readableLength, p.writableLength);
+  const w = new Writable({ highWaterMark: 2, write(c, e, cb) { setTimeout(cb, 5); } });
+  console.log(10, w.write('abcd'), w.writableLength, w.writableNeedDrain);
+  const drained = await new Promise((res) => { w.on('drain', () => res('drain')); setTimeout(() => res('timeout'), 100); });
+  console.log(11, drained, w.writableLength, w.writableNeedDrain);
+  const src = Readable.from(['a', 'b']);
+  const dst = new Writable({ write(c, e, cb) { cb(new Error('bad')); } });
+  let srcClosed = false; src.on('close', () => { srcClosed = true; });
+  let srcErr = null; src.on('error', (e) => { srcErr = e.message; });
+  try { await new Promise((res, rej) => pipeline(src, dst, (err) => err ? rej(err) : res())); } catch (e) { console.log(12, e.message); }
+  console.log(13, src.destroyed, srcClosed, srcErr, dst.destroyed);
+  const w2 = new Writable({ write(c, e, cb) { cb(); } });
+  w2.on('error', (e) => console.log(14, e.name, e.code));
+  w2.end('x');
+  w2.write('y');
+})();
+"#,
+    ),
+    (
+        "d0-builtin-stdout-backpressure-depth8",
+        r#"console.log(1, process.stdout.writableLength, process.stdout.writableHighWaterMark, process.stdout.writableNeedDrain, process.stdout.writable);
+const ev = [];
+process.stdout.on('drain', () => ev.push('drain'));
+const big = 'x'.repeat(65536);
+const r1 = process.stdout.write(big + '\n');
+const l1 = process.stdout.writableLength, d1 = process.stdout.writableNeedDrain;
+const r2 = process.stdout.write('tail\n', () => ev.push('cb'));
+const l2 = process.stdout.writableLength, d2 = process.stdout.writableNeedDrain;
+process.nextTick(() => ev.push('tick'));
+Promise.resolve().then(() => ev.push('micro'));
+setTimeout(() => { console.log(2, r1, l1, d1, r2, l2, d2, ev.join(','), process.stdout.writableLength, process.stdout.writableNeedDrain); }, 20);
+"#,
+    ),
+    (
+        "d0-builtin-crypto-async-order-depth8",
+        r#"const crypto = require('crypto');
+const order = [];
+process.nextTick(() => order.push('tick'));
+Promise.resolve().then(() => order.push('micro'));
+crypto.pbkdf2('pw', 'salt', 1, 16, 'sha256', (err, key) => order.push('pb:' + key.length));
+crypto.scrypt('pw', 'salt', 16, { N: 16, r: 1, p: 1 }, (err, key) => order.push('sc:' + key.length));
+crypto.hkdf('sha256', Buffer.from('k'), Buffer.from('s'), Buffer.from('i'), 16, (err, key) => order.push('hk:' + Buffer.from(key).length));
+crypto.randomBytes(4, (err, buf) => order.push('rb:' + buf.length));
+crypto.randomInt(1, 10, (err, n) => order.push('ri:' + (n >= 1 && n < 10)));
+const buf = Buffer.alloc(4);
+crypto.randomFill(buf, 0, 4, (err) => order.push('rf:' + buf.length));
+setTimeout(() => { console.log(order.slice(0, 2).join(','), order.slice(2).sort().join(',')); }, 50);
+"#,
+    ),
+    (
+        "d0-builtin-readline-tty-worker-depth8",
+        r#"const tty = require('tty');
+console.log(1, tty.isatty(99), typeof tty.isatty, typeof tty.ReadStream, typeof tty.WriteStream);
+const rl = require('readline');
+console.log(2, typeof rl.createInterface, typeof rl.Interface, typeof rl.emitKeypressEvents, typeof rl.clearLine, typeof rl.cursorTo, typeof rl.moveCursor, typeof rl.clearScreenDown, typeof rl.promises.Interface);
+const { EventEmitter } = require('events');
+const ev = [];
+const input = new EventEmitter(); input.resume = () => input; input.pause = () => input; input.setRawMode = () => {};
+const output = new EventEmitter(); output.write = (s) => { ev.push('out:' + String(s)); return true; }; output.columns = 80; output.rows = 24;
+const i = rl.createInterface({ input, output });
+i.on('line', (l) => ev.push('line:' + l));
+i.on('close', () => ev.push('close'));
+i.question('Q? ', (a) => ev.push('ans:' + a));
+i.write('hello\n');
+i.close();
+console.log(3, ev.join('|'));
+const wt = require('worker_threads');
+console.log(4, wt.isMainThread, wt.threadId, wt.workerData, wt.parentPort, typeof wt.Worker);
+"#,
+    ),
 ];
 
 #[test]
