@@ -2729,6 +2729,87 @@ const gi = g(); console.log(gi.next().value, gi.throw('E').value, gi.next().valu
 "#,
     ),
     (
+        "d0-edge-fromasync-lazy-order",
+        r#"const log = [];
+const src = new Proxy({ length: 2, 0: 1, 1: 2 }, { get(t, k, r) { log.push('get:' + String(k)); return Reflect.get(t, k, r); } });
+const p = Array.fromAsync(src, (v, i) => { log.push('m' + i); return v; });
+log.push('sync');
+Promise.resolve().then(() => log.push('t1')).then(() => log.push('t2')).then(() => log.push('t3'));
+p.then(a => { log.push('resolved:' + a.join(',')); console.log(log.join('|')); });
+"#,
+    ),
+    (
+        "d0-edge-fromasync-cap-lazy",
+        r#"const big = { length: 1000001, get 0() { throw new Error('hit0'); } };
+(async () => {
+  try { await Array.fromAsync(big); console.log('ok'); } catch (e) { console.log('big:', e.message); }
+  const log = [];
+  const src = { length: 2, get 0() { log.push('g0'); return 1; }, get 1() { log.push('g1'); return Promise.resolve(2); } };
+  const a = await Array.fromAsync(src, (v, i) => { log.push('m' + i); return v; });
+  console.log(a.join(','), log.join('|'));
+})();
+"#,
+    ),
+    (
+        "d0-edge-regexp-groups-flags",
+        r#"const m = /a/.exec('a');
+console.log('groups' in m, Object.keys(m).join(','), Object.getOwnPropertyDescriptor(m, 'groups').value);
+const d = /(a)/d.exec('a');
+console.log('groups' in d.indices, Object.keys(d.indices).join(','));
+const gd = Object.getOwnPropertyDescriptor(RegExp.prototype, 'flags');
+console.log(JSON.stringify({ e: gd.enumerable, c: gd.configurable }), typeof gd.get, gd.get.name, gd.get.length, gd.set);
+console.log(RegExp.prototype.flags, /a/gi.flags, gd.get.call(/ab/im), gd.get.call(RegExp.prototype));
+try { gd.get.call({}); } catch (e) { console.log(e.name); }
+console.log(RegExp.prototype.toString.call(/a/g), new RegExp('').toString(), new RegExp('/').toString(), RegExp.prototype.toString.call({}));
+"#,
+    ),
+    (
+        "d0-edge-date-zone-overflow",
+        r#"console.log(new Date(0).toString());
+console.log(new Date('2024-07-01T12:00:00Z').toString());
+console.log(new Date(0).toTimeString());
+console.log(Date.parse('2024-02-30T00:00:00Z'), Date.parse('2024-04-31T00:00:00Z'), Date.parse('2024-02-32T00:00:00Z'));
+"#,
+    ),
+    (
+        "d0-edge-map-getorinsert",
+        r#"const m = new Map([['a', 1]]);
+console.log(typeof Map.prototype.getOrInsert, Map.prototype.getOrInsert.length, Map.prototype.getOrInsert.name, Map.prototype.getOrInsertComputed.length, Map.prototype.getOrInsertComputed.name);
+console.log(m.getOrInsert('a', 2), m.getOrInsert('b', 3), m.size, m.get('b'));
+console.log(m.getOrInsertComputed('c', k => k + '!'), m.getOrInsertComputed('c', () => 'x'), m.get('c'));
+try { m.getOrInsertComputed('a', 1); } catch (e) { console.log(e.name); }
+try { m.getOrInsertComputed('z', 1); } catch (e) { console.log(e.name, m.has('z')); }
+const m2 = new Map();
+m2.getOrInsertComputed(-0, k => { console.log(Object.is(k, -0)); return 5; });
+console.log(m2.has(0), m2.get(0), typeof Set.prototype.getOrInsert);
+const desc = Object.getOwnPropertyDescriptor(Map.prototype, 'getOrInsert');
+console.log(desc.writable, desc.enumerable, desc.configurable);
+"#,
+    ),
+    (
+        "d0-edge-asyncgen-queued-return",
+        r#"const log = [];
+async function* ag() { log.push('start'); try { yield 1; log.push('after1'); } finally { log.push('fin'); } }
+const it = ag();
+const p1 = it.next(); p1.then(r => log.push('p1:' + JSON.stringify(r)));
+const p2 = it.return(7); p2.then(r => log.push('p2:' + JSON.stringify(r)));
+const p3 = it.next(); p3.then(r => log.push('p3:' + JSON.stringify(r)));
+Promise.resolve().then(() => log.push('t1')).then(() => log.push('t2')).then(() => log.push('t3')).then(() => log.push('t4')).then(() => console.log(log.join('|')));
+"#,
+    ),
+    (
+        "d0-edge-class-static-field-define",
+        r#"class N { static name = 'N'; static x = 1; static ['y' + 'z'] = 2; }
+console.log(N.name, N.x, N.yz);
+const d = Object.getOwnPropertyDescriptor(N, 'name');
+console.log(d.writable, d.enumerable, d.configurable);
+const F = class { static name = 'X'; };
+console.log(F.name);
+class P { static get q() { return 3; } }
+console.log(P.name, P.q, typeof P.getOwnPropertyDescriptor);
+"#,
+    ),
+    (
         "d0-edge-regexp-corners",
         r#"console.log(/(?<=a)b/.test('ab'), /(?<=a)b/.test('cb'));
 console.log(/(a)\1/.test('aa'), /(\w+)\s\1/.exec('hi hi')[0]);

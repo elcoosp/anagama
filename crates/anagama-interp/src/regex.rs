@@ -3013,6 +3013,7 @@ pub fn exec_value_with_groups_full(
             av.set_prop("index", Value::Num(start as f64));
             av.set_prop("input", Value::Str(subject.to_string()));
             let groups = named_groups(&re, &caps);
+            av.set_prop("groups", Value::Void);
             if flags.contains('d') {
                 let idx_elems: Vec<Value> = spans
                     .iter()
@@ -3025,9 +3026,7 @@ pub fn exec_value_with_groups_full(
                     })
                     .collect();
                 let mut iav = ArrVal::new(idx_elems);
-                if groups.is_some() {
-                    iav.set_prop("groups", Value::Void);
-                }
+                iav.set_prop("groups", Value::Void);
                 av.set_prop("indices", Value::Arr(Rc::new(RefCell::new(iav))));
             }
             let next = if anchored { end } else { start_at };
