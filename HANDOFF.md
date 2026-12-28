@@ -9,8 +9,8 @@ on `pah61-async-complete`._
 ## 1. Where the project stands
 
 The tree is green. The blocking gate (fmt, clippy `-D warnings`, `cargo check`,
-workspace lib tests 705, docs zero-width check) passes, and the driver
-integration suites pass (test262 42, differential 46, corpus 496).
+workspace lib tests 717, docs zero-width check) passes, and the driver
+integration suites pass (test262 42, differential 49, corpus 496).
 
 PAH61 ran a parallel wave: RegExp look-around/backreferences, D1 Error
 `.cause`, a closure-capture shadowing fix, corpus round 50, test262
@@ -85,7 +85,14 @@ D0 conformance wave 6 (object-literal super, normalize, RegExp symbol methods,
 JSON.rawJSON/reviver context, Date edges), D1 residual wave 6 mixed pair
 families and checked-get JSON/ArrCall, and Node builtins depth 6
 (stream promises/async-from, AES-GCM/KDF/DH, events/timers/process)
-(rows 1161-1165). Workspace lib tests 705; test262 42; differential 46.
+(rows 1161-1165). Workspace lib tests 705; test262 42; differential 46. The
+following four-agent wave added D1 residual wave 7 (Str|Null union and
+checked-get edges), D1 RegExp parity (captures, null match, function
+replacers, dynamic constructors), Node builtins depth 7 (process/util/stream/
+events/crypto/Diffie-Hellman plus string_decoder/punycode/zlib), and D0
+conformance wave 7 (Array.fromAsync order, raw JSON reviver source, module-kind
+harness, 14 new cases) (rows 1166-1170). Workspace lib tests 717; test262 42;
+differential 49.
 
 ## 1b. Follow-up defect-fix swarm (2026-12-24)
 
@@ -262,6 +269,6 @@ These are deliberate, documented gaps, not regressions:
 - Crates: 25 in the 27 envelope
 - Corpus: 496 libs (496 run, 0 pinned Err, 0 recorded divergent runs)
 - test262: 42 driver tests (D0 Node-compared cases + typed skeleton + module interop)
-- workspace lib tests: 705 (latest four-agent wave included)
+- workspace lib tests: 717 (latest four-agent wave included)
 - Gate: fmt, clippy `-D warnings`, `whizzler check --workspace`, workspace lib
-  tests, test262 42, differential 46, corpus 1 all pass on this tree.
+  tests, test262 42, differential 49, corpus 1 all pass on this tree.

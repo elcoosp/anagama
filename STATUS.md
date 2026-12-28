@@ -7005,6 +7005,36 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     the full gate. Workspace lib tests 705, test262 42, differential 46,
     corpus 496; fmt, clippy `-D warnings` and check clean.
 
+1166. **D1 residual wave 7**: pair-backed Str|Null across captures, params,
+    returns, locals, globals, equality/Object.is, coercion and JSON, plus
+    checked-get return edges for Num/Bool/Str arrays and regex-method OOB
+    TypeErrors. D0 non-array method receivers now throw catchable TypeErrors
+    while preserving generic array-like strings.
+
+1167. **D1 RegExp parity**: exec/match capture splicing with undefined
+    non-participating groups, no-match null semantics for exec/global match,
+    function replacers for static regex literals, dynamic `new RegExp`
+    coercions and catchable flag SyntaxErrors, and regex accessor reads on
+    checked-get array elements. Shared capture count added to the regex
+    engine.
+
+1168. **Node builtins depth round 7**: process stdout write callbacks/end,
+    util.inspect hidden accessors and depth edges, stream async-from error
+    propagation/backpressure/pipeline cleanup, events.on abort/pause edges,
+    crypto async scheduling/randomFill/Diffie-Hellman groups and key
+    encodings, plus string_decoder, punycode, zlib and querystring fixes.
+
+1169. **D0 conformance wave 7**: 14 Node-compared cases and fixes for
+    Array.fromAsync microtask ordering, JSON reviver raw primitive source,
+    module-kind-aware harness parsing (strict `.mjs` vs sloppy `.cjs`),
+    AggregateError `{cause}`, Proxy numeric key normalization, `extends null`
+    class setup, and RegExp flags priority.
+
+1170. **Integration wave 8**: merged the four workstreams, resolved D1 regexp
+    and test conflicts, and updated the former Str|Null global gap pin to
+    expect success. Workspace lib tests 717, test262 42, differential 49,
+    corpus 496; full gate green.
+
 1014. **Class source in toString** (swarm fntostring2): the class
     constructor keeps the whole class source slice; FE0C prefers a stored
     source over the `class Name {}` brand (brand still drives the guard

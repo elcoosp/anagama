@@ -2266,19 +2266,22 @@ fn d1_globals_tiers_match_node() {
     let d0 = run_tier(&file, "d0");
     assert_eq!(d1, "5\nnumber\n");
     assert_eq!(d1, d0);
-    // A mixed global family with no shared marker still Errs.
+    // Str|Null globals now use the pair-backed StrNull union.
     let file = dir.join("nullstr.js");
     std::fs::write(&file, "let g = null;\ng = \"x\";\nconsole.log(g);\n").unwrap();
-    let out = Command::new(bin)
-        .args(["run", file.to_str().unwrap(), "--tier", "d1"])
-        .output()
-        .unwrap();
-    assert!(!out.status.success());
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("kind conflict"),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let d1 = run_tier(&file, "d1");
+    let d0 = run_tier(&file, "d0");
+    assert_eq!(d1, "x\n");
+    assert_eq!(d1, d0);
+    if let Some(node) = node_path() {
+        let out = Command::new(node).arg(&file).output().unwrap();
+        assert!(
+            out.status.success(),
+            "node nullstr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(d1, String::from_utf8_lossy(&out.stdout));
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
