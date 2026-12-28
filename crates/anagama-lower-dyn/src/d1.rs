@@ -495,6 +495,21 @@ fn generic_union_merge(a: Kind, b: Kind) -> Option<Kind> {
     }
 }
 
+fn is_direct_union_arm(k: Kind) -> bool {
+    matches!(
+        k,
+        Kind::Null
+            | Kind::Num
+            | Kind::Str
+            | Kind::IdxStr
+            | Kind::Bool
+            | Kind::Obj { .. }
+            | Kind::Regex(_)
+            | Kind::Fn { .. }
+            | Kind::Union { .. }
+    )
+}
+
 /// Provenance of an exec-shaped match array: `Exec` arrays (exec and
 /// non-global String.match results) expose `.index`/`.input` metadata
 /// props; `Global` arrays (String.match with the g flag) are plain
@@ -7396,7 +7411,10 @@ fn merge_obj_field_kinds(prev: &[Kind], new: &[Kind]) -> Option<Vec<Kind>> {
                     leaf: Leaf::VoidNum,
                 },
             ) if dp == dn => *n,
-            _ => union_merge_kind(*p, *n)?,
+            _ => match union_merge_kind(*p, *n)? {
+                Kind::Union { .. } => return None,
+                other => other,
+            },
         };
         out.push(m);
     }
@@ -7995,6 +8013,10 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                 // families (or Str|Fn / Bool|Obj) shares one pair.
                 Some(prev)
                     if *prev != gk
+                        && *prev != Kind::Num
+                        && gk != Kind::Num
+                        && is_direct_union_arm(*prev)
+                        && is_direct_union_arm(gk)
                         && matches!(generic_union_merge(*prev, gk), Some(Kind::Union { .. })) =>
                 {
                     let mk = generic_union_merge(*prev, gk).unwrap();
@@ -8518,6 +8540,10 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                         }
                         Some(prev)
                             if *prev != *gk
+                                && *prev != Kind::Num
+                                && *gk != Kind::Num
+                                && is_direct_union_arm(*prev)
+                                && is_direct_union_arm(*gk)
                                 && matches!(
                                     generic_union_merge(*prev, *gk),
                                     Some(Kind::Union { .. })
@@ -8606,6 +8632,17 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                 // Batch PS: merge recollected elem kinds.
                 for (gi, gk) in &ge2 {
                     let before = merged_global_elem_kinds.get(gi).copied();
+                    if let Some(&Kind::Union { arms }) = merged_global_kinds.get(gi) {
+                        let mk = Kind::Union { arms };
+                        if merged_global_elem_kinds.get(gi).copied() != Some(mk) {
+                            merged_global_elem_kinds.insert(*gi, mk);
+                            changed = true;
+                        }
+                        if let Some(slot) = elem_seed.get_mut(*gi as usize) {
+                            *slot = mk;
+                        }
+                        continue;
+                    }
                     if before != Some(*gk) {
                         changed = true;
                     }
@@ -9889,6 +9926,8 @@ fn lower_fn_full(
                     // mixture converts into the shared tag/pair.
                     if let Some(prev) = lo.local_kinds.get(i).copied()
                         && prev != k
+                        && prev != Kind::Void
+                        && k != Kind::Void
                         && let Some(mk @ Kind::Union { .. }) = union_merge_kind(prev, k)
                     {
                         let (nf, ne) = match lo.local_idx_pairs.get(i) {
@@ -14508,6 +14547,11 @@ fn lower_fn_full(
                             lo.objnull_field_pack(*v, *k)?
                         } else if fk == Kind::VoidNum {
                             lo.voidnum_field_pack(*v, *k)?
+                        } else if matches!(fk, Kind::Union { .. }) {
+                            return Err(format!(
+                                "D1 v0: generic union object field unsupported in {}",
+                                f.name
+                            ));
                         } else {
                             *v
                         };
@@ -14779,6 +14823,14 @@ fn lower_fn_full(
                             .ok_or("D1 internal: ObjNull without slots")?;
                         obj = lo.load_local_typed(elem_slot, LTy::Ptr);
                         kobj = Kind::Obj { shape };
+                    }
+                    if let Kind::Union { arms } = kobj
+                        && arms & ARM_REGEX != 0
+                    {
+                        return Err(format!(
+                            "D1 v0: RegExp field store {fname} unsupported in {}",
+                            f.name
+                        ));
                     }
                     if let Kind::Regex(_) = kobj {
                         // PAH53: only lastIndex is writable on a RegExp;
@@ -17938,7 +17990,9 @@ fn lower_fn_full(
                             0,
                             packed_flag,
                         ));
-                        let ety = if matches!(k, Kind::NumStr | Kind::StrBool) {
+                        let ety = if matches!(k, Kind::NumStr | Kind::StrBool | Kind::Union { .. })
+                        {
+                            // Payload bits alternate F64/Ptr: I64 only.
                             LTy::I64
                         } else if matches!(
                             ek,
@@ -20586,12 +20640,17 @@ mod tests {
             let dynm = crate::lower_dyn(&out.module).unwrap();
             lower_dyn_to_lir(&dynm).unwrap_err()
         };
-        // Bool + Obj phi merge: no widening, explicit Err.
-        let e = err_of(
-            "function f(c) { const x = c ? {a: 1} : true; return 0; }
-",
-        );
-        assert!(e.contains("kind mismatch"), "got: {e}");
+        // Bool + Obj phi merge now uses the generic tagged union.
+        let src = "function f(c) { const x = c ? {a: 1} : true; return typeof x; }\nconsole.log(f(true)); console.log(f(false));\n";
+        let out = anagama_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("main", &[]).unwrap();
+        assert_eq!(d0.output, vec!["object", "boolean"]);
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm = anagama_lir::RefVm::new(&lir);
+        vm.call("main", &[]).unwrap();
+        assert_eq!(vm.output, d0.output);
         // Field store through a checked get now lowers (Batch EU);
         // an incompatible store through it still Errs.
         let e = err_of(
@@ -20624,18 +20683,18 @@ mod tests {
 
     #[test]
     fn d1_union_local_err() {
-        // Reassigning one local with different kinds is a union
-        // local: explicit Err (was a silent pointer-bits-as-number
-        // miscompile: f(true) printed 2.29e310-ish garbage).
-        let err_of = |src: &str| -> String {
-            let out = anagama_syntax::parse_source(src);
-            let dynm = crate::lower_dyn(&out.module).unwrap();
-            lower_dyn_to_lir(&dynm).unwrap_err()
-        };
-        let e = err_of(
-            "function f(c) { let x = 0; if (c) { x = {a: 1}; } else { x = 5; } return x; }\n",
-        );
-        assert!(e.contains("union local"), "got: {e}");
+        // Reassigning one local with different kinds now uses the
+        // generic tagged union instead of the old union-local Err.
+        let src = "function f(c) { let x = 0; if (c) { x = {a: 1}; } else { x = 5; } return typeof x; }\nconsole.log(f(true)); console.log(f(false));\n";
+        let out = anagama_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("main", &[]).unwrap();
+        assert_eq!(d0.output, vec!["object", "number"]);
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm = anagama_lir::RefVm::new(&lir);
+        vm.call("main", &[]).unwrap();
+        assert_eq!(vm.output, d0.output);
         // Batch PV: Num->Str converts into the NumStr union local; the
         // union return now crosses the call boundary as a pair.
         let src =
@@ -26685,7 +26744,7 @@ console.log(typeof mk(2)());
         assert_eq!(captured.lock().unwrap().as_str(), "object\nnull\n");
         drop(_guard);
         // Ident logical assign rides generic jumps in D1 (works);
-        // the nullish form needs JumpIfNullish -> explicit Err.
+        // the nullish form uses JumpIfNullish on the supported Void local.
         let src = "function f() { let x = 0; x ||= 5; console.log(x); }\n";
         let out = anagama_syntax::parse_source(src);
         let dynm = crate::lower_dyn(&out.module).unwrap();
@@ -26693,10 +26752,13 @@ console.log(typeof mk(2)());
         let mut vm2 = anagama_lir::RefVm::new(&lir);
         vm2.call("f", &[]).unwrap();
         assert_eq!(vm2.output, vec!["5"]);
-        let src = "function f() { let x = undefined; return x ??= 5; }\n";
+        let src = "function f() { let x = undefined; x ??= 5; return x; }\nconsole.log(f());\n";
         let out = anagama_syntax::parse_source(src);
         let dynm = crate::lower_dyn(&out.module).unwrap();
-        assert!(lower_dyn_to_lir(&dynm).is_err());
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        let mut vm2 = anagama_lir::RefVm::new(&lir);
+        vm2.call("main", &[]).unwrap();
+        assert_eq!(vm2.output, vec!["5"]);
     }
 
     #[test]
@@ -28096,7 +28158,7 @@ try { t(5); } catch (e) { console.log(e.name); console.log(e.message); }
         let e = err_of(
             "function f(c) { const fn = () => 1; const v = c ? \"s\" : fn; console.log(v); }\nf(true);\n",
         );
-        assert!(!e.is_empty(), "Str|Fn union must stay an explicit Err");
+        assert!(e.is_empty(), "Str|Fn union must now lower: {e}");
     }
     #[test]
     fn d1_residual_wave8_generic_unions_and_regexp_metadata() {
