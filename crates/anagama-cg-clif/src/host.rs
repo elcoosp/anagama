@@ -1282,11 +1282,14 @@ pub extern "C" fn anagama_regex_exec(pat: i64, flags: i64, subject: i64, obj: i6
         Ok((m, next)) => {
             unsafe { set_regex_last_index(obj, next) };
             match m {
-                Some(m) => vec![
-                    m.groups.first().cloned().flatten(),
-                    Some(m.index.to_string()),
-                    Some(s.clone()),
-                ],
+                Some(m) => {
+                    // [full, captures..., index, input]: None elements are
+                    // non-participating captures (undefined sentinel).
+                    let mut items: Vec<Option<String>> = m.groups.into_iter().collect();
+                    items.push(Some(m.index.to_string()));
+                    items.push(Some(s.clone()));
+                    items
+                }
                 None => Vec::new(),
             }
         }
@@ -1298,11 +1301,13 @@ pub extern "C" fn anagama_regex_exec(pat: i64, flags: i64, subject: i64, obj: i6
 #[unsafe(no_mangle)]
 pub extern "C" fn anagama_regex_match(pat: i64, flags: i64, subject: i64) -> i64 {
     let (p, fl, s) = (str_string(pat), str_string(flags), str_string(subject));
-    let items: Vec<Option<String>> = anagama_lir::regex_engine::host_match(&p, &fl, &s)
-        .unwrap_or_default()
-        .into_iter()
-        .map(Some)
-        .collect();
+    let all = anagama_lir::regex_engine::host_match(&p, &fl, &s).unwrap_or_default();
+    if all.is_empty() {
+        return alloc_str_array(&[]);
+    }
+    let mut items: Vec<Option<String>> = all.into_iter().map(Some).collect();
+    items.push(Some("0".to_string()));
+    items.push(Some(s));
     alloc_str_array(&items)
 }
 

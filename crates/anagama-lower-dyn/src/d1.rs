@@ -104,28 +104,33 @@
 //! approximation), and `console.log(e)` not populating the stack cache
 //! (print uses the first line directly).
 //!
-//! Recorded gaps: exec splices no capture groups (its `index`/`input`
-//! are elements 1/2, not properties). A no-match exec is JS null; D1's
-//! carrier is an empty array, and `.length`, element reads and
-//! `.index`/`.input` on it now throw a real TypeError through the normal
-//! exception path (PAH59) instead of yielding 0/undefined/NaN (uncaught
-//! in main this is D1's usual fatal guard trap) - but
-//! truthiness and other array methods still see the empty array (a
-//! `if (m)` / `m.join()` on no match does not behave like null), and
-//! String.match with a global regex still returns an empty array where
-//! JS returns null.
+//! Match results splice their capture groups: the layout is
+//! `[full, captures..., index, input]` with the last two slots hidden
+//! metadata. Non-participating captures are the undefined sentinel, so
+//! element reads, `.length`, `.index`/`.input` and comparisons behave
+//! like JS. A no-match exec or global match is JS null; D1's carrier is
+//! an empty array, guarded so `.length`, element reads and
+//! `.index`/`.input`/`.join` on it throw a real TypeError (PAH59) and
+//! truthiness, `=== null` and whole-array print treat the empty array
+//! as null. String.match with a global regex returns the null carrier
+//! when there is no match. Recorded gaps: hidden metadata still flows
+//! into whole-array consumers other than length/element/join/print
+//! (JSON.stringify, indexOf/includes), `.index`/`.input` on a global
+//! match read metadata instead of undefined, and a match array stored
+//! in an object field or return position loses its null/provenance
+//! marker.
 //!
-//! Function replacements (re-investigated in round 7, with Error
-//! values and Iterator helpers present) still cannot reach the regex
-//! host. The replace host op takes a string replacement and the D1
-//! lowering requires Kind::Str|IdxStr; a method
-//! value such as `it.map` or `s.replace` is a property read D1 cannot
-//! represent as a value (Err); a builtin such as String is an
-//! unsupported LoadBuiltin, and the only recognized builtins (the
-//! RegExp and Error constructors) lower to Num markers, not callables;
-//! Error values are data payloads with no call behavior; and
-//! iterator-helper results are iterator objects whose methods are
-//! reached by property call, never as first-class values.
+//! Function replacements lower through an LIR exec/callback loop for a
+//! statically known RegExp literal: the closure is called with
+//! `(match, captures..., offset, string)` (missing trailing params are
+//! not supplied; a non-participating capture arrives as the undefined
+//! sentinel) and its result is ToString'd into the output. Named
+//! groups are not passed, a runtime-constructed RegExp cannot expose a
+//! static capture count (explicit Err), `replaceAll` function
+//! replacement requires the `g` flag, and an empty match advances one
+//! UTF-16 unit (not a full code point under `u`/`v`). Builtin method
+//! values (`s.replace`), String/Error as callbacks, and other
+//! non-closure replacement values remain explicit Errs.
 //!
 //! Closures (D1): Phase 1 zero-capture `MakeClosure`/`MakeClosureMemo`
 //! materialize as `Kind::Fn { func, ncaptures: 0 }` values (LIR
@@ -1150,6 +1155,239 @@ impl FnLower {
         let ii = self.const_i(i as i64);
         self.fresh(op::LOAD_ARR, LTy::Ptr, rv, ii, 0, 0, 0)
     }
+    /// Read a RegExp accessor from its runtime payload (shared by a
+    /// direct RegExp value and a checked-get array element).
+    fn regex_field_get(
+        &mut self,
+        obj: u32,
+        idx: Option<u32>,
+        name: &str,
+        fname: &str,
+    ) -> Result<(), String> {
+        match name {
+            "lastIndex" => {
+                let i0 = self.const_i(0);
+                let raw = self.fresh(op::LOAD_ARR, LTy::I64, obj, i0, 0, 0, 0);
+                let v = self.fresh(op::TO_NUM_I, LTy::F64, raw, 0, 0, 0, 0);
+                self.push_k(v, Kind::Num);
+            }
+            "source" => {
+                let i1 = self.const_i(1);
+                let v = self.fresh(op::LOAD_ARR, LTy::Ptr, obj, i1, 0, 0, 0);
+                self.push_k(v, Kind::Str);
+            }
+            "flags" => {
+                let i2 = self.const_i(2);
+                let v = self.fresh(op::LOAD_ARR, LTy::Ptr, obj, i2, 0, 0, 0);
+                self.push_k(v, Kind::Str);
+            }
+            "global" | "ignoreCase" | "multiline" | "dotAll" | "sticky" | "unicode" => {
+                let want: &[&str] = match name {
+                    "global" => &["g"],
+                    "ignoreCase" => &["i"],
+                    "multiline" => &["m"],
+                    "dotAll" => &["s"],
+                    "sticky" => &["y"],
+                    _ => &["u", "v"],
+                };
+                let v = match self.regex_flags(Kind::Regex(idx)) {
+                    Some(fl) => {
+                        let on = want.iter().any(|w| fl.contains(w));
+                        self.const_f(if on { 1.0 } else { 0.0 })
+                    }
+                    None => {
+                        let i2 = self.const_i(2);
+                        let fl = self.fresh(op::LOAD_ARR, LTy::Ptr, obj, i2, 0, 0, 0);
+                        let mut acc = self.const_i(0);
+                        for w in want {
+                            let n = self.const_str(w);
+                            let inc = self.fresh(op::STR_INCLUDES, LTy::I64, fl, n, 0, 0, 0);
+                            acc = self.fresh(op::OR_I, LTy::I64, acc, inc, 0, 0, 0);
+                        }
+                        self.fresh(op::TO_NUM_I, LTy::F64, acc, 0, 0, 0, 0)
+                    }
+                };
+                self.push_k(v, Kind::Bool);
+            }
+            _ => {
+                return Err(format!("D1 v0: RegExp field {name} unsupported in {fname}"));
+            }
+        }
+        Ok(())
+    }
+    /// Lower `s.replace(re, fn)` / `s.replaceAll(re, fn)` in LIR: run
+    /// the host exec loop, call the D1 closure with JS's replace
+    /// arguments (match, captures..., offset, string), ToString the
+    /// result and concatenate the pieces. `ncap` is the pattern's
+    /// static capture count; the match array layout is
+    /// `[full, captures..., index, input]` so the two trailing metadata
+    /// slots are never passed to the callback.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_regex_fn_replace(
+        &mut self,
+        module: &DynModule,
+        f: &DynFn,
+        rv: u32,
+        subject: u32,
+        callee: u32,
+        func: u32,
+        closure_caps: u32,
+        memo: bool,
+        global: bool,
+        ncap: usize,
+    ) -> Result<u32, String> {
+        let fname = f.name.as_str();
+        let nparams = module
+            .functions
+            .get(func as usize)
+            .map(|t| t.params.len() as u32)
+            .ok_or_else(|| {
+                format!("D1 v0: replace callback function index {func} out of range in {fname}")
+            })?;
+        let saved_stack = self.stack.clone();
+        let saved_kinds = self.kinds.clone();
+        self.stack.clear();
+        self.kinds.clear();
+        let slots = self.alloc_tmp_n(3)?;
+        let (out_slot, pos_slot, match_slot) = (slots, slots + 1, slots + 2);
+        let empty = self.const_str("");
+        self.store_local(out_slot, empty);
+        let zero_i = self.const_i(0);
+        self.store_local(pos_slot, zero_i);
+        // String.replace with a global regex starts from lastIndex 0.
+        let i0 = self.const_i(0);
+        let zr = self.const_i(0);
+        self.emit(LInst::new(
+            op::STORE_ARR,
+            LTy::Void,
+            u32::MAX,
+            rv,
+            i0,
+            zr,
+            0,
+            0,
+        ));
+        let (head_b, body_b, done_b) = self.new_blocks3();
+        self.blocks[self.cur_block].term = LTerm::Branch {
+            block: head_b,
+            args: vec![],
+        };
+        self.cur_block = head_b;
+        let m = self.emit_regex(1, rv, subject, None, LTy::Ptr)?;
+        self.store_local(match_slot, m);
+        let mlen = self.fresh(op::ARR_LEN, LTy::I64, m, 0, 0, 0, 0);
+        let has = self.fresh(op::CMP_I, LTy::I64, mlen, zero_i, 0, 0, 1);
+        self.blocks[head_b].term = LTerm::CondBranch {
+            cond: has,
+            then_block: body_b,
+            then_args: vec![],
+            else_block: done_b,
+            else_args: vec![],
+        };
+        self.cur_block = body_b;
+        // Match index is the len-2 hidden metadata slot.
+        let mlen2 = self.fresh(op::ARR_LEN, LTy::I64, m, 0, 0, 0, 0);
+        let two = self.const_i(2);
+        let mi = self.fresh(op::SUB_I, LTy::I64, mlen2, two, 0, 0, 0);
+        let off_s = self.fresh(op::LOAD_ARR, LTy::Ptr, m, mi, 0, 0, 0);
+        let rd = self.const_i(0);
+        let md = self.const_i(0);
+        let off_f = self.fresh(op::PARSE_NUM, LTy::F64, off_s, rd, md, 0, 0);
+        let off_i = self.fresh(op::TO_INT_F, LTy::I64, off_f, 0, 0, 0, 0);
+        let pos = self.load_local_typed(pos_slot, LTy::I64);
+        let prefix = self.fresh(op::STR_SLICE, LTy::Ptr, subject, pos, off_i, 0, 0);
+        let out0 = self.load_local_typed(out_slot, LTy::Ptr);
+        let out1 = self.fresh(op::STR_CONCAT, LTy::Ptr, out0, prefix, 0, 0, 0);
+        // Full match string (index 0) for length + callback arg.
+        let zi = self.const_i(0);
+        let full = self.fresh(op::LOAD_ARR, LTy::Ptr, m, zi, 0, 0, 0);
+        let full_len = self.fresh(op::STR_LEN, LTy::I64, full, 0, 0, 0, 0);
+        let und_i = self.const_i(-1);
+        let und_p = self.bitcast(und_i, LTy::Ptr)?;
+        let mut argvk: Vec<(u32, Kind)> = Vec::new();
+        for i in 0..nparams {
+            if i == 0 {
+                argvk.push((full, Kind::Str));
+            } else if (i as usize) <= ncap {
+                let ci = self.const_i(i as i64);
+                let cap = self.fresh(op::LOAD_ARR, LTy::Ptr, m, ci, 0, 0, 0);
+                argvk.push((cap, Kind::Str));
+            } else if i as usize == ncap + 1 {
+                argvk.push((off_f, Kind::Num));
+            } else if i as usize == ncap + 2 {
+                argvk.push((subject, Kind::Str));
+            } else {
+                argvk.push((und_p, Kind::Str));
+            }
+        }
+        let (rret, rk) = self.call_closure_indirect(
+            module,
+            f,
+            callee,
+            func,
+            closure_caps,
+            memo,
+            argvk,
+            nparams,
+        )?;
+        let rs = match rk {
+            Kind::Str | Kind::IdxStr => rret,
+            Kind::Num => self.fresh(op::NUM_TO_STR, LTy::Ptr, rret, 0, 0, 0, 0),
+            Kind::Bool => {
+                let ii = self.fresh(op::TO_INT_F, LTy::I64, rret, 0, 0, 0, 0);
+                self.fresh(op::BOOL_TO_STR, LTy::Ptr, ii, 0, 0, 0, 0)
+            }
+            Kind::Void => self.const_str("undefined"),
+            Kind::Null => self.const_str("null"),
+            other => {
+                return Err(format!(
+                    "D1 v0: replace callback return kind {other:?} unsupported in {fname}"
+                ));
+            }
+        };
+        let out2 = self.fresh(op::STR_CONCAT, LTy::Ptr, out1, rs, 0, 0, 0);
+        self.store_local(out_slot, out2);
+        let endpos = self.fresh(op::ADD_I, LTy::I64, off_i, full_len, 0, 0, 0);
+        self.store_local(pos_slot, endpos);
+        if global {
+            // Empty matches advance one unit; otherwise continue from
+            // the end of the match (the host already wrote end, but
+            // this keeps the empty-match advance exact).
+            let empty_flag = self.fresh(op::CMP_I, LTy::I64, full_len, zero_i, 0, 0, 0);
+            let next = self.fresh(op::ADD_I, LTy::I64, endpos, empty_flag, 0, 0, 0);
+            let r0 = self.const_i(0);
+            self.emit(LInst::new(
+                op::STORE_ARR,
+                LTy::Void,
+                u32::MAX,
+                rv,
+                r0,
+                next,
+                0,
+                0,
+            ));
+            let cur = self.cur_block;
+            self.blocks[cur].term = LTerm::Branch {
+                block: head_b,
+                args: vec![],
+            };
+        } else {
+            let cur = self.cur_block;
+            self.blocks[cur].term = LTerm::Branch {
+                block: done_b,
+                args: vec![],
+            };
+        }
+        self.cur_block = done_b;
+        let len_s = self.fresh(op::STR_LEN, LTy::I64, subject, 0, 0, 0, 0);
+        let pos_end = self.load_local_typed(pos_slot, LTy::I64);
+        let suffix = self.fresh(op::STR_SLICE, LTy::Ptr, subject, pos_end, len_s, 0, 0);
+        let out3 = self.load_local_typed(out_slot, LTy::Ptr);
+        let final_s = self.fresh(op::STR_CONCAT, LTy::Ptr, out3, suffix, 0, 0, 0);
+        self.stack = saved_stack;
+        self.kinds = saved_kinds;
+        Ok(final_s)
+    }
     /// PAH57/PAH58: runtime Error payload is a six-slot array holding
     /// the name and the message (both strings), the class tag used by
     /// `instanceof`, the cached `.stack` text, a flag saying whether
@@ -1872,6 +2110,17 @@ impl FnLower {
                 src_idx.and_then(|i| self.regex_lit(i)).map(|(p, _)| p),
             ),
             Some((v, Kind::Str | Kind::IdxStr)) => (*v, self.str_consts.get(v).cloned()),
+            Some((_, Kind::Void)) => (self.const_str(""), Some(String::new())),
+            Some((_, Kind::Null)) => (self.const_str("null"), Some("null".to_string())),
+            Some((v, Kind::Bool)) => {
+                let ii = self.fresh(op::TO_INT_F, LTy::I64, *v, 0, 0, 0, 0);
+                let s = self.fresh(op::BOOL_TO_STR, LTy::Ptr, ii, 0, 0, 0, 0);
+                (s, None)
+            }
+            Some((v, Kind::Num)) => {
+                let s = self.fresh(op::NUM_TO_STR, LTy::Ptr, *v, 0, 0, 0, 0);
+                (s, None)
+            }
             Some((_, k)) => {
                 return Err(format!(
                     "D1 v0: RegExp constructor pattern kind {k:?} unsupported"
@@ -1885,6 +2134,16 @@ impl FnLower {
                 _ => (self.const_str(""), Some(String::new())),
             },
             Some((v, Kind::Str | Kind::IdxStr)) => (*v, self.str_consts.get(v).cloned()),
+            Some((_, Kind::Null)) => (self.const_str("null"), Some("null".to_string())),
+            Some((v, Kind::Bool)) => {
+                let ii = self.fresh(op::TO_INT_F, LTy::I64, *v, 0, 0, 0, 0);
+                let s = self.fresh(op::BOOL_TO_STR, LTy::Ptr, ii, 0, 0, 0, 0);
+                (s, None)
+            }
+            Some((v, Kind::Num)) => {
+                let s = self.fresh(op::NUM_TO_STR, LTy::Ptr, *v, 0, 0, 0, 0);
+                (s, None)
+            }
             Some((_, k)) => {
                 return Err(format!(
                     "D1 v0: RegExp constructor flags kind {k:?} unsupported"
@@ -2937,36 +3196,6 @@ impl FnLower {
         }
         self.probe_used = true;
         self.unknown_loadcell = true;
-    }
-    fn guarded_arr_elem(&mut self, arr: u32, idx: u32, ty: LTy, dflt: u32) -> Result<u32, String> {
-        let tmp = self.alloc_tmp_n(1)?;
-        let len = self.fresh(op::ARR_LEN, LTy::I64, arr, 0, 0, 0, 0);
-        let ii = self.const_i(idx as i64);
-        let ok = self.fresh(op::CMP_I, LTy::I64, len, ii, 0, 0, 4); // Gt
-        let (in_b, oob_b, join_b) = self.new_blocks3();
-        let cur = self.cur_block;
-        self.blocks[cur].term = LTerm::CondBranch {
-            cond: ok,
-            then_block: in_b,
-            then_args: vec![],
-            else_block: oob_b,
-            else_args: vec![],
-        };
-        self.cur_block = in_b;
-        let e = self.fresh(op::LOAD_ARR, ty, arr, ii, 0, 0, 0);
-        self.store_local(tmp, e);
-        self.blocks[in_b].term = LTerm::Branch {
-            block: join_b,
-            args: vec![],
-        };
-        self.cur_block = oob_b;
-        self.store_local(tmp, dflt);
-        self.blocks[oob_b].term = LTerm::Branch {
-            block: join_b,
-            args: vec![],
-        };
-        self.cur_block = join_b;
-        Ok(self.load_local_typed(tmp, ty))
     }
     /// PAH59: a no-match exec result is JS null, so `.length`, an element
     /// read and `.index`/`.input` on it throw TypeError. The D1 carrier
@@ -5314,6 +5543,111 @@ impl FnLower {
             }
         }
         Ok(argv)
+    }
+    /// Emit an indirect call through a statically known closure value
+    /// (shared by CallValue and regex function-replacement callbacks).
+    #[allow(clippy::too_many_arguments)]
+    fn call_closure_indirect(
+        &mut self,
+        module: &DynModule,
+        f: &DynFn,
+        callee: u32,
+        func: u32,
+        ncaptures: u32,
+        memo: bool,
+        argvk: Vec<(u32, Kind)>,
+        argc: u32,
+    ) -> Result<(u32, Kind), String> {
+        let fname = f.name.as_str();
+        let nparams = module
+            .functions
+            .get(func as usize)
+            .map(|t| t.params.len())
+            .ok_or_else(|| {
+                format!("D1 v0: call-value function index {func} out of range in {fname}")
+            })?;
+        if argc as usize != nparams {
+            return Err(format!(
+                "D1 v0: call-value arity {argc} vs function {func} params {nparams} unsupported in {fname}"
+            ));
+        }
+        let site_kinds: Vec<Kind> = argvk
+            .iter()
+            .map(|(v, k)| {
+                if *k == Kind::ArrIdx
+                    && let Some((_, _, ek)) = self.idx_results.get(v)
+                {
+                    *ek
+                } else {
+                    *k
+                }
+            })
+            .collect();
+        self.call_sites.push((func, site_kinds));
+        let argv = self.prepare_call_args(f, func, argvk, fname)?;
+        let start = self.pool.len() as i64;
+        self.pool.extend(argv.iter().copied());
+        let fnptr = if ncaptures == 0 && memo {
+            callee
+        } else {
+            let caps = match self.callee_capture_kinds.get(&func) {
+                Some(cs) if cs.len() == ncaptures as usize => cs.clone(),
+                Some(cs) => {
+                    return Err(format!(
+                        "D1 v0: closure template {func} capture arity {} vs fn kind {ncaptures} in {fname}",
+                        cs.len()
+                    ));
+                }
+                None if self.probe_obj => vec![Kind::Num; ncaptures as usize],
+                None => {
+                    return Err(format!(
+                        "D1 v0: unresolved closure capture kinds for function {func} in {fname}"
+                    ));
+                }
+            };
+            let zero = self.const_i(0);
+            let fp = self.fresh(op::LOAD_ARR, LTy::I64, callee, zero, 0, 0, 0);
+            for (k, _ek) in caps.iter().enumerate() {
+                let idx = self.const_i((k + 1) as i64);
+                let cv = self.fresh(op::LOAD_ARR, LTy::Ptr, callee, idx, 0, 0, 0);
+                self.pool.push(cv);
+            }
+            fp
+        };
+        let rk = self.call_ret_kinds.get(&func).copied().unwrap_or(Kind::Num);
+        let rty = kind_lty(rk);
+        let pair_ret = matches!(
+            rk,
+            Kind::VoidNum
+                | Kind::NumStr
+                | Kind::StrBool
+                | Kind::RegexStr
+                | Kind::NullNum
+                | Kind::PhiBool
+                | Kind::ObjNull { .. }
+        );
+        if pair_ret {
+            let z = self.const_i(0);
+            let idx = self.transfer_slot(0)?;
+            self.store_transfer(idx, z);
+        }
+        let v = self.fresh(
+            op::CALL_INDIRECT,
+            rty,
+            fnptr,
+            0,
+            argc + ncaptures,
+            start,
+            func,
+        );
+        if pair_ret {
+            self.pair_from_call_result(rk, v)?;
+        }
+        if matches!(rk, Kind::Arr { .. }) {
+            self.value_call_func.insert(v, func);
+        }
+        self.emit_post_call_exception_check(func, fname)?;
+        Ok((v, rk))
     }
     fn emit_post_call_exception_check(&mut self, func: u32, fname: &str) -> Result<(), String> {
         // Exception check (Batch FJ): if the callee threw
@@ -11570,6 +11904,18 @@ fn lower_fn_full(
                         let len = lo.fresh(op::STR_LEN, LTy::I64, gptr, 0, 0, 0, 0);
                         let falsy = lo.fresh(op::CMP_I, LTy::I64, len, zero_i, 0, 0, 0);
                         (falsy, true)
+                    } else if matches!(kc, Kind::Arr { .. }) {
+                        // Arrays are always truthy except the no-match exec
+                        // carrier, whose empty array is JS null (falsy).
+                        if lo.exec_sites.contains(&c) {
+                            let len = lo.fresh(op::ARR_LEN, LTy::I64, c, 0, 0, 0, 0);
+                            let zero_i = lo.const_i(0);
+                            let empty = lo.fresh(op::CMP_I, LTy::I64, len, zero_i, 0, 0, 0);
+                            (empty, true)
+                        } else {
+                            let z = lo.const_i(0);
+                            (lo.fresh(op::CMP_I, LTy::I64, z, z, 0, 0, 0), false)
+                        }
                     } else if matches!(kc, Kind::ArrIdx | Kind::PhiBool) {
                         let (flag_slot, elem_slot, ek) = *lo
                             .idx_results
@@ -12252,6 +12598,7 @@ fn lower_fn_full(
                                 Some(true) => {
                                     let v = lo.emit_regex(2, rv, recv, None, LTy::Ptr)?;
                                     reset_last_index(&mut lo, rv);
+                                    lo.exec_sites.insert(v);
                                     lo.push_k(v, arr_k);
                                 }
                                 None => {
@@ -12289,6 +12636,7 @@ fn lower_fn_full(
                                     };
                                     lo.cur_block = join_b;
                                     let v = lo.load_local_typed(slot, LTy::Ptr);
+                                    lo.exec_sites.insert(v);
                                     lo.push_k(v, arr_k);
                                 }
                             }
@@ -12320,6 +12668,40 @@ fn lower_fn_full(
                             if *argc == 2 && matches!(argvk[0].1, Kind::Regex(_)) =>
                         {
                             let (rarg, rk) = argvk[1];
+                            if let Kind::Fn {
+                                func,
+                                ncaptures,
+                                memo,
+                            } = rk
+                            {
+                                let Kind::Regex(Some(idx)) = argvk[0].1 else {
+                                    return Err(format!(
+                                        "D1 v0: {method} function replacement with runtime RegExp unsupported in {}",
+                                        f.name
+                                    ));
+                                };
+                                let (pat, flags) = lo.regex_lit(Some(idx)).ok_or_else(|| {
+                                    format!(
+                                        "D1 v0: {method} function replacement regex literal missing in {}",
+                                        f.name
+                                    )
+                                })?;
+                                if method == "replaceAll" && !flags.contains('g') {
+                                    return Err(format!(
+                                        "D1 v0: replaceAll function replacement requires a global RegExp in {}",
+                                        f.name
+                                    ));
+                                }
+                                let ncap = anagama_lir::regex_engine::compile(&pat, &flags)?
+                                    .capture_count();
+                                let is_global = method == "replaceAll" || flags.contains('g');
+                                let v = lo.emit_regex_fn_replace(
+                                    module, f, argvk[0].0, recv, rarg, func, ncaptures, memo,
+                                    is_global, ncap,
+                                )?;
+                                lo.push_k(v, Kind::Str);
+                                continue;
+                            }
                             if !matches!(rk, Kind::Str | Kind::IdxStr) {
                                 return Err(format!(
                                     "D1 v0: {method} replacement kind {rk:?} unsupported in {}",
@@ -13129,7 +13511,8 @@ fn lower_fn_full(
                     }
                     // PAH59: `.length` on a no-match exec result is a
                     // TypeError in JS (the result is null, not []).
-                    if matches!(k, Kind::Arr { .. }) && lo.exec_sites.contains(&v) {
+                    let exec_arr = matches!(k, Kind::Arr { .. }) && lo.exec_sites.contains(&v);
+                    if exec_arr {
                         lo.guard_exec_match(v, "length", &f.name)?;
                     }
                     // D9: strings report UTF-16 code units on every tier;
@@ -13139,7 +13522,12 @@ fn lower_fn_full(
                     } else {
                         op::ARR_LEN
                     };
-                    let n = lo.fresh(opcode, LTy::I64, v, 0, 0, 0, 0);
+                    let mut n = lo.fresh(opcode, LTy::I64, v, 0, 0, 0, 0);
+                    if exec_arr {
+                        // Hidden trailing [index, input] metadata.
+                        let two = lo.const_i(2);
+                        n = lo.fresh(op::SUB_I, LTy::I64, n, two, 0, 0, 0);
+                    }
                     let r = lo.fresh(op::TO_NUM_I, LTy::F64, n, 0, 0, 0, 0);
                     lo.push(r);
                 }
@@ -13214,18 +13602,18 @@ fn lower_fn_full(
                 ByteInst::FieldGet(name) => {
                     let (mut obj, mut kobj) = lo.pop_k()?;
                     if matches!(kobj, Kind::Arr { .. }) && lo.exec_sites.contains(&obj) {
-                        // PAH53: exec result exposes .index and .input
-                        // (stored at elements 1 and 2; the element form
-                        // remains a recorded subset gap).
+                        // PAH53: exec result exposes .index and .input as
+                        // hidden trailing metadata slots [.., index, input]
+                        // after the match and its captured groups.
                         match name.as_str() {
                             "index" => {
                                 // PAH59: `.index` on a no-match exec result
                                 // throws TypeError (null has no properties).
                                 lo.guard_exec_match(obj, "index", &f.name)?;
-                                // PAH56: the guarded read stays as a safety
-                                // net; on a match element 1 is the index.
-                                let dflt = lo.const_str("undefined");
-                                let p = lo.guarded_arr_elem(obj, 1, LTy::Ptr, dflt)?;
+                                let len = lo.fresh(op::ARR_LEN, LTy::I64, obj, 0, 0, 0, 0);
+                                let two = lo.const_i(2);
+                                let mi = lo.fresh(op::SUB_I, LTy::I64, len, two, 0, 0, 0);
+                                let p = lo.fresh(op::LOAD_ARR, LTy::Ptr, obj, mi, 0, 0, 0);
                                 let rd = lo.const_i(0);
                                 let md = lo.const_i(0);
                                 let n = lo.fresh(op::PARSE_NUM, LTy::F64, p, rd, md, 0, 0);
@@ -13235,8 +13623,10 @@ fn lower_fn_full(
                             "input" => {
                                 // PAH59: same TypeError for `.input`.
                                 lo.guard_exec_match(obj, "input", &f.name)?;
-                                let dflt = lo.const_str("undefined");
-                                let p = lo.guarded_arr_elem(obj, 2, LTy::Ptr, dflt)?;
+                                let len = lo.fresh(op::ARR_LEN, LTy::I64, obj, 0, 0, 0, 0);
+                                let one = lo.const_i(1);
+                                let mi = lo.fresh(op::SUB_I, LTy::I64, len, one, 0, 0, 0);
+                                let p = lo.fresh(op::LOAD_ARR, LTy::Ptr, obj, mi, 0, 0, 0);
                                 lo.push_k(p, Kind::Str);
                                 continue;
                             }
@@ -13265,6 +13655,12 @@ fn lower_fn_full(
                             .idx_results
                             .get(&obj)
                             .ok_or("D1 internal: ArrIdx without slots")?;
+                        if let Kind::Regex(idx) = ek {
+                            let elem_p = lo.load_local_typed(elem_slot, LTy::Ptr);
+                            let guarded = lo.fresh(op::GUARD, LTy::Ptr, elem_p, 0, 0, 0, 3);
+                            lo.regex_field_get(guarded, idx, name, &f.name)?;
+                            continue;
+                        }
                         let Kind::Obj { shape } = ek else {
                             if lo.probe_obj {
                                 lo.probe_used = true;
@@ -13353,73 +13749,7 @@ fn lower_fn_full(
                         continue;
                     }
                     if let Kind::Regex(idx) = kobj {
-                        // PAH53/PAH54: lastIndex, source and flags all
-                        // live in the runtime payload; the static table
-                        // only short-cuts the boolean flag accessors.
-                        match name.as_str() {
-                            "lastIndex" => {
-                                let i0 = lo.const_i(0);
-                                let raw = lo.fresh(op::LOAD_ARR, LTy::I64, obj, i0, 0, 0, 0);
-                                let v = lo.fresh(op::TO_NUM_I, LTy::F64, raw, 0, 0, 0, 0);
-                                lo.push_k(v, Kind::Num);
-                            }
-                            "source" => {
-                                let i1 = lo.const_i(1);
-                                let v = lo.fresh(op::LOAD_ARR, LTy::Ptr, obj, i1, 0, 0, 0);
-                                lo.push_k(v, Kind::Str);
-                            }
-                            "flags" => {
-                                let i2 = lo.const_i(2);
-                                let v = lo.fresh(op::LOAD_ARR, LTy::Ptr, obj, i2, 0, 0, 0);
-                                lo.push_k(v, Kind::Str);
-                            }
-                            "global" | "ignoreCase" | "multiline" | "dotAll" | "sticky"
-                            | "unicode" => {
-                                let want: &[&str] = match name.as_str() {
-                                    "global" => &["g"],
-                                    "ignoreCase" => &["i"],
-                                    "multiline" => &["m"],
-                                    "dotAll" => &["s"],
-                                    "sticky" => &["y"],
-                                    _ => &["u", "v"],
-                                };
-                                let v = match lo.regex_flags(Kind::Regex(idx)) {
-                                    Some(fl) => {
-                                        let on = want.iter().any(|w| fl.contains(w));
-                                        lo.const_f(if on { 1.0 } else { 0.0 })
-                                    }
-                                    None => {
-                                        // Runtime flags: fold
-                                        // flags.includes(w) over the
-                                        // payload string.
-                                        let i2 = lo.const_i(2);
-                                        let fl = lo.fresh(op::LOAD_ARR, LTy::Ptr, obj, i2, 0, 0, 0);
-                                        let mut acc = lo.const_i(0);
-                                        for w in want {
-                                            let n = lo.const_str(w);
-                                            let inc = lo.fresh(
-                                                op::STR_INCLUDES,
-                                                LTy::I64,
-                                                fl,
-                                                n,
-                                                0,
-                                                0,
-                                                0,
-                                            );
-                                            acc = lo.fresh(op::OR_I, LTy::I64, acc, inc, 0, 0, 0);
-                                        }
-                                        lo.fresh(op::TO_NUM_I, LTy::F64, acc, 0, 0, 0, 0)
-                                    }
-                                };
-                                lo.push_k(v, Kind::Bool);
-                            }
-                            _ => {
-                                return Err(format!(
-                                    "D1 v0: RegExp field {name} unsupported in {}",
-                                    f.name
-                                ));
-                            }
-                        }
+                        lo.regex_field_get(obj, idx, name, &f.name)?;
                         continue;
                     }
                     if kobj == Kind::Num && lo.probe_obj {
@@ -15087,7 +15417,11 @@ fn lower_fn_full(
                         // ArrIdx result usable only at Print.
                         let elem_kind = kbase.elem_kind();
                         let (flag_slot, elem_slot) = lo.alloc_tmp_pair()?;
-                        let len_i = lo.fresh(op::ARR_LEN, LTy::I64, base, 0, 0, 0, 0);
+                        let mut len_i = lo.fresh(op::ARR_LEN, LTy::I64, base, 0, 0, 0, 0);
+                        if lo.exec_sites.contains(&base) {
+                            let two = lo.const_i(2);
+                            len_i = lo.fresh(op::SUB_I, LTy::I64, len_i, two, 0, 0, 0);
+                        }
                         let idx_i = lo.fresh(op::TO_INT_F, LTy::I64, idx, 0, 0, 0, 0);
                         let zero = lo.const_i(0);
                         let ge = lo.fresh(op::CMP_I, LTy::I64, idx_i, zero, 0, 0, 5);
@@ -15445,15 +15779,22 @@ fn lower_fn_full(
                                             else_args: vec![],
                                         };
                                         lo.cur_block = hit_b;
+                                        let sep = lo.const_str(",");
+                                        let joined = match k {
+                                            Kind::Arr { depth, leaf } => emit_array_join(
+                                                &mut lo, v, depth, leaf, sep, 0, 2, &f.name,
+                                            )?,
+                                            _ => unreachable!("exec array kind checked"),
+                                        };
                                         lo.emit(LInst::new(
-                                            op::PRINT_ARR,
+                                            op::PRINT_STR,
                                             LTy::Void,
                                             u32::MAX,
-                                            v,
+                                            joined,
                                             0,
                                             0,
                                             0,
-                                            aux,
+                                            0,
                                         ));
                                         let nl = lo.const_str("\n");
                                         lo.emit(LInst::new(
@@ -15466,7 +15807,7 @@ fn lower_fn_full(
                                             0,
                                             0,
                                         ));
-                                        lo.blocks[hit_b].term = LTerm::Branch {
+                                        lo.blocks[lo.cur_block].term = LTerm::Branch {
                                             block: join_b,
                                             args: vec![],
                                         };
@@ -17278,9 +17619,15 @@ fn lower_fn_full(
                         } else {
                             lo.const_str(",")
                         };
+                        let skip = if lo.exec_sites.contains(&recv) {
+                            lo.guard_exec_match(recv, "join", &f.name)?;
+                            2
+                        } else {
+                            0
+                        };
                         let v = match rkind {
                             Kind::Arr { depth, leaf } => {
-                                emit_array_join(&mut lo, recv, depth, leaf, sep, 0, &f.name)?
+                                emit_array_join(&mut lo, recv, depth, leaf, sep, 0, skip, &f.name)?
                             }
                             _ => unreachable!("join on Arr kind checked above"),
                         };
@@ -18550,6 +18897,7 @@ fn emit_array_join(
     leaf: Leaf,
     sep: u32,
     nest_depth: usize,
+    skip_tail: usize,
     fname: &str,
 ) -> Result<u32, String> {
     if nest_depth > 8 {
@@ -18558,7 +18906,11 @@ fn emit_array_join(
     let elem_kind = Kind::Arr { depth, leaf }.elem_kind();
     let slots = lo.alloc_tmp_n(3)?;
     let (acc_slot, idx_slot, eslot) = (slots, slots + 1, slots + 2);
-    let len_i = lo.fresh(op::ARR_LEN, LTy::I64, arr, 0, 0, 0, 0);
+    let mut len_i = lo.fresh(op::ARR_LEN, LTy::I64, arr, 0, 0, 0, 0);
+    if skip_tail > 0 {
+        let k = lo.const_i(skip_tail as i64);
+        len_i = lo.fresh(op::SUB_I, LTy::I64, len_i, k, 0, 0, 0);
+    }
     let empty = lo.const_str("");
     lo.store_local(acc_slot, empty);
     let zero = lo.const_i(0);
@@ -18685,7 +19037,7 @@ fn emit_array_join(
             leaf: l2,
         } => {
             let comma = lo.const_str(",");
-            emit_array_join(lo, elem, d2, l2, comma, nest_depth + 1, fname)?
+            emit_array_join(lo, elem, d2, l2, comma, nest_depth + 1, 0, fname)?
         }
         // PAH54: a RegExp element joins as /pattern/flags.
         Kind::Regex(_) => {
@@ -19784,7 +20136,7 @@ console.log(/b/i);
 "#;
         d1_string_backends(
             src,
-            "a|b|c\na|1|b|2|c\na+b\na+b-c\na+b+c\ntrue\nfalse\n1\n-1\nb\n1\nab\n1,2\nba\n/b/i\n",
+            "a|b|c\na|1|b|2|c\na+b\na+b-c\na+b+c\ntrue\nfalse\n1\n-1\nb\nundefined\nundefined\n1,2\nba\n/b/i\n",
         );
     }
 
@@ -19814,19 +20166,9 @@ console.log(/b/i);
                 "console.log(\"ab\".matchAll(/b/g));\n",
                 "string method matchAll",
             ),
-            // A function replacement needs a callable value, which D1
-            // does not represent (round-7 reason in the module header).
-            // An arrow is MakeClosure, a named function MakeClosureMemo,
-            // a builtin global an unsupported LoadBuiltin, and Error (a
-            // recognized constructor) a Num marker - never a callable.
-            (
-                "console.log(\"ab\".replace(/b/, (m) => \"x\"));\n",
-                "replace replacement kind Fn",
-            ),
-            (
-                "function rep(m) { return \"x\"; }\nconsole.log(\"ab\".replace(/b/, rep));\n",
-                "replace replacement kind Fn",
-            ),
+            // A builtin global is still an unsupported LoadBuiltin, and
+            // Error (a recognized constructor) is a Num marker rather
+            // than a callable, so neither can be a replacement callback.
             (
                 "console.log(\"ab\".replace(/b/, String));\n",
                 "builtin global",
@@ -19834,6 +20176,12 @@ console.log(/b/i);
             (
                 "console.log(\"ab\".replace(/b/, Error));\n",
                 "replace replacement kind Num",
+            ),
+            // A runtime RegExp has no static capture count, so the JS
+            // callback argument layout cannot be lowered soundly.
+            (
+                "const p = \"b\";\nconsole.log(\"ab\".replace(new RegExp(p), (m) => \"x\"));\n",
+                "function replacement with runtime RegExp unsupported",
             ),
             // `.flags` is a getter-only accessor: Node throws a
             // catchable TypeError (strict) or no-ops (sloppy), while D1
@@ -19853,6 +20201,8 @@ console.log(/b/i);
             "console.log(\"ab\".match(/b/g).join(\",\"));\n",
             "console.log(\"ab\".replace(/b/, \"x\"));\n",
             "console.log(\"ab\".replaceAll(/b/g, \"x\"));\n",
+            "console.log(\"ab\".replace(/b/, (m) => \"x\"));\n",
+            "function rep(m) { return \"x\"; }\nconsole.log(\"ab\".replace(/b/, rep));\n",
             "const o = {r: /b/};\no.r.lastIndex = 2;\nconsole.log(o.r.lastIndex);\n",
         ] {
             lowers(src);
@@ -20445,6 +20795,106 @@ console.log("a1b".split(new RegExp("\\d")).join("|"));
 console.log("ab".search(new RegExp("b")));
 "#;
         d1_string_backends(src, "true\na+\n0\ntrue\ntrue\nc\ng\ni\n2\na|b\n1\n");
+    }
+
+    #[test]
+    fn d1_regexp_exec_captures_and_nulls() {
+        // exec results splice capture groups after the full match
+        // (`[full, captures..., index, input]` with hidden metadata),
+        // non-participating captures are real undefined, and no-match
+        // exec / global match results are null for equality, truthiness
+        // and printing. Node-verified output.
+        let src = r#"function caps() {
+  const m = /(a)(x)?/.exec("ab");
+  console.log(m.length);
+  console.log(m[0]);
+  console.log(m[1]);
+  console.log(m[2]);
+  console.log(m[2] === undefined);
+  console.log(typeof m[2]);
+  console.log(m.index);
+  console.log(m.input);
+}
+function nulls() {
+  const z = /q/.exec("ab");
+  console.log(z === null);
+  console.log(z ? "t" : "f");
+  const g = "ab".match(/q/g);
+  console.log(g === null);
+  console.log(g ? "t" : "f");
+}
+function groups() {
+  console.log("a1b2".match(/\d/g).join(","));
+  console.log("ab".match(/a/)[0]);
+  console.log("ab".match(/(a)b/)[1]);
+  const g2 = "a1b2".match(/\d/g);
+  console.log(g2.length);
+  console.log(g2[0]);
+  console.log(g2[1]);
+}
+caps(); nulls(); groups();
+"#;
+        d1_string_backends(
+            src,
+            "3\na\na\nundefined\ntrue\nundefined\n0\nab\ntrue\nf\ntrue\nf\n1,2\na\na\n2\n1\n2\n",
+        );
+    }
+
+    #[test]
+    fn d1_regexp_function_replacer() {
+        // s.replace/replaceAll(RegExp, fn): the callback receives
+        // (match, captures..., offset, string), non-participating
+        // captures are undefined, and its return value is ToString'd.
+        // Node-verified output.
+        let src = r#"function f1() {
+  console.log("a1b2".replace(/\d/g, (m) => "[" + m + "]"));
+  console.log("a1b2".replace(/\d/, (m) => "[" + m + "]"));
+}
+function f2() {
+  console.log("a1b".replace(/\d/, (m, off, s) => String(off) + ":" + m + ":" + s));
+  console.log("a1b".replace(/(\d)/, (m, p1, off, s) => p1 + "@" + String(off)));
+}
+function f3() {
+  console.log("a1b".replace(/(x)?(\d)/, (m, a, b) => ((a === undefined) ? "u" : a) + ":" + b));
+  console.log("abcdef".replace(/(b)(c)/, (m, p1, p2, off, str) => m + ":" + p1 + ":" + p2 + ":" + String(off) + ":" + str));
+}
+function f4() {
+  console.log("abc".replace(/b/, () => 42));
+  console.log("a1b2".replaceAll(/\d/g, (m) => "-" + m));
+}
+let total = 0;
+function add(m) { total = total + 1; return "*"; }
+function f5() {
+  console.log("ab".replace(/[ab]/g, add));
+  console.log(total);
+}
+f1(); f2(); f3(); f4(); f5();
+"#;
+        d1_string_backends(
+            src,
+            "a[1]b[2]\na[1]b2\na1:1:a1bb\na1@1b\nau:1b\nabc:b:c:1:abcdefdef\na42c\na-1b-2\n**\n2\n",
+        );
+    }
+
+    #[test]
+    fn d1_regexp_dynamic_constructor_coercions() {
+        // `new RegExp(pattern, flags)` ToString-coerces non-string
+        // operands; non-string flags become invalid flag strings and
+        // throw a catchable SyntaxError. Node-verified output.
+        let src = r#"function badBool() { try { new RegExp("a", true); } catch (e) { console.log(e.name); } }
+function badNum() { try { new RegExp("a", 5); } catch (e) { console.log(e.name); } }
+console.log(new RegExp(12).source);
+console.log(new RegExp(12).test("a12b"));
+console.log(new RegExp(null).source);
+console.log(new RegExp(true).source);
+console.log(new RegExp("a", undefined).test("a"));
+badBool();
+badNum();
+"#;
+        d1_string_backends(
+            src,
+            "12\ntrue\nnull\ntrue\ntrue\nSyntaxError\nSyntaxError\n",
+        );
     }
 
     #[test]
