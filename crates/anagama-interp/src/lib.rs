@@ -25,6 +25,9 @@ pub struct ClosureVal {
     /// slot to itself after creation (self-recursion; forms an Rc
     /// cycle that leaks for the skeleton interpreter's lifetime).
     pub captures: Rc<std::cell::RefCell<Vec<Value>>>,
+    /// Original source slice for Function.prototype.toString and
+    /// function-to-string coercion; None for synthetic functions.
+    pub source: Option<String>,
 }
 
 /// Array storage: elements plus named properties (JS arrays are
@@ -1017,6 +1020,7 @@ fn arr_join_render(v: &Value, sep: &str, top: bool) -> String {
                 .join(use_sep)
         }
         Value::Obj { .. } | Value::ObjRt { .. } => "[object Object]".to_string(),
+        Value::Fn(cl) => closure_source(cl),
         Value::Cell(c) => arr_join_render(&c.borrow().clone(), sep, top),
         other => other.to_display(),
     }
@@ -3307,19 +3311,36 @@ impl<'m> Vm<'m> {
                 let r = match op {
                     BinOp::Add => {
                         if let (Value::Str(s), t) = (&x, &y) {
-                            Value::Str(js_concat(s, &t.to_display()))
+                            Value::Str(js_concat(s, &dyn_to_string(t)))
                         } else if let (s, Value::Str(t)) = (&x, &y) {
-                            Value::Str(js_concat(&s.to_display(), t))
+                            Value::Str(js_concat(&dyn_to_string(s), t))
+                        } else if let (Ok(xn), Ok(yn)) = (x.as_num(), y.as_num()) {
+                            Value::Num(xn + yn)
                         } else {
-                            Value::Num(x.as_num()? + y.as_num()?)
+                            dyn_js_binop(BinOp::Add, &x, &y)?
                         }
                     }
-                    BinOp::Sub => Value::Num(x.as_num()? - y.as_num()?),
-                    BinOp::Mul => Value::Num(x.as_num()? * y.as_num()?),
-                    BinOp::Div => Value::Num(x.as_num()? / y.as_num()?),
-                    BinOp::Rem => Value::Num(x.as_num()? % y.as_num()?),
+                    BinOp::Sub => match (x.as_num(), y.as_num()) {
+                        (Ok(xn), Ok(yn)) => Value::Num(xn - yn),
+                        _ => dyn_js_binop(BinOp::Sub, &x, &y)?,
+                    },
+                    BinOp::Mul => match (x.as_num(), y.as_num()) {
+                        (Ok(xn), Ok(yn)) => Value::Num(xn * yn),
+                        _ => dyn_js_binop(BinOp::Mul, &x, &y)?,
+                    },
+                    BinOp::Div => match (x.as_num(), y.as_num()) {
+                        (Ok(xn), Ok(yn)) => Value::Num(xn / yn),
+                        _ => dyn_js_binop(BinOp::Div, &x, &y)?,
+                    },
+                    BinOp::Rem => match (x.as_num(), y.as_num()) {
+                        (Ok(xn), Ok(yn)) => Value::Num(xn % yn),
+                        _ => dyn_js_binop(BinOp::Rem, &x, &y)?,
+                    },
                     // Batch PAH3 (D11): JS-exact pow.
-                    BinOp::Pow => Value::Num(js_pow(x.as_num()?, y.as_num()?)),
+                    BinOp::Pow => match (x.as_num(), y.as_num()) {
+                        (Ok(xn), Ok(yn)) => Value::Num(js_pow(xn, yn)),
+                        _ => dyn_js_binop(BinOp::Pow, &x, &y)?,
+                    },
                     BinOp::BitOr => Value::Num((to_int32_js(&x) | to_int32_js(&y)) as f64),
                     BinOp::BitAnd => Value::Num((to_int32_js(&x) & to_int32_js(&y)) as f64),
                     BinOp::BitXor => Value::Num((to_int32_js(&x) ^ to_int32_js(&y)) as f64),
@@ -3358,23 +3379,31 @@ impl<'m> Vm<'m> {
                         CmpOp::Ne => !matches!((&x, &y), (Value::Void, Value::Void)),
                         _ => false,
                     },
-                    _ => {
-                        let (m, n) = (x.as_num()?, y.as_num()?);
-                        match op {
+                    _ => match (x.as_num(), y.as_num()) {
+                        (Ok(m), Ok(n)) => match op {
                             CmpOp::Eq => m == n,
                             CmpOp::Ne => m != n,
                             CmpOp::Lt => m < n,
                             CmpOp::Le => m <= n,
                             CmpOp::Gt => m > n,
                             CmpOp::Ge => m >= n,
-                        }
-                    }
+                        },
+                        _ => match op {
+                            CmpOp::Eq => Self::strict_eq_value(&x, &y),
+                            CmpOp::Ne => !Self::strict_eq_value(&x, &y),
+                            _ => dyn_js_cmp(*op, &x, &y),
+                        },
+                    },
                 };
                 set(Value::Bool(r), vals);
             }
             Op::Neg(a) => {
-                let v = vals[*a as usize].as_num()?;
-                set(Value::Num(-v), vals);
+                let v = vals[*a as usize].clone();
+                let n = match v.as_num() {
+                    Ok(n) => n,
+                    Err(_) => dyn_to_number(&v),
+                };
+                set(Value::Num(-n), vals);
             }
             Op::CanonNan(a) => {
                 // PAH56: only a numeric NaN payload is rewritten; the
@@ -3390,8 +3419,12 @@ impl<'m> Vm<'m> {
                 set(Value::Bool(!v), vals);
             }
             Op::ToInt(a) => {
-                let v = vals[*a as usize].as_num()?;
-                set(Value::Num(v.trunc()), vals);
+                let v = vals[*a as usize].clone();
+                let n = match v.as_num() {
+                    Ok(n) => n,
+                    Err(_) => dyn_to_number(&v),
+                };
+                set(Value::Num(n.trunc()), vals);
             }
             Op::Guard { kind, value } => {
                 let v = vals[*value as usize].clone();
@@ -4018,6 +4051,7 @@ impl<'m> Vm<'m> {
                             proto: Rc::new(RefCell::new(None)),
                             props: Rc::new(RefCell::new(Vec::new())),
                             captures: Rc::new(RefCell::new(Vec::new())),
+                            source: self.module.functions[idx as usize].source.clone(),
                         });
                         self.fn_cache.insert(idx, cl.clone());
                         cl
@@ -4043,6 +4077,7 @@ impl<'m> Vm<'m> {
                     proto: Rc::new(RefCell::new(None)),
                     props: Rc::new(RefCell::new(Vec::new())),
                     captures: Rc::new(RefCell::new(caps)),
+                    source: self.module.functions[idx as usize].source.clone(),
                 });
                 set(Value::Fn(cl), vals);
             }
@@ -4094,6 +4129,7 @@ impl<'m> Vm<'m> {
                     proto: Rc::new(RefCell::new(None)),
                     props: Rc::new(RefCell::new(Vec::new())),
                     captures: Rc::new(RefCell::new(Vec::new())),
+                    source: Some("function () { [native code] }".into()),
                 });
                 let key = Rc::as_ptr(&wrapper) as usize;
                 self.bound_fns.insert(
@@ -4112,7 +4148,7 @@ impl<'m> Vm<'m> {
             Op::StrConcat(a, b) => {
                 let (x, y) = (vals[*a as usize].clone(), vals[*b as usize].clone());
                 set(
-                    Value::Str(format!("{}{}", x.to_display(), y.to_display())),
+                    Value::Str(format!("{}{}", dyn_to_string(&x), dyn_to_string(&y))),
                     vals,
                 );
             }
@@ -4774,6 +4810,11 @@ impl<'m> Vm<'m> {
                 };
                 set(Value::Bool(r), vals);
             }
+            Op::LooseEqDyn(a, b) => {
+                let x = vals[*a as usize].clone();
+                let y = vals[*b as usize].clone();
+                set(Value::Bool(dyn_loose_eq(&x, &y)), vals);
+            }
             Op::DynIndex { obj, idx } => {
                 let o = vals[*obj as usize].clone();
                 let i = vals[*idx as usize].as_num()?;
@@ -5017,10 +5058,10 @@ impl Json {
 fn dyn_to_primitive(v: &Value) -> Value {
     match v {
         Value::Cell(c) => dyn_to_primitive(&c.borrow()),
+        Value::Fn(cl) => Value::Str(closure_source(cl)),
         Value::Obj { .. }
         | Value::ObjRt { .. }
         | Value::Arr(_)
-        | Value::Fn(_)
         | Value::Map(_)
         | Value::Set(_)
         | Value::Iter(_) => Value::Str(v.to_display()),
@@ -5072,7 +5113,63 @@ fn dyn_to_string(v: &Value) -> String {
     match v {
         Value::Cell(c) => dyn_to_string(&c.borrow()),
         Value::Num(n) if n.to_bits() == anagama_tir::UNDEF_MARKER_BITS => "undefined".into(),
+        Value::Fn(cl) => closure_source(cl),
         other => other.to_display(),
+    }
+}
+
+fn closure_source(cl: &ClosureVal) -> String {
+    cl.source.clone().unwrap_or_else(|| "function".to_string())
+}
+
+fn dyn_normalize_undef(v: &Value) -> Value {
+    match v {
+        Value::Cell(c) => dyn_normalize_undef(&c.borrow()),
+        Value::Num(n) if n.to_bits() == anagama_tir::UNDEF_MARKER_BITS => Value::Void,
+        other => other.clone(),
+    }
+}
+
+/// JS Abstract Equality (`==`) on T0 dynamic values.
+fn dyn_loose_eq(x: &Value, y: &Value) -> bool {
+    let a = dyn_normalize_undef(x);
+    let b = dyn_normalize_undef(y);
+    let nullish = |v: &Value| matches!(v, Value::Null | Value::Void | Value::Hole | Value::Tdz);
+    if nullish(&a) || nullish(&b) {
+        return nullish(&a) && nullish(&b);
+    }
+    match (&a, &b) {
+        (Value::Num(n), Value::Str(s)) => *n == parse_str_to_num(s, 0, 10),
+        (Value::Str(s), Value::Num(n)) => parse_str_to_num(s, 0, 10) == *n,
+        (Value::Bool(ba), _) => dyn_loose_eq(&Value::Num(if *ba { 1.0 } else { 0.0 }), &b),
+        (_, Value::Bool(bb)) => dyn_loose_eq(&a, &Value::Num(if *bb { 1.0 } else { 0.0 })),
+        (
+            Value::Num(_) | Value::Str(_) | Value::BigInt(_),
+            Value::Obj { .. }
+            | Value::ObjRt { .. }
+            | Value::Arr(_)
+            | Value::Fn(_)
+            | Value::Map(_)
+            | Value::Set(_)
+            | Value::Iter(_),
+        ) => {
+            let p = dyn_to_primitive(&b);
+            dyn_loose_eq(&a, &p)
+        }
+        (
+            Value::Obj { .. }
+            | Value::ObjRt { .. }
+            | Value::Arr(_)
+            | Value::Fn(_)
+            | Value::Map(_)
+            | Value::Set(_)
+            | Value::Iter(_),
+            Value::Num(_) | Value::Str(_) | Value::BigInt(_),
+        ) => {
+            let p = dyn_to_primitive(&a);
+            dyn_loose_eq(&p, &b)
+        }
+        _ => Vm::strict_eq_value(&a, &b),
     }
 }
 
@@ -5691,6 +5788,46 @@ mod tests {
                 "undefined",
                 "b,a,c",
                 "3 3 3",
+            ]
+        );
+    }
+
+    #[test]
+    fn dynamic_loose_equality_any_slots_and_collection_keys() {
+        let (_, lines) = run_src(
+            "const a: any = 1;\n\
+             const b: any = \"1\";\n\
+             const t: any = true;\n\
+             const n: any = null;\n\
+             const u: any = undefined;\n\
+             console.log(a == b, a != b, a === b, t == a, n == u, n == 0, u == 0);\n\
+             const arr: any = [1, 2];\n\
+             console.log(arr == \"1,2\");\n\
+             const obj: any = { x: 1 };\n\
+             console.log(obj == obj, obj == { x: 1 });\n\
+             const s: any = \"hi\";\n\
+             console.log(s + \"!\", s + 1, s > 3, s * 2, s - 1, +s, -s);\n\
+             const numStr: any = \"6\";\n\
+             console.log(numStr * 2, numStr > 5, -numStr, +numStr);\n\
+             const f = (x) => x + 1;\n\
+             const g: any = f;\n\
+             console.log(f + \"!\", \"pre:\" + g, g + 1);\n\
+             const xs = [10, 20];\n\
+             console.log(Object.keys(xs).join(\",\"), Object.values(xs).join(\",\"), Object.entries(xs).join(\"|\"));\n\
+             const m = new Map();\n\
+             console.log(Object.keys(m).length, Object.values(m).length, Object.entries(m).length);\n",
+        );
+        assert_eq!(
+            lines,
+            vec![
+                "true false false true true false false",
+                "true",
+                "true false",
+                "hi! hi1 false NaN NaN NaN NaN",
+                "12 true -6 6",
+                "(x) => x + 1! pre:(x) => x + 1 (x) => x + 11",
+                "0,1 10,20 0,10|1,20",
+                "0 0 0",
             ]
         );
     }
@@ -6665,6 +6802,7 @@ mod fuzz_tests {
                 value_count,
                 slots: 0,
                 rest: None,
+                source: None,
             }],
             file: None,
             is_module: false,
@@ -6971,6 +7109,7 @@ mod fuzz_tests {
                 value_count: next,
                 slots: 0,
                 rest: None,
+                source: None,
             }],
         }
     }
@@ -7174,6 +7313,7 @@ mod fuzz_tests {
                     value_count: next,
                     slots: 0,
                     rest: None,
+                    source: None,
                 }],
             };
             anagama_tir::validate(&m)

@@ -25787,6 +25787,7 @@ impl<'m> DynVm<'m> {
                     captures: Rc::new(RefCell::new(Vec::new())),
                     proto: Rc::new(RefCell::new(None)),
                     props: Rc::new(RefCell::new(Vec::new())),
+                    source: None,
                 })));
             }
             0xFFFF_FEC0 | 0xFFFF_FEC3 => {
@@ -28915,6 +28916,7 @@ impl<'m> DynVm<'m> {
                     captures: Rc::new(RefCell::new(Vec::new())),
                     proto: Rc::new(RefCell::new(None)),
                     props: Rc::new(RefCell::new(Vec::new())),
+                    source: None,
                 });
                 self.closure_cache0
                     .insert(0xFFFF_FF61, Value::Fn(cl.clone()));
@@ -33861,6 +33863,7 @@ impl<'m> DynVm<'m> {
             captures: Rc::new(RefCell::new(caps)),
             proto: Rc::new(RefCell::new(None)),
             props: Rc::new(RefCell::new(Vec::new())),
+            source: None,
         }))
     }
 
@@ -35085,6 +35088,7 @@ impl<'m> DynVm<'m> {
             captures: Rc::new(RefCell::new(Vec::new())),
             proto: Rc::new(RefCell::new(None)),
             props: Rc::new(RefCell::new(Vec::new())),
+            source: None,
         }))
     }
 
@@ -35949,6 +35953,7 @@ impl<'m> DynVm<'m> {
                 // Array.of(...items): an array of the arguments.
                 ("of".to_string(), Self::sentinel_fn(0xFFFF_FE31)),
             ])),
+            source: None,
         });
         let a = Value::Fn(cl.clone());
         for (name, code) in [("from", 0xFFFF_FFBBu32), ("fromAsync", 0xFFFF_FE9F)] {
@@ -36028,6 +36033,7 @@ impl<'m> DynVm<'m> {
                 ("parseInt".to_string(), Self::sentinel_fn(0xFFFF_FF43)),
                 ("parseFloat".to_string(), Self::sentinel_fn(0xFFFF_FF42)),
             ])),
+            source: None,
         });
         let v = Value::Fn(cl);
         // Batch NJ: Number constants.
@@ -38817,6 +38823,7 @@ impl<'m> DynVm<'m> {
             captures: Rc::new(RefCell::new(Vec::new())),
             proto: Rc::new(RefCell::new(None)),
             props: Rc::new(RefCell::new(Vec::new())),
+            source: None,
         });
         let v = Value::Fn(cl.clone());
         // Route through ensure_proto so its .prototype is the anchor.
@@ -48150,6 +48157,7 @@ impl<'m> DynVm<'m> {
             proto: Rc::new(RefCell::new(None)),
             props: Rc::new(RefCell::new(Vec::new())),
             captures: Rc::new(RefCell::new(vec![source])),
+            source: None,
         }))
     }
 
@@ -48180,6 +48188,7 @@ impl<'m> DynVm<'m> {
             proto: Rc::new(RefCell::new(None)),
             props: Rc::new(RefCell::new(Vec::new())),
             captures: Rc::new(RefCell::new(vec![value])),
+            source: None,
         }))
     }
 
@@ -48257,6 +48266,7 @@ impl<'m> DynVm<'m> {
             proto: Rc::new(RefCell::new(None)),
             props: Rc::new(RefCell::new(Vec::new())),
             captures: Rc::new(RefCell::new(Vec::new())),
+            source: None,
         }))
     }
 
@@ -50021,6 +50031,7 @@ impl<'m> DynVm<'m> {
             captures: Rc::new(RefCell::new(Vec::new())),
             proto: Rc::new(RefCell::new(None)),
             props: Rc::new(RefCell::new(Vec::new())),
+            source: None,
         }));
         self.closure_cache0.insert(func, clos.clone());
         clos
@@ -53221,6 +53232,7 @@ impl<'m> DynVm<'m> {
                         captures: Rc::new(RefCell::new(Vec::new())),
                         proto: Rc::new(RefCell::new(None)),
                         props: Rc::new(RefCell::new(Vec::new())),
+                        source: None,
                     })));
                 }
                 ByteInst::MakeClosureMemo { func } => {
@@ -53233,6 +53245,7 @@ impl<'m> DynVm<'m> {
                         captures: Rc::new(RefCell::new(Vec::new())),
                         proto: Rc::new(RefCell::new(None)),
                         props: Rc::new(RefCell::new(Vec::new())),
+                        source: None,
                     }));
                     self.closure_cache0.insert(func, clos.clone());
                     stack.push(clos);
@@ -53248,6 +53261,7 @@ impl<'m> DynVm<'m> {
                         captures: Rc::new(RefCell::new(caps)),
                         proto: Rc::new(RefCell::new(None)),
                         props: Rc::new(RefCell::new(Vec::new())),
+                        source: None,
                     })));
                 }
                 ByteInst::BindCapture {

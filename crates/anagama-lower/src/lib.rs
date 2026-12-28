@@ -780,6 +780,7 @@ impl<'a> FnLower<'a> {
                 body,
                 rest,
                 defaults,
+                source,
                 ..
             } = &st.kind
             else {
@@ -789,7 +790,7 @@ impl<'a> FnLower<'a> {
                 continue;
             }
             let summary = self.fn_ret_summary(env, params, defaults, body, None);
-            let f = self.lower_nested_fn(env, params, defaults, body, *rest)?;
+            let f = self.lower_nested_fn(env, params, defaults, body, *rest, source.clone())?;
             let (_, box_id) = env_get(env, name).ok_or_else(|| format!("missing {name}"))?;
             // The declared name now carries the function type with its
             // summarised return type, so calls can infer their result.
@@ -1861,11 +1862,27 @@ impl<'a> FnLower<'a> {
                 Ok(self.canon_nan(r))
             }
             Expr::UnaryPlus(x) => {
-                // Sealed subset: identity on numbers only; string
-                // ToNumber coercion is D0-only (Batch FR).
+                // Sealed subset: identity on numbers only; dynamic Any /
+                // unions coerce through ToNumber at run time.
                 match self.infer(env, x) {
-                    Ty::Num | Ty::Any => self.lower_expr(env, x, Some(&Ty::Num)),
+                    Ty::Num => self.lower_expr(env, x, Some(&Ty::Num)),
                     t if numeric_void_union(&t) => self.lower_expr(env, x, None),
+                    t if matches!(t, Ty::Any | Ty::Union(_))
+                        || t0_dyn_operand_ty(&t)
+                        || is_tagged_dyn(&t) =>
+                    {
+                        let v = self.lower_expr(env, x, None)?;
+                        let v = self.box_dyn(v, &t)?;
+                        let one = self.emit(Op::ConstNum(1.0), true);
+                        Ok(self.emit(
+                            Op::DynArith {
+                                op: BinOp::Mul,
+                                a: v,
+                                b: one,
+                            },
+                            true,
+                        ))
+                    }
                     t => Err(format!(
                         "unary plus on {t:?} unsupported in sealed tier (D0 only)"
                     )),
@@ -2201,8 +2218,9 @@ impl<'a> FnLower<'a> {
                 body,
                 rest,
                 defaults,
+                source,
                 ..
-            } => self.lower_nested_fn(env, params, defaults, body, *rest),
+            } => self.lower_nested_fn(env, params, defaults, body, *rest, source.clone()),
             Expr::Ternary(c, t, f) => self.lower_ternary(env, c, t, f, expected),
             Expr::Logical { and, left, right } => {
                 self.lower_logical(env, *and, left, right, expected)
@@ -2521,7 +2539,7 @@ impl<'a> FnLower<'a> {
     fn lower_binop(
         &mut self,
         env: &mut Env,
-        op: BinOpKind,
+        mut op: BinOpKind,
         a: &Expr,
         b: &Expr,
     ) -> Result<u32, String> {
@@ -2550,9 +2568,37 @@ impl<'a> FnLower<'a> {
             return Err("in operator unsupported in sealed tier (D0 only, Batch GI)".into());
         }
         if matches!(op, BinOpKind::LooseEq | BinOpKind::LooseNe) {
-            return Err(
-                "loose equality unsupported in sealed tier (strict only, D0-only, Batch FT)".into(),
-            );
+            let a_dyn = matches!(ta, Ty::Any | Ty::Union(_)) || t0_dyn_operand_ty(&ta);
+            let b_dyn = matches!(tb, Ty::Any | Ty::Union(_)) || t0_dyn_operand_ty(&tb);
+            if a_dyn || b_dyn {
+                let x = self.lower_expr(env, a, None)?;
+                let y = self.lower_expr(env, b, None)?;
+                let x = self.box_dyn(x, &ta)?;
+                let y = self.box_dyn(y, &tb)?;
+                let eq = self.emit(Op::LooseEqDyn(x, y), true);
+                return Ok(if op == BinOpKind::LooseEq {
+                    eq
+                } else {
+                    self.emit(Op::Not(eq), true)
+                });
+            }
+            if matches!((&ta, &tb), (Ty::Null, Ty::Void) | (Ty::Void, Ty::Null)) {
+                let _ = self.lower_expr(env, a, None)?;
+                let _ = self.lower_expr(env, b, None)?;
+                return Ok(self.emit(Op::ConstBool(op == BinOpKind::LooseEq), true));
+            }
+            if ta == tb {
+                op = if op == BinOpKind::LooseEq {
+                    BinOpKind::Eq
+                } else {
+                    BinOpKind::Ne
+                };
+            } else {
+                return Err(
+                    "loose equality on concrete mixed operands unsupported in sealed tier (D0 only)"
+                        .into(),
+                );
+            }
         }
         let cmp = match op {
             BinOpKind::Eq => Some(CmpOp::Eq),
@@ -2564,10 +2610,12 @@ impl<'a> FnLower<'a> {
             _ => None,
         };
         if let Some(c) = cmp {
+            let any_rel_dyn =
+                |t: &Ty| matches!(t, Ty::Any) || t0_dyn_operand_ty(t) || is_tagged_dyn(t);
             if matches!(
                 op,
                 BinOpKind::Lt | BinOpKind::Le | BinOpKind::Gt | BinOpKind::Ge
-            ) && (t0_dyn_operand_ty(&ta) || t0_dyn_operand_ty(&tb))
+            ) && (any_rel_dyn(&ta) || any_rel_dyn(&tb))
             {
                 // Relational comparison on a heterogeneous union carrying a
                 // function/collection value: JS ToPrimitive/ToNumber.
@@ -2849,6 +2897,10 @@ impl<'a> FnLower<'a> {
             }
             return Ok(self.emit(Op::Cmp(c, x, y), true));
         }
+        let numish_ty = |t: &Ty| matches!(t, Ty::Num | Ty::Any) || numeric_void_union(t);
+        let dyn_any_ty = |t: &Ty| {
+            matches!(t, Ty::Any | Ty::Union(_)) || t0_dyn_operand_ty(t) || is_tagged_dyn(t)
+        };
         if matches!(
             op,
             BinOpKind::Add
@@ -2863,7 +2915,9 @@ impl<'a> FnLower<'a> {
                 | BinOpKind::Shl
                 | BinOpKind::Shr
                 | BinOpKind::UShr
-        ) && (t0_dyn_operand_ty(&ta) || t0_dyn_operand_ty(&tb))
+        ) && (t0_dyn_operand_ty(&ta)
+            || t0_dyn_operand_ty(&tb)
+            || ((dyn_any_ty(&ta) || dyn_any_ty(&tb)) && !(numish_ty(&ta) && numish_ty(&tb))))
         {
             let bop = match op {
                 BinOpKind::Add => BinOp::Add,
@@ -4263,9 +4317,15 @@ impl<'a> FnLower<'a> {
                 };
                 let ot = self.infer(env, &args[0]);
                 let Ty::Obj(sid) = ot.clone() else {
-                    if ot == Ty::Any || t0_dyn_operand_ty(&ot) {
-                        // Runtime enumeration over an `any`/function-union
-                        // receiver, including dynamically added fields.
+                    if matches!(
+                        ot,
+                        Ty::Any | Ty::Union(_) | Ty::Arr(_) | Ty::Map | Ty::Set | Ty::Str
+                    ) || t0_dyn_operand_ty(&ot)
+                        || is_tagged_dyn(&ot)
+                    {
+                        // Runtime enumeration over a dynamic receiver,
+                        // including arrays/strings/collections and fields
+                        // added through an `any` receiver.
                         let v = self.lower_expr(env, &args[0], None)?;
                         let v = self.box_dyn(v, &ot)?;
                         return Ok(self.emit(Op::ObjectKeysDyn { obj: v, mode }, true));
@@ -4693,7 +4753,7 @@ impl<'a> FnLower<'a> {
                         _ => false,
                     }
                 }
-                if !permitted(&elem) {
+                if m != "join" && !permitted(&elem) {
                     return Err(format!(
                         "Array.{m} on unsupported element type {elem:?} in sealed tier"
                     ));
@@ -5247,6 +5307,7 @@ impl<'a> FnLower<'a> {
         defaults: &[Option<Expr>],
         body: &[Stmt],
         rest: Option<usize>,
+        source: Option<String>,
     ) -> Result<u32, String> {
         let seq = self.nested_seq.get();
         self.nested_seq.set(seq + 1);
@@ -5377,6 +5438,7 @@ impl<'a> FnLower<'a> {
             value_count,
             slots,
             rest,
+            source,
         };
         self.pending_fns.borrow_mut().push((name.clone(), f));
         Ok(self.emit(
@@ -6954,6 +7016,7 @@ pub fn lower_module(
                             value_count: 0,
                             slots: 0,
                             rest: None,
+                            source: None,
                         },
                     ));
                 }
@@ -7809,6 +7872,7 @@ fn lower_function(
         value_count,
         slots: lower.slots,
         rest,
+        source: syntax.function(name).and_then(|f| f.source.clone()),
     })
 }
 
@@ -7970,6 +8034,23 @@ mod tests {
         );
         let text = m.to_text();
         for op in ["DynArith", "DynCmp", "TypeOfDyn", "ObjectKeysDyn"] {
+            assert!(text.contains(op), "missing {op} in\n{text}");
+        }
+    }
+
+    #[test]
+    fn dynamic_loose_equality_and_collection_keys_lower() {
+        let m = lower(
+            "const a: any = 1;\n\
+             const b: any = \"1\";\n\
+             console.log(a == b, a != b);\n\
+             const xs = [10, 20];\n\
+             console.log(Object.keys(xs).join(\",\"), Object.values(xs).length);\n\
+             const s: any = \"hi\";\n\
+             console.log(s + 1, +s);\n",
+        );
+        let text = m.to_text();
+        for op in ["LooseEqDyn", "ObjectKeysDyn", "DynArith"] {
             assert!(text.contains(op), "missing {op} in\n{text}");
         }
     }

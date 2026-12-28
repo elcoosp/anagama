@@ -564,6 +564,9 @@ pub enum Op {
     },
     /// Strict equality (`===`) on two dynamically represented values.
     EqDyn(u32, u32),
+    /// T0-only loose equality (`==`) on two dynamically represented values
+    /// (JS Abstract Equality, including nullish/primitive coercions).
+    LooseEqDyn(u32, u32),
     /// `Object.is` SameValue on two dynamically represented values.
     SameValueDyn(u32, u32),
     /// Array element read on a dynamically represented receiver
@@ -722,6 +725,10 @@ pub struct Function {
     /// it to an array of the arguments past the fixed parameters.
     #[serde(default)]
     pub rest: Option<usize>,
+    /// Original source slice for `Function.prototype.toString` and
+    /// function-to-string coercion; None for synthetic/desugared entries.
+    #[serde(default)]
+    pub source: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -1201,6 +1208,7 @@ fn collect_used(op: &Op, out: &mut Vec<u32>) {
         | Op::ObjectIsNum(a, b)
         | Op::SameBits(a, b)
         | Op::EqDyn(a, b)
+        | Op::LooseEqDyn(a, b)
         | Op::SameValueDyn(a, b) => {
             out.push(*a);
             out.push(*b);
@@ -1612,6 +1620,7 @@ mod tests {
                 value_count: vc,
                 slots,
                 rest: rng.coin().then(|| rng.below(vc + 2) as usize),
+                source: None,
             }],
             file: None,
             is_module: false,
@@ -1694,6 +1703,7 @@ mod tests {
                 value_count: 1,
                 slots: 0,
                 rest: None,
+                source: None,
             }],
             file: None,
             is_module: false,
@@ -1717,6 +1727,7 @@ mod tests {
                 value_count: 1,
                 slots: 0,
                 rest: None,
+                source: None,
             }],
             file: None,
             is_module: false,
@@ -1812,6 +1823,7 @@ mod tests {
                 value_count,
                 slots: 0,
                 rest: None,
+                source: None,
             }],
         };
 
@@ -2063,6 +2075,7 @@ mod tests {
                 value_count: next,
                 slots: 0,
                 rest: None,
+                source: None,
             }],
         }
     }

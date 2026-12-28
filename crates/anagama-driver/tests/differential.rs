@@ -448,6 +448,120 @@ console.log(Object.keys(o).length, Object.values(o).length, Object.entries(o).le
 }
 
 #[test]
+fn t0_d0_node_dynamic_loose_equality_any_and_collection_keys_parity() {
+    // Loose equality on dynamic/union values, raw Any slots holding
+    // non-numeric values, and Object.keys/values/entries over direct
+    // array/collection receivers must agree across T0, D0 and Node.
+    let ts_src = "const a: any = 1;\n\
+const b: any = \"1\";\n\
+const t: any = true;\n\
+const n: any = null;\n\
+const u: any = undefined;\n\
+console.log(a == b, a != b, a === b, t == a, n == u, n == 0, u == 0);\n\
+const arr: any = [1, 2];\n\
+console.log(arr == \"1,2\");\n\
+const obj: any = { x: 1 };\n\
+console.log(obj == obj, obj == { x: 1 });\n\
+const s: any = \"hi\";\n\
+console.log(s + \"!\", s + 1, s > 3, s * 2, s - 1, +s, -s);\n\
+const numStr: any = \"6\";\n\
+console.log(numStr * 2, numStr > 5, -numStr, +numStr);\n\
+const xs = [10, 20];\n\
+console.log(Object.keys(xs).join(\",\"), Object.values(xs).join(\",\"), Object.entries(xs).join(\"|\"));\n\
+const ms = new Map();\n\
+console.log(Object.keys(ms).length, Object.values(ms).length, Object.entries(ms).length);\n";
+    let js_src = "const a = 1;\n\
+const b = \"1\";\n\
+const t = true;\n\
+const n = null;\n\
+const u = undefined;\n\
+console.log(a == b, a != b, a === b, t == a, n == u, n == 0, u == 0);\n\
+const arr = [1, 2];\n\
+console.log(arr == \"1,2\");\n\
+const obj = { x: 1 };\n\
+console.log(obj == obj, obj == { x: 1 });\n\
+const s = \"hi\";\n\
+console.log(s + \"!\", s + 1, s > 3, s * 2, s - 1, +s, -s);\n\
+const numStr = \"6\";\n\
+console.log(numStr * 2, numStr > 5, -numStr, +numStr);\n\
+const xs = [10, 20];\n\
+console.log(Object.keys(xs).join(\",\"), Object.values(xs).join(\",\"), Object.entries(xs).join(\"|\"));\n\
+const ms = new Map();\n\
+console.log(Object.keys(ms).length, Object.values(ms).length, Object.entries(ms).length);\n";
+    let bin = env!("CARGO_BIN_EXE_anagama");
+    let dir = std::env::temp_dir().join(format!("anagama-dynanyloose-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ts_file = dir.join("prog.ts");
+    std::fs::write(&ts_file, ts_src).unwrap();
+    let run_tier = |tier: &str| {
+        let out = Command::new(bin)
+            .args(["run", ts_file.to_str().unwrap(), "--tier", tier])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "--tier {tier}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let t0 = run_tier("t0");
+    let d0 = run_tier("d0");
+    assert_eq!(t0, d0, "T0 vs D0");
+    if let Some(node) = node_path() {
+        let js_file = dir.join("prog.mjs");
+        std::fs::write(&js_file, js_src).unwrap();
+        let out = Command::new(node).arg(&js_file).output().unwrap();
+        assert!(
+            out.status.success(),
+            "node: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(t0, String::from_utf8_lossy(&out.stdout), "T0 vs Node");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn t0_node_function_to_string_addition_parity() {
+    // Function-to-string coercion in addition uses the original source
+    // slice (D0 still has the generic "function" placeholder).
+    let ts_src = "const f = (x) => x + 1;\n\
+const g: any = f;\n\
+console.log(f + \"!\", \"pre:\" + g, g + 1);\n";
+    let js_src = "const f = (x) => x + 1;\n\
+const g = f;\n\
+console.log(f + \"!\", \"pre:\" + g, g + 1);\n";
+    let bin = env!("CARGO_BIN_EXE_anagama");
+    let dir = std::env::temp_dir().join(format!("anagama-fnstr-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ts_file = dir.join("prog.ts");
+    std::fs::write(&ts_file, ts_src).unwrap();
+    let out = Command::new(bin)
+        .args(["run", ts_file.to_str().unwrap(), "--tier", "t0"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "--tier t0: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let t0 = String::from_utf8_lossy(&out.stdout).into_owned();
+    if let Some(node) = node_path() {
+        let js_file = dir.join("prog.mjs");
+        std::fs::write(&js_file, js_src).unwrap();
+        let out = Command::new(node).arg(&js_file).output().unwrap();
+        assert!(
+            out.status.success(),
+            "node: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(t0, String::from_utf8_lossy(&out.stdout), "T0 vs Node");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn hello_binary_both_tiers() {
     let bin = env!("CARGO_BIN_EXE_anagama");
     let file = format!("{}/examples/ts/hello.ts", env!("CARGO_MANIFEST_DIR"));

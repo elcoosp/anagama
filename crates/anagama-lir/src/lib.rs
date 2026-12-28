@@ -1215,6 +1215,7 @@ fn lower_inst(
         | T::TruthyDyn(_)
         | T::DynArith { .. }
         | T::DynCmp { .. }
+        | T::LooseEqDyn(..)
         | T::ObjectKeysDyn { .. } => {
             // T0 dynamic any-typed access, truthiness, dynamic arithmetic
             // and runtime Object.keys use runtime values; the sealed LIR
