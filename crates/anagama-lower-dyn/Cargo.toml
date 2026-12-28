@@ -12,6 +12,7 @@ anagama-syntax = { path = "../anagama-syntax" }
 anagama-interp = { path = "../anagama-interp" }
 anagama-rt = { path = "../anagama-rt" }
 unicode-normalization = "=0.1.26"
+flate2 = "=1.1.11"
 
 [dev-dependencies]
 anagama-cg = { path = "../anagama-cg" }

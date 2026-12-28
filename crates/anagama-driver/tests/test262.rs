@@ -8485,6 +8485,199 @@ process.stdout.write('d\n');
 console.log(4, 'e');
 "#,
     ),
+    (
+        "d0-builtin-process-stdout-depth7",
+        r#"const order = [];
+process.stdout.write('first\n', () => order.push('cb1'));
+process.stdout.write('second\n', (err) => order.push('cb2:' + (err === null)));
+process.nextTick(() => order.push('tick'));
+Promise.resolve().then(() => order.push('micro'));
+setTimeout(() => { console.log('order', order.join(',')); }, 0);
+"#,
+    ),
+    (
+        "d0-builtin-util-inspect-accessor-depth7",
+        r#"const util = require('util');
+const a = { get x() { return 1; }, set y(v) {}, get z() { return 2; }, set z(v) {} };
+console.log(1, util.inspect(a));
+console.log(2, util.inspect(a, { getters: true }));
+const sym = Symbol('s');
+const b = { [sym]: 1, hidden: 2 };
+Object.defineProperty(b, 'ne', { value: 3, enumerable: false });
+console.log(3, util.inspect(b));
+console.log(4, util.inspect(b, { showHidden: true }));
+class C { constructor() { this.x = 1; } get g() { return 2; } }
+console.log(5, util.inspect(new C()));
+console.log(6, util.inspect(new C(), { showHidden: true }));
+console.log(7, util.inspect(new C(), { showHidden: true, getters: true }));
+const deep = { a: { b: { c: { d: { e: 1 } } } } };
+console.log(8, util.inspect(deep, { depth: 0 }));
+console.log(9, util.inspect(deep, { depth: null }).replace(/\n/g, '|'));
+console.log(10, util.inspect(deep, { depth: Infinity }).replace(/\n/g, '|'));
+const np = Object.create(null); np.a = 1; np[sym] = 2;
+console.log(11, util.inspect(np));
+console.log(12, util.inspect(np, { showHidden: true }));
+"#,
+    ),
+    (
+        "d0-builtin-stream-from-errors-depth7",
+        r#"const { Readable, Writable } = require('stream');
+const { pipeline } = require('stream/promises');
+(async () => {
+  async function* bad() { yield 'a'; yield 'b'; throw new Error('boom'); }
+  const seen = [];
+  try { for await (const c of Readable.from(bad())) seen.push(String(c)); } catch (e) { console.log(1, seen.join(','), e.message); }
+  const ai = { [Symbol.asyncIterator]() { let i = 0; return { next() { i++; return i === 1 ? Promise.resolve({ value: 'x', done: false }) : Promise.reject(new Error('nope')); } }; } };
+  const s2 = [];
+  try { for await (const c of Readable.from(ai)) s2.push(String(c)); } catch (e) { console.log(2, s2.join(','), e.message); }
+  try { await pipeline(Readable.from(['p', 'q']), new Writable({ write(c, e, cb) { cb(new Error('wfail')); } })); } catch (e) { console.log(3, e.message); }
+  try { await pipeline(Readable.from(bad()), new Writable({ write(c, e, cb) { cb(); } })); } catch (e) { console.log(4, e.message); }
+  const got = [];
+  await pipeline(Readable.from(['1', '2', '3']), new Writable({ write(c, e, cb) { got.push(String(c)); cb(); } }));
+  console.log(5, got.join(','));
+})();
+"#,
+    ),
+    (
+        "d0-builtin-events-on-abort-pause-depth7",
+        r#"const { EventEmitter, on } = require('events');
+(async () => {
+  const e = new EventEmitter();
+  const log = [];
+  e.pause = () => log.push('pause');
+  e.resume = () => log.push('resume');
+  const it = on(e, 'z', { highWaterMark: 1 })[Symbol.asyncIterator]();
+  e.emit('z', 1); e.emit('z', 2);
+  console.log(1, log.join(','), e.listenerCount('z'));
+  console.log(2, JSON.stringify(await it.next()));
+  console.log(3, log.join(','), e.listenerCount('z'));
+  console.log(4, JSON.stringify(await it.next()));
+  console.log(5, log.join(','), e.listenerCount('z'));
+  const e3 = new EventEmitter();
+  const it3 = on(e3, 'q')[Symbol.asyncIterator]();
+  console.log(6, JSON.stringify(await it3.return()), e3.listenerCount('q'));
+  const e2 = new EventEmitter();
+  const ac = new AbortController();
+  const it2 = on(e2, 'x', { signal: ac.signal })[Symbol.asyncIterator]();
+  e2.emit('x', 'a');
+  console.log(7, e2.listenerCount('x'));
+  ac.abort();
+  console.log(8, e2.listenerCount('x'));
+  try { await it2.next(); } catch (err) { console.log(9, err.name, err.code, err.message); }
+  const e4 = new EventEmitter();
+  const it4 = on(e4, 'u')[Symbol.asyncIterator]();
+  const np = it4.next();
+  e4.emit('error', new Error('emitterr'));
+  try { await np; } catch (err) { console.log(10, err.message); }
+})();
+"#,
+    ),
+    (
+        "d0-builtin-crypto-async-callbacks-depth7",
+        r#"const crypto = require('crypto');
+(async () => {
+  const log = [];
+  await new Promise((res) => {
+    log.push('start');
+    crypto.pbkdf2('pw', 'salt', 1, 16, 'sha256', (err, key) => { log.push('pb:' + (err === null) + ':' + key.toString('hex')); res(); });
+    log.push('after');
+  });
+  console.log(1, log.join('|'));
+  const log2 = [];
+  await new Promise((res) => {
+    crypto.scrypt('pw', 'salt', 16, { N: 16, r: 1, p: 1 }, (err, key) => { log2.push('sc:' + (err === null) + ':' + key.length); res(); });
+    log2.push('after');
+  });
+  console.log(2, log2.join('|'));
+  const log3 = [];
+  await new Promise((res) => {
+    crypto.hkdf('sha256', Buffer.from('k'), Buffer.from('s'), Buffer.from('i'), 16, (err, key) => { log3.push('hk:' + (err === null) + ':' + Buffer.from(key).length); res(); });
+    log3.push('after');
+  });
+  console.log(3, log3.join('|'));
+  const log4 = [];
+  await new Promise((res) => {
+    crypto.randomBytes(4, (err, buf) => { log4.push('rb:' + (err === null) + ':' + (buf.length === 4)); res(); });
+    log4.push('after');
+  });
+  console.log(4, log4.join('|'));
+  const log5 = [];
+  await new Promise((res) => {
+    crypto.randomInt(1, 10, (err, n) => { log5.push('ri:' + (err === null) + ':' + (n >= 1 && n < 10)); res(); });
+    log5.push('after');
+  });
+  console.log(5, log5.join('|'));
+  const log6 = [];
+  await new Promise((res) => {
+    const buf = Buffer.alloc(4);
+    crypto.randomFill(buf, 0, 4, (err) => { log6.push('rf:' + (err === null) + ':' + buf.length); res(); });
+    log6.push('after');
+  });
+  console.log(6, log6.join('|'));
+})();
+"#,
+    ),
+    (
+        "d0-builtin-crypto-dh-groups-depth7",
+        r#"const crypto = require('crypto');
+for (const n of ['modp1', 'modp2', 'modp5', 'modp14', 'modp15', 'modp16', 'modp17', 'modp18']) {
+  const dh = crypto.getDiffieHellman(n);
+  console.log(n, dh.getPrime().length, dh.getGenerator().toString('hex'), dh.getPrime('hex').length, dh.getPrime('base64').length);
+}
+const dh1 = crypto.createDiffieHellman(512);
+const dh2 = crypto.createDiffieHellman(dh1.getPrime(), dh1.getGenerator());
+const k1 = dh1.generateKeys('hex');
+const k2 = dh2.generateKeys();
+console.log(1, typeof k1, k1.length, k2 instanceof Buffer, dh1.getPublicKey('hex') === k1);
+console.log(2, dh1.getPrivateKey('hex').length, dh1.getPublicKey('base64').length);
+const s1 = dh1.computeSecret(k2, null, 'hex');
+const s2 = dh2.computeSecret(k1, 'hex');
+console.log(3, s1.length, s2.toString('hex') === s1, dh1.computeSecret(dh2.getPublicKey('base64'), 'base64').equals(s2));
+const dh3 = crypto.createDiffieHellman(dh1.getPrime('base64'), 'base64', dh1.getGenerator('base64'), 'base64');
+dh3.setPrivateKey(dh1.getPrivateKey('hex'), 'hex');
+console.log(4, dh3.getPrivateKey().equals(dh1.getPrivateKey()), dh3.computeSecret(k2, 'hex').equals(dh1.computeSecret(k2)));
+const show = (fn) => { try { fn(); return 'ok'; } catch (e) { return e.code; } };
+console.log(6, show(() => crypto.createDiffieHellman(256)));
+console.log(7, show(() => crypto.getDiffieHellman('nope')));
+console.log(8, show(() => crypto.createDiffieHellman(512).computeSecret(Buffer.alloc(1))));
+"#,
+    ),
+    (
+        "d0-builtin-querystring-sd-punycode-depth7",
+        r#"const qs = require('querystring');
+console.log(1, qs.stringify({ a: 1, b: 'x y', c: [1, 2], d: null, e: undefined, f: true }));
+console.log(2, JSON.stringify(qs.parse('a=1&a=2&b=x+y&c=%E2%82%AC&d')));
+console.log(3, qs.stringify({ a: '€' }, '|', ':'));
+console.log(4, qs.escape('a b+c/€'), qs.unescape('a%20b+c%2F%E2%82%AC'));
+const sd = require('string_decoder');
+const d = new sd.StringDecoder('utf8');
+const b = Buffer.from('€');
+console.log(5, JSON.stringify(d.write(b.slice(0, 2))), JSON.stringify(d.write(b.slice(2))), JSON.stringify(d.end()));
+console.log(6, JSON.stringify(d.write(Buffer.from([0xE2, 0x82])), JSON.stringify(d.end())));
+console.log(7, sd.StringDecoder('utf8') instanceof sd.StringDecoder, typeof sd.StringDecoder);
+const u = new sd.StringDecoder('utf16le');
+console.log(8, JSON.stringify(u.write(Buffer.from([0x41, 0x00, 0x42]))), JSON.stringify(u.write(Buffer.from([0x00]))), JSON.stringify(u.end()));
+const p = require('punycode');
+console.log(9, p.encode('mañana.com'), p.toASCII('mañana.com'), p.decode('maana-pta'), p.toUnicode('xn--maana-pta.com'));
+console.log(10, p.encode('☃-⌘'), p.toASCII('example.com'));
+console.log(11, p.ucs2.encode([0x1F600]), p.ucs2.decode('😀').join(','));
+console.log(12, p.toASCII('☃-⌘.com'), p.toUnicode('xn--n3h-5cd.com'));
+"#,
+    ),
+    (
+        "d0-builtin-zlib-basic-depth7",
+        r#"const zlib = require('zlib');
+const raw = Buffer.from('hello world hello world');
+const gz = zlib.gzipSync(raw);
+console.log(1, gz[0], gz[1], zlib.gunzipSync(gz).toString());
+const df = zlib.deflateSync(raw);
+console.log(2, zlib.inflateSync(df).toString(), zlib.inflateRawSync(zlib.deflateRawSync(raw)).toString());
+console.log(3, zlib.crc32(raw), typeof zlib.crc32, zlib.constants.Z_OK, zlib.constants.Z_BEST_COMPRESSION);
+zlib.gzip(raw, (err, buf) => {
+  console.log(4, err === null, zlib.gunzipSync(buf).toString());
+});
+"#,
+    ),
 ];
 
 #[test]

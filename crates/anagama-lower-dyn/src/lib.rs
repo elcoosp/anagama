@@ -7767,6 +7767,201 @@ fn scrypt_derive(
     pbkdf2_hmac("sha256", password, &b, 1, keylen)
 }
 
+fn puny_adapt(mut delta: u64, numpoints: u64, firsttime: bool) -> u64 {
+    delta = if firsttime { delta / 700 } else { delta / 2 };
+    delta += delta / numpoints;
+    let mut k = 0u64;
+    while delta > ((36 - 1) * 26) / 2 {
+        delta /= 35;
+        k += 36;
+    }
+    k + (36 * delta) / (delta + 38)
+}
+
+fn puny_encode_digit(d: u64) -> char {
+    let d = d as u8;
+    if d < 26 {
+        (b'a' + d) as char
+    } else {
+        (b'0' + (d - 26)) as char
+    }
+}
+
+fn puny_decode_digit(c: char) -> Option<u64> {
+    match c {
+        'a'..='z' => Some((c as u64) - ('a' as u64)),
+        'A'..='Z' => Some((c as u64) - ('A' as u64)),
+        '0'..='9' => Some((c as u64) - ('0' as u64) + 26),
+        _ => None,
+    }
+}
+
+fn puny_encode(input: &str) -> String {
+    let cps: Vec<u32> = input.chars().map(|c| c as u32).collect();
+    let mut output: Vec<char> = cps
+        .iter()
+        .filter(|c| **c < 0x80)
+        .map(|c| char::from_u32(*c).unwrap_or('?'))
+        .collect();
+    let b = output.len() as u64;
+    let mut h = b;
+    if b > 0 {
+        output.push('-');
+    }
+    let mut n = 128u64;
+    let mut delta = 0u64;
+    let mut bias = 72u64;
+    while h < cps.len() as u64 {
+        let m = cps
+            .iter()
+            .map(|c| *c as u64)
+            .filter(|c| *c >= n)
+            .min()
+            .unwrap_or(n);
+        delta = delta.saturating_add((m - n).saturating_mul(h + 1));
+        n = m;
+        for c in &cps {
+            let cu = *c as u64;
+            if cu < n {
+                delta = delta.saturating_add(1);
+            } else if cu == n {
+                let mut q = delta;
+                let mut k = 36u64;
+                loop {
+                    let t = if k <= bias {
+                        1
+                    } else if k >= bias + 26 {
+                        26
+                    } else {
+                        k - bias
+                    };
+                    if q < t {
+                        break;
+                    }
+                    output.push(puny_encode_digit(t + (q - t) % (36 - t)));
+                    q = (q - t) / (36 - t);
+                    k += 36;
+                }
+                output.push(puny_encode_digit(q));
+                bias = puny_adapt(delta, h + 1, h == b);
+                delta = 0;
+                h += 1;
+            }
+        }
+        delta = delta.saturating_add(1);
+        n = n.saturating_add(1);
+    }
+    output.into_iter().collect()
+}
+
+fn puny_decode(input: &str) -> Result<String, String> {
+    let mut output: Vec<u32> = Vec::new();
+    let mut chars: Vec<char> = input.chars().collect();
+    let basic_end = chars.iter().rposition(|c| *c == '-');
+    let mut idx = 0usize;
+    if let Some(pos) = basic_end {
+        for c in &chars[..pos] {
+            if (*c as u32) >= 0x80 {
+                return Err("Invalid input".to_string());
+            }
+            output.push(*c as u32);
+        }
+        idx = pos + 1;
+    }
+    let rest: String = chars.drain(idx..).collect();
+    chars = rest.chars().collect();
+    let mut i = 0usize;
+    let mut n = 128u64;
+    let mut bias = 72u64;
+    let mut pos = 0usize;
+    while pos < chars.len() {
+        let oldi = i;
+        let mut w = 1u64;
+        let mut k = 36u64;
+        loop {
+            if pos >= chars.len() {
+                return Err("Invalid input".to_string());
+            }
+            let digit = puny_decode_digit(chars[pos]).ok_or_else(|| "Invalid input".to_string())?;
+            pos += 1;
+            i = i.saturating_add((digit as usize).saturating_mul(w as usize));
+            let t = if k <= bias {
+                1
+            } else if k >= bias + 26 {
+                26
+            } else {
+                k - bias
+            };
+            if digit < t {
+                break;
+            }
+            w = w.saturating_mul(36 - t);
+            k += 36;
+        }
+        let out_len = output.len() + 1;
+        bias = puny_adapt((i - oldi) as u64, out_len as u64, oldi == 0);
+        n = n.saturating_add((i / out_len) as u64);
+        i %= out_len;
+        if n > 0x10FFFF {
+            return Err("Invalid input".to_string());
+        }
+        output.insert(i, n as u32);
+        i += 1;
+    }
+    let mut out = String::new();
+    for cp in output {
+        if cp > 0x10FFFF {
+            return Err("Invalid input".to_string());
+        }
+        if (0xD800..=0xDFFF).contains(&cp) {
+            return Err("Invalid input".to_string());
+        }
+        out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+    }
+    Ok(out)
+}
+
+fn dh_named_prime(name: &str) -> Option<&'static str> {
+    match name {
+        "modp1" => Some(
+            "ffffffffffffffffc90fdaa22168c234c4c6628b80dc1cd129024e088a67cc74020bbea63b139b22514a08798e3404ddef9519b3cd3a431b302b0a6df25f14374fe1356d6d51c245e485b576625e7ec6f44c42e9a63a3620ffffffffffffffff",
+        ),
+        "modp2" => Some(
+            "ffffffffffffffffc90fdaa22168c234c4c6628b80dc1cd129024e088a67cc74020bbea63b139b22514a08798e3404ddef9519b3cd3a431b302b0a6df25f14374fe1356d6d51c245e485b576625e7ec6f44c42e9a637ed6b0bff5cb6f406b7edee386bfb5a899fa5ae9f24117c4b1fe649286651ece65381ffffffffffffffff",
+        ),
+        "modp5" => Some(
+            "ffffffffffffffffc90fdaa22168c234c4c6628b80dc1cd129024e088a67cc74020bbea63b139b22514a08798e3404ddef9519b3cd3a431b302b0a6df25f14374fe1356d6d51c245e485b576625e7ec6f44c42e9a637ed6b0bff5cb6f406b7edee386bfb5a899fa5ae9f24117c4b1fe649286651ece45b3dc2007cb8a163bf0598da48361c55d39a69163fa8fd24cf5f83655d23dca3ad961c62f356208552bb9ed529077096966d670c354e4abc9804f1746c08ca237327ffffffffffffffff",
+        ),
+        "modp14" => Some(
+            "ffffffffffffffffc90fdaa22168c234c4c6628b80dc1cd129024e088a67cc74020bbea63b139b22514a08798e3404ddef9519b3cd3a431b302b0a6df25f14374fe1356d6d51c245e485b576625e7ec6f44c42e9a637ed6b0bff5cb6f406b7edee386bfb5a899fa5ae9f24117c4b1fe649286651ece45b3dc2007cb8a163bf0598da48361c55d39a69163fa8fd24cf5f83655d23dca3ad961c62f356208552bb9ed529077096966d670c354e4abc9804f1746c08ca18217c32905e462e36ce3be39e772c180e86039b2783a2ec07a28fb5c55df06f4c52c9de2bcbf6955817183995497cea956ae515d2261898fa051015728e5a8aacaa68ffffffffffffffff",
+        ),
+        "modp15" => Some(
+            "ffffffffffffffffc90fdaa22168c234c4c6628b80dc1cd129024e088a67cc74020bbea63b139b22514a08798e3404ddef9519b3cd3a431b302b0a6df25f14374fe1356d6d51c245e485b576625e7ec6f44c42e9a637ed6b0bff5cb6f406b7edee386bfb5a899fa5ae9f24117c4b1fe649286651ece45b3dc2007cb8a163bf0598da48361c55d39a69163fa8fd24cf5f83655d23dca3ad961c62f356208552bb9ed529077096966d670c354e4abc9804f1746c08ca18217c32905e462e36ce3be39e772c180e86039b2783a2ec07a28fb5c55df06f4c52c9de2bcbf6955817183995497cea956ae515d2261898fa051015728e5a8aaac42dad33170d04507a33a85521abdf1cba64ecfb850458dbef0a8aea71575d060c7db3970f85a6e1e4c7abf5ae8cdb0933d71e8c94e04a25619dcee3d2261ad2ee6bf12ffa06d98a0864d87602733ec86a64521f2b18177b200cbbe117577a615d6c770988c0bad946e208e24fa074e5ab3143db5bfce0fd108e4b82d120a93ad2caffffffffffffffff",
+        ),
+        "modp16" => Some(
+            "ffffffffffffffffc90fdaa22168c234c4c6628b80dc1cd129024e088a67cc74020bbea63b139b22514a08798e3404ddef9519b3cd3a431b302b0a6df25f14374fe1356d6d51c245e485b576625e7ec6f44c42e9a637ed6b0bff5cb6f406b7edee386bfb5a899fa5ae9f24117c4b1fe649286651ece45b3dc2007cb8a163bf0598da48361c55d39a69163fa8fd24cf5f83655d23dca3ad961c62f356208552bb9ed529077096966d670c354e4abc9804f1746c08ca18217c32905e462e36ce3be39e772c180e86039b2783a2ec07a28fb5c55df06f4c52c9de2bcbf6955817183995497cea956ae515d2261898fa051015728e5a8aaac42dad33170d04507a33a85521abdf1cba64ecfb850458dbef0a8aea71575d060c7db3970f85a6e1e4c7abf5ae8cdb0933d71e8c94e04a25619dcee3d2261ad2ee6bf12ffa06d98a0864d87602733ec86a64521f2b18177b200cbbe117577a615d6c770988c0bad946e208e24fa074e5ab3143db5bfce0fd108e4b82d120a92108011a723c12a787e6d788719a10bdba5b2699c327186af4e23c1a946834b6150bda2583e9ca2ad44ce8dbbbc2db04de8ef92e8efc141fbecaa6287c59474e6bc05d99b2964fa090c3a2233ba186515be7ed1f612970cee2d7afb81bdd762170481cd0069127d5b05aa993b4ea988d8fddc186ffb7dc90a6c08f4df435c934063199ffffffffffffffff",
+        ),
+        "modp17" => Some(
+            "ffffffffffffffffc90fdaa22168c234c4c6628b80dc1cd129024e088a67cc74020bbea63b139b22514a08798e3404ddef9519b3cd3a431b302b0a6df25f14374fe1356d6d51c245e485b576625e7ec6f44c42e9a637ed6b0bff5cb6f406b7edee386bfb5a899fa5ae9f24117c4b1fe649286651ece45b3dc2007cb8a163bf0598da48361c55d39a69163fa8fd24cf5f83655d23dca3ad961c62f356208552bb9ed529077096966d670c354e4abc9804f1746c08ca18217c32905e462e36ce3be39e772c180e86039b2783a2ec07a28fb5c55df06f4c52c9de2bcbf6955817183995497cea956ae515d2261898fa051015728e5a8aaac42dad33170d04507a33a85521abdf1cba64ecfb850458dbef0a8aea71575d060c7db3970f85a6e1e4c7abf5ae8cdb0933d71e8c94e04a25619dcee3d2261ad2ee6bf12ffa06d98a0864d87602733ec86a64521f2b18177b200cbbe117577a615d6c770988c0bad946e208e24fa074e5ab3143db5bfce0fd108e4b82d120a92108011a723c12a787e6d788719a10bdba5b2699c327186af4e23c1a946834b6150bda2583e9ca2ad44ce8dbbbc2db04de8ef92e8efc141fbecaa6287c59474e6bc05d99b2964fa090c3a2233ba186515be7ed1f612970cee2d7afb81bdd762170481cd0069127d5b05aa993b4ea988d8fddc186ffb7dc90a6c08f4df435c93402849236c3fab4d27c7026c1d4dcb2602646dec9751e763dba37bdf8ff9406ad9e530ee5db382f413001aeb06a53ed9027d831179727b0865a8918da3edbebcf9b14ed44ce6cbaced4bb1bdb7f1447e6cc254b332051512bd7af426fb8f401378cd2bf5983ca01c64b92ecf032ea15d1721d03f482d7ce6e74fef6d55e702f46980c82b5a84031900b1c9e59e7c97fbec7e8f323a97a7e36cc88be0f1d45b7ff585ac54bd407b22b4154aacc8f6d7ebf48e1d814cc5ed20f8037e0a79715eef29be32806a1d58bb7c5da76f550aa3d8a1fbff0eb19ccb1a313d55cda56c9ec2ef29632387fe8d76e3c0468043e8f663f4860ee12bf2d5b0b7474d6e694f91e6dcc4024ffffffffffffffff",
+        ),
+        "modp18" => Some(
+            "ffffffffffffffffc90fdaa22168c234c4c6628b80dc1cd129024e088a67cc74020bbea63b139b22514a08798e3404ddef9519b3cd3a431b302b0a6df25f14374fe1356d6d51c245e485b576625e7ec6f44c42e9a637ed6b0bff5cb6f406b7edee386bfb5a899fa5ae9f24117c4b1fe649286651ece45b3dc2007cb8a163bf0598da48361c55d39a69163fa8fd24cf5f83655d23dca3ad961c62f356208552bb9ed529077096966d670c354e4abc9804f1746c08ca18217c32905e462e36ce3be39e772c180e86039b2783a2ec07a28fb5c55df06f4c52c9de2bcbf6955817183995497cea956ae515d2261898fa051015728e5a8aaac42dad33170d04507a33a85521abdf1cba64ecfb850458dbef0a8aea71575d060c7db3970f85a6e1e4c7abf5ae8cdb0933d71e8c94e04a25619dcee3d2261ad2ee6bf12ffa06d98a0864d87602733ec86a64521f2b18177b200cbbe117577a615d6c770988c0bad946e208e24fa074e5ab3143db5bfce0fd108e4b82d120a92108011a723c12a787e6d788719a10bdba5b2699c327186af4e23c1a946834b6150bda2583e9ca2ad44ce8dbbbc2db04de8ef92e8efc141fbecaa6287c59474e6bc05d99b2964fa090c3a2233ba186515be7ed1f612970cee2d7afb81bdd762170481cd0069127d5b05aa993b4ea988d8fddc186ffb7dc90a6c08f4df435c93402849236c3fab4d27c7026c1d4dcb2602646dec9751e763dba37bdf8ff9406ad9e530ee5db382f413001aeb06a53ed9027d831179727b0865a8918da3edbebcf9b14ed44ce6cbaced4bb1bdb7f1447e6cc254b332051512bd7af426fb8f401378cd2bf5983ca01c64b92ecf032ea15d1721d03f482d7ce6e74fef6d55e702f46980c82b5a84031900b1c9e59e7c97fbec7e8f323a97a7e36cc88be0f1d45b7ff585ac54bd407b22b4154aacc8f6d7ebf48e1d814cc5ed20f8037e0a79715eef29be32806a1d58bb7c5da76f550aa3d8a1fbff0eb19ccb1a313d55cda56c9ec2ef29632387fe8d76e3c0468043e8f663f4860ee12bf2d5b0b7474d6e694f91e6dbe115974a3926f12fee5e438777cb6a932df8cd8bec4d073b931ba3bc832b68d9dd300741fa7bf8afc47ed2576f6936ba424663aab639c5ae4f5683423b4742bf1c978238f16cbe39d652de3fdb8befc848ad922222e04a4037c0713eb57a81a23f0c73473fc646cea306b4bcbc8862f8385ddfa9d4b7fa2c087e879683303ed5bdd3a062b3cf5b3a278a66d2a13f83f44f82ddf310ee074ab6a364597e899a0255dc164f31cc50846851df9ab48195ded7ea1b1d510bd7ee74d73faf36bc31ecfa268359046f4eb879f924009438b481c6cd7889a002ed5ee382bc9190da6fc026e479558e4475677e9aa9e3050e2765694dfc81f56e880b96e7160c980dd98edd3dfffffffffffffffff",
+        ),
+        _ => None,
+    }
+}
+
+fn dh_hex_bytes(hex: &str) -> Vec<u8> {
+    let b = hex.as_bytes();
+    let mut out = Vec::with_capacity(b.len() / 2);
+    for pair in b.chunks(2) {
+        let hi = hex_unit(pair[0] as u16).unwrap_or(0);
+        let lo = hex_unit(*pair.get(1).unwrap_or(&b'0') as u16).unwrap_or(0);
+        out.push(((hi << 4) | lo) as u8);
+    }
+    out
+}
+
 fn dh_prime_for_bits(bits: usize) -> Option<Vec<u8>> {
     let hex = match bits {
         512 => {
@@ -11419,10 +11614,12 @@ enum Job {
     StreamFromStep {
         key: usize,
     },
-    /// Q13: pipeline completion poll (calls cb once the tail stream ends).
+    /// Q13: pipeline completion poll (calls cb once the tail stream ends,
+    /// or rejects when any stream errors).
     PipelinePoll {
         keys: Vec<usize>,
         cb: Value,
+        reject: Option<Value>,
     },
     /// Q13: stream.finished completion poll.
     FinishedPoll {
@@ -11560,6 +11757,8 @@ struct StreamState {
     unpipe_cb: Option<Value>,
     destroyed: bool,
     pending_error: Option<Value>,
+    errored: Option<Value>,
+    high_water_mark: Option<usize>,
     close_pending: bool,
     closed_emitted: bool,
 }
@@ -11615,6 +11814,7 @@ struct StreamIterState {
     attached: Vec<(String, Value)>,
     abort_signal: Option<Value>,
     abort_listener: Option<Value>,
+    cur_paused: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -11963,6 +12163,34 @@ const URL_SET_CODE: u32 = 0xFFFF_FED0;
 /// Constructor sentinel codes.
 const URL_CTOR_CODE: u32 = 0xFFFF_FED1;
 const URLSP_CTOR_CODE: u32 = 0xFFFF_FED2;
+
+// Node string_decoder / punycode / zlib sentinel codes (depth 7).
+const SD_CTOR_CODE: u32 = 0xFFFF_FDF0;
+const SD_WRITE_CODE: u32 = 0xFFFF_FDF1;
+const SD_END_CODE: u32 = 0xFFFF_FDF2;
+const PUNY_ENCODE_CODE: u32 = 0xFFFF_FDF3;
+const PUNY_DECODE_CODE: u32 = 0xFFFF_FDF4;
+const PUNY_TO_ASCII_CODE: u32 = 0xFFFF_FDF5;
+const PUNY_TO_UNICODE_CODE: u32 = 0xFFFF_FDF6;
+const PUNY_UCS2_ENCODE_CODE: u32 = 0xFFFF_FDF7;
+const PUNY_UCS2_DECODE_CODE: u32 = 0xFFFF_FDF8;
+const ZLIB_GZIP_SYNC_CODE: u32 = 0xFFFF_FDF9;
+const ZLIB_GUNZIP_SYNC_CODE: u32 = 0xFFFF_FDFA;
+const ZLIB_DEFLATE_SYNC_CODE: u32 = 0xFFFF_FDFB;
+const ZLIB_INFLATE_SYNC_CODE: u32 = 0xFFFF_FDFC;
+const ZLIB_DEFLATE_RAW_SYNC_CODE: u32 = 0xFFFF_FDFD;
+const ZLIB_INFLATE_RAW_SYNC_CODE: u32 = 0xFFFF_FDFE;
+const ZLIB_CRC32_CODE: u32 = 0xFFFF_FDE0;
+const ZLIB_GZIP_CB_CODE: u32 = 0xFFFF_FDE1;
+const ZLIB_GUNZIP_CB_CODE: u32 = 0xFFFF_FDE2;
+const ZLIB_DEFLATE_CB_CODE: u32 = 0xFFFF_FDE3;
+const ZLIB_INFLATE_CB_CODE: u32 = 0xFFFF_FDE4;
+const ZLIB_DEFLATE_RAW_CB_CODE: u32 = 0xFFFF_FDE5;
+const ZLIB_INFLATE_RAW_CB_CODE: u32 = 0xFFFF_FDE6;
+const ZLIB_STREAM_TRANSFORM_CODE: u32 = 0xFFFF_FDE7;
+const ZLIB_STREAM_FLUSH_CODE: u32 = 0xFFFF_FDE8;
+const ZLIB_STREAM_INIT_CODE: u32 = 0xFFFF_FDE9;
+const CRYPTO_RANDOM_FILL_CODE: u32 = 0xFFFF_FDEB;
 
 /// Parsed URL components of the D0 URL subset.
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -16936,6 +17164,43 @@ impl<'m> DynVm<'m> {
         if matches!(cl.func, 0xFFFF_FBD0..=0xFFFF_FBD7) {
             return self.dh_handler(cl, argv);
         }
+        if matches!(cl.func, SD_WRITE_CODE | SD_END_CODE) {
+            let caps = cl.captures.borrow().clone();
+            if let Some(r) = caps.first().cloned() {
+                let rest: &[Value] = if argv.first().is_some_and(|v| dyn_eq(v, &r)) {
+                    &argv[1..]
+                } else {
+                    argv
+                };
+                let mut a = vec![r];
+                a.extend(rest.iter().cloned());
+                return self.string_decoder_dispatch(cl.func, &a);
+            }
+            return self.string_decoder_dispatch(cl.func, argv);
+        }
+        if matches!(cl.func, ZLIB_STREAM_TRANSFORM_CODE | ZLIB_STREAM_FLUSH_CODE) {
+            let caps = cl.captures.borrow().clone();
+            if let Some(r) = caps.first().cloned() {
+                let rest: &[Value] = if argv.first().is_some_and(|v| dyn_eq(v, &r)) {
+                    &argv[1..]
+                } else {
+                    argv
+                };
+                let mut a = vec![r];
+                a.extend(rest.iter().cloned());
+                return self.zlib_dispatch(cl.func, &a);
+            }
+            return self.zlib_dispatch(cl.func, argv);
+        }
+        if cl.func == ZLIB_STREAM_INIT_CODE {
+            let mode = cl
+                .captures
+                .borrow()
+                .first()
+                .cloned()
+                .unwrap_or_else(|| Value::Str("gzip".to_string()));
+            return self.zlib_dispatch(cl.func, &[mode]);
+        }
         if matches!(cl.func, 0xFFFF_FB95..=0xFFFF_FB97) {
             return self.interval_iter_handler(cl, argv);
         }
@@ -17189,6 +17454,7 @@ impl<'m> DynVm<'m> {
                 }
                 if let Some(st) = self.stream_states.get_mut(&key) {
                     st.destroyed = true;
+                    st.errored = Some(err.clone());
                     st.pending_error = Some(err);
                     st.close_pending = true;
                 }
@@ -17208,8 +17474,18 @@ impl<'m> DynVm<'m> {
             } else if let Some(st) = self.stream_states.get_mut(&key) {
                 st.chunks.push_back(value);
             }
+            let hwm = self
+                .stream_states
+                .get(&key)
+                .and_then(|st| st.high_water_mark)
+                .unwrap_or(1);
+            let buffered = self
+                .stream_states
+                .get(&key)
+                .map(|st| st.chunks.len())
+                .unwrap_or(0);
             self.microtasks.push_back(Job::StreamPump { key });
-            if !done {
+            if !done && buffered < hwm {
                 self.microtasks.push_back(Job::StreamFromStep { key });
             }
             return Ok(Value::Void);
@@ -17316,6 +17592,7 @@ impl<'m> DynVm<'m> {
                         st.ended = true;
                         st.flowing = false;
                         st.destroyed = true;
+                        st.errored = err.clone();
                         st.pending_error = err;
                         st.close_pending = true;
                     }
@@ -18104,8 +18381,12 @@ impl<'m> DynVm<'m> {
                     self.microtasks.push_back(Job::StreamPump { key: *k });
                 }
                 let resolve = Self::fn_with_captures(0xFFFF_FFC9, vec![promise.clone()]);
-                self.microtasks
-                    .push_back(Job::PipelinePoll { keys, cb: resolve });
+                let reject = Self::fn_with_captures(0xFFFF_FFCA, vec![promise.clone()]);
+                self.microtasks.push_back(Job::PipelinePoll {
+                    keys,
+                    cb: resolve,
+                    reject: Some(reject),
+                });
                 return Ok(promise);
             }
             0xFFFF_F050 => {
@@ -18152,7 +18433,11 @@ impl<'m> DynVm<'m> {
                     self.microtasks.push_back(Job::StreamPump { key: *k });
                 }
                 if matches!(cb, Value::Fn(_)) {
-                    self.microtasks.push_back(Job::PipelinePoll { keys, cb });
+                    self.microtasks.push_back(Job::PipelinePoll {
+                        keys,
+                        cb,
+                        reject: None,
+                    });
                 }
                 return Ok(streams.last().cloned().unwrap_or(Value::Void));
             }
@@ -18254,6 +18539,7 @@ impl<'m> DynVm<'m> {
                         attached: Vec::new(),
                         abort_signal: None,
                         abort_listener: None,
+                        cur_paused: false,
                     },
                 );
                 let next_fn =
@@ -18485,21 +18771,54 @@ impl<'m> DynVm<'m> {
                 return Ok(o);
             }
             0xFFFF_FB64 => {
-                let text_v = if argv.len() > 1 {
-                    argv[1].clone()
-                } else {
-                    argv.first().cloned().unwrap_or(Value::Void)
+                // process.stdout/stderr.write(chunk[, encoding][, cb]).
+                // The callback runs on the nextTick queue like Node.
+                let mut idx = 1usize;
+                if !matches!(argv.first(), Some(Value::Obj { .. })) || argv.len() == 1 {
+                    idx = 0usize;
+                }
+                let text_v = argv.get(idx).cloned().unwrap_or(Value::Void);
+                let encoding = match argv.get(idx + 1) {
+                    Some(Value::Str(s)) => Some(s.clone()),
+                    _ => None,
                 };
-                let text = self.to_string_vm(&text_v).unwrap_or_default();
+                let text = if let Some(bytes) = Self::byte_bytes(&text_v) {
+                    decode_bytes(&bytes, encoding.as_deref().unwrap_or("utf8"))
+                        .unwrap_or_else(|_| String::from_utf8_lossy(&bytes).into_owned())
+                } else {
+                    self.to_string_vm(&text_v).unwrap_or_default()
+                };
                 self.stdout_pending.push_str(&text);
-                while let Some(idx) = self.stdout_pending.find('\n') {
-                    let line: String = self.stdout_pending.drain(..=idx).collect();
+                while let Some(nl) = self.stdout_pending.find('\n') {
+                    let line: String = self.stdout_pending.drain(..=nl).collect();
                     let line = line.trim_end_matches('\n').to_string();
                     self.output.push(line);
                 }
+                if let Some(cb) = argv
+                    .iter()
+                    .rev()
+                    .find(|v| matches!(v, Value::Fn(_)))
+                    .cloned()
+                {
+                    self.next_ticks.push_back(Job::Call(cb, vec![Value::Null]));
+                }
                 return Ok(Value::Bool(true));
             }
-            0xFFFF_FB65 => return Ok(Value::Void),
+            0xFFFF_FB65 => {
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                if matches!(recv, Value::Obj { .. }) {
+                    let _ = self.dyn_field_set(&recv, "writableEnded", Value::Bool(true));
+                }
+                if let Some(cb) = argv
+                    .iter()
+                    .rev()
+                    .find(|v| matches!(v, Value::Fn(_)))
+                    .cloned()
+                {
+                    self.next_ticks.push_back(Job::Call(cb, vec![Value::Null]));
+                }
+                return Ok(Value::Void);
+            }
             0xFFFF_FB55 => {
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
                 let elems: Vec<Value> = match Self::byte_bytes(&recv) {
@@ -21529,7 +21848,9 @@ impl<'m> DynVm<'m> {
                         if let Some(k) = Self::obj_key(&inst) {
                             if let Some(st) = self.stream_states.get_mut(&k) {
                                 st.ended = false;
+                                st.high_water_mark = Some(1);
                             }
+                            self.set_hidden_field(&inst, "readableHighWaterMark", Value::Num(1.0));
                             self.stream_async_sources.insert(
                                 k,
                                 StreamAsyncSource {
@@ -21538,6 +21859,9 @@ impl<'m> DynVm<'m> {
                                     done: false,
                                 },
                             );
+                            if let Some(opts) = argv.get(1) {
+                                self.apply_stream_options(&inst, opts);
+                            }
                             self.microtasks.push_back(Job::StreamFromStep { key: k });
                         }
                         return Ok(inst);
@@ -21561,6 +21885,11 @@ impl<'m> DynVm<'m> {
                     st.chunks = elems.into_iter().collect();
                     // Finite source: ended once drained.
                     st.ended = true;
+                    st.high_water_mark = Some(1);
+                }
+                self.set_hidden_field(&inst, "readableHighWaterMark", Value::Num(1.0));
+                if let Some(opts) = argv.get(1) {
+                    self.apply_stream_options(&inst, opts);
                 }
                 return Ok(inst);
             }
@@ -22262,8 +22591,7 @@ impl<'m> DynVm<'m> {
                             Self::text_received(&cb)
                         )));
                     }
-                    self.microtasks
-                        .push_back(Job::Call(cb, vec![Value::Null, buf]));
+                    self.schedule_async_callback(cb, vec![Value::Null, buf]);
                     return Ok(Value::Void);
                 }
                 return Ok(buf);
@@ -22408,8 +22736,7 @@ impl<'m> DynVm<'m> {
                             "TypeError: The \"callback\" argument must be of type function",
                         ));
                     }
-                    self.microtasks
-                        .push_back(Job::Call(cb, vec![Value::Null, Value::Num(value)]));
+                    self.schedule_async_callback(cb, vec![Value::Void, Value::Num(value)]);
                     return Ok(Value::Void);
                 }
                 return Ok(Value::Num(value));
@@ -22619,8 +22946,7 @@ impl<'m> DynVm<'m> {
                             "TypeError: The \"callback\" argument must be of type function",
                         ));
                     }
-                    self.microtasks
-                        .push_back(Job::Call(cb, vec![Value::Null, buf]));
+                    self.schedule_async_callback(cb, vec![Value::Null, buf]);
                     return Ok(Value::Void);
                 }
                 return Ok(buf);
@@ -25121,6 +25447,69 @@ impl<'m> DynVm<'m> {
                     None => String::new(),
                 };
                 return Ok(Value::Str(Self::querystring_unescape(&s)));
+            }
+            SD_CTOR_CODE | SD_WRITE_CODE | SD_END_CODE => {
+                return self.string_decoder_dispatch(code, argv);
+            }
+            PUNY_ENCODE_CODE
+            | PUNY_DECODE_CODE
+            | PUNY_TO_ASCII_CODE
+            | PUNY_TO_UNICODE_CODE
+            | PUNY_UCS2_ENCODE_CODE
+            | PUNY_UCS2_DECODE_CODE => {
+                return self.punycode_dispatch(code, argv);
+            }
+            ZLIB_GZIP_SYNC_CODE
+            | ZLIB_GUNZIP_SYNC_CODE
+            | ZLIB_DEFLATE_SYNC_CODE
+            | ZLIB_INFLATE_SYNC_CODE
+            | ZLIB_DEFLATE_RAW_SYNC_CODE
+            | ZLIB_INFLATE_RAW_SYNC_CODE
+            | ZLIB_CRC32_CODE
+            | ZLIB_GZIP_CB_CODE
+            | ZLIB_GUNZIP_CB_CODE
+            | ZLIB_DEFLATE_CB_CODE
+            | ZLIB_INFLATE_CB_CODE
+            | ZLIB_DEFLATE_RAW_CB_CODE
+            | ZLIB_INFLATE_RAW_CB_CODE
+            | ZLIB_STREAM_TRANSFORM_CODE
+            | ZLIB_STREAM_FLUSH_CODE
+            | ZLIB_STREAM_INIT_CODE => {
+                return self.zlib_dispatch(code, argv);
+            }
+            CRYPTO_RANDOM_FILL_CODE => {
+                let buf = argv.first().cloned().unwrap_or(Value::Void);
+                let cb = argv
+                    .iter()
+                    .rev()
+                    .find(|v| matches!(v, Value::Fn(_)))
+                    .cloned();
+                let total = Self::byte_bytes(&buf).map(|b| b.len()).unwrap_or(0);
+                let mut off = 0usize;
+                let mut len = total;
+                let mut seen_off = false;
+                for a in argv.iter().skip(1) {
+                    if matches!(a, Value::Fn(_)) {
+                        break;
+                    }
+                    if let Value::Num(n) = a {
+                        if !seen_off {
+                            off = *n as usize;
+                            seen_off = true;
+                        } else {
+                            len = *n as usize;
+                        }
+                    }
+                }
+                let off = off.min(total);
+                let len = len.min(total - off);
+                let bytes = crypto_random_bytes(len);
+                Self::byte_window_write(&buf, off, &bytes);
+                if let Some(cb) = cb {
+                    self.schedule_async_callback(cb, vec![Value::Null]);
+                    return Ok(Value::Void);
+                }
+                return Ok(buf);
             }
             0xFFFF_FB50 | 0xFFFF_FB51 => {
                 // URL.parse(input[, base]) / URL.canParse(input[, base])
@@ -29820,6 +30209,8 @@ impl<'m> DynVm<'m> {
                     unpipe_cb: None,
                     destroyed: false,
                     pending_error: None,
+                    errored: None,
+                    high_water_mark: None,
                     close_pending: false,
                     closed_emitted: false,
                 },
@@ -29866,6 +30257,21 @@ impl<'m> DynVm<'m> {
         let func_of = |v: Value| -> Option<Value> { matches!(v, Value::Fn(_)).then_some(v) };
         if let Some(st) = self.stream_states.get_mut(&k) {
             st.object_mode = readable_om;
+        }
+        if let Value::Num(n) = self.field_get_value(opts, "highWaterMark")
+            && n.is_finite()
+            && n >= 0.0
+        {
+            let hwm = n as usize;
+            if let Some(st) = self.stream_states.get_mut(&k) {
+                st.high_water_mark = Some(hwm);
+            }
+            if matches!(self.field_get_value(inst, "readable"), Value::Bool(true)) {
+                self.set_hidden_field(inst, "readableHighWaterMark", Value::Num(hwm as f64));
+            }
+            if matches!(self.field_get_value(inst, "writable"), Value::Bool(true)) {
+                self.set_hidden_field(inst, "writableHighWaterMark", Value::Num(hwm as f64));
+            }
         }
         let write_fn = func_of(self.field_get_value(opts, "write"));
         let transform_fn = func_of(self.field_get_value(opts, "transform"));
@@ -29959,6 +30365,7 @@ impl<'m> DynVm<'m> {
                 attached: Vec::new(),
                 abort_signal: None,
                 abort_listener: None,
+                cur_paused: false,
             },
         );
         let next_fn = Self::fn_with_captures(0xFFFF_FB53, vec![Value::Num(iter_key as f64)]);
@@ -30019,14 +30426,36 @@ impl<'m> DynVm<'m> {
         let sig = caps.get(1).cloned().unwrap_or(Value::Void);
         let reason = self.field_get_value(&sig, "reason");
         let err = self.timers_abort_error(reason);
-        let pending = match self.stream_iters.get_mut(&k) {
+        let (pending, emitter, attached, listener) = match self.stream_iters.get_mut(&k) {
             Some(st) => {
                 st.error = Some(err.clone());
                 st.done = true;
-                st.pending.take()
+                st.cur_paused = false;
+                (
+                    st.pending.take(),
+                    st.emitter.take(),
+                    std::mem::take(&mut st.attached),
+                    st.abort_listener.take(),
+                )
             }
-            None => None,
+            None => (None, None, Vec::new(), None),
         };
+        if let Some(em) = emitter
+            && let Some(list) = self.emitter_list_mut(&em)
+        {
+            list.retain(|(t, _, cb, _)| !attached.iter().any(|(ty, f)| ty == t && dyn_eq(f, cb)));
+        }
+        if let Some(l) = listener
+            && let Value::Arr(a) = self.field_get_value(&sig, "__anagama_abort_listeners")
+        {
+            a.borrow_mut().elems.retain(|r| match r {
+                Value::Arr(ra) => {
+                    let e = ra.borrow();
+                    !e.elems.get(1).map(|f| dyn_eq(f, &l)).unwrap_or(false)
+                }
+                _ => true,
+            });
+        }
         if let Some(pk) = pending {
             self.reject_promise(pk, err);
         }
@@ -30163,14 +30592,38 @@ impl<'m> DynVm<'m> {
                 }
                 out
             }
+            Some(Value::Str(s)) if enc_name == "base64" || enc_name == "base64url" => {
+                base64_decode(s).unwrap_or_default()
+            }
+            Some(Value::Str(s)) if enc_name == "latin1" || enc_name == "binary" => {
+                s.chars().map(|c| c as u32 as u8).collect()
+            }
             Some(v) => Self::byte_bytes(v)
                 .or_else(|| match v {
                     Value::Str(s) => Some(s.as_bytes().to_vec()),
-                    Value::Num(n) if *n >= 0.0 && *n <= 255.0 => Some(vec![*n as u8]),
+                    Value::Num(n) if *n >= 0.0 => {
+                        let mut n = *n as u64;
+                        let mut b = [0u8; 8];
+                        for i in (0..8).rev() {
+                            b[i] = (n & 0xFF) as u8;
+                            n >>= 8;
+                        }
+                        let first = b.iter().position(|x| *x != 0).unwrap_or(7);
+                        Some(b[first..].to_vec())
+                    }
                     _ => None,
                 })
                 .unwrap_or_default(),
             None => Vec::new(),
+        }
+    }
+
+    fn dh_output_value(&mut self, bytes: &[u8], enc: Option<&Value>) -> Result<Value, DynFlow> {
+        match enc {
+            Some(Value::Str(s)) if s != "buffer" => Ok(Value::Str(
+                decode_bytes(bytes, s).map_err(|e| self.throw_class_str(&e))?,
+            )),
+            _ => Ok(self.make_buffer(bytes)),
         }
     }
 
@@ -30212,12 +30665,22 @@ impl<'m> DynVm<'m> {
         let prime =
             Self::byte_bytes(&self.field_get_value(&obj, "__anagama_dh_prime")).unwrap_or_default();
         match cl.func {
-            0xFFFF_FBD0 => Ok(self.dh_generate(&obj)),
+            0xFFFF_FBD0 => {
+                let pub_v = self.dh_generate(&obj);
+                let bytes = Self::byte_bytes(&pub_v).unwrap_or_default();
+                self.dh_output_value(&bytes, argv.get(di))
+            }
             0xFFFF_FBD1 => {
                 let other = match argv.get(di) {
                     Some(v) => self.dh_value_bytes(Some(v), argv.get(di + 1)),
                     None => Vec::new(),
                 };
+                if other.is_empty() || other.len() != prime.len() {
+                    return Err(self.throw_coded(
+                        "Error: Supplied key is invalid",
+                        "ERR_CRYPTO_INVALID_KEYLEN",
+                    ));
+                }
                 let private = Self::byte_bytes(&self.field_get_value(&obj, "__anagama_dh_private"))
                     .or_else(|| {
                         let _ = self.dh_generate(&obj);
@@ -30232,40 +30695,37 @@ impl<'m> DynVm<'m> {
                 let y = bi_from_be_bytes(&other);
                 let secret_val = bi_mod_pow(&y, &x, &p);
                 let secret = bi_to_be_bytes(&secret_val, prime.len());
-                let out_enc = match argv.get(di + 2) {
-                    Some(Value::Str(s)) => Some(s.clone()),
-                    _ => None,
-                };
-                match out_enc {
-                    Some(enc) => Ok(Value::Str(
-                        decode_bytes(&secret, &enc).map_err(|e| self.throw_class_str(&e))?,
-                    )),
-                    None => Ok(self.make_buffer(&secret)),
-                }
+                self.dh_output_value(&secret, argv.get(di + 2))
             }
-            0xFFFF_FBD2 => Ok(self.make_buffer(&prime)),
+            0xFFFF_FBD2 => self.dh_output_value(&prime, argv.get(di)),
             0xFFFF_FBD3 => {
                 let generator =
                     Self::byte_bytes(&self.field_get_value(&obj, "__anagama_dh_generator"))
                         .unwrap_or_else(|| vec![2]);
-                Ok(self.make_buffer(&generator))
+                self.dh_output_value(&generator, argv.get(di))
             }
             0xFFFF_FBD4 => {
                 let pub_v = self.field_get_value(&obj, "__anagama_dh_public");
-                if Self::byte_bytes(&pub_v).is_none() {
-                    Ok(self.dh_generate(&obj))
-                } else {
-                    Ok(pub_v)
-                }
+                let bytes = match Self::byte_bytes(&pub_v) {
+                    Some(b) => b,
+                    None => {
+                        let generated = self.dh_generate(&obj);
+                        Self::byte_bytes(&generated).unwrap_or_default()
+                    }
+                };
+                self.dh_output_value(&bytes, argv.get(di))
             }
             0xFFFF_FBD5 => {
                 let priv_v = self.field_get_value(&obj, "__anagama_dh_private");
-                if Self::byte_bytes(&priv_v).is_none() {
-                    let _ = self.dh_generate(&obj);
-                    Ok(self.field_get_value(&obj, "__anagama_dh_private"))
-                } else {
-                    Ok(priv_v)
-                }
+                let bytes = match Self::byte_bytes(&priv_v) {
+                    Some(b) => b,
+                    None => {
+                        let _ = self.dh_generate(&obj);
+                        Self::byte_bytes(&self.field_get_value(&obj, "__anagama_dh_private"))
+                            .unwrap_or_default()
+                    }
+                };
+                self.dh_output_value(&bytes, argv.get(di))
             }
             0xFFFF_FBD6 | 0xFFFF_FBD7 => {
                 let raw = match argv.get(di) {
@@ -30329,7 +30789,7 @@ impl<'m> DynVm<'m> {
                         .find(|v| matches!(v, Value::Fn(_)))
                         .cloned()
                     {
-                        self.call_fn_value(&cb, &[Value::Null, buf])?;
+                        self.schedule_async_callback(cb, vec![Value::Null, buf]);
                     }
                     return Ok(Value::Void);
                 }
@@ -30374,7 +30834,7 @@ impl<'m> DynVm<'m> {
                         .find(|v| matches!(v, Value::Fn(_)))
                         .cloned()
                     {
-                        self.call_fn_value(&cb, &[Value::Null, buf])?;
+                        self.schedule_async_callback(cb, vec![Value::Null, buf]);
                     }
                     return Ok(Value::Void);
                 }
@@ -30396,7 +30856,7 @@ impl<'m> DynVm<'m> {
                         .find(|v| matches!(v, Value::Fn(_)))
                         .cloned()
                     {
-                        self.call_fn_value(&cb, &[Value::Null, buf])?;
+                        self.schedule_async_callback(cb, vec![Value::Null, buf]);
                     }
                     return Ok(Value::Void);
                 }
@@ -30412,9 +30872,10 @@ impl<'m> DynVm<'m> {
                     Some(Value::Num(bits)) => {
                         let bits = *bits as usize;
                         let Some(p) = dh_prime_for_bits(bits) else {
-                            return Err(self.throw_class_str(&format!(
-                                "RangeError: Invalid prime length: {bits}"
-                            )));
+                            return Err(self.throw_coded(
+                                "TypeError: Invalid DH parameters",
+                                "ERR_INVALID_ARG_VALUE",
+                            ));
                         };
                         let generator = match argv.get(1) {
                             Some(v) => self.dh_value_bytes(Some(v), None),
@@ -30423,20 +30884,39 @@ impl<'m> DynVm<'m> {
                         (p, generator)
                     }
                     Some(v) => {
+                        // createDiffieHellman(prime[, primeEncoding][, generator][, genEncoding])
+                        let mut pos = 1usize;
+                        let mut prime_enc: Option<Value> = None;
+                        if let Some(Value::Str(e)) = argv.get(pos)
+                            && matches!(
+                                e.to_ascii_lowercase().as_str(),
+                                "hex" | "base64" | "base64url" | "latin1" | "binary" | "buffer"
+                            )
+                        {
+                            prime_enc = Some(argv[pos].clone());
+                            pos += 1;
+                        }
                         let prime = if matches!(v, Value::Str(_)) {
-                            self.dh_value_bytes(Some(v), argv.get(2))
+                            self.dh_value_bytes(Some(v), prime_enc.as_ref())
                         } else {
                             self.dh_value_bytes(Some(v), None)
                         };
-                        let generator = match argv.get(1) {
-                            Some(g) => self.dh_value_bytes(Some(g), None),
+                        let generator = match argv.get(pos) {
+                            Some(g) => {
+                                let gen_enc = match argv.get(pos + 1) {
+                                    Some(e @ Value::Str(_)) => Some(e.clone()),
+                                    _ => None,
+                                };
+                                self.dh_value_bytes(Some(g), gen_enc.as_ref())
+                            }
                             None => vec![2],
                         };
                         (prime, generator)
                     }
                     None => {
-                        return Err(self.throw_class_str(
+                        return Err(self.throw_coded(
                             "TypeError: The \"sizeOrKey\" argument must be of type number or an instance of ArrayBuffer, Buffer, TypedArray, or DataView",
+                            "ERR_INVALID_ARG_TYPE",
                         ));
                     }
                 };
@@ -30447,25 +30927,14 @@ impl<'m> DynVm<'m> {
                     Some(Value::Str(s)) => s.as_str(),
                     _ => "",
                 };
-                let (hex, generator) = match name {
-                    "modp5" => (
-                        "ffffffffffffffffc90fdaa22168c234c4c6628b80dc1cd129024e088a67cc74020bbea63b139b22514a08798e3404ddef9519b3cd3a431b302b0a6df25f14374fe1356d6d51c245e485b576625e7ec6f44c42e9a637ed6b0bff5cb6f406b7edee386bfb5a899fa5ae9f24117c4b1fe649286651ece45b3dc2007cb8a163bf0598da48361c55d39a69163fa8fd24cf5f83655d23dca3ad961c62f356208552bb9ed529077096966d670c354e4abc9804f1746c08ca237327ffffffffffffffff",
-                        vec![2u8],
-                    ),
-                    _ => {
-                        return Err(self.throw_class_str(&format!(
-                            "Error: Unknown Diffie-Hellman group: {name}"
-                        )));
-                    }
+                let Some(hex) = dh_named_prime(name) else {
+                    return Err(self.throw_coded(
+                        &format!("Error: Unknown Diffie-Hellman group: {name}"),
+                        "ERR_CRYPTO_UNKNOWN_DH_GROUP",
+                    ));
                 };
-                let mut prime = Vec::with_capacity(hex.len() / 2);
-                let b = hex.as_bytes();
-                for pair in b.chunks(2) {
-                    let hi = hex_unit(pair[0] as u16).unwrap_or(0);
-                    let lo = hex_unit(pair[1] as u16).unwrap_or(0);
-                    prime.push(((hi << 4) | lo) as u8);
-                }
-                Ok(self.make_dh_object(prime, generator))
+                let prime = dh_hex_bytes(hex);
+                Ok(self.make_dh_object(prime, vec![2u8]))
             }
             _ => Ok(Value::Void),
         }
@@ -30754,6 +31223,13 @@ impl<'m> DynVm<'m> {
                     }
                 };
                 if let Some(e) = err {
+                    if let Some(v) = chunk {
+                        if let Some(st) = self.stream_iters.get_mut(&iter_key) {
+                            st.error = Some(e);
+                        }
+                        let res = self.stream_iter_result(v, false);
+                        return Ok(self.resolved_promise(res));
+                    }
                     return Ok(self.rejected_error_promise(e));
                 }
                 if let Some(v) = chunk {
@@ -30763,7 +31239,12 @@ impl<'m> DynVm<'m> {
                                 .high_water_mark
                                 .map(|h| st.queue.len() < h)
                                 .unwrap_or(false);
-                            if under { st.emitter.clone() } else { None }
+                            if st.cur_paused && under {
+                                st.cur_paused = false;
+                                st.emitter.clone()
+                            } else {
+                                None
+                            }
                         }
                         None => None,
                     };
@@ -30871,7 +31352,11 @@ impl<'m> DynVm<'m> {
                                 .high_water_mark
                                 .map(|h| st.queue.len() >= h)
                                 .unwrap_or(false);
-                            (None, if over { st.emitter.clone() } else { None })
+                            let fire = over && !st.cur_paused;
+                            if fire {
+                                st.cur_paused = true;
+                            }
+                            (None, if fire { st.emitter.clone() } else { None })
                         }
                     }
                     _ => (None, None),
@@ -30974,37 +31459,621 @@ impl<'m> DynVm<'m> {
         m
     }
 
-    /// `zlib` module stub (Batch GR): gzip-family ctors are
-    /// PassThrough placeholders (no compression — documented).
+    /// `zlib` module (depth 7): sync/async gzip/deflate raw and zlib
+    /// codecs backed by flate2, plus crc32 and gzip-family streams.
     fn builtin_zlib(&mut self) -> Value {
         if let Some(v) = self.closure_cache0.get(&0xFFFF_FF1B) {
             return v.clone();
         }
         let m = self.empty_obj();
-        for name in [
-            "Gzip",
-            "Inflate",
-            "Deflate",
-            "Unzip",
-            "Gunzip",
-            "InflateRaw",
-            "DeflateRaw",
+        for (name, code) in [
+            ("gzipSync", ZLIB_GZIP_SYNC_CODE),
+            ("gunzipSync", ZLIB_GUNZIP_SYNC_CODE),
+            ("deflateSync", ZLIB_DEFLATE_SYNC_CODE),
+            ("inflateSync", ZLIB_INFLATE_SYNC_CODE),
+            ("deflateRawSync", ZLIB_DEFLATE_RAW_SYNC_CODE),
+            ("inflateRawSync", ZLIB_INFLATE_RAW_SYNC_CODE),
+            ("gzip", ZLIB_GZIP_CB_CODE),
+            ("gunzip", ZLIB_GUNZIP_CB_CODE),
+            ("deflate", ZLIB_DEFLATE_CB_CODE),
+            ("inflate", ZLIB_INFLATE_CB_CODE),
+            ("deflateRaw", ZLIB_DEFLATE_RAW_CB_CODE),
+            ("inflateRaw", ZLIB_INFLATE_RAW_CB_CODE),
+            ("crc32", ZLIB_CRC32_CODE),
         ] {
-            let ctor = Self::sentinel_fn(0xFFFF_FFE2);
-            self.closure_cache0.insert(0xFFFF_FFE2, ctor.clone());
-            let _ = self.dyn_field_set(&m, name, ctor);
+            let _ = self.dyn_field_set(&m, name, Self::sentinel_fn(code));
         }
-        for name in [
-            "createGzip",
-            "createInflate",
-            "createDeflate",
-            "createUnzip",
-            "createGunzip",
+        for (name, mode) in [
+            ("Gzip", "gzip"),
+            ("Gunzip", "gunzip"),
+            ("Deflate", "deflate"),
+            ("Inflate", "inflate"),
+            ("DeflateRaw", "deflateRaw"),
+            ("InflateRaw", "inflateRaw"),
+            ("Unzip", "gunzip"),
         ] {
-            let _ = self.dyn_field_set(&m, name, Self::sentinel_fn(0xFFFF_FFE2));
+            let f =
+                Self::fn_with_captures(ZLIB_STREAM_INIT_CODE, vec![Value::Str(mode.to_string())]);
+            let _ = self.dyn_field_set(&m, name, f.clone());
+            let create = match name {
+                "Gzip" => "createGzip",
+                "Gunzip" => "createGunzip",
+                "Deflate" => "createDeflate",
+                "Inflate" => "createInflate",
+                "DeflateRaw" => "createDeflateRaw",
+                "InflateRaw" => "createInflateRaw",
+                _ => "",
+            };
+            if !create.is_empty() {
+                let _ = self.dyn_field_set(&m, create, f);
+            }
         }
+        for extra in ["createDeflateRaw", "createInflateRaw", "createUnzip"] {
+            let mode = match extra {
+                "createDeflateRaw" => "deflateRaw",
+                "createInflateRaw" => "inflateRaw",
+                _ => "gunzip",
+            };
+            if matches!(self.field_get_value(&m, extra), Value::Void) {
+                let f = Self::fn_with_captures(
+                    ZLIB_STREAM_INIT_CODE,
+                    vec![Value::Str(mode.to_string())],
+                );
+                let _ = self.dyn_field_set(&m, extra, f);
+            }
+        }
+        let consts = self.empty_obj();
+        for (k, v) in [
+            ("Z_NO_COMPRESSION", 0.0),
+            ("Z_BEST_SPEED", 1.0),
+            ("Z_BEST_COMPRESSION", 9.0),
+            ("Z_DEFAULT_COMPRESSION", -1.0),
+            ("Z_OK", 0.0),
+            ("Z_STREAM_END", 1.0),
+            ("Z_NO_FLUSH", 0.0),
+            ("Z_SYNC_FLUSH", 2.0),
+            ("Z_FINISH", 4.0),
+            ("Z_DEFAULT_STRATEGY", 0.0),
+            ("Z_FILTERED", 1.0),
+            ("Z_HUFFMAN_ONLY", 2.0),
+            ("Z_RLE", 3.0),
+            ("Z_FIXED", 4.0),
+        ] {
+            let _ = self.dyn_field_set(&consts, k, Value::Num(v));
+        }
+        let _ = self.dyn_field_set(&m, "constants", consts);
         self.closure_cache0.insert(0xFFFF_FF1B, m.clone());
         m
+    }
+
+    /// Node `string_decoder` builtin: StringDecoder class with UTF-8
+    /// and UTF-16LE partial-sequence buffering.
+    fn builtin_string_decoder(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FDE9) {
+            return v.clone();
+        }
+        let ctor = Self::sentinel_fn(SD_CTOR_CODE);
+        let _ = self.dyn_field_set(&ctor, "name", Value::Str("StringDecoder".into()));
+        let proto = self.empty_obj();
+        let _ = self.dyn_field_set(&proto, "write", Self::sentinel_fn(SD_WRITE_CODE));
+        let _ = self.dyn_field_set(&proto, "end", Self::sentinel_fn(SD_END_CODE));
+        let _ = self.dyn_field_set(&ctor, "prototype", proto);
+        let m = self.empty_obj();
+        let _ = self.dyn_field_set(&m, "StringDecoder", ctor.clone());
+        let _ = self.dyn_field_set(&ctor, "StringDecoder", ctor.clone());
+        self.closure_cache0.insert(SD_CTOR_CODE, ctor);
+        self.closure_cache0.insert(0xFFFF_FDE9, m.clone());
+        m
+    }
+
+    fn new_string_decoder(&mut self, enc: Option<&Value>) -> Value {
+        let raw = match enc {
+            Some(Value::Str(s)) => s.to_ascii_lowercase(),
+            _ => "utf8".to_string(),
+        };
+        let norm = match raw.as_str() {
+            "utf8" | "utf-8" => "utf8",
+            "utf16le" | "utf-16le" | "ucs2" | "ucs-2" => "utf16le",
+            "latin1" | "binary" => "latin1",
+            "ascii" => "ascii",
+            "base64" => "base64",
+            "hex" => "hex",
+            _ => "utf8",
+        };
+        let obj = self.empty_obj();
+        let hold = self.make_buffer(&[]);
+        self.set_hidden_field(&obj, "__anagama_sd_enc", Value::Str(norm.to_string()));
+        self.set_hidden_field(&obj, "__anagama_sd_pending", hold);
+        let write = Self::fn_with_captures(SD_WRITE_CODE, vec![obj.clone()]);
+        let end = Self::fn_with_captures(SD_END_CODE, vec![obj.clone()]);
+        self.set_hidden_field(&obj, "write", write);
+        self.set_hidden_field(&obj, "end", end);
+        let ctor = self.closure_cache0.get(&SD_CTOR_CODE).cloned();
+        if let Some(Value::Fn(cl)) = ctor {
+            let proto = self.ensure_proto(&cl);
+            self.set_proto_link(&obj, proto);
+        }
+        obj
+    }
+
+    fn string_decoder_dispatch(&mut self, code: u32, argv: &[Value]) -> Result<Value, DynFlow> {
+        if code == SD_CTOR_CODE {
+            let obj = self.new_string_decoder(argv.first());
+            self.set_proto_link(&obj, Value::Null);
+            return Ok(obj);
+        }
+        let has_sd = |vm: &Self, v: &Value| -> bool {
+            !matches!(vm.field_get_value(v, "__anagama_sd_enc"), Value::Void)
+        };
+        let (recv, di) = if argv.first().is_some_and(|v| has_sd(self, v)) {
+            (argv[0].clone(), 1usize)
+        } else if argv.get(1).is_some_and(|v| has_sd(self, v)) {
+            (argv[1].clone(), 2usize)
+        } else {
+            (argv.first().cloned().unwrap_or(Value::Void), 1usize)
+        };
+        let enc = match self.field_get_value(&recv, "__anagama_sd_enc") {
+            Value::Str(s) => s,
+            _ => "utf8".to_string(),
+        };
+        let mut pending = Self::byte_bytes(&self.field_get_value(&recv, "__anagama_sd_pending"))
+            .unwrap_or_default();
+        let arg = argv.get(di).cloned();
+        if let Some(v) = &arg
+            && !matches!(v, Value::Void | Value::Null)
+        {
+            let bytes = if let Some(b) = Self::byte_bytes(v) {
+                b
+            } else if let Value::Arr(a) = v {
+                a.borrow().elems.iter().map(to_uint8).collect()
+            } else if let Value::Str(s) = v {
+                s.clone().into_bytes()
+            } else {
+                return Err(self.throw_coded(
+                    "TypeError: The \"buf\" argument must be an instance of Buffer, TypedArray, or DataView",
+                    "ERR_INVALID_ARG_TYPE",
+                ));
+            };
+            pending.extend(bytes);
+        }
+        let is_end = code == SD_END_CODE;
+        let (out, rest) = Self::string_decoder_apply(&enc, &pending, is_end);
+        let rest_buf = self.make_buffer(&rest);
+        self.set_hidden_field(&recv, "__anagama_sd_pending", rest_buf);
+        Ok(Value::Str(out))
+    }
+
+    fn string_decoder_apply(enc: &str, bytes: &[u8], is_end: bool) -> (String, Vec<u8>) {
+        match enc {
+            "utf16le" => {
+                let usable = bytes.len() - (bytes.len() % 2);
+                let mut units = Vec::with_capacity(usable / 2);
+                for pair in bytes[..usable].chunks(2) {
+                    units.push(u16::from_le_bytes([pair[0], pair[1]]));
+                }
+                let mut out = String::from_utf16_lossy(&units);
+                let rest = if is_end {
+                    if usable < bytes.len() {
+                        out.push('\u{FFFD}');
+                    }
+                    Vec::new()
+                } else {
+                    bytes[usable..].to_vec()
+                };
+                (out, rest)
+            }
+            "latin1" | "ascii" => {
+                let s: String = bytes
+                    .iter()
+                    .map(|b| {
+                        if enc == "ascii" {
+                            (*b & 0x7F) as char
+                        } else {
+                            *b as char
+                        }
+                    })
+                    .collect();
+                (s, Vec::new())
+            }
+            "base64" => {
+                let usable = bytes.len() - (bytes.len() % 3);
+                let mut out = decode_bytes(&bytes[..usable], "base64").unwrap_or_default();
+                if is_end {
+                    if usable < bytes.len() {
+                        out.push_str(&decode_bytes(&bytes[usable..], "base64").unwrap_or_default());
+                    }
+                    (out, Vec::new())
+                } else {
+                    (out, bytes[usable..].to_vec())
+                }
+            }
+            "hex" => {
+                let usable = bytes.len() - (bytes.len() % 2);
+                let s: String = bytes[..usable].iter().map(|b| format!("{b:02x}")).collect();
+                let rest = if is_end {
+                    Vec::new()
+                } else {
+                    bytes[usable..].to_vec()
+                };
+                (s, rest)
+            }
+            _ => {
+                let keep = if is_end {
+                    bytes.len()
+                } else {
+                    let mut end = bytes.len();
+                    let mut i = 0usize;
+                    while i < bytes.len() {
+                        let b = bytes[i];
+                        let need = if b < 0x80 {
+                            0
+                        } else if b & 0xE0 == 0xC0 {
+                            1
+                        } else if b & 0xF0 == 0xE0 {
+                            2
+                        } else if b & 0xF8 == 0xF0 {
+                            3
+                        } else {
+                            0
+                        };
+                        if need > 0 {
+                            if i + need >= bytes.len() {
+                                end = i;
+                                break;
+                            }
+                            i += 1 + need;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    end
+                };
+                let out = String::from_utf8_lossy(&bytes[..keep]).into_owned();
+                let rest = bytes[keep..].to_vec();
+                (out, rest)
+            }
+        }
+    }
+
+    /// Node `punycode` builtin (RFC 3492) + ucs2 helpers.
+    fn builtin_punycode(&mut self) -> Value {
+        if let Some(v) = self.closure_cache0.get(&0xFFFF_FDEA) {
+            return v.clone();
+        }
+        let m = self.empty_obj();
+        for (name, code) in [
+            ("encode", PUNY_ENCODE_CODE),
+            ("decode", PUNY_DECODE_CODE),
+            ("toASCII", PUNY_TO_ASCII_CODE),
+            ("toUnicode", PUNY_TO_UNICODE_CODE),
+        ] {
+            let _ = self.dyn_field_set(&m, name, Self::sentinel_fn(code));
+        }
+        let ucs2 = self.empty_obj();
+        let _ = self.dyn_field_set(&ucs2, "encode", Self::sentinel_fn(PUNY_UCS2_ENCODE_CODE));
+        let _ = self.dyn_field_set(&ucs2, "decode", Self::sentinel_fn(PUNY_UCS2_DECODE_CODE));
+        let _ = self.dyn_field_set(&m, "ucs2", ucs2);
+        let version = self.empty_obj();
+        let _ = self.dyn_field_set(&version, "encode", Self::sentinel_fn(PUNY_UCS2_ENCODE_CODE));
+        let _ = self.dyn_field_set(&version, "decode", Self::sentinel_fn(PUNY_UCS2_DECODE_CODE));
+        let _ = self.dyn_field_set(&m, "version", version);
+        self.closure_cache0.insert(0xFFFF_FDEA, m.clone());
+        m
+    }
+
+    fn punycode_dispatch(&mut self, code: u32, argv: &[Value]) -> Result<Value, DynFlow> {
+        let arg = match argv.first() {
+            Some(Value::Str(s)) => s.clone(),
+            Some(v) => self.to_string_vm(v)?,
+            None => String::new(),
+        };
+        match code {
+            PUNY_ENCODE_CODE => Ok(Value::Str(puny_encode(&arg))),
+            PUNY_DECODE_CODE => match puny_decode(&arg) {
+                Ok(s) => Ok(Value::Str(s)),
+                Err(_) => {
+                    Err(self.throw_coded("RangeError: Invalid input", "ERR_INVALID_ARG_VALUE"))
+                }
+            },
+            PUNY_TO_ASCII_CODE => {
+                let labels: Vec<String> = arg
+                    .split('.')
+                    .map(|label| {
+                        if label.is_ascii() {
+                            label.to_string()
+                        } else {
+                            format!("xn--{}", puny_encode(label))
+                        }
+                    })
+                    .collect();
+                Ok(Value::Str(labels.join(".")))
+            }
+            PUNY_TO_UNICODE_CODE => {
+                let labels: Vec<String> = arg
+                    .split('.')
+                    .map(|label| {
+                        let lower = label.to_ascii_lowercase();
+                        if let Some(rest) = lower.strip_prefix("xn--")
+                            && let Ok(decoded) = puny_decode(rest)
+                        {
+                            return decoded;
+                        }
+                        label.to_string()
+                    })
+                    .collect();
+                Ok(Value::Str(labels.join(".")))
+            }
+            PUNY_UCS2_ENCODE_CODE => {
+                let mut out = String::new();
+                let cps: Vec<u32> = match argv.first() {
+                    Some(Value::Arr(a)) => a
+                        .borrow()
+                        .elems
+                        .iter()
+                        .map(|v| to_number_js(v) as i64)
+                        .filter(|n| *n >= 0 && *n <= 0x10FFFF)
+                        .map(|n| n as u32)
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                for cp in cps {
+                    if let Some(c) = char::from_u32(cp) {
+                        out.push(c);
+                    }
+                }
+                Ok(Value::Str(out))
+            }
+            PUNY_UCS2_DECODE_CODE => {
+                let cps: Vec<Value> = arg.chars().map(|c| Value::Num(c as u32 as f64)).collect();
+                Ok(Self::arr_value(cps))
+            }
+            _ => Ok(Value::Void),
+        }
+    }
+
+    fn zlib_dispatch(&mut self, code: u32, argv: &[Value]) -> Result<Value, DynFlow> {
+        match code {
+            ZLIB_CRC32_CODE => {
+                let data = self.zlib_input_bytes(argv.first())?;
+                let mut crc = flate2::Crc::new();
+                crc.update(&data);
+                let prev = argv.get(1).map(to_number_js).unwrap_or(0.0) as u32;
+                let v = if prev != 0 {
+                    let mut c = flate2::Crc::new();
+                    c.update(&data);
+                    let next = c.sum();
+                    let mut combined = flate2::Crc::new();
+                    combined.update(&prev.to_be_bytes());
+                    combined.update(&next.to_be_bytes());
+                    combined.sum()
+                } else {
+                    crc.sum()
+                };
+                Ok(Value::Num(v as f64))
+            }
+            ZLIB_GZIP_SYNC_CODE
+            | ZLIB_GUNZIP_SYNC_CODE
+            | ZLIB_DEFLATE_SYNC_CODE
+            | ZLIB_INFLATE_SYNC_CODE
+            | ZLIB_DEFLATE_RAW_SYNC_CODE
+            | ZLIB_INFLATE_RAW_SYNC_CODE => {
+                let data = self.zlib_input_bytes(argv.first())?;
+                let opts = argv.get(1);
+                match Self::zlib_transform(code - ZLIB_GZIP_SYNC_CODE, &data, opts) {
+                    Ok(out) => Ok(self.make_buffer(&out)),
+                    Err(e) => Err(self.throw_class_str(&format!("Error: {e}"))),
+                }
+            }
+            ZLIB_GZIP_CB_CODE
+            | ZLIB_GUNZIP_CB_CODE
+            | ZLIB_DEFLATE_CB_CODE
+            | ZLIB_INFLATE_CB_CODE
+            | ZLIB_DEFLATE_RAW_CB_CODE
+            | ZLIB_INFLATE_RAW_CB_CODE => {
+                let data = self.zlib_input_bytes(argv.first())?;
+                let opts = argv.get(1);
+                let cb = argv
+                    .iter()
+                    .rev()
+                    .find(|v| matches!(v, Value::Fn(_)))
+                    .cloned();
+                let op = code - ZLIB_GZIP_CB_CODE;
+                let result = Self::zlib_transform(op, &data, opts);
+                let (ok, out, err) = match result {
+                    Ok(o) => (true, Some(o), None),
+                    Err(e) => (false, None, Some(e)),
+                };
+                if let Some(cb) = cb {
+                    let args = if ok {
+                        let buf = self.make_buffer(&out.unwrap_or_default());
+                        vec![Value::Null, buf]
+                    } else {
+                        let ev =
+                            self.make_error(0xFFFF_FF90, &[Value::Str(err.unwrap_or_default())]);
+                        vec![ev]
+                    };
+                    self.schedule_async_callback(cb, args);
+                    return Ok(Value::Void);
+                }
+                match (ok, out, err) {
+                    (true, Some(o), _) => Ok(self.make_buffer(&o)),
+                    (_, _, Some(e)) => Err(self.throw_class_str(&format!("Error: {e}"))),
+                    _ => Ok(Value::Void),
+                }
+            }
+            ZLIB_STREAM_INIT_CODE => {
+                let mode = match argv.first() {
+                    Some(Value::Str(s)) => s.clone(),
+                    _ => "gzip".to_string(),
+                };
+                let inst = self.new_stream(0xFFFF_FFE2);
+                self.set_hidden_field(&inst, "__anagama_zlib_mode", Value::Str(mode));
+                let empty = self.make_buffer(&[]);
+                self.set_hidden_field(&inst, "__anagama_zlib_in", empty);
+                let tf = Self::fn_with_captures(ZLIB_STREAM_TRANSFORM_CODE, vec![inst.clone()]);
+                let ff = Self::fn_with_captures(ZLIB_STREAM_FLUSH_CODE, vec![inst.clone()]);
+                if let Some(k) = Self::obj_key(&inst)
+                    && let Some(st) = self.stream_states.get_mut(&k)
+                {
+                    st.transform_fn = Some(tf);
+                    st.flush_fn = Some(ff);
+                }
+                Ok(inst)
+            }
+            ZLIB_STREAM_TRANSFORM_CODE => {
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let mut bytes = match argv.get(1) {
+                    Some(Value::Str(s)) => s.clone().into_bytes(),
+                    Some(v) => Self::byte_bytes(v).unwrap_or_default(),
+                    None => Vec::new(),
+                };
+                let prev = Self::byte_bytes(&self.field_get_value(&recv, "__anagama_zlib_in"))
+                    .unwrap_or_default();
+                let mut all = prev;
+                all.append(&mut bytes);
+                let buf = self.make_buffer(&all);
+                self.set_hidden_field(&recv, "__anagama_zlib_in", buf);
+                let cb = argv
+                    .iter()
+                    .skip(1)
+                    .rev()
+                    .find(|v| matches!(v, Value::Fn(_)))
+                    .cloned();
+                if let Some(cb) = cb {
+                    let empty = self.make_buffer(&[]);
+                    let _ = self.call_fn_value(&cb, &[Value::Null, empty]);
+                }
+                Ok(Value::Void)
+            }
+            ZLIB_STREAM_FLUSH_CODE => {
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let mode = match self.field_get_value(&recv, "__anagama_zlib_mode") {
+                    Value::Str(s) => s,
+                    _ => "gzip".to_string(),
+                };
+                let input = Self::byte_bytes(&self.field_get_value(&recv, "__anagama_zlib_in"))
+                    .unwrap_or_default();
+                let cb = argv
+                    .iter()
+                    .skip(1)
+                    .rev()
+                    .find(|v| matches!(v, Value::Fn(_)))
+                    .cloned();
+                let op = match mode.as_str() {
+                    "gzip" => 0,
+                    "gunzip" => 1,
+                    "deflate" => 2,
+                    "inflate" => 3,
+                    "deflateRaw" => 4,
+                    _ => 5,
+                };
+                match Self::zlib_transform(op, &input, None) {
+                    Ok(out) => {
+                        let buf = self.make_buffer(&out);
+                        if let Some(k) = Self::obj_key(&recv)
+                            && let Some(st) = self.stream_states.get_mut(&k)
+                        {
+                            st.chunks.push_back(buf);
+                            st.ended = true;
+                        }
+                        if let Some(cb) = cb {
+                            let _ = self.call_fn_value(&cb, &[Value::Null]);
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(cb) = cb {
+                            let ev = self.make_error(0xFFFF_FF90, &[Value::Str(e)]);
+                            let _ = self.call_fn_value(&cb, &[ev]);
+                        }
+                    }
+                }
+                Ok(Value::Void)
+            }
+            _ => Ok(Value::Void),
+        }
+    }
+
+    fn zlib_input_bytes(&mut self, v: Option<&Value>) -> Result<Vec<u8>, DynFlow> {
+        match v {
+            Some(Value::Str(s)) => Ok(s.clone().into_bytes()),
+            Some(Value::Arr(_)) => Ok(Self::byte_bytes(v.unwrap()).unwrap_or_default()),
+            None => Err(self.throw_coded(
+                "TypeError: The \"buffer\" argument must be of type string or an instance of Buffer, TypedArray, or DataView",
+                "ERR_INVALID_ARG_TYPE",
+            )),
+            Some(other) => Err(self.throw_coded(
+                &format!(
+                    "TypeError: The \"buffer\" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received {}",
+                    Self::text_received(other)
+                ),
+                "ERR_INVALID_ARG_TYPE",
+            )),
+        }
+    }
+
+    /// 0 gzip, 1 gunzip, 2 deflate(zlib), 3 inflate(zlib),
+    /// 4 deflateRaw, 5 inflateRaw.
+    fn zlib_transform(op: u32, data: &[u8], opts: Option<&Value>) -> Result<Vec<u8>, String> {
+        use std::io::{Read, Write};
+        let _ = opts;
+        match op {
+            0 => {
+                let mut enc =
+                    flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+                enc.write_all(data).map_err(|e| e.to_string())?;
+                enc.finish().map_err(|e| e.to_string())
+            }
+            1 => {
+                let mut dec = flate2::read::GzDecoder::new(data);
+                let mut out = Vec::new();
+                dec.read_to_end(&mut out).map_err(|e| e.to_string())?;
+                Ok(out)
+            }
+            2 => {
+                let mut enc =
+                    flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+                enc.write_all(data).map_err(|e| e.to_string())?;
+                enc.finish().map_err(|e| e.to_string())
+            }
+            3 => {
+                let mut dec = flate2::read::ZlibDecoder::new(data);
+                let mut out = Vec::new();
+                dec.read_to_end(&mut out).map_err(|e| e.to_string())?;
+                Ok(out)
+            }
+            4 => {
+                let mut enc =
+                    flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+                enc.write_all(data).map_err(|e| e.to_string())?;
+                enc.finish().map_err(|e| e.to_string())
+            }
+            _ => {
+                let mut dec = flate2::read::DeflateDecoder::new(data);
+                let mut out = Vec::new();
+                dec.read_to_end(&mut out).map_err(|e| e.to_string())?;
+                Ok(out)
+            }
+        }
+    }
+
+    /// Queue a callback as a macrotask after current microtasks, used
+    /// for Node's threadpool-backed crypto/zlib callback scheduling.
+    fn schedule_async_callback(&mut self, cb: Value, args: Vec<Value>) {
+        let id = self.next_timer_id;
+        self.next_timer_id += 1;
+        let seq = self.next_timer_seq;
+        self.next_timer_seq += 1;
+        self.timers.push(TimerState {
+            id,
+            due: self.timer_clock,
+            seq,
+            interval: None,
+            delay: 0,
+            refed: true,
+            cb,
+            args,
+            immediate: true,
+        });
     }
 
     /// Node `crypto` builtin subset (Batch GJ): createHash only.
@@ -31017,6 +32086,7 @@ impl<'m> DynVm<'m> {
         let _ = self.dyn_field_set(&m, "createHmac", Self::sentinel_fn(0xFFFF_FB00));
         let _ = self.dyn_field_set(&m, "randomBytes", Self::sentinel_fn(0xFFFF_FB01));
         let _ = self.dyn_field_set(&m, "randomFillSync", Self::sentinel_fn(0xFFFF_FB02));
+        let _ = self.dyn_field_set(&m, "randomFill", Self::sentinel_fn(CRYPTO_RANDOM_FILL_CODE));
         let _ = self.dyn_field_set(&m, "timingSafeEqual", Self::sentinel_fn(0xFFFF_FB03));
         let _ = self.dyn_field_set(&m, "hash", Self::sentinel_fn(0xFFFF_FB04));
         let _ = self.dyn_field_set(&m, "randomInt", Self::sentinel_fn(0xFFFF_FB05));
@@ -32031,7 +33101,7 @@ impl<'m> DynVm<'m> {
                 Value::Num(n) => anagama_interp::js_num_to_string(*n),
                 Value::Bool(b) => b.to_string(),
                 Value::BigInt(b) => b.to_decimal_string(),
-                Value::Null | Value::Void => return None,
+                Value::Null | Value::Void => String::new(),
                 other => other.to_display(),
             };
             Some(format!(
@@ -37336,6 +38406,72 @@ impl<'m> DynVm<'m> {
             match inspect_array_index(name) {
                 Some(n) => indices.push((n, entry)),
                 None => strings.push((name.clone(), entry)),
+            }
+        }
+        if ctx.show_hidden {
+            // Node's showHidden also surfaces prototype accessors
+            // (`[g]: [Getter]` on a class instance), but not methods.
+            let mut seen: Vec<String> = names
+                .iter()
+                .filter(|n| !n.starts_with("__sym_"))
+                .cloned()
+                .collect();
+            let obj_proto = self.object_proto.clone();
+            let mut cur = self.proto_link_of(v);
+            let mut guard = 0usize;
+            while let Some(proto) = cur {
+                if let Some(op) = &obj_proto
+                    && dyn_eq(&proto, op)
+                {
+                    break;
+                }
+                if let Value::Obj { shape, fields } = &proto {
+                    let pnames = self.shape_names(shape.get());
+                    let pvals = fields.borrow().clone();
+                    for (i, pname) in pnames.iter().enumerate() {
+                        if pname.starts_with("__anagama") || pname.starts_with("__sym_") {
+                            continue;
+                        }
+                        if seen.contains(pname) {
+                            continue;
+                        }
+                        let pval = pvals.get(i).cloned().unwrap_or(Value::Void);
+                        let Some((getter, setter)) = accessor_parts(&pval) else {
+                            continue;
+                        };
+                        seen.push(pname.clone());
+                        let has_get = !matches!(getter, Value::Void);
+                        let has_set = !matches!(setter, Value::Void);
+                        let label = match (has_get, has_set) {
+                            (true, true) => "Getter/Setter",
+                            (true, false) => "Getter",
+                            (false, true) => "Setter",
+                            (false, false) => "",
+                        };
+                        let rendered = if label.is_empty() {
+                            "undefined".to_string()
+                        } else if ctx.getters && has_get {
+                            let got = self
+                                .call_fn_value_this(&getter, v, &[])
+                                .unwrap_or(Value::Void);
+                            format!(
+                                "[{label}: {}]",
+                                self.inspect_value(&got, ctx, depth + 1, true)
+                            )
+                        } else {
+                            format!("[{label}]")
+                        };
+                        strings.push((
+                            pname.clone(),
+                            format!("[{}]: {rendered}", inspect_key(pname)),
+                        ));
+                    }
+                }
+                cur = self.proto_link_of(&proto);
+                guard += 1;
+                if guard > 32 {
+                    break;
+                }
             }
         }
         indices.sort_by_key(|(n, _)| *n);
@@ -46006,16 +47142,44 @@ impl<'m> DynVm<'m> {
                     Err(e) => Err(e),
                 }
             }
-            Job::PipelinePoll { keys, cb } => {
+            Job::PipelinePoll { keys, cb, reject } => {
+                // Any errored stream fails the pipeline and destroys the
+                // rest of the chain, matching Node's cleanup.
+                let errored = keys
+                    .iter()
+                    .find_map(|k| self.stream_states.get(k).and_then(|st| st.errored.clone()));
+                if let Some(err) = errored {
+                    for k in &keys {
+                        if let Some(st) = self.stream_states.get_mut(k)
+                            && !st.destroyed
+                        {
+                            st.destroyed = true;
+                            st.chunks.clear();
+                            st.pending_error = Some(err.clone());
+                            st.close_pending = true;
+                            st.errored = Some(err.clone());
+                            self.microtasks.push_back(Job::StreamPump { key: *k });
+                        }
+                    }
+                    if let Some(rej) = reject {
+                        let _ = self.call_fn_value(&rej, &[err]);
+                    } else if matches!(cb, Value::Fn(_)) {
+                        let _ = self.call_fn_value(&cb, &[err]);
+                    }
+                    return Ok(());
+                }
                 let done = keys
                     .last()
                     .and_then(|k| self.stream_states.get(k))
                     .map(|st| st.ended_emitted)
                     .unwrap_or(true);
                 if done {
-                    self.call_fn_value(&cb, &[Value::Void])?;
+                    let is_resolve = matches!(&cb, Value::Fn(cl) if cl.func == 0xFFFF_FFC9);
+                    let arg = if is_resolve { Value::Void } else { Value::Null };
+                    self.call_fn_value(&cb, &[arg])?;
                 } else {
-                    self.microtasks.push_back(Job::PipelinePoll { keys, cb });
+                    self.microtasks
+                        .push_back(Job::PipelinePoll { keys, cb, reject });
                 }
                 Ok(())
             }
@@ -46079,6 +47243,23 @@ impl<'m> DynVm<'m> {
                 };
                 match chunk {
                     Some(mut c) => {
+                        let hwm = self
+                            .stream_states
+                            .get(&key)
+                            .and_then(|st| st.high_water_mark)
+                            .unwrap_or(1);
+                        let buffered = self
+                            .stream_states
+                            .get(&key)
+                            .map(|st| st.chunks.len())
+                            .unwrap_or(0);
+                        if buffered < hwm
+                            && let Some(src) = self.stream_async_sources.get(&key)
+                            && !src.done
+                            && !src.pending
+                        {
+                            self.microtasks.push_back(Job::StreamFromStep { key });
+                        }
                         if let Some(enc) = encoding
                             && let Some(bytes) = Self::byte_bytes(&c)
                         {
@@ -46088,12 +47269,25 @@ impl<'m> DynVm<'m> {
                         }
                         if let Some(wf) = write_fn {
                             let slot = Self::arr_value(vec![Value::Null]);
-                            let cb = Self::fn_with_captures(0xFFFF_FE3B, vec![slot]);
+                            let cb = Self::fn_with_captures(0xFFFF_FE3B, vec![slot.clone()]);
                             self.call_fn_value_this(
                                 &wf,
                                 &obj,
                                 &[c.clone(), Value::Str("buffer".to_string()), cb],
                             )?;
+                            if let Value::Arr(a) = &slot {
+                                let err = a.borrow().elems.first().cloned().unwrap_or(Value::Null);
+                                if !matches!(err, Value::Null | Value::Void) {
+                                    if let Some(st) = self.stream_states.get_mut(&key) {
+                                        st.destroyed = true;
+                                        st.errored = Some(err.clone());
+                                        st.pending_error = Some(err);
+                                        st.close_pending = true;
+                                    }
+                                    self.microtasks.push_back(Job::StreamPump { key });
+                                    return Ok(());
+                                }
+                            }
                         }
                         let mut out_chunk = c.clone();
                         if matches!(kind, 0xFFFF_FFE2 | 0xFFFF_FFE3)
@@ -46113,6 +47307,7 @@ impl<'m> DynVm<'m> {
                                 if !matches!(err, Value::Null | Value::Void) {
                                     if let Some(st) = self.stream_states.get_mut(&key) {
                                         st.destroyed = true;
+                                        st.errored = Some(err.clone());
                                         st.pending_error = Some(err);
                                         st.close_pending = true;
                                     }
@@ -47289,6 +48484,14 @@ impl<'m> DynVm<'m> {
                 let m = self.builtin_querystring();
                 return self.builtin_module_value(m, mode);
             }
+            "string_decoder" => {
+                let m = self.builtin_string_decoder();
+                return self.builtin_module_value(m, mode);
+            }
+            "punycode" => {
+                let m = self.builtin_punycode();
+                return self.builtin_module_value(m, mode);
+            }
             "timers" => {
                 let m = self.builtin_timers();
                 return self.builtin_module_value(m, mode);
@@ -48109,6 +49312,8 @@ impl<'m> DynVm<'m> {
                 | "assert"
                 | "assert/strict"
                 | "querystring"
+                | "string_decoder"
+                | "punycode"
                 | "timers"
                 | "timers/promises"
                 | "process"
@@ -52193,6 +53398,21 @@ impl<'m> DynVm<'m> {
                         stack.push(inst);
                         continue;
                     }
+                    if cl.func == SD_CTOR_CODE {
+                        stack.push(self.new_string_decoder(argv.first()));
+                        continue;
+                    }
+                    if cl.func == ZLIB_STREAM_INIT_CODE {
+                        let mode = cl
+                            .captures
+                            .borrow()
+                            .first()
+                            .cloned()
+                            .unwrap_or_else(|| Value::Str("gzip".to_string()));
+                        let inst = self.zlib_dispatch(ZLIB_STREAM_INIT_CODE, &[mode])?;
+                        stack.push(inst);
+                        continue;
+                    }
                     if cl.func == URL_CTOR_CODE || cl.func == URLSP_CTOR_CODE {
                         let inst = match if cl.func == URL_CTOR_CODE {
                             self.url_construct(&argv)
@@ -55943,6 +57163,352 @@ mod tests {
         let v = vm.call("main", &[]).unwrap_or_else(|e| panic!("{e}"));
         (v, vm.output)
     }
+
+    #[test]
+    fn d0_depth7_stream_from_backpressure() {
+        let (_v, out) = run_keep_await(
+            "(async () => { let pulled = 0; const src = { [Symbol.asyncIterator]() { return { next() { pulled++; return Promise.resolve(pulled <= 3 ? { value: pulled, done: false } : { done: true }); } }; } }; const { Readable } = require('stream'); const r = Readable.from(src, { highWaterMark: 1 }); console.log('init', pulled, r.readableHighWaterMark); const got = []; for await (const x of r) { got.push(x); console.log('got', x, 'pulled', pulled); } console.log('end', got.join(','), pulled); })();\n",
+        );
+        assert_eq!(
+            out,
+            vec![
+                "init 0 1",
+                "got 1 pulled 2",
+                "got 2 pulled 3",
+                "got 3 pulled 4",
+                "end 1,2,3 4"
+            ]
+        );
+    }
+
+    #[test]
+    fn d0_depth7_builtin_cases_expected() {
+        let cases: &[(&str, &str, &str)] = &[
+            (
+                "stdout",
+                r#"const order = [];
+process.stdout.write('first\n', () => order.push('cb1'));
+process.stdout.write('second\n', (err) => order.push('cb2:' + (err === null)));
+process.nextTick(() => order.push('tick'));
+Promise.resolve().then(() => order.push('micro'));
+setTimeout(() => { console.log('order', order.join(',')); }, 0);
+"#,
+                r#"first
+second
+order cb1,cb2:true,tick,micro"#,
+            ),
+            (
+                "util_inspect",
+                r#"const util = require('util');
+const a = { get x() { return 1; }, set y(v) {}, get z() { return 2; }, set z(v) {} };
+console.log(1, util.inspect(a));
+console.log(2, util.inspect(a, { getters: true }));
+const sym = Symbol('s');
+const b = { [sym]: 1, hidden: 2 };
+Object.defineProperty(b, 'ne', { value: 3, enumerable: false });
+console.log(3, util.inspect(b));
+console.log(4, util.inspect(b, { showHidden: true }));
+class C { constructor() { this.x = 1; } get g() { return 2; } }
+console.log(5, util.inspect(new C()));
+console.log(6, util.inspect(new C(), { showHidden: true }));
+console.log(7, util.inspect(new C(), { showHidden: true, getters: true }));
+const deep = { a: { b: { c: { d: { e: 1 } } } } };
+console.log(8, util.inspect(deep, { depth: 0 }));
+console.log(9, util.inspect(deep, { depth: null }).replace(/\n/g, '|'));
+console.log(10, util.inspect(deep, { depth: Infinity }).replace(/\n/g, '|'));
+const np = Object.create(null); np.a = 1; np[sym] = 2;
+console.log(11, util.inspect(np));
+console.log(12, util.inspect(np, { showHidden: true }));
+"#,
+                r#"1 { x: [Getter], y: [Setter], z: [Getter/Setter] }
+2 { x: [Getter: 1], y: [Setter], z: [Getter/Setter: 2] }
+3 { hidden: 2, Symbol(s): 1 }
+4 { hidden: 2, [ne]: 3, Symbol(s): 1 }
+5 C { x: 1 }
+6 C { x: 1, [g]: [Getter] }
+7 C { x: 1, [g]: [Getter: 2] }
+8 { a: [Object] }
+9 {|  a: {|    b: { c: { d: { e: 1 } } }|  }|}
+10 {|  a: {|    b: { c: { d: { e: 1 } } }|  }|}
+11 [Object: null prototype] { a: 1, Symbol(s): 2 }
+12 [Object: null prototype] { a: 1, Symbol(s): 2 }"#,
+            ),
+            (
+                "stream_errors",
+                r#"const { Readable, Writable } = require('stream');
+const { pipeline } = require('stream/promises');
+(async () => {
+  async function* bad() { yield 'a'; yield 'b'; throw new Error('boom'); }
+  const seen = [];
+  try { for await (const c of Readable.from(bad())) seen.push(String(c)); } catch (e) { console.log(1, seen.join(','), e.message); }
+  const ai = { [Symbol.asyncIterator]() { let i = 0; return { next() { i++; return i === 1 ? Promise.resolve({ value: 'x', done: false }) : Promise.reject(new Error('nope')); } }; } };
+  const s2 = [];
+  try { for await (const c of Readable.from(ai)) s2.push(String(c)); } catch (e) { console.log(2, s2.join(','), e.message); }
+  try { await pipeline(Readable.from(['p', 'q']), new Writable({ write(c, e, cb) { cb(new Error('wfail')); } })); } catch (e) { console.log(3, e.message); }
+  try { await pipeline(Readable.from(bad()), new Writable({ write(c, e, cb) { cb(); } })); } catch (e) { console.log(4, e.message); }
+  const got = [];
+  await pipeline(Readable.from(['1', '2', '3']), new Writable({ write(c, e, cb) { got.push(String(c)); cb(); } }));
+  console.log(5, got.join(','));
+})();
+"#,
+                r#"1 a,b boom
+2 x nope
+3 wfail
+4 boom
+5 1,2,3"#,
+            ),
+            (
+                "events_abort_pause",
+                r#"const { EventEmitter, on } = require('events');
+(async () => {
+  const e = new EventEmitter();
+  const log = [];
+  e.pause = () => log.push('pause');
+  e.resume = () => log.push('resume');
+  const it = on(e, 'z', { highWaterMark: 1 })[Symbol.asyncIterator]();
+  e.emit('z', 1); e.emit('z', 2);
+  console.log(1, log.join(','), e.listenerCount('z'));
+  console.log(2, JSON.stringify(await it.next()));
+  console.log(3, log.join(','), e.listenerCount('z'));
+  console.log(4, JSON.stringify(await it.next()));
+  console.log(5, log.join(','), e.listenerCount('z'));
+  const e3 = new EventEmitter();
+  const it3 = on(e3, 'q')[Symbol.asyncIterator]();
+  console.log(6, JSON.stringify(await it3.return()), e3.listenerCount('q'));
+  const e2 = new EventEmitter();
+  const ac = new AbortController();
+  const it2 = on(e2, 'x', { signal: ac.signal })[Symbol.asyncIterator]();
+  e2.emit('x', 'a');
+  console.log(7, e2.listenerCount('x'));
+  ac.abort();
+  console.log(8, e2.listenerCount('x'));
+  try { await it2.next(); } catch (err) { console.log(9, err.name, err.code, err.message); }
+  const e4 = new EventEmitter();
+  const it4 = on(e4, 'u')[Symbol.asyncIterator]();
+  const np = it4.next();
+  e4.emit('error', new Error('emitterr'));
+  try { await np; } catch (err) { console.log(10, err.message); }
+})();
+"#,
+                r#"1 pause 1
+2 {"value":[1],"done":false}
+3 pause 1
+4 {"value":[2],"done":false}
+5 pause,resume 1
+6 {"done":true} 0
+7 1
+8 0
+10 emitterr"#,
+            ),
+            (
+                "crypto_async",
+                r#"const crypto = require('crypto');
+(async () => {
+  const log = [];
+  await new Promise((res) => {
+    log.push('start');
+    crypto.pbkdf2('pw', 'salt', 1, 16, 'sha256', (err, key) => { log.push('pb:' + (err === null) + ':' + key.toString('hex')); res(); });
+    log.push('after');
+  });
+  console.log(1, log.join('|'));
+  const log2 = [];
+  await new Promise((res) => {
+    crypto.scrypt('pw', 'salt', 16, { N: 16, r: 1, p: 1 }, (err, key) => { log2.push('sc:' + (err === null) + ':' + key.length); res(); });
+    log2.push('after');
+  });
+  console.log(2, log2.join('|'));
+  const log3 = [];
+  await new Promise((res) => {
+    crypto.hkdf('sha256', Buffer.from('k'), Buffer.from('s'), Buffer.from('i'), 16, (err, key) => { log3.push('hk:' + (err === null) + ':' + Buffer.from(key).length); res(); });
+    log3.push('after');
+  });
+  console.log(3, log3.join('|'));
+  const log4 = [];
+  await new Promise((res) => {
+    crypto.randomBytes(4, (err, buf) => { log4.push('rb:' + (err === null) + ':' + (buf.length === 4)); res(); });
+    log4.push('after');
+  });
+  console.log(4, log4.join('|'));
+  const log5 = [];
+  await new Promise((res) => {
+    crypto.randomInt(1, 10, (err, n) => { log5.push('ri:' + (err === null) + ':' + (n >= 1 && n < 10)); res(); });
+    log5.push('after');
+  });
+  console.log(5, log5.join('|'));
+  const log6 = [];
+  await new Promise((res) => {
+    const buf = Buffer.alloc(4);
+    crypto.randomFill(buf, 0, 4, (err) => { log6.push('rf:' + (err === null) + ':' + buf.length); res(); });
+    log6.push('after');
+  });
+  console.log(6, log6.join('|'));
+})();
+"#,
+                r#"1 start|after|pb:true:6f4ad8c78ec365c060e648eb694ee40d
+2 after|sc:true:16
+3 after|hk:true:16
+4 after|rb:true:true
+5 after|ri:false:true
+6 after|rf:true:4"#,
+            ),
+            (
+                "crypto_dh",
+                r#"const crypto = require('crypto');
+for (const n of ['modp1', 'modp2', 'modp5', 'modp14', 'modp15', 'modp16', 'modp17', 'modp18']) {
+  const dh = crypto.getDiffieHellman(n);
+  console.log(n, dh.getPrime().length, dh.getGenerator().toString('hex'), dh.getPrime('hex').length, dh.getPrime('base64').length);
+}
+const dh1 = crypto.createDiffieHellman(512);
+const dh2 = crypto.createDiffieHellman(dh1.getPrime(), dh1.getGenerator());
+const k1 = dh1.generateKeys('hex');
+const k2 = dh2.generateKeys();
+console.log(1, typeof k1, k1.length, k2 instanceof Buffer, dh1.getPublicKey('hex') === k1);
+console.log(2, dh1.getPrivateKey('hex').length, dh1.getPublicKey('base64').length);
+const s1 = dh1.computeSecret(k2, null, 'hex');
+const s2 = dh2.computeSecret(k1, 'hex');
+console.log(3, s1.length, s2.toString('hex') === s1, dh1.computeSecret(dh2.getPublicKey('base64'), 'base64').equals(s2));
+const dh3 = crypto.createDiffieHellman(dh1.getPrime('base64'), 'base64', dh1.getGenerator('base64'), 'base64');
+dh3.setPrivateKey(dh1.getPrivateKey('hex'), 'hex');
+console.log(4, dh3.getPrivateKey().equals(dh1.getPrivateKey()), dh3.computeSecret(k2, 'hex').equals(dh1.computeSecret(k2)));
+const show = (fn) => { try { fn(); return 'ok'; } catch (e) { return e.code; } };
+console.log(6, show(() => crypto.createDiffieHellman(256)));
+console.log(7, show(() => crypto.getDiffieHellman('nope')));
+console.log(8, show(() => crypto.createDiffieHellman(512).computeSecret(Buffer.alloc(1))));
+"#,
+                r#"modp1 96 02 192 128
+modp2 128 02 256 172
+modp5 192 02 384 256
+modp14 256 02 512 344
+modp15 384 02 768 512
+modp16 512 02 1024 684
+modp17 768 02 1536 1024
+modp18 1024 02 2048 1368
+1 string 128 true true
+2 128 88
+3 128 true true
+4 true true
+6 ERR_INVALID_ARG_VALUE
+7 ERR_CRYPTO_UNKNOWN_DH_GROUP
+8 ERR_CRYPTO_INVALID_KEYLEN"#,
+            ),
+            (
+                "modules",
+                r#"const qs = require('querystring');
+console.log(1, qs.stringify({ a: 1, b: 'x y', c: [1, 2], d: null, e: undefined, f: true }));
+console.log(2, JSON.stringify(qs.parse('a=1&a=2&b=x+y&c=%E2%82%AC&d')));
+console.log(3, qs.stringify({ a: '€' }, '|', ':'));
+console.log(4, qs.escape('a b+c/€'), qs.unescape('a%20b+c%2F%E2%82%AC'));
+const sd = require('string_decoder');
+const d = new sd.StringDecoder('utf8');
+const b = Buffer.from('€');
+console.log(5, JSON.stringify(d.write(b.slice(0, 2))), JSON.stringify(d.write(b.slice(2))), JSON.stringify(d.end()));
+console.log(6, JSON.stringify(d.write(Buffer.from([0xE2, 0x82])), JSON.stringify(d.end())));
+console.log(7, sd.StringDecoder('utf8') instanceof sd.StringDecoder, typeof sd.StringDecoder);
+const u = new sd.StringDecoder('utf16le');
+console.log(8, JSON.stringify(u.write(Buffer.from([0x41, 0x00, 0x42]))), JSON.stringify(u.write(Buffer.from([0x00]))), JSON.stringify(u.end()));
+const p = require('punycode');
+console.log(9, p.encode('mañana.com'), p.toASCII('mañana.com'), p.decode('maana-pta'), p.toUnicode('xn--maana-pta.com'));
+console.log(10, p.encode('☃-⌘'), p.toASCII('example.com'));
+console.log(11, p.ucs2.encode([0x1F600]), p.ucs2.decode('😀').join(','));
+console.log(12, p.toASCII('☃-⌘.com'), p.toUnicode('xn--n3h-5cd.com'));
+"#,
+                r#"1 a=1&b=x%20y&c=1&c=2&d=&e=&f=true
+2 {"a":["1","2"],"b":"x y","c":"€","d":""}
+3 a:%E2%82%AC
+4 a%20b%2Bc%2F%E2%82%AC a b+c/€
+5 "" "€" ""
+6 ""
+7 false function
+8 "A" "B" ""
+9 maana.com-m6a xn--maana-pta.com mañana mañana.com
+10 --dqo34k example.com
+11 😀 128512
+12 xn----dqo34k.com аn3h.com"#,
+            ),
+            (
+                "zlib_basic",
+                r#"const zlib = require('zlib');
+const raw = Buffer.from('hello world hello world');
+const gz = zlib.gzipSync(raw);
+console.log(1, gz[0], gz[1], zlib.gunzipSync(gz).toString());
+const df = zlib.deflateSync(raw);
+console.log(2, zlib.inflateSync(df).toString(), zlib.inflateRawSync(zlib.deflateRawSync(raw)).toString());
+console.log(3, zlib.crc32(raw), typeof zlib.crc32, zlib.constants.Z_OK, zlib.constants.Z_BEST_COMPRESSION);
+zlib.gzip(raw, (err, buf) => {
+  console.log(4, err === null, zlib.gunzipSync(buf).toString());
+});
+"#,
+                r#"1 31 139 hello world hello world
+2 hello world hello world hello world hello world
+3 3940732475 function 0 9
+4 true hello world hello world"#,
+            ),
+        ];
+        for (name, src, expected) in cases {
+            let (_v, out) = run_keep_await(src);
+            assert_eq!(out.join("\n"), *expected, "case {name}");
+        }
+    }
+
+    #[test]
+    fn d0_depth7_punycode_encoding() {
+        assert_eq!(puny_encode("mañana"), "maana-pta");
+        assert_eq!(puny_decode("maana-pta").unwrap(), "mañana");
+        assert_eq!(puny_encode("☃-⌘"), "--dqo34k");
+        assert_eq!(puny_encode("mañana.com"), "maana.com-m6a");
+    }
+
+    #[test]
+    fn d0_depth7_string_decoder_utf8_partial() {
+        let (out, rest) = DynVm::string_decoder_apply("utf8", &[0xE2, 0x82], false);
+        assert_eq!(out, "");
+        assert_eq!(rest, vec![0xE2, 0x82]);
+        let mut all = rest;
+        all.push(0xAC);
+        let (out, rest) = DynVm::string_decoder_apply("utf8", &all, false);
+        assert_eq!(out, "€");
+        assert!(rest.is_empty());
+        let (out, _) = DynVm::string_decoder_apply("utf8", &[0xE2, 0x82], true);
+        assert!(out.contains('\u{FFFD}'));
+    }
+
+    #[test]
+    fn d0_depth7_zlib_sync_roundtrip() {
+        let raw = b"hello world hello world";
+        for op in 0u32..6 {
+            let enc = if matches!(op, 0 | 2 | 4) { op } else { op - 1 };
+            let compressed = DynVm::zlib_transform(enc, raw, None).unwrap();
+            let decoded = DynVm::zlib_transform(enc + 1, &compressed, None).unwrap();
+            assert_eq!(decoded, raw, "zlib op {op}");
+        }
+    }
+
+    #[test]
+    fn d0_depth7_querystring_stringify_null() {
+        let (_v, out) = run(
+            "const qs = require('querystring'); console.log(qs.stringify({a:1,b:null,c:undefined}));\n",
+        );
+        assert_eq!(out, vec!["a=1&b=&c="]);
+    }
+
+    #[test]
+    fn d0_depth7_events_on_pause_and_abort() {
+        let (_v, out) = run_keep_await(
+            "(async () => { const { EventEmitter, on } = require('events'); const e = new EventEmitter(); const log = []; e.pause = () => log.push('pause'); e.resume = () => log.push('resume'); const it = on(e, 'z', { highWaterMark: 1 })[Symbol.asyncIterator](); e.emit('z', 1); e.emit('z', 2); console.log(log.join(',')); console.log(JSON.stringify(await it.next())); console.log(JSON.stringify(await it.next())); console.log(log.join(',')); const e2 = new EventEmitter(); const ac = new AbortController(); const it2 = on(e2, 'x', { signal: ac.signal })[Symbol.asyncIterator](); ac.abort(); console.log(e2.listenerCount('x')); try { await it2.next(); } catch (err) { console.log(err.name, err.code); } })();\n",
+        );
+        assert_eq!(
+            out,
+            vec![
+                "pause",
+                "{\"value\":[1],\"done\":false}",
+                "{\"value\":[2],\"done\":false}",
+                "pause,resume",
+                "0",
+                "AbortError ABORT_ERR"
+            ]
+        );
+    }
+
     #[test]
     fn d0_object_proto_method_identity() {
         // Batch PAB2: synthesized Object.prototype methods are
