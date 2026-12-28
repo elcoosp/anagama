@@ -20671,6 +20671,7 @@ impl<'m> DynVm<'m> {
                 self.exec_arr_call(
                     method.to_string(),
                     args.len() as u32,
+                    false,
                     &mut scratch,
                     &mut handlers,
                     &mut pc,
@@ -20718,6 +20719,7 @@ impl<'m> DynVm<'m> {
                 self.exec_arr_call(
                     method.to_string(),
                     args.len() as u32,
+                    false,
                     &mut scratch,
                     &mut handlers,
                     &mut pc,
@@ -50101,6 +50103,7 @@ impl<'m> DynVm<'m> {
         &mut self,
         method: String,
         argc: u32,
+        direct_receiver: bool,
         mut stack: &mut Vec<Value>,
         mut handlers: &mut HandlerStack,
         mut pc: &mut usize,
@@ -50270,6 +50273,38 @@ impl<'m> DynVm<'m> {
                         }
                         Err(e) => return Err(e),
                     }
+                }
+            }
+            // Non-array primitive receivers do not have Array.prototype
+            // methods (the converter routes these names to ArrCall by
+            // name). Strings keep their own indexOf/concat; everything
+            // else throws Node's catchable TypeError instead of
+            // returning an Err or silently treating the value as an
+            // array-like.
+            if direct_receiver && stack.len() > argc as usize {
+                let recv = stack[stack.len() - argc as usize - 1].clone();
+                let buffer_concat =
+                    method == "concat" && matches!(&recv, Value::Fn(cl) if cl.func == 0xFFFF_FFAF);
+                let keep = Self::regex_of(&recv).is_none()
+                    && (buffer_concat
+                        || matches!(
+                            recv,
+                            Value::Arr(_)
+                                | Value::Obj { .. }
+                                | Value::ObjRt { .. }
+                                | Value::Str(_)
+                                | Value::Void
+                                | Value::Null
+                        ));
+                if !keep {
+                    let flow = self.throw_class_str(&format!(
+                        "TypeError: {}.{method} is not a function",
+                        recv.to_display()
+                    ));
+                    if let DynFlow::Throw(tv) = flow {
+                        unwind(handlers, stack, pc, tv)?;
+                    }
+                    return Ok(());
                 }
             }
             // Batch GV: Array.filter(callback).
@@ -50917,7 +50952,13 @@ impl<'m> DynVm<'m> {
                     }
                 }
                 _ => {
-                    return Err(format!("D0 array method {method} on non-array value").into());
+                    let flow = self.throw_class_str(&format!(
+                        "TypeError: {}.{method} is not a function",
+                        recv.to_display()
+                    ));
+                    if let DynFlow::Throw(tv) = flow {
+                        unwind(handlers, stack, pc, tv)?;
+                    }
                 }
             }
         }
@@ -52975,17 +53016,22 @@ impl<'m> DynVm<'m> {
                             Err(e) => return Err(e),
                         }
                     } else {
-                        // Batch PAH3: catchable TypeError.
+                        // Batch PAH3: catchable TypeError. Nullish
+                        // receivers fail on the property read itself.
+                        let msg = match &recv {
+                            Value::Void => {
+                                format!("Cannot read properties of undefined (reading '{method}')")
+                            }
+                            Value::Null => {
+                                format!("Cannot read properties of null (reading '{method}')")
+                            }
+                            _ => format!("{method} called on incompatible receiver"),
+                        };
                         unwind(
                             &mut handlers,
                             &mut stack,
                             &mut pc,
-                            self.make_error(
-                                0xFFFF_FF91,
-                                &[Value::Str(format!(
-                                    "{method} called on incompatible receiver"
-                                ))],
-                            ),
+                            self.make_error(0xFFFF_FF91, &[Value::Str(msg)]),
                         )?;
                         continue;
                     }
@@ -56135,7 +56181,8 @@ impl<'m> DynVm<'m> {
                     // (nullish receiver, throwing length/index getter,
                     // callback) routes to the active handlers instead
                     // of escaping as a fatal error.
-                    match self.exec_arr_call(method, argc, &mut stack, &mut handlers, &mut pc) {
+                    match self.exec_arr_call(method, argc, true, &mut stack, &mut handlers, &mut pc)
+                    {
                         Ok(()) => {}
                         Err(DynFlow::Throw(tv)) => unwind(&mut handlers, &mut stack, &mut pc, tv)?,
                         Err(e) => return Err(e),
@@ -56149,7 +56196,8 @@ impl<'m> DynVm<'m> {
                     // calls share ArrCall's dispatch (HOFs included).
                     stack.push(recv);
                     stack.extend(argv);
-                    match self.exec_arr_call(method, argc, &mut stack, &mut handlers, &mut pc) {
+                    match self.exec_arr_call(method, argc, true, &mut stack, &mut handlers, &mut pc)
+                    {
                         Ok(()) => {}
                         Err(DynFlow::Throw(tv)) => unwind(&mut handlers, &mut stack, &mut pc, tv)?,
                         Err(e) => return Err(e),
@@ -66958,5 +67006,33 @@ mod fuzz_security_tests {
             );
             run_d0_and_d1(&src, &format!("json seed {seed} ({json:?})"));
         }
+    }
+
+    #[test]
+    fn d0_non_array_method_receiver_type_errors() {
+        let src = r#"try { (5).join(","); } catch (e) { console.log(e.name); console.log(e.message); }
+try { true.join(","); } catch (e) { console.log(e.name); console.log(e.message); }
+try { (5).map(function (x) { return x; }); } catch (e) { console.log(e.name); }
+try { /a/.join(","); } catch (e) { console.log(e.name); }
+function f(x) { try { x.join(","); } catch (e) { console.log(e.name); } }
+f(1); f(false);
+"#;
+        let out = anagama_syntax::parse_source(src);
+        let m = lower_dyn(&out.module).unwrap();
+        let mut vm = DynVm::new(&m);
+        vm.call("main", &[]).unwrap();
+        assert_eq!(
+            vm.output,
+            vec![
+                "TypeError",
+                "5.join is not a function",
+                "TypeError",
+                "true.join is not a function",
+                "TypeError",
+                "TypeError",
+                "TypeError",
+                "TypeError",
+            ]
+        );
     }
 }

@@ -4501,3 +4501,122 @@ try { rows[5].join(","); } catch (e) { console.log(e.name); console.log(e.messag
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn d1_residual_wave7_strnull_and_checked_get_edges_match_node() {
+    // Residual D1 wave 7: pair-backed Str|Null across captures, params,
+    // returns, locals, globals, equality/Object.is and JSON, plus
+    // checked-get return edges (undefined OOB arms) and checked-get
+    // regex method TypeError. D1 must agree with D0 and Node.
+    let bin = env!("CARGO_BIN_EXE_anagama");
+    let dir = std::env::temp_dir().join(format!("anagama-d1-wave7-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sources = [
+        r#"function mk(v) { return () => { console.log(v); console.log(typeof v); console.log(v === null); console.log(Object.is(v, null)); console.log(String(v)); console.log(!v); }; }
+mk("s")(); mk(null)();
+function s(v){ console.log(v); console.log(typeof v); console.log(v === null); }
+s("x"); s(null);
+"#,
+        r#"function r(c){ if (c) return null; return "y"; }
+console.log(r(true)); console.log(typeof r(true)); console.log(r(false)); console.log(typeof r(false));
+function f(c){ let v = c ? null : "z"; console.log(v); v = c ? "w" : null; console.log(v); console.log(JSON.stringify(v)); }
+f(true); f(false);
+"#,
+        r#"let g = null; g = "x"; console.log(g); console.log(typeof g);
+let h = "s"; h = null; console.log(h); console.log(typeof h);
+function reset(){ g = null; h = "t"; }
+reset(); console.log(g); console.log(h);
+function cap(c){ const v = c ? "a" : null; const fn = () => { console.log(v); console.log(typeof v); }; fn(); }
+cap(true); cap(false);
+"#,
+        r#"function ni(i){ const a=[1,2]; return a[i]; }
+console.log(ni(0)); console.log(ni(5)); console.log(typeof ni(5));
+function si(i){ const a=["x","y"]; return a[i]; }
+console.log(si(0)); console.log(typeof si(0)); console.log(si(5)); console.log(typeof si(5));
+function bi(i){ const a=[true,false]; return a[i]; }
+console.log(bi(0)); console.log(typeof bi(0)); console.log(bi(5)); console.log(typeof bi(5));
+"#,
+        r#"const rx=[/a/, /b/];
+function t(i){ return rx[i].test("a"); }
+console.log(t(0)); console.log(t(1));
+try { t(5); } catch (e) { console.log(e.name); console.log(e.message); }
+"#,
+    ];
+    let run_tier = |file: &std::path::Path, tier: &str| {
+        let out = Command::new(bin)
+            .args(["run", file.to_str().unwrap(), "--tier", tier])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "--tier {tier} {}: {}",
+            file.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    for (i, src) in sources.iter().enumerate() {
+        let file = dir.join(format!("wave7_{i}.js"));
+        std::fs::write(&file, src).unwrap();
+        let d1 = run_tier(&file, "d1");
+        let d0 = run_tier(&file, "d0");
+        assert_eq!(d1, d0, "wave7 case {i}: d1 vs d0");
+        if let Some(node) = node_path() {
+            let out = Command::new(node).arg(&file).output().unwrap();
+            assert!(
+                out.status.success(),
+                "node wave7 case {i}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                d1,
+                String::from_utf8_lossy(&out.stdout),
+                "wave7 case {i}: d1 vs node"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn d0_non_array_method_receiver_type_errors_match_node() {
+    let bin = env!("CARGO_BIN_EXE_anagama");
+    let dir = std::env::temp_dir().join(format!("anagama-d0-methodrx-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("method_rx.js");
+    std::fs::write(
+        &file,
+        r#"try { (5).join(","); } catch (e) { console.log(e.name); console.log(e.message); }
+try { true.join(","); } catch (e) { console.log(e.name); console.log(e.message); }
+try { (5).map(function (x) { return x; }); } catch (e) { console.log(e.name); }
+try { /a/.join(","); } catch (e) { console.log(e.name); }
+function f(x) { try { x.join(","); } catch (e) { console.log(e.name); } }
+f(1); f(false);
+"#,
+    )
+    .unwrap();
+    let out = Command::new(bin)
+        .args(["run", file.to_str().unwrap(), "--tier", "d0"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "d0: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let d0 = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert_eq!(
+        d0,
+        "TypeError\n5.join is not a function\nTypeError\ntrue.join is not a function\nTypeError\nTypeError\nTypeError\nTypeError\n"
+    );
+    if let Some(node) = node_path() {
+        let out = Command::new(node).arg(&file).output().unwrap();
+        assert!(
+            out.status.success(),
+            "node: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(d0, String::from_utf8_lossy(&out.stdout));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

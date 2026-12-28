@@ -144,19 +144,24 @@
 //! BindCapture self/mutual recursion). Capture kinds are inferred from
 //! creation sites and compatible unions widen (Num/Str/IdxStr/Void ->
 //! NumStr, Num/Void -> VoidNum, Obj/Null -> ObjNull, Str/Bool ->
-//! StrBool, Regex/Str -> RegexStr, Null/Num -> NullNum, Bool/Num/ArrIdx/
-//! Void/VoidNum -> PhiBool/ArrIdx, Str/IdxStr -> Str, Regex literal/
-//! runtime -> Regex(None); ArrIdx captures carry their element kind,
-//! widening Str/IdxStr and Num/VoidNum); pair-backed captured params
-//! (VoidNum/NumStr/StrBool/RegexStr/NullNum/PhiBool) initialize their
-//! closure cells from the transfer flag and payload. The same pair
-//! transfer protocol carries direct/indirect call arguments and
-//! returns (including PhiBool returns: flag 0=undefined, 1=number,
-//! 2=bool). JSON.stringify accepts every checked-get element kind
-//! (OOB/undefined serializes as undefined, array elements as null),
-//! and ArrCall join/indexOf on a checked-get array result guards the
-//! OOB arm with a TypeError. Families with no shared pair
-//! representation (e.g. Str/Null, Str/Fn) stay explicit Errs.
+//! StrBool, Regex/Str -> RegexStr, Null/Num -> NullNum, Str/Null ->
+//! StrNull, Bool/Num/ArrIdx/Void/VoidNum -> PhiBool/ArrIdx,
+//! Str/IdxStr -> Str, Regex literal/runtime -> Regex(None); ArrIdx
+//! captures carry their element kind, widening Str/IdxStr and
+//! Num/VoidNum); pair-backed captured params (VoidNum/NumStr/StrBool/
+//! RegexStr/NullNum/StrNull/PhiBool) initialize their closure cells
+//! from the transfer flag and payload. The same pair transfer protocol
+//! carries direct/indirect call arguments and returns (including
+//! PhiBool returns: flag 0=undefined, 1=number, 2=bool). Checked-get
+//! elements return across function boundaries with their undefined
+//! (OOB) arm intact (Num -> VoidNum, Str -> NumStr, Bool -> PhiBool),
+//! JSON.stringify accepts every checked-get element kind (OOB/undefined
+//! serializes as undefined, array elements as null), ArrCall join/
+//! indexOf on a checked-get array result guards the OOB arm with a
+//! TypeError, and a checked-get regex method call on an OOB element
+//! throws a catchable TypeError. Families with no shared pair
+//! representation (e.g. Str/Fn, multi-family parameter unions or
+//! global Bool/Obj conflicts) stay explicit Errs.
 //! NumStr object fields travel as a Ptr to a `[flag, bits]` pair (and
 //! JSON.stringify serializes them by arm); Obj|Null fields use a
 //! `[flag, ptr]` pair and Obj|Null options unions read the object arm's
@@ -299,6 +304,9 @@ pub(crate) enum Kind {
     /// Null|Num union (pair-backed): flag 0=null / 1=number with
     /// the F64 payload (0.0 on the null arm).
     NullNum,
+    /// Str|Null union (pair-backed): flag 0=null / 3=str with the
+    /// Ptr payload (0 on the null arm).
+    StrNull,
     /// Object with a static DynModule shape (Batch EE slice):
     /// created by ObjectNew in this fn; field kinds recorded at
     /// the creation site (conflicting sites Err). Cross-function
@@ -879,7 +887,7 @@ impl FnLower {
             let default_ek = match k {
                 Kind::ObjNull { shape } => Kind::Obj { shape },
                 Kind::ArrIdx => self.local_arr_elem.get(&i).copied().unwrap_or(Kind::Num),
-                Kind::StrBool | Kind::RegexStr | Kind::NullNum => k,
+                Kind::StrBool | Kind::RegexStr | Kind::NullNum | Kind::StrNull => k,
                 _ => Kind::Num,
             };
             let (flag, elem, ek) = if self.cell_locals.contains(&i) {
@@ -1738,6 +1746,7 @@ impl FnLower {
             }
             Kind::Void => Ok(self.const_str("")),
             Kind::Null => Ok(self.const_str("null")),
+            Kind::StrNull => self.strnull_str_value(v),
             Kind::Error => self.display_error(v),
             _ => Err(format!("D1 v0: Error message kind {k:?} unsupported")),
         }
@@ -1774,6 +1783,7 @@ impl FnLower {
             Kind::StrBool => self.strbool_str_value(v),
             Kind::RegexStr => self.regexstr_str_value(v),
             Kind::NullNum => self.nullnum_str_value(v),
+            Kind::StrNull => self.strnull_str_value(v),
             Kind::Regex(_) => Ok(self.regex_display(v)),
             Kind::Error => self.display_error(v),
             Kind::Fn { func, .. } => Ok(self.const_str(&self.fn_display(func))),
@@ -2004,6 +2014,7 @@ impl FnLower {
                 | Kind::StrBool
                 | Kind::RegexStr
                 | Kind::NullNum
+                | Kind::StrNull
         )
     }
     fn pair_elem_ty(ek: Kind) -> LTy {
@@ -2017,6 +2028,7 @@ impl FnLower {
                 | Kind::Obj { .. }
                 | Kind::Regex(_)
                 | Kind::RegexStr
+                | Kind::StrNull
         ) {
             LTy::Ptr
         } else {
@@ -2104,7 +2116,7 @@ impl FnLower {
     /// Payload marker used for the pair slots of a pair-backed kind.
     fn pair_marker(k: Kind, ek: Kind) -> Kind {
         match k {
-            Kind::StrBool | Kind::RegexStr | Kind::NullNum | Kind::NumStr => k,
+            Kind::StrBool | Kind::RegexStr | Kind::NullNum | Kind::StrNull | Kind::NumStr => k,
             _ => ek,
         }
     }
@@ -2144,6 +2156,7 @@ impl FnLower {
                 Kind::StrBool => Kind::StrBool,
                 Kind::RegexStr => Kind::RegexStr,
                 Kind::NullNum => Kind::NullNum,
+                Kind::StrNull => Kind::StrNull,
                 Kind::ArrIdx => ek_hint.unwrap_or(Kind::Num),
                 Kind::PhiBool | Kind::VoidNum => Kind::Num,
                 _ => Kind::Num,
@@ -2256,6 +2269,10 @@ impl FnLower {
             (Kind::NullNum, Kind::Null | Kind::Num) => {
                 let (flag, elem) = self.nullnum_pack_value(v, k)?;
                 self.cell_put_pair(cell, flag, elem, Kind::NullNum);
+            }
+            (Kind::StrNull, Kind::Null | Kind::Str | Kind::IdxStr) => {
+                let (flag, ptr) = self.strnull_pack_value(v, k)?;
+                self.cell_put_pair(cell, flag, ptr, Kind::StrNull);
             }
             (Kind::PhiBool | Kind::ArrIdx, Kind::ArrIdx) => {
                 let (fs, es, ek) = *self
@@ -2486,7 +2503,7 @@ impl FnLower {
                 ..
             } => (v, LTy::I64, None),
             Kind::Num | Kind::Bool => (v, LTy::F64, None),
-            Kind::StrBool | Kind::RegexStr | Kind::NullNum => {
+            Kind::StrBool | Kind::RegexStr | Kind::NullNum | Kind::StrNull => {
                 return Err(format!(
                     "D1 v0: throwing {k:?} union value unsupported in {fname}"
                 ));
@@ -3022,6 +3039,10 @@ impl FnLower {
     /// Guard a checked-get result: an out-of-range read is JS
     /// undefined, so a method call on it throws TypeError.
     fn guard_arridx_defined(&mut self, v: u32, what: &str, fname: &str) -> Result<(), String> {
+        let msg = format!("Cannot read properties of undefined (reading '{what}')");
+        self.guard_arridx_defined_msg(v, &msg, fname)
+    }
+    fn guard_arridx_defined_msg(&mut self, v: u32, msg: &str, fname: &str) -> Result<(), String> {
         let (fs, _es, _ek) = *self
             .idx_results
             .get(&v)
@@ -3063,9 +3084,7 @@ impl FnLower {
             return Ok(());
         }
         let ename = self.const_str("TypeError");
-        let msg = self.const_str(&format!(
-            "Cannot read properties of undefined (reading '{what}')"
-        ));
+        let msg = self.const_str(msg);
         let ev = self.new_error_value(ename, msg, "TypeError");
         self.emit_throw(ev, Kind::Error, fname)?;
         let dead = self.cur_block;
@@ -3422,6 +3441,57 @@ impl FnLower {
         let s = self.fresh(op::NUM_TO_STR, LTy::Ptr, elem, 0, 0, 0, 0);
         self.store_local(tmp, s);
         self.blocks[vb].term = LTerm::Branch {
+            block: jb,
+            args: vec![],
+        };
+        self.cur_block = jb;
+        Ok(self.load_local_typed(tmp, LTy::Ptr))
+    }
+    /// Str|Null pack: flag 0=null / 3=str, Ptr payload (0 on null).
+    fn strnull_pack_value(&mut self, v: u32, k: Kind) -> Result<(u32, u32), String> {
+        match k {
+            Kind::StrNull => self.strnull_parts(v),
+            Kind::Null => Ok((self.const_i(0), self.const_i(0))),
+            Kind::Str | Kind::IdxStr => Ok((self.const_i(3), v)),
+            _ => Err(format!(
+                "D1 v0: value kind {k:?} as Str|Null union unsupported"
+            )),
+        }
+    }
+    fn strnull_parts(&mut self, v: u32) -> Result<(u32, u32), String> {
+        let (fs, es, _) = *self
+            .idx_results
+            .get(&v)
+            .ok_or("D1 internal: Str|Null without slots")?;
+        Ok((
+            self.load_local_typed(fs, LTy::I64),
+            self.load_local_typed(es, LTy::Ptr),
+        ))
+    }
+    fn strnull_str_value(&mut self, v: u32) -> Result<u32, String> {
+        let (flag, ptr) = self.strnull_parts(v)?;
+        let three = self.const_i(3);
+        let is_str = self.fresh(op::CMP_I, LTy::I64, flag, three, 0, 0, 0);
+        let tmp = self.alloc_tmp_n(1)?;
+        let (sb, nb, jb) = self.new_blocks3();
+        let cur = self.cur_block;
+        self.blocks[cur].term = LTerm::CondBranch {
+            cond: is_str,
+            then_block: sb,
+            then_args: vec![],
+            else_block: nb,
+            else_args: vec![],
+        };
+        self.cur_block = sb;
+        self.store_local(tmp, ptr);
+        self.blocks[sb].term = LTerm::Branch {
+            block: jb,
+            args: vec![],
+        };
+        self.cur_block = nb;
+        let nul = self.const_str("null");
+        self.store_local(tmp, nul);
+        self.blocks[nb].term = LTerm::Branch {
             block: jb,
             args: vec![],
         };
@@ -3933,6 +4003,12 @@ impl FnLower {
                 self.store_local(es, ptr);
                 Kind::RegexStr
             }
+            Kind::StrNull => {
+                let bits = self.bitcast(v, LTy::I64)?;
+                let ptr = self.bitcast(bits, LTy::Ptr)?;
+                self.store_local(es, ptr);
+                Kind::StrNull
+            }
             Kind::ObjNull { shape } => {
                 let bits = self.bitcast(v, LTy::I64)?;
                 let elem = self.bitcast(bits, LTy::Ptr)?;
@@ -4387,6 +4463,27 @@ impl FnLower {
                     let ev = self.load_local_typed(pe, LTy::F64);
                     self.store_local(eslot, ev);
                 }
+                // Str|Null preds (flag 0=null / 3=str, Ptr payload).
+                (PhiSlot::Pair(fslot, eslot, _, Kind::StrNull), Kind::Null) => {
+                    let zero = self.const_i(0);
+                    self.store_local(fslot, zero);
+                    self.store_local(eslot, zero);
+                }
+                (PhiSlot::Pair(fslot, eslot, _, Kind::StrNull), Kind::Str | Kind::IdxStr) => {
+                    let three = self.const_i(3);
+                    self.store_local(fslot, three);
+                    self.store_local(eslot, vals[i]);
+                }
+                (PhiSlot::Pair(fslot, eslot, _, Kind::StrNull), Kind::StrNull) => {
+                    let (pf, pe, _) = *self
+                        .idx_results
+                        .get(&vals[i])
+                        .ok_or("D1 internal: Str|Null without slots")?;
+                    let fv = self.load_local_typed(pf, LTy::I64);
+                    self.store_local(fslot, fv);
+                    let ev = self.load_local_typed(pe, LTy::Ptr);
+                    self.store_local(eslot, ev);
+                }
                 // Batch PV: NumStr preds (flag 1=num / 3=str);
                 // NumStr pred copies payload bits via I64 loads.
                 (PhiSlot::Pair(fslot, eslot, _, Kind::NumStr), Kind::Num) => {
@@ -4670,6 +4767,17 @@ impl FnLower {
                 && preds
                     .iter()
                     .any(|p| matches!(p.2[i], Kind::Num | Kind::NullNum));
+            let strnull_widening = preds.iter().all(|p| {
+                matches!(
+                    p.2[i],
+                    Kind::Null | Kind::Str | Kind::IdxStr | Kind::StrNull
+                )
+            }) && preds
+                .iter()
+                .any(|p| matches!(p.2[i], Kind::Null | Kind::StrNull))
+                && preds
+                    .iter()
+                    .any(|p| matches!(p.2[i], Kind::Str | Kind::IdxStr | Kind::StrNull));
             if !all_same_kind
                 && !mixed_num_widening
                 && !mixed_bool_widening
@@ -4681,6 +4789,7 @@ impl FnLower {
                 && !strbool_widening
                 && !regexstr_widening
                 && !nullnum_widening
+                && !strnull_widening
             {
                 return Err(format!(
                     "D1 v0: stack kind mismatch at leader merge (preds {:?})",
@@ -4741,6 +4850,11 @@ impl FnLower {
             if nullnum_widening {
                 let base = self.alloc_tmp_n(2)?;
                 slots.push(PhiSlot::Pair(base, base + 1, Kind::NullNum, Kind::NullNum));
+                continue;
+            }
+            if strnull_widening {
+                let base = self.alloc_tmp_n(2)?;
+                slots.push(PhiSlot::Pair(base, base + 1, Kind::StrNull, Kind::StrNull));
                 continue;
             }
             if str_widening || k0 == Kind::IdxStr {
@@ -5089,6 +5203,19 @@ impl FnLower {
                 let idx = self.transfer_slot(1 + pos)?;
                 self.store_transfer(idx, flag_v);
                 argv.push(payload);
+            } else if matches!(ka, Kind::Null | Kind::Str | Kind::IdxStr | Kind::StrNull)
+                && self
+                    .callee_param_kinds
+                    .get(&func)
+                    .and_then(|ks| ks.get(pos))
+                    == Some(&Kind::StrNull)
+            {
+                let (flag_v, ptr) = self.strnull_pack_value(a, ka)?;
+                let bits = self.bitcast(ptr, LTy::I64)?;
+                let payload = self.bitcast(bits, LTy::F64)?;
+                let idx = self.transfer_slot(1 + pos)?;
+                self.store_transfer(idx, flag_v);
+                argv.push(payload);
             } else if ka == Kind::NumStr {
                 if self.probe_obj {
                     // Pass A: param kinds are still placeholders; the
@@ -5102,7 +5229,10 @@ impl FnLower {
                         fname
                     ));
                 }
-            } else if matches!(ka, Kind::StrBool | Kind::RegexStr | Kind::NullNum) {
+            } else if matches!(
+                ka,
+                Kind::StrBool | Kind::RegexStr | Kind::NullNum | Kind::StrNull
+            ) {
                 if self.probe_obj {
                     self.probe_used = true;
                     argv.push(self.const_f(0.0));
@@ -5327,6 +5457,7 @@ impl FnLower {
                 | Kind::StrBool
                 | Kind::RegexStr
                 | Kind::NullNum
+                | Kind::StrNull
                 | Kind::Regex(_)
                 | Kind::Error
                 | Kind::Fn { .. }
@@ -5493,10 +5624,28 @@ fn nullnum_marker_kind(a: Kind, b: Kind) -> Option<Kind> {
     }
 }
 
+/// Str|Null family marker: any mix of Str/IdxStr/StrNull with
+/// Null/StrNull yields the pair-backed StrNull union.
+fn strnull_marker_kind(a: Kind, b: Kind) -> Option<Kind> {
+    let fam = |k: Kind| matches!(k, Kind::Str | Kind::IdxStr | Kind::Null | Kind::StrNull);
+    if !fam(a) || !fam(b) {
+        return None;
+    }
+    let has_str = matches!(a, Kind::Str | Kind::IdxStr | Kind::StrNull)
+        || matches!(b, Kind::Str | Kind::IdxStr | Kind::StrNull);
+    let has_null =
+        matches!(a, Kind::Null | Kind::StrNull) || matches!(b, Kind::Null | Kind::StrNull);
+    if has_str && has_null {
+        Some(Kind::StrNull)
+    } else {
+        None
+    }
+}
+
 /// Scalar-family marker synthesis shared by params/captures/locals:
 /// equal kinds stay, Str/IdxStr collapse to Str, and the union
-/// markers (NumStr, VoidNum, ObjNull, StrBool, RegexStr, NullNum)
-/// widen compatible mixtures.
+/// markers (NumStr, VoidNum, ObjNull, StrBool, RegexStr, NullNum,
+/// StrNull) widen compatible mixtures.
 fn union_merge_kind(a: Kind, b: Kind) -> Option<Kind> {
     if a == b {
         return Some(a);
@@ -5520,6 +5669,9 @@ fn union_merge_kind(a: Kind, b: Kind) -> Option<Kind> {
         return Some(k);
     }
     if let Some(k) = nullnum_marker_kind(a, b) {
+        return Some(k);
+    }
+    if let Some(k) = strnull_marker_kind(a, b) {
         return Some(k);
     }
     objnull_marker_kind(a, b)
@@ -5804,6 +5956,8 @@ fn infer_capture_assign(
                         Some((w, prev_ek))
                     } else if let Some(w) = nullnum_marker_kind(prev, *k) {
                         Some((w, prev_ek))
+                    } else if let Some(w) = strnull_marker_kind(prev, *k) {
+                        Some((w, prev_ek))
                     } else if matches!(
                         (prev, *k),
                         (Kind::Str, Kind::IdxStr) | (Kind::IdxStr, Kind::Str)
@@ -5936,6 +6090,7 @@ fn infer_param_assign(
                                 | Kind::StrBool
                                 | Kind::RegexStr
                                 | Kind::NullNum
+                                | Kind::StrNull
                                 | Kind::Regex(_)
                                 | Kind::PhiBool
                                 | Kind::Obj { .. }
@@ -6051,6 +6206,18 @@ fn unanimous_lenient_ret(f: &DynFn, ret_kinds: &[(usize, Kind)]) -> Option<Kind>
         {
             return Some(Kind::NumStr);
         }
+        // Str|Null union: any Str/Null family mix with both arms yields
+        // the pair-backed StrNull return.
+        if live
+            .iter()
+            .all(|k| matches!(k, Kind::Str | Kind::IdxStr | Kind::Null | Kind::StrNull))
+            && live
+                .iter()
+                .any(|k| matches!(k, Kind::Str | Kind::IdxStr | Kind::StrNull))
+            && live.iter().any(|k| matches!(k, Kind::Null | Kind::StrNull))
+        {
+            return Some(Kind::StrNull);
+        }
         // Obj|Null union: same-shape Obj/Null family members yield the
         // pair-backed ObjNull return.
         if live
@@ -6097,7 +6264,7 @@ fn unanimous_lenient_ret(f: &DynFn, ret_kinds: &[(usize, Kind)]) -> Option<Kind>
             }
         }
         // Mixed scalar families with a pair representation: Str|Bool,
-        // RegExp|Str, Null|Num and Bool|Num|Void|ArrIdx PhiBool.
+        // RegExp|Str, Null|Num, Str|Null and Bool|Num|Void|ArrIdx PhiBool.
         if live.len() >= 2 {
             let mut merged = live[0];
             let mut ok = true;
@@ -6113,7 +6280,7 @@ fn unanimous_lenient_ret(f: &DynFn, ret_kinds: &[(usize, Kind)]) -> Option<Kind>
             if ok
                 && matches!(
                     merged,
-                    Kind::StrBool | Kind::RegexStr | Kind::NullNum | Kind::PhiBool
+                    Kind::StrBool | Kind::RegexStr | Kind::NullNum | Kind::StrNull | Kind::PhiBool
                 )
             {
                 return Some(merged);
@@ -6128,8 +6295,10 @@ fn unanimous_lenient_ret(f: &DynFn, ret_kinds: &[(usize, Kind)]) -> Option<Kind>
         if first == Kind::PhiBool && live.iter().all(|k| *k == Kind::PhiBool) {
             return Some(Kind::PhiBool);
         }
-        if matches!(first, Kind::StrBool | Kind::RegexStr | Kind::NullNum)
-            && live.iter().all(|k| *k == first)
+        if matches!(
+            first,
+            Kind::NumStr | Kind::StrBool | Kind::RegexStr | Kind::NullNum | Kind::StrNull
+        ) && live.iter().all(|k| *k == first)
         {
             return Some(first);
         }
@@ -6773,6 +6942,10 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                     merged_global_kinds.insert(gi, Kind::NullNum);
                     merged_global_elem_kinds.insert(gi, Kind::NullNum);
                 }
+                Some(prev) if *prev != gk && strnull_marker_kind(*prev, gk).is_some() => {
+                    merged_global_kinds.insert(gi, Kind::StrNull);
+                    merged_global_elem_kinds.insert(gi, Kind::StrNull);
+                }
                 // An uninitialized global (Void store) narrows to the
                 // concrete kind stored later.
                 Some(prev) if *prev == Kind::Void && gk != Kind::Void => {
@@ -7268,6 +7441,15 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                                 merged_global_elem_kinds.insert(*gi, Kind::NullNum);
                                 if let Some(slot) = elem_seed.get_mut(*gi as usize) {
                                     *slot = Kind::NullNum;
+                                }
+                            }
+                        }
+                        Some(prev) if *prev != *gk && strnull_marker_kind(*prev, *gk).is_some() => {
+                            if *prev != Kind::StrNull {
+                                merged_global_kinds.insert(*gi, Kind::StrNull);
+                                merged_global_elem_kinds.insert(*gi, Kind::StrNull);
+                                if let Some(slot) = elem_seed.get_mut(*gi as usize) {
+                                    *slot = Kind::StrNull;
                                 }
                             }
                         }
@@ -8160,6 +8342,11 @@ fn lower_fn_full(
                     Kind::NullNum => {
                         lo.cell_put_pair(cell, flag, pv, Kind::NullNum);
                     }
+                    Kind::StrNull => {
+                        let bits = lo.bitcast(pv, LTy::I64)?;
+                        let ptr = lo.bitcast(bits, LTy::Ptr)?;
+                        lo.cell_put_pair(cell, flag, ptr, Kind::StrNull);
+                    }
                     _ => lo.cell_put_pair(cell, flag, pv, Kind::Num),
                 }
             } else {
@@ -8221,8 +8408,10 @@ fn lower_fn_full(
             lo.local_kinds.insert(i as u32, Kind::ObjNull { shape });
             lo.local_idx_pairs
                 .insert(i as u32, (fs, es, Kind::Obj { shape }));
-        } else if matches!(*k, Kind::StrBool | Kind::RegexStr | Kind::NullNum)
-            && !lo.cell_locals.contains(&(i as u32))
+        } else if matches!(
+            *k,
+            Kind::StrBool | Kind::RegexStr | Kind::NullNum | Kind::StrNull
+        ) && !lo.cell_locals.contains(&(i as u32))
         {
             let pv = lo.load_local_typed(i as u32, LTy::F64);
             let idx = lo.transfer_slot(1 + i)?;
@@ -8231,7 +8420,7 @@ fn lower_fn_full(
             lo.store_local(fs, flag);
             let elem = match *k {
                 Kind::StrBool => lo.bitcast(pv, LTy::I64)?,
-                Kind::RegexStr => {
+                Kind::RegexStr | Kind::StrNull => {
                     let bits = lo.bitcast(pv, LTy::I64)?;
                     lo.bitcast(bits, LTy::Ptr)?
                 }
@@ -8554,6 +8743,9 @@ fn lower_fn_full(
                     };
                     let nullnum_family =
                         |k: Kind| matches!(k, Kind::Null | Kind::Num | Kind::NullNum);
+                    let strnull_family = |k: Kind| {
+                        matches!(k, Kind::Null | Kind::Str | Kind::IdxStr | Kind::StrNull)
+                    };
                     if let Some(prev) = lo.local_kinds.get(i).copied()
                         && prev != k
                         && !compatible(prev, k)
@@ -8572,6 +8764,9 @@ fn lower_fn_full(
                         && !(nullnum_family(prev)
                             && nullnum_family(k)
                             && union_merge_kind(prev, k) == Some(Kind::NullNum))
+                        && !(strnull_family(prev)
+                            && strnull_family(k)
+                            && union_merge_kind(prev, k) == Some(Kind::StrNull))
                     {
                         return Err(format!(
                             "D1 v0: local {i} reassigned with different kind ({prev:?} -> {k:?}) (union local) unsupported in {}",
@@ -8716,6 +8911,24 @@ fn lower_fn_full(
                         continue;
                     }
                     if let Some(prev) = lo.local_kinds.get(i).copied()
+                        && prev != k
+                        && strnull_family(prev)
+                        && strnull_family(k)
+                        && union_merge_kind(prev, k) == Some(Kind::StrNull)
+                    {
+                        let (nf, ne) = match lo.local_idx_pairs.get(i) {
+                            Some((f, e, _)) => (*f, *e),
+                            None => lo.alloc_tmp_pair()?,
+                        };
+                        let (flag, ptr) = lo.strnull_pack_value(v, k)?;
+                        lo.store_local(nf, flag);
+                        lo.store_local(ne, ptr);
+                        lo.write_local_pair_cell(*i, flag, ptr, Kind::StrNull);
+                        lo.local_kinds.insert(*i, Kind::StrNull);
+                        lo.local_idx_pairs.insert(*i, (nf, ne, Kind::StrNull));
+                        continue;
+                    }
+                    if let Some(prev) = lo.local_kinds.get(i).copied()
                         && prev == Kind::PhiBool
                         && matches!(k, Kind::Num | Kind::Bool | Kind::Void)
                     {
@@ -8746,6 +8959,7 @@ fn lower_fn_full(
                             | Kind::StrBool
                             | Kind::RegexStr
                             | Kind::NullNum
+                            | Kind::StrNull
                     ) {
                         // Persist the checked-get pair into fresh temp
                         // slots (snapshot semantics, like a JS value copy).
@@ -8774,6 +8988,7 @@ fn lower_fn_full(
                                     | Kind::Obj { .. }
                                     | Kind::Regex(_)
                                     | Kind::RegexStr
+                                    | Kind::StrNull
                             ) {
                                 LTy::Ptr
                             } else {
@@ -9779,6 +9994,70 @@ fn lower_fn_full(
                         lo.push_k(res, Kind::Bool);
                         continue;
                     }
+                    // Str|Null union equality: null matches null, strings
+                    // compare by STR_EQ (the null arm's pointer is masked
+                    // to the empty string before the comparison).
+                    if (*binop == BinOpKind::Eq || *binop == BinOpKind::Ne)
+                        && (kx == Kind::StrNull || ky == Kind::StrNull)
+                    {
+                        fn strnull_side(
+                            lo: &mut FnLower,
+                            v: u32,
+                            k: Kind,
+                        ) -> Result<Option<(u32, u32, u32, u32)>, String> {
+                            // (flag, is_str, payload_ptr, guarded_ptr)
+                            match k {
+                                Kind::StrNull => {
+                                    let (flag, ptr) = lo.strnull_parts(v)?;
+                                    let three = lo.const_i(3);
+                                    let is3 = lo.fresh(op::CMP_I, LTy::I64, flag, three, 0, 0, 0);
+                                    let bits = lo.bitcast(ptr, LTy::I64)?;
+                                    let one = lo.const_i(1);
+                                    let nis3 = lo.fresh(op::SUB_I, LTy::I64, one, is3, 0, 0, 0);
+                                    let empty = lo.const_str("");
+                                    let t1 = lo.fresh(op::MUL_I, LTy::I64, is3, bits, 0, 0, 0);
+                                    let t2 = lo.fresh(op::MUL_I, LTy::I64, nis3, empty, 0, 0, 0);
+                                    let guarded = lo.fresh(op::ADD_I, LTy::I64, t1, t2, 0, 0, 0);
+                                    let gptr = lo.bitcast(guarded, LTy::Ptr)?;
+                                    Ok(Some((flag, is3, ptr, gptr)))
+                                }
+                                Kind::Null => {
+                                    let z = lo.const_i(0);
+                                    Ok(Some((z, lo.const_i(0), z, lo.const_str(""))))
+                                }
+                                Kind::Str | Kind::IdxStr => {
+                                    Ok(Some((lo.const_i(3), lo.const_i(1), v, v)))
+                                }
+                                _ => Ok(None),
+                            }
+                        }
+                        let sx = strnull_side(&mut lo, x, kx)?;
+                        let sy = strnull_side(&mut lo, y, ky)?;
+                        let res = match (sx, sy) {
+                            (Some((fx, i3x, _px, gx)), Some((fy, i3y, _py, gy))) => {
+                                let one_i = lo.const_i(1);
+                                let n3x = lo.fresh(op::SUB_I, LTy::I64, one_i, i3x, 0, 0, 0);
+                                let n3y = lo.fresh(op::SUB_I, LTy::I64, one_i, i3y, 0, 0, 0);
+                                let fe = lo.fresh(op::CMP_I, LTy::I64, fx, fy, 0, 0, 0);
+                                let se = lo.fresh(op::STR_EQ, LTy::I64, gx, gy, 0, 0, 0);
+                                let sp = lo.fresh(op::AND_I, LTy::I64, i3x, i3y, 0, 0, 0);
+                                let sp = lo.fresh(op::AND_I, LTy::I64, sp, se, 0, 0, 0);
+                                let np = lo.fresh(op::AND_I, LTy::I64, n3x, n3y, 0, 0, 0);
+                                let dom = lo.fresh(op::OR_I, LTy::I64, np, sp, 0, 0, 0);
+                                let both = lo.fresh(op::AND_I, LTy::I64, fe, dom, 0, 0, 0);
+                                let r = lo.fresh(op::TO_NUM_I, LTy::F64, both, 0, 0, 0, 0);
+                                if *binop == BinOpKind::Ne {
+                                    let one = lo.const_f(1.0);
+                                    lo.fresh(op::SUB_F, LTy::F64, one, r, 0, 0, 0)
+                                } else {
+                                    r
+                                }
+                            }
+                            _ => lo.const_f(if *binop == BinOpKind::Eq { 0.0 } else { 1.0 }),
+                        };
+                        lo.push_k(res, Kind::Bool);
+                        continue;
+                    }
                     // Null/Void equality folds (Batch CS): kinds are
                     // known statically — null===null, void===void, cross false.
                     if (*binop == BinOpKind::Eq || *binop == BinOpKind::Ne)
@@ -9794,6 +10073,7 @@ fn lower_fn_full(
                                 | Kind::StrBool
                                 | Kind::RegexStr
                                 | Kind::NullNum
+                                | Kind::StrNull
                         )
                         && !matches!(
                             ky,
@@ -9805,6 +10085,7 @@ fn lower_fn_full(
                                 | Kind::StrBool
                                 | Kind::RegexStr
                                 | Kind::NullNum
+                                | Kind::StrNull
                         )
                     {
                         let eq = (kx == Kind::Null && ky == Kind::Null)
@@ -10341,6 +10622,60 @@ fn lower_fn_full(
                         lo.push_k(r, Kind::Bool);
                         continue;
                     }
+                    // Str|Null Object.is: SameValue matches strict equality
+                    // for null and strings.
+                    if ka == Kind::StrNull || kb == Kind::StrNull {
+                        fn sn_side_o(
+                            lo: &mut FnLower,
+                            v: u32,
+                            k: Kind,
+                        ) -> Result<Option<(u32, u32, u32)>, String> {
+                            // (flag, is_str, guarded_ptr)
+                            match k {
+                                Kind::StrNull => {
+                                    let (flag, ptr) = lo.strnull_parts(v)?;
+                                    let three = lo.const_i(3);
+                                    let is3 = lo.fresh(op::CMP_I, LTy::I64, flag, three, 0, 0, 0);
+                                    let bits = lo.bitcast(ptr, LTy::I64)?;
+                                    let one = lo.const_i(1);
+                                    let nis3 = lo.fresh(op::SUB_I, LTy::I64, one, is3, 0, 0, 0);
+                                    let empty = lo.const_str("");
+                                    let t1 = lo.fresh(op::MUL_I, LTy::I64, is3, bits, 0, 0, 0);
+                                    let t2 = lo.fresh(op::MUL_I, LTy::I64, nis3, empty, 0, 0, 0);
+                                    let guarded = lo.fresh(op::ADD_I, LTy::I64, t1, t2, 0, 0, 0);
+                                    let gptr = lo.bitcast(guarded, LTy::Ptr)?;
+                                    Ok(Some((flag, is3, gptr)))
+                                }
+                                Kind::Null => {
+                                    Ok(Some((lo.const_i(0), lo.const_i(0), lo.const_str(""))))
+                                }
+                                Kind::Str | Kind::IdxStr => {
+                                    Ok(Some((lo.const_i(3), lo.const_i(1), v)))
+                                }
+                                _ => Ok(None),
+                            }
+                        }
+                        let sa = sn_side_o(&mut lo, a, ka)?;
+                        let sb = sn_side_o(&mut lo, b, kb)?;
+                        let r = match (sa, sb) {
+                            (Some((fa, i3a, ga)), Some((fb, i3b, gb))) => {
+                                let one_i = lo.const_i(1);
+                                let n3a = lo.fresh(op::SUB_I, LTy::I64, one_i, i3a, 0, 0, 0);
+                                let n3b = lo.fresh(op::SUB_I, LTy::I64, one_i, i3b, 0, 0, 0);
+                                let fe = lo.fresh(op::CMP_I, LTy::I64, fa, fb, 0, 0, 0);
+                                let se = lo.fresh(op::STR_EQ, LTy::I64, ga, gb, 0, 0, 0);
+                                let sp1 = lo.fresh(op::AND_I, LTy::I64, i3a, i3b, 0, 0, 0);
+                                let sp = lo.fresh(op::AND_I, LTy::I64, sp1, se, 0, 0, 0);
+                                let np = lo.fresh(op::AND_I, LTy::I64, n3a, n3b, 0, 0, 0);
+                                let dom = lo.fresh(op::OR_I, LTy::I64, np, sp, 0, 0, 0);
+                                let both = lo.fresh(op::AND_I, LTy::I64, fe, dom, 0, 0, 0);
+                                lo.fresh(op::TO_NUM_I, LTy::F64, both, 0, 0, 0, 0)
+                            }
+                            _ => lo.const_f(0.0),
+                        };
+                        lo.push_k(r, Kind::Bool);
+                        continue;
+                    }
                     // Void|Num Object.is: SameValue on flag+payload.
                     if ka == Kind::VoidNum || kb == Kind::VoidNum {
                         let sa = lo.voidnum_cmp_side(a, ka)?;
@@ -10757,6 +11092,16 @@ fn lower_fn_full(
                         lo.push_k(r, Kind::Str);
                         continue;
                     }
+                    if k == Kind::StrNull {
+                        let (flag, _ptr) = lo.strnull_parts(v)?;
+                        let three = lo.const_i(3);
+                        let is_str = lo.fresh(op::CMP_I, LTy::I64, flag, three, 0, 0, 0);
+                        let code = lo.fresh(op::SUB_I, LTy::I64, three, is_str, 0, 0, 0);
+                        let one = lo.const_i(1);
+                        let r = lo.fresh(op::TYPEOF_ARRIDX, LTy::Ptr, one, code, 0, 0, 0);
+                        lo.push_k(r, Kind::Str);
+                        continue;
+                    }
                     let s = match k {
                         Kind::Num => "number",
                         Kind::Bool => "boolean",
@@ -10967,6 +11312,25 @@ fn lower_fn_full(
                         let nan = lo.fresh(op::CMP_F, LTy::I64, elem, elem, 0, 0, 1);
                         let num_not = lo.fresh(op::OR_I, LTy::I64, eq0, nan, 0, 0, 0);
                         let r = lo.fresh(op::OR_I, LTy::I64, is_null, num_not, 0, 0, 0);
+                        let v = lo.fresh(op::TO_NUM_I, LTy::F64, r, 0, 0, 0, 0);
+                        lo.push_k(v, Kind::Bool);
+                        continue;
+                    }
+                    if kx == Kind::StrNull {
+                        let (flag, ptr) = lo.strnull_parts(x)?;
+                        let three = lo.const_i(3);
+                        let is3 = lo.fresh(op::CMP_I, LTy::I64, flag, three, 0, 0, 0);
+                        let bits = lo.bitcast(ptr, LTy::I64)?;
+                        let one_i = lo.const_i(1);
+                        let nis3 = lo.fresh(op::SUB_I, LTy::I64, one_i, is3, 0, 0, 0);
+                        let empty = lo.const_str("");
+                        let t1 = lo.fresh(op::MUL_I, LTy::I64, is3, bits, 0, 0, 0);
+                        let t2 = lo.fresh(op::MUL_I, LTy::I64, nis3, empty, 0, 0, 0);
+                        let guarded = lo.fresh(op::ADD_I, LTy::I64, t1, t2, 0, 0, 0);
+                        let gptr = lo.bitcast(guarded, LTy::Ptr)?;
+                        let zero_i = lo.const_i(0);
+                        let len = lo.fresh(op::STR_LEN, LTy::I64, gptr, 0, 0, 0, 0);
+                        let r = lo.fresh(op::CMP_I, LTy::I64, len, zero_i, 0, 0, 0);
                         let v = lo.fresh(op::TO_NUM_I, LTy::F64, r, 0, 0, 0, 0);
                         lo.push_k(v, Kind::Bool);
                         continue;
@@ -11190,6 +11554,22 @@ fn lower_fn_full(
                             lo.fresh(op::OR_I, LTy::I64, is_null, num_falsy, 0, 0, 0),
                             true,
                         )
+                    } else if kc == Kind::StrNull {
+                        let (flag, ptr) = lo.strnull_parts(c)?;
+                        let three = lo.const_i(3);
+                        let is3 = lo.fresh(op::CMP_I, LTy::I64, flag, three, 0, 0, 0);
+                        let bits = lo.bitcast(ptr, LTy::I64)?;
+                        let one_i = lo.const_i(1);
+                        let nis3 = lo.fresh(op::SUB_I, LTy::I64, one_i, is3, 0, 0, 0);
+                        let empty = lo.const_str("");
+                        let t1 = lo.fresh(op::MUL_I, LTy::I64, is3, bits, 0, 0, 0);
+                        let t2 = lo.fresh(op::MUL_I, LTy::I64, nis3, empty, 0, 0, 0);
+                        let guarded = lo.fresh(op::ADD_I, LTy::I64, t1, t2, 0, 0, 0);
+                        let gptr = lo.bitcast(guarded, LTy::Ptr)?;
+                        let zero_i = lo.const_i(0);
+                        let len = lo.fresh(op::STR_LEN, LTy::I64, gptr, 0, 0, 0, 0);
+                        let falsy = lo.fresh(op::CMP_I, LTy::I64, len, zero_i, 0, 0, 0);
+                        (falsy, true)
                     } else if matches!(kc, Kind::ArrIdx | Kind::PhiBool) {
                         let (flag_slot, elem_slot, ek) = *lo
                             .idx_results
@@ -11347,6 +11727,7 @@ fn lower_fn_full(
                             | Kind::StrBool
                             | Kind::RegexStr
                             | Kind::NullNum
+                            | Kind::StrNull
                             | Kind::PhiBool
                             | Kind::ObjNull { .. }
                     );
@@ -11513,6 +11894,7 @@ fn lower_fn_full(
                                 | Kind::StrBool
                                 | Kind::RegexStr
                                 | Kind::NullNum
+                                | Kind::StrNull
                                 | Kind::PhiBool
                                 | Kind::ObjNull { .. }
                         );
@@ -12579,6 +12961,41 @@ fn lower_fn_full(
                             let n = lo.fresh(op::MUL_F, LTy::F64, e, ff, 0, 0, 0);
                             lo.push_k(n, Kind::Num);
                         }
+                        Kind::StrNull => {
+                            // null -> 0, string -> ToNumber(parse).
+                            let (flag, ptr) = lo.strnull_parts(v)?;
+                            let three = lo.const_i(3);
+                            let is3 = lo.fresh(op::CMP_I, LTy::I64, flag, three, 0, 0, 0);
+                            let tmp = lo.alloc_tmp_n(1)?;
+                            let (sb, nb, jb) = lo.new_blocks3();
+                            let cur = lo.cur_block;
+                            lo.blocks[cur].term = LTerm::CondBranch {
+                                cond: is3,
+                                then_block: sb,
+                                then_args: vec![],
+                                else_block: nb,
+                                else_args: vec![],
+                            };
+                            lo.cur_block = sb;
+                            let rd = lo.const_i(0);
+                            let md = lo.const_i(0);
+                            let parsed = lo.fresh(op::PARSE_NUM, LTy::F64, ptr, rd, md, 0, 0);
+                            lo.store_local(tmp, parsed);
+                            lo.blocks[sb].term = LTerm::Branch {
+                                block: jb,
+                                args: vec![],
+                            };
+                            lo.cur_block = nb;
+                            let z = lo.const_f(0.0);
+                            lo.store_local(tmp, z);
+                            lo.blocks[nb].term = LTerm::Branch {
+                                block: jb,
+                                args: vec![],
+                            };
+                            lo.cur_block = jb;
+                            let n = lo.load_local_typed(tmp, LTy::F64);
+                            lo.push_k(n, Kind::Num);
+                        }
                         _ => {
                             return Err(format!(
                                 "D1 v0: ToNumber of kind {k:?} unsupported in {}",
@@ -12636,6 +13053,10 @@ fn lower_fn_full(
                         }
                         Kind::NullNum => {
                             let s = lo.nullnum_str_value(v)?;
+                            lo.push_k(s, Kind::Str);
+                        }
+                        Kind::StrNull => {
+                            let s = lo.strnull_str_value(v)?;
                             lo.push_k(s, Kind::Str);
                         }
                         Kind::Error => {
@@ -13973,6 +14394,39 @@ fn lower_fn_full(
                         lo.store_local(tmp, ns);
                         let tail = lo.cur_block;
                         lo.blocks[tail].term = LTerm::Branch {
+                            block: jb,
+                            args: vec![],
+                        };
+                        lo.cur_block = jb;
+                        let s = lo.load_local_typed(tmp, LTy::Ptr);
+                        lo.push_k(s, Kind::Str);
+                        continue;
+                    }
+                    if kobj == Kind::StrNull {
+                        let (flag, ptr) = lo.strnull_parts(obj)?;
+                        let three = lo.const_i(3);
+                        let is_str = lo.fresh(op::CMP_I, LTy::I64, flag, three, 0, 0, 0);
+                        let tmp = lo.alloc_tmp_n(1)?;
+                        let (sb, nb, jb) = lo.new_blocks3();
+                        let cur = lo.cur_block;
+                        lo.blocks[cur].term = LTerm::CondBranch {
+                            cond: is_str,
+                            then_block: sb,
+                            then_args: vec![],
+                            else_block: nb,
+                            else_args: vec![],
+                        };
+                        lo.cur_block = sb;
+                        let ss = lo.fresh(op::JSON_ESCAPE_STR, LTy::Ptr, ptr, 0, 0, 0, 0);
+                        lo.store_local(tmp, ss);
+                        lo.blocks[sb].term = LTerm::Branch {
+                            block: jb,
+                            args: vec![],
+                        };
+                        lo.cur_block = nb;
+                        let nul = lo.const_str("null");
+                        lo.store_local(tmp, nul);
+                        lo.blocks[nb].term = LTerm::Branch {
                             block: jb,
                             args: vec![],
                         };
@@ -15383,6 +15837,19 @@ fn lower_fn_full(
                                         0,
                                     ));
                                 }
+                                Kind::StrNull => {
+                                    let s = lo.strnull_str_value(v)?;
+                                    lo.emit(LInst::new(
+                                        op::PRINT_STR,
+                                        LTy::Void,
+                                        u32::MAX,
+                                        s,
+                                        0,
+                                        0,
+                                        0,
+                                        0,
+                                    ));
+                                }
                                 Kind::ArrIdx => {
                                     // B3 print: branch on the checked-get
                                     // flag slot (see ArrayGet arm).
@@ -15825,6 +16292,7 @@ fn lower_fn_full(
                             | Kind::StrBool
                             | Kind::RegexStr
                             | Kind::NullNum
+                            | Kind::StrNull
                     ) {
                         let ek = lo
                             .global_idx_pairs
@@ -15858,6 +16326,7 @@ fn lower_fn_full(
                                 | Kind::Obj { .. }
                                 | Kind::Regex(_)
                                 | Kind::RegexStr
+                                | Kind::StrNull
                         ) {
                             LTy::Ptr
                         } else {
@@ -15954,6 +16423,7 @@ fn lower_fn_full(
                                 && strbool_marker_kind(*prev, k).is_none()
                                 && regexstr_marker_kind(*prev, k).is_none()
                                 && nullnum_marker_kind(*prev, k).is_none()
+                                && strnull_marker_kind(*prev, k).is_none()
                             {
                                 return Err(format!(
                                     "D1 v0: global {i} kind conflict ({prev:?} vs {k:?}) in {}",
@@ -15974,6 +16444,7 @@ fn lower_fn_full(
                                 .or_else(|| strbool_marker_kind(*prev, k))
                                 .or_else(|| regexstr_marker_kind(*prev, k))
                                 .or_else(|| nullnum_marker_kind(*prev, k))
+                                .or_else(|| strnull_marker_kind(*prev, k))
                             {
                                 Some(mk) => mk,
                                 None if *prev == Kind::Num || *prev == Kind::Void => k,
@@ -16008,7 +16479,10 @@ fn lower_fn_full(
                     if rec == Kind::NumStr || rec == Kind::VoidNum {
                         lo.global_store_elem_kinds.insert(*i, Kind::Num);
                     }
-                    if matches!(rec, Kind::StrBool | Kind::RegexStr | Kind::NullNum) {
+                    if matches!(
+                        rec,
+                        Kind::StrBool | Kind::RegexStr | Kind::NullNum | Kind::StrNull
+                    ) {
                         lo.global_store_elem_kinds.insert(*i, rec);
                     }
                     if lo.probe_obj && lo.global_kinds.is_empty() {
@@ -16028,6 +16502,7 @@ fn lower_fn_full(
                             | Kind::StrBool
                             | Kind::RegexStr
                             | Kind::NullNum
+                            | Kind::StrNull
                     ) {
                         let (flag_slot, elem_slot, ek) = *lo
                             .idx_results
@@ -16050,6 +16525,7 @@ fn lower_fn_full(
                                     | Kind::Obj { .. }
                                     | Kind::Regex(_)
                                     | Kind::RegexStr
+                                    | Kind::StrNull
                             ) {
                                 LTy::Ptr
                             } else {
@@ -16098,6 +16574,7 @@ fn lower_fn_full(
                                 | Kind::Obj { .. }
                                 | Kind::Regex(_)
                                 | Kind::RegexStr
+                                | Kind::StrNull
                         ) {
                             LTy::Ptr
                         } else {
@@ -16135,6 +16612,7 @@ fn lower_fn_full(
                                 | Kind::StrBool
                                 | Kind::RegexStr
                                 | Kind::NullNum
+                                | Kind::StrNull
                         ) && !matches!(
                             k,
                             Kind::ArrIdx
@@ -16145,6 +16623,7 @@ fn lower_fn_full(
                                 | Kind::StrBool
                                 | Kind::RegexStr
                                 | Kind::NullNum
+                                | Kind::StrNull
                         ) && (!voidnum_seed || matches!(k, Kind::Void | Kind::Num))
                         {
                             // Batch PV: NumStr seed — Str stores flag 3,
@@ -16176,6 +16655,8 @@ fn lower_fn_full(
                                 lo.regexstr_pack_value(v, k)?
                             } else if seed_now == Kind::NullNum {
                                 lo.nullnum_pack_value(v, k)?
+                            } else if seed_now == Kind::StrNull {
+                                lo.strnull_pack_value(v, k)?
                             } else if numstr_seed {
                                 let (fl, bits) = lo.numstr_pack_value(v, k)?;
                                 (fl, bits)
@@ -16203,7 +16684,7 @@ fn lower_fn_full(
                                 None if numstr_seed || voidnum_seed => Kind::Num,
                                 None if matches!(
                                     seed_now,
-                                    Kind::StrBool | Kind::RegexStr | Kind::NullNum
+                                    Kind::StrBool | Kind::RegexStr | Kind::NullNum | Kind::StrNull
                                 ) =>
                                 {
                                     seed_now
@@ -16228,6 +16709,7 @@ fn lower_fn_full(
                                 LTy::I64
                             } else if objnull_seed.is_some()
                                 || seed_now == Kind::RegexStr
+                                || seed_now == Kind::StrNull
                                 || matches!(
                                     k,
                                     Kind::Str
@@ -16291,9 +16773,13 @@ fn lower_fn_full(
                         // plain numeric materialization.
                         if rk == Kind::ArrIdx
                             && let Some((_, _, ek)) = lo.idx_results.get(v)
-                            && *ek == Kind::VoidNum
                         {
-                            rk = Kind::VoidNum;
+                            rk = match *ek {
+                                Kind::Num | Kind::VoidNum => Kind::VoidNum,
+                                Kind::Str | Kind::IdxStr | Kind::NumStr => Kind::NumStr,
+                                Kind::Bool => Kind::PhiBool,
+                                _ => rk,
+                            };
                         }
                         lo.return_kinds.push((pc - 1, rk));
                     }
@@ -16305,12 +16791,14 @@ fn lower_fn_full(
                                 .idx_results
                                 .get(&v)
                                 .ok_or("D1 internal: ArrIdx without slots")?;
-                            if ek == Kind::VoidNum {
+                            if matches!(ek, Kind::Num | Kind::VoidNum) {
                                 let flag = lo.load_local_typed(fl, LTy::I64);
                                 let elem = lo.load_local_typed(el, LTy::F64);
                                 let idx = lo.transfer_slot(0)?;
                                 lo.store_transfer(idx, flag);
                                 elem
+                            } else if lo.probe_obj {
+                                lo.ret_dummy()
                             } else {
                                 lo.materialize_arridx(v, &f.name)?
                             }
@@ -16352,15 +16840,28 @@ fn lower_fn_full(
                                         .get(&v)
                                         .ok_or("D1 internal: ArrIdx without slots")?;
                                     let fl = lo.load_local_typed(fs, LTy::I64);
-                                    let el = if matches!(ek, Kind::Num | Kind::VoidNum) {
-                                        lo.load_local_typed(es, LTy::F64)
-                                    } else {
-                                        return Err(format!(
-                                            "D1 v0: PhiBool return of ArrIdx elem kind {ek:?} unsupported in {}",
-                                            f.name
-                                        ));
-                                    };
-                                    (fl, el)
+                                    match ek {
+                                        Kind::Num | Kind::VoidNum => {
+                                            let el = lo.load_local_typed(es, LTy::F64);
+                                            (fl, el)
+                                        }
+                                        Kind::Bool => {
+                                            // ArrIdx flag 0/1 (undefined /
+                                            // in-range) maps to PhiBool's
+                                            // 0/2 (undefined / boolean).
+                                            let two = lo.const_i(2);
+                                            let fl2 =
+                                                lo.fresh(op::MUL_I, LTy::I64, fl, two, 0, 0, 0);
+                                            let el = lo.load_local_typed(es, LTy::F64);
+                                            (fl2, el)
+                                        }
+                                        _ => {
+                                            return Err(format!(
+                                                "D1 v0: PhiBool return of ArrIdx elem kind {ek:?} unsupported in {}",
+                                                f.name
+                                            ));
+                                        }
+                                    }
                                 }
                                 Kind::VoidNum => {
                                     let (fl, el) = lo.voidnum_parts(v)?;
@@ -16373,6 +16874,31 @@ fn lower_fn_full(
                             let idx = lo.transfer_slot(0)?;
                             lo.store_transfer(idx, flag);
                             elem
+                        }
+                        // Checked-get Str/NumStr element returned as a
+                        // NumStr pair: flag 0/1 maps to 0/3 (undefined/str).
+                        Ok((v, Kind::ArrIdx)) if lo.own_ret_kind == Kind::NumStr => {
+                            let (fs, es, ek) = *lo
+                                .idx_results
+                                .get(&v)
+                                .ok_or("D1 internal: ArrIdx without slots")?;
+                            if !matches!(ek, Kind::Str | Kind::IdxStr | Kind::NumStr) {
+                                return Err(format!(
+                                    "D1 v0: Num|Str return of ArrIdx elem kind {ek:?} unsupported in {}",
+                                    f.name
+                                ));
+                            }
+                            let fl = lo.load_local_typed(fs, LTy::I64);
+                            let out_flag = if ek == Kind::NumStr {
+                                fl
+                            } else {
+                                let three = lo.const_i(3);
+                                lo.fresh(op::MUL_I, LTy::I64, fl, three, 0, 0, 0)
+                            };
+                            let bits = lo.load_local_typed(es, LTy::I64);
+                            let idx = lo.transfer_slot(0)?;
+                            lo.store_transfer(idx, out_flag);
+                            lo.bitcast(bits, LTy::F64)?
                         }
                         // Str|Bool union return.
                         Ok((v, k))
@@ -16410,6 +16936,24 @@ fn lower_fn_full(
                             let idx = lo.transfer_slot(0)?;
                             lo.store_transfer(idx, flag);
                             elem
+                        }
+                        // Str|Null union return.
+                        Ok((v, k))
+                            if lo.own_ret_kind == Kind::StrNull
+                                && matches!(
+                                    k,
+                                    Kind::Null | Kind::Str | Kind::IdxStr | Kind::StrNull
+                                ) =>
+                        {
+                            let (flag, ptr) = lo.strnull_pack_value(v, k)?;
+                            let idx = lo.transfer_slot(0)?;
+                            lo.store_transfer(idx, flag);
+                            let bits = lo.bitcast(ptr, LTy::I64)?;
+                            lo.bitcast(bits, LTy::F64)?
+                        }
+                        Ok((v, Kind::ArrIdx)) if lo.probe_obj => {
+                            let _ = v;
+                            lo.ret_dummy()
                         }
                         Ok((v, Kind::ArrIdx)) => lo.materialize_arridx(v, &f.name)?,
                         // Batch PD: Str/IdxStr returns flow into the Ptr
@@ -16563,11 +17107,19 @@ fn lower_fn_full(
                         }
                         Ok((
                             _v,
-                            Kind::PhiBool | Kind::StrBool | Kind::RegexStr | Kind::NullNum,
+                            Kind::PhiBool
+                            | Kind::StrBool
+                            | Kind::RegexStr
+                            | Kind::NullNum
+                            | Kind::StrNull,
                         )) if lo.probe_obj => lo.ret_dummy(),
                         Ok((
                             _v,
-                            k @ (Kind::PhiBool | Kind::StrBool | Kind::RegexStr | Kind::NullNum),
+                            k @ (Kind::PhiBool
+                            | Kind::StrBool
+                            | Kind::RegexStr
+                            | Kind::NullNum
+                            | Kind::StrNull),
                         )) => {
                             return Err(format!("D1 v0: {k:?} return unsupported in {}", f.name));
                         }
@@ -16837,9 +17389,9 @@ fn lower_fn_full(
                             .ok_or("D1 internal: ArrIdx without slots")?;
                         match ek {
                             Kind::Regex(idx) => {
+                                lo.guard_arridx_defined(recv, method, &f.name)?;
                                 let elem_p = lo.load_local_typed(elem_slot, LTy::Ptr);
-                                let guarded = lo.fresh(op::GUARD, LTy::Ptr, elem_p, 0, 0, 0, 3);
-                                (guarded, Kind::Regex(idx))
+                                (elem_p, Kind::Regex(idx))
                             }
                             // Probe pass: the array base may still be a Num
                             // placeholder, so the element kind is unknown.
@@ -16952,7 +17504,12 @@ fn lower_fn_full(
                 lo.blocks[lo.cur_block].term = LTerm::Return(Some(nan));
             } else if matches!(
                 lo.own_ret_kind,
-                Kind::NumStr | Kind::StrBool | Kind::RegexStr | Kind::NullNum | Kind::PhiBool
+                Kind::NumStr
+                    | Kind::StrBool
+                    | Kind::RegexStr
+                    | Kind::NullNum
+                    | Kind::StrNull
+                    | Kind::PhiBool
             ) {
                 let idx = lo.transfer_slot(0)?;
                 let z = lo.const_i(0);
@@ -20377,14 +20934,11 @@ console.log(s + 1);
             "let g = null;\ng = 5;\nconsole.log(g);\nconsole.log(typeof g);\nfunction reset() { g = null; }\nreset();\nconsole.log(g);\nconsole.log(g === null);\n",
             "5\nnumber\nnull\ntrue\n",
         );
-        // A family with no shared pair representation still Errs.
-        let err_of = |src: &str| -> String {
-            let out = anagama_syntax::parse_source(src);
-            let dynm = crate::lower_dyn(&out.module).unwrap();
-            lower_dyn_to_lir(&dynm).unwrap_err()
-        };
-        let e = err_of("let g = null;\ng = \"x\";\nconsole.log(g);\n");
-        assert!(e.contains("kind conflict"), "got: {e}");
+        // Str|Null globals now use the pair-backed StrNull union.
+        d1_string_backends(
+            "let g = null;\ng = \"x\";\nconsole.log(g);\nconsole.log(typeof g);\n",
+            "x\nstring\n",
+        );
     }
 
     #[test]
@@ -24265,7 +24819,10 @@ f();
                     ncaptures: 1,
                 },
                 crate::ByteInst::Pop,
-                crate::ByteInst::ConstNull,
+                crate::ByteInst::MakeClosure {
+                    func: 1,
+                    ncaptures: 0,
+                },
                 crate::ByteInst::MakeClosure {
                     func: 1,
                     ncaptures: 1,
@@ -24288,7 +24845,7 @@ f();
             module_path: None,
             locations: Vec::new(),
         };
-        // Str x Null has no shared capture kind and must Err explicitly.
+        // Str x Fn has no shared capture kind and must Err explicitly.
         let e = lower_dyn_to_lir(&m).unwrap_err();
         assert!(!e.is_empty(), "got an empty error message");
     }
@@ -25780,15 +26337,17 @@ rc(true); rc(false);
 "#,
             "1\n1\nfalse\n\"s\"\ns\ntrue\n",
         );
-        // Str x Bool captures now widen to the pair-backed StrBool
-        // union (covered in wave6); a family with no shared marker
-        // (Str x Null) still Errs explicitly.
+        // Str x Bool and Str x Null captures now widen to the
+        // pair-backed StrBool/StrNull unions; a family with no shared
+        // marker (Str x Fn) still Errs explicitly.
         let out = anagama_syntax::parse_source(
             "function mk(c) { const v = c ? \"s\" : null; const g = () => v; return g; }\nmk(true);\n",
         );
         let dynm = crate::lower_dyn(&out.module).unwrap();
-        let e = lower_dyn_to_lir(&dynm).unwrap_err();
-        assert!(!e.is_empty(), "mixed Str x Null must Err");
+        assert!(
+            lower_dyn_to_lir(&dynm).is_ok(),
+            "Str x Null capture must now lower"
+        );
     }
 
     #[test]
@@ -25895,5 +26454,79 @@ try { rows[5].join(","); } catch (e) { console.log(e.name); console.log(e.messag
 "#,
             "3,1\n1\n2\n-1\nTypeError\nCannot read properties of undefined (reading 'join')\n",
         );
+    }
+
+    #[test]
+    fn d1_residual_wave7_strnull_family_and_gaps() {
+        let err_of = |src: &str| -> String {
+            let out = anagama_syntax::parse_source(src);
+            let dynm = crate::lower_dyn(&out.module).unwrap();
+            match lower_dyn_to_lir(&dynm) {
+                Ok(_) => String::new(),
+                Err(e) => e,
+            }
+        };
+        // Wave 7: pair-backed Str|Null family across captures, params,
+        // returns, locals, globals, equality/Object.is, typeof, print,
+        // ToString and JSON. Node-verified.
+        d1_string_backends(
+            r#"function mk(v) { return () => { console.log(v); console.log(typeof v); console.log(v === null); console.log(Object.is(v, null)); console.log(String(v)); console.log(!v); }; }
+mk("s")(); mk(null)();
+function s(v){ console.log(v); console.log(typeof v); console.log(v === null); }
+s("x"); s(null);
+"#,
+            "s\nstring\nfalse\nfalse\ns\nfalse\nnull\nobject\ntrue\ntrue\nnull\ntrue\nx\nstring\nfalse\nnull\nobject\ntrue\n",
+        );
+        d1_string_backends(
+            r#"function r(c){ if (c) return null; return "y"; }
+console.log(r(true)); console.log(typeof r(true)); console.log(r(false)); console.log(typeof r(false));
+function f(c){ let v = c ? null : "z"; console.log(v); v = c ? "w" : null; console.log(v); console.log(JSON.stringify(v)); }
+f(true); f(false);
+function j(c){ const q = c ? "a" : null; console.log(JSON.stringify(q)); }
+j(true); j(false);
+"#,
+            "null\nobject\ny\nstring\nnull\nw\n\"w\"\nz\nnull\nnull\n\"a\"\nnull\n",
+        );
+        d1_string_backends(
+            r#"let g = null; g = "x"; console.log(g); console.log(typeof g);
+let h = "s"; h = null; console.log(h); console.log(typeof h);
+function reset(){ g = null; h = "t"; }
+reset(); console.log(g); console.log(h);
+function cap(c){ const v = c ? "a" : null; const fn = () => { console.log(v); console.log(typeof v); }; fn(); }
+cap(true); cap(false);
+"#,
+            "x\nstring\nnull\nobject\nnull\nt\na\nstring\nnull\nobject\n",
+        );
+        // Checked-get return edges: Num/Bool/Str elements cross the
+        // return boundary with their undefined (OOB) arm intact.
+        d1_string_backends(
+            r#"function ni(i){ const a=[1,2]; return a[i]; }
+console.log(ni(0)); console.log(ni(5)); console.log(typeof ni(5));
+function si(i){ const a=["x","y"]; return a[i]; }
+console.log(si(0)); console.log(typeof si(0)); console.log(si(5)); console.log(typeof si(5));
+function bi(i){ const a=[true,false]; return a[i]; }
+console.log(bi(0)); console.log(typeof bi(0)); console.log(bi(5)); console.log(typeof bi(5));
+"#,
+            "1\nundefined\nundefined\nx\nstring\nundefined\nundefined\ntrue\nboolean\nundefined\nundefined\n",
+        );
+        // Checked-get method edge: an OOB regex element method call
+        // throws catchable TypeError instead of trapping.
+        d1_string_backends(
+            r#"const rx=[/a/, /b/];
+function t(i){ return rx[i].test("a"); }
+console.log(t(0)); console.log(t(1));
+try { t(5); } catch (e) { console.log(e.name); console.log(e.message); }
+"#,
+            "true\nfalse\nTypeError\nCannot read properties of undefined (reading 'test')\n",
+        );
+        // A family with no shared pair marker still Errs explicitly.
+        let e = err_of(
+            "function f(c) { const v = c ? \"s\" : null; const g = () => v; return g; }\nf(true);\n",
+        );
+        assert!(e.is_empty(), "Str|Null capture must now lower: {e}");
+        let e = err_of(
+            "function f(c) { const fn = () => 1; const v = c ? \"s\" : fn; console.log(v); }\nf(true);\n",
+        );
+        assert!(!e.is_empty(), "Str|Fn union must stay an explicit Err");
     }
 }

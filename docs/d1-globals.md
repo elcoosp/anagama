@@ -19,7 +19,7 @@ the explicit Errs that remain.
   use F64 slots; Str/Obj/Arr/Regex globals use Ptr slots.
 - Pair-backed unions use hidden host slots `N + 2i` (flag) and
   `N + 2i + 1` (element): ArrIdx/PhiBool, ObjNull, NumStr, VoidNum,
-  StrBool, RegexStr, NullNum.
+  StrBool, RegexStr, NullNum, StrNull.
   Any mix of Void, Num and VoidNum stores synthesizes the VoidNum
   marker (an uninitialized global later assigned a number is a
   Void|Num union), and Num<->Str stores synthesize NumStr regardless
@@ -30,7 +30,8 @@ the explicit Errs that remain.
 ## Remaining explicit Errs
 
 - Global kind conflicts between unrelated concrete kinds (e.g. Bool
-  vs Obj) Err.
+  vs Obj) Err, as do parameter/capture unions spanning multiple pair
+  families with no shared marker (e.g. Num + Str + Null) and Str|Fn.
 - Top-level function declarations that are used as values, and any
   closure capture of a global (`LoadGlobalCapture`), need closure
   cells: D1 keeps them as unsupported-bytecode Errs.
