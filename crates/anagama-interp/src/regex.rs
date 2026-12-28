@@ -1168,6 +1168,14 @@ pub struct JsRegex {
     names: Vec<Option<String>>,
 }
 
+impl JsRegex {
+    /// Number of capturing groups in the pattern (excluding the full
+    /// match at index 0).
+    pub fn capture_count(&self) -> usize {
+        self.names.len().saturating_sub(1)
+    }
+}
+
 /// Everything needed to rebuild the backtracking program for a fast-path
 /// `u`/`v` pattern. Used when a subject contains a lone surrogate, which
 /// the `regex` crate cannot represent collision-free.

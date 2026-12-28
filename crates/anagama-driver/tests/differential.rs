@@ -4501,3 +4501,109 @@ try { rows[5].join(","); } catch (e) { console.log(e.name); console.log(e.messag
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn d1_regexp_parity_match_node() {
+    // D1 RegExp parity: exec capture splicing and non-participating
+    // undefined, no-match null semantics for exec and global match,
+    // function replacers, lastIndex/new RegExp, regex values across
+    // globals/objects/arrays, and dynamic pattern/flags coercions.
+    // D1 must agree with D0 and Node.
+    let bin = env!("CARGO_BIN_EXE_anagama");
+    let dir = std::env::temp_dir().join(format!("anagama-d1-regexp-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sources = [
+        r#"function a() {
+  const m = /(a)(x)?/.exec("ab");
+  console.log(m.length);
+  console.log(m[0]);
+  console.log(m[1]);
+  console.log(m[2]);
+  console.log(m[2] === undefined);
+  console.log(typeof m[2]);
+  console.log(m.index);
+  console.log(m.input);
+}
+function b() {
+  console.log(/q/.exec("ab") === null);
+  console.log(/q/.exec("ab") ? "t" : "f");
+  console.log("ab".match(/q/g) === null);
+  console.log("ab".match(/q/g) ? "t" : "f");
+}
+function c() {
+  console.log("a1b2".match(/\d/g).join(","));
+  console.log("ab".match(/(a)b/)[1]);
+}
+a(); b(); c();
+"#,
+        r#"function f1() {
+  console.log("a1b2".replace(/\d/g, (m) => "[" + m + "]"));
+  console.log("a1b".replace(/(x)?(\d)/, (m, a, b) => ((a === undefined) ? "u" : a) + ":" + b));
+}
+function f2() {
+  console.log("abcdef".replace(/(b)(c)/, (m, p1, p2, off, str) => m + ":" + p1 + ":" + p2 + ":" + String(off) + ":" + str));
+  console.log("abc".replace(/b/, () => 42));
+}
+let total = 0;
+function add(m) { total = total + 1; return "*"; }
+function f3() {
+  console.log("ab".replace(/[ab]/g, add));
+  console.log(total);
+  console.log("a1b2".replaceAll(/\d/g, (m) => "-" + m));
+}
+f1(); f2(); f3();
+"#,
+        r#"const r = new RegExp("a+", "gi");
+console.log(r.flags);
+console.log(r.global);
+console.log(r.test("AAA"));
+r.lastIndex = 0;
+console.log("aAa".match(r).join(","));
+const p = "b";
+console.log(new RegExp(p).source);
+console.log(new RegExp(12).source);
+console.log(new RegExp(true).source);
+const o = {r: /(c)/};
+console.log(o.r.exec("abc")[1]);
+let g = /d/g;
+console.log(g.test("dd"));
+console.log(g.lastIndex);
+const arr = [/e/, /f/i];
+console.log(arr[1].flags);
+"#,
+    ];
+    let run_tier = |file: &std::path::Path, tier: &str| {
+        let out = Command::new(bin)
+            .args(["run", file.to_str().unwrap(), "--tier", tier])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "--tier {tier} {}: {}",
+            file.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    for (i, src) in sources.iter().enumerate() {
+        let file = dir.join(format!("regexp_{i}.js"));
+        std::fs::write(&file, src).unwrap();
+        let d1 = run_tier(&file, "d1");
+        let d0 = run_tier(&file, "d0");
+        assert_eq!(d1, d0, "regexp case {i}: d1 vs d0");
+        if let Some(node) = node_path() {
+            let out = Command::new(node).arg(&file).output().unwrap();
+            assert!(
+                out.status.success(),
+                "node regexp case {i}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                d1,
+                String::from_utf8_lossy(&out.stdout),
+                "regexp case {i}: d1 vs node"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

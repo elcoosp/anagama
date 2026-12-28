@@ -3391,12 +3391,22 @@ impl<'m> RefVm<'m> {
                         let elems: Vec<i64> = match m {
                             None => Vec::new(),
                             Some(m) => {
-                                let full = m.groups.first().cloned().flatten().unwrap_or_default();
-                                vec![
-                                    self.alloc(HeapObj::Str(full)),
-                                    self.alloc(HeapObj::Str(m.index.to_string())),
-                                    self.alloc(HeapObj::Str(subject.clone())),
-                                ]
+                                // Layout: [full, captures..., index, input].
+                                // A non-participating capture is the
+                                // undefined sentinel; index/input are
+                                // hidden trailing metadata (the lowering
+                                // subtracts 2 from exposed lengths).
+                                let mut v = Vec::new();
+                                for g in &m.groups {
+                                    let id = match g {
+                                        Some(s) => self.alloc(HeapObj::Str(s.clone())),
+                                        None => UNDEF_STR,
+                                    };
+                                    v.push(id);
+                                }
+                                v.push(self.alloc(HeapObj::Str(m.index.to_string())));
+                                v.push(self.alloc(HeapObj::Str(subject.clone())));
+                                v
                             }
                         };
                         let mut v = vec![elems.len() as i64];
@@ -3405,11 +3415,22 @@ impl<'m> RefVm<'m> {
                     }
                     2 => {
                         let all = rx::host_match(&pat, &flags, &subject)?;
-                        let mut v = vec![all.len() as i64];
-                        for s in all {
-                            v.push(self.alloc(HeapObj::Str(s)));
+                        // Match arrays share the exec layout
+                        // [matches..., index, input] with trailing hidden
+                        // metadata so D1 consumers can treat every regex
+                        // array uniformly. An empty result stays the empty
+                        // no-match carrier (JS match returns null).
+                        if all.is_empty() {
+                            self.alloc(HeapObj::Arr(vec![0]))
+                        } else {
+                            let mut v = vec![(all.len() + 2) as i64];
+                            for s in all {
+                                v.push(self.alloc(HeapObj::Str(s)));
+                            }
+                            v.push(self.alloc(HeapObj::Str("0".to_string())));
+                            v.push(self.alloc(HeapObj::Str(subject.clone())));
+                            self.alloc(HeapObj::Arr(v))
                         }
-                        self.alloc(HeapObj::Arr(v))
                     }
                     3 => fbits(rx::host_search(&pat, &flags, &subject)? as f64),
                     4 => {
