@@ -2519,6 +2519,230 @@ const x = new Error('m', { cause: 5 });
 console.log(x.cause, Object.getOwnPropertyDescriptor(x, 'cause').enumerable);
 "#,
     ),
+    (
+        "d0-edge-fromasync-sync-order",
+        r#"const log = [];
+const p = Array.fromAsync([1, Promise.resolve(2), 3], x => { log.push('m' + x); return x * 2; });
+log.push('sync');
+Promise.resolve().then(() => log.push('t1')).then(() => log.push('t2')).then(() => log.push('t3'));
+p.then(a => { log.push('done:' + a.join(',')); console.log(log.join('|')); });
+"#,
+    ),
+    (
+        "d0-edge-fromasync-asynciter-order",
+        r#"const log = [];
+const src = { [Symbol.asyncIterator]() { let i = 0; return { next() { log.push('n' + (++i)); return Promise.resolve(i <= 2 ? { value: i, done: false } : { done: true }); } }; } };
+const q = Array.fromAsync(src, x => { log.push('m' + x); return x; });
+log.push('sync');
+Promise.resolve().then(() => log.push('t1')).then(() => log.push('t2'));
+q.then(a => { log.push('done:' + a.join(',')); console.log(log.join('|')); });
+"#,
+    ),
+    (
+        "d0-edge-json-reviver-source-raw",
+        r#"const rows = [];
+JSON.parse(' {"a":1e2,"b":0.10,"c":"x\\n","d":true,"e":null,"f":[1E+2,-0,1.0,{}]} ', function (k, v, ctx) {
+  rows.push([k, typeof v, ctx && ctx.source, ctx && Object.keys(ctx).join(',')].join(':'));
+  return v;
+});
+console.log(rows.join('|'));
+let root;
+JSON.parse('1e400', function (k, v, ctx) { root = [k, v, ctx.source, Object.getPrototypeOf(ctx) === Object.prototype || Object.getPrototypeOf(ctx) === null]; return v; });
+console.log(root[0], root[1], root[2], root[3]);
+const c = [];
+JSON.parse('[true,null,"q"]', function (k, v, ctx) { c.push(k + '=' + ctx.source); return v; });
+console.log(c.join(','));
+"#,
+    ),
+    (
+        "d0-edge-esm-strict-harness",
+        r#"const o = Object.freeze({ x: 1 });
+try { o.x = 2; console.log('no'); } catch (e) { console.log(e.name); }
+function thisVal() { return this; }
+console.log(thisVal() === undefined);
+try { undeclaredWrite = 1; console.log('no'); } catch (e) { console.log(e.name); }
+const a = Object.seal([1]);
+try { a.push(2); } catch (e) { console.log('arr', e.name); }
+console.log(typeof this);
+"#,
+    ),
+    (
+        "d0-edge-iterator-helper-edges",
+        r#"const src = { [Symbol.iterator]() { let i = 0; return { next() { return { value: i++, done: false }; }, return() { console.log('closed'); return { done: true }; } }; } };
+console.log(Iterator.from(src).take(0).toArray().length);
+let closed = 0;
+const s2 = { [Symbol.iterator]() { let i = 0; return { next() { return { value: i++, done: false }; }, return() { closed++; return { done: true }; } }; } };
+try { Iterator.from(s2).map(x => { if (x === 2) throw new Error('boom'); return x; }).toArray(); } catch (e) { console.log(e.message, closed); }
+try { Iterator.from([]).reduce((a, b) => a + b); } catch (e) { console.log('emptyred', e.name); }
+console.log(Iterator.from([1,2,3,4]).take(3).toArray().join(','));
+console.log(Iterator.from('ab').toArray().join('|'));
+console.log([1,2,3].values().find(x => x > 1), [1,2,3].values().some(x => x === 2), [1,2,3].values().every(x => x > 0));
+console.log(typeof Iterator.from([].values()).return, typeof Iterator.from([].values())[Symbol.iterator]);
+"#,
+    ),
+    (
+        "d0-edge-set-map-corners",
+        r#"const m = new Map([[1, 'a'], [2, 'b']]);
+const seen = [];
+for (const [v, k] of m) { seen.push(k + ':' + v); if (k === 2) m.delete(1); }
+console.log(seen.join(','), m.size, m.get(1));
+const s = new Set([3,1,2]);
+console.log([...s].join(','), s.has(2), s.delete(2), s.size);
+console.log(new Set([1,2,3]).union(new Set([3,4])).size, [...new Set([1,2,3]).intersection(new Set([2,3,4]))].join(','));
+console.log([...new Set([1,2,3]).difference(new Set([2]))].join(','), [...new Set([1,2]).symmetricDifference(new Set([2,3]))].join(','));
+console.log(new Set([1,2]).isSubsetOf(new Set([1,2,3])), new Set([1,2]).isSupersetOf(new Set([1])), new Set([1]).isDisjointFrom(new Set([2])));
+try { new Set([1]).union({ size: 1, has() { return true; }, keys() { return [][Symbol.iterator](); } }); } catch (e) { console.log('sl', e.name); }
+const s2 = new Set(); s2.add(NaN); s2.add(NaN); s2.add(-0); console.log(s2.size, s2.has(0), s2.has(NaN));
+const g = Object.groupBy([1,2,3,4], x => x % 2 ? 'odd' : 'even');
+console.log(Object.keys(g).join(','), g.odd.join(','), g.even.join(','), Object.getPrototypeOf(g) === null);
+"#,
+    ),
+    (
+        "d0-edge-date-corners",
+        r#"console.log(new Date('2024-02-29T23:59:59.123Z').toISOString());
+console.log(Date.parse('2024-02-29T23:59:59.123+02:00'));
+console.log(new Date(Date.UTC(99, 0, 1)).toISOString(), Date.UTC(99, 0, 1) === new Date(Date.UTC(99, 0, 1)).getTime());
+console.log(new Date(0).toJSON(), new Date(NaN).toJSON());
+console.log(new Date(2024, 0, 31).getMonth(), new Date(2024, 1, 29).getUTCDate());
+const d = new Date(0); d.setUTCFullYear(-1); console.log(d.toISOString());
+const d2 = new Date(0); d2.setUTCMonth(12); console.log(d2.getUTCFullYear(), d2.getUTCMonth());
+console.log(new Date('2024-01-01').getTime() === Date.UTC(2024,0,1));
+console.log(new Date(8.64e15).toISOString().length > 0, new Date(8.64e15 + 1).getTime());
+console.log(new Date(0).toISOString(), new Date(0).getTime() + 1);
+"#,
+    ),
+    (
+        "d0-edge-error-corners",
+        r#"const e = new Error('m', { cause: 42 });
+console.log(e.cause, 'cause' in e, Object.keys(e).length, Object.getOwnPropertyDescriptor(e, 'cause').enumerable);
+const e2 = new Error('m', { cause: undefined });
+console.log('cause' in e2, Object.getOwnPropertyDescriptor(e2, 'cause') === undefined);
+const a = new AggregateError([new Error('a'), 2], 'agg', { cause: 'c' });
+console.log(a.name, a.message, a.cause, a.errors.length, Error.isError(a), Array.from(a.errors).length);
+console.log(Object.prototype.toString.call(a), String(a));
+const a2 = AggregateError([1], 'no-new');
+console.log(a2 instanceof AggregateError);
+console.log(Error.isError(new AggregateError([])), Error.isError(Error.prototype), Error.isError(new TypeError('t')));
+class My extends Error {}
+console.log(Error.isError(new My('x')), new My('x') instanceof Error, new My('x').name);
+console.log(new Error('x').stack.split('\n')[0].startsWith('Error: x'));
+const te = new TypeError('t'); console.log(te.name, te.message, te instanceof TypeError, te instanceof Error);
+"#,
+    ),
+    (
+        "d0-edge-typedarray-corners",
+        r#"const u = new Uint8Array([3,1,2]);
+console.log(u.map(x => x * 2) instanceof Uint8Array, u.map(x => x * 2).join(','));
+console.log(u.sort().join(','), new Float64Array([10,2,1]).sort().join(','));
+console.log(u.toSorted().join(','), u.with(1, 9).join(','), u.toReversed().join(','));
+console.log(new Uint8Array([1,2,3]).toBase64({ alphabet: 'base64url' }), new Uint8Array([251,255]).toBase64({ alphabet: 'base64url' }));
+console.log(Uint8Array.fromBase64('AQID', { alphabet: 'base64' }).join(','));
+try { Uint8Array.fromBase64('A', { lastChunkHandling: 'strict' }); } catch (e) { console.log('strict', e.name); }
+const f = new Float16Array([1.5, 65504, 1e5, -0]);
+console.log(f.length, f[0], f[1], f[2], Object.is(f[3], -0), Float16Array.BYTES_PER_ELEMENT);
+console.log(new Uint8Array(new ArrayBuffer(8), 2, 3).length, new Uint8Array(new ArrayBuffer(8), 2, 3).byteOffset);
+console.log(Uint8Array.of(1,2,3).subarray(1).join(','), Uint8Array.from([4,5]).join(','));
+console.log(new Uint8Array([1,2,3]).includes(2), new Uint8Array([1,2,3]).indexOf(3), new Uint8Array([1,2,3]).find(x => x > 1));
+console.log(new Uint8Array([1,2,3]).reverse().join(','), new Uint8Array([1,2,3]).fill(7,1).join(','));
+"#,
+    ),
+    (
+        "d0-edge-proxy-corners",
+        r#"const target = { a: 1, b: 2 };
+const p = new Proxy(target, {
+  ownKeys(t) { return ['a', 'b', 'c']; },
+  getOwnPropertyDescriptor(t, k) { return { value: 9, writable: true, enumerable: true, configurable: true }; },
+  isExtensible() { return true; },
+  getPrototypeOf(t) { return Array.prototype; },
+  setPrototypeOf(t, proto) { return true; },
+});
+try { console.log(Object.keys(p).join(','), p.c); } catch (e) { console.log('inv', e.name); }
+const q = new Proxy({}, { get(t, k) { return k === 'x' ? 7 : undefined; }, has(t, k) { return k === 'y'; }, set(t, k, v) { t[k] = v * 2; return true; } });
+q.x = 4; console.log(q.x, q.z, 'y' in q, 'z' in q);
+const arr = new Proxy([1,2], { get(t, k, r) { if (k === '0') return 9; return Reflect.get(t, k, r); } });
+console.log(arr[0], arr.length, [...arr].join(','));
+function F(a, b) { this.sum = a + b; }
+F.prototype.hi = function() { return this.sum; };
+const PF = new Proxy(F, { construct(t, args, nt) { return { sum: args[0] * args[1] }; }, apply(t, th, args) { return args[0] - args[1]; } });
+console.log(new PF(3, 4).sum, PF(9, 4));
+console.log(PF.prototype === F.prototype);
+try { Object.defineProperty(new Proxy({}, { defineProperty() { return false; } }), 'x', { value: 1 }); console.log('no throw'); } catch (e) { console.log('def', e.name); }
+"#,
+    ),
+    (
+        "d0-edge-class-private-static",
+        r#"class A {
+  #x = 1;
+  static #s = 10;
+  static #sm() { return 'sm'; }
+  #pm() { return this.#x + 1; }
+  static has(o) { return #x in o; }
+  static getS() { return A.#s; }
+  static callSm() { return A.#sm(); }
+  static { this.block = this.getS() + 5; }
+  m() { return this.#pm(); }
+}
+const a = new A();
+console.log(a.m(), A.has(a), A.has({}), A.block, A.callSm());
+class B extends A { #y = 2; get() { return super.m() + this.#y; } m() { return super.m() * 10; } }
+console.log(new B().get(), new B().m());
+class Base { static who() { return this.name; } get v() { return 1; } set v(x) { this._v = x; } }
+class Derived extends Base { get v() { return super.v + 10; } set v(x) { super.v = x + 5; } }
+const d = new Derived(); d.v = 2; console.log(d.v, d._v, Derived.who());
+class C { static x = 1; static y = C.x + 1; }
+console.log(C.x, C.y);
+const E = class Named {}; console.log(E.name, new E().constructor.name);
+const anon = class {}; console.log(anon.name);
+class X { static #p = 3; static getP() { return this.#p; } }
+class D extends X { }
+console.log(X.getP());
+class Y extends null { constructor() { return {}; } }
+console.log(new Y() instanceof Y);
+class Z { static get x() { return 5; } static set x(v) { this._x = v; } }
+Z.x = 7; console.log(Z.x, Z._x);
+"#,
+    ),
+    (
+        "d0-edge-async-generator-edges",
+        r#"const log = [];
+async function* ag() {
+  log.push('start');
+  try { yield 1; yield 2; } finally { log.push('fin'); }
+  return 3;
+}
+(async () => {
+  const it = ag();
+  console.log('call');
+  console.log(JSON.stringify(await it.next()));
+  console.log(JSON.stringify(await it.next()));
+  console.log(JSON.stringify(await it.return(9)));
+  console.log(log.join('|'));
+})();
+async function* inner() { yield 'a'; return 'r'; }
+async function* outer() { const r = yield* inner(); yield r; }
+(async () => { const out = []; for await (const v of outer()) out.push(v); console.log('yieldstar', out.join(',')); })();
+async function f() { console.log('f1'); await 0; console.log('f2'); }
+f();
+Promise.resolve().then(() => console.log('p1')).then(() => console.log('p2')).then(() => console.log('p3')).then(() => console.log('p4'));
+function* g() { try { yield 1; } catch (e) { yield 'caught:' + e; } finally { yield 'finally'; } }
+const gi = g(); console.log(gi.next().value, gi.throw('E').value, gi.next().value, gi.next().done);
+"#,
+    ),
+    (
+        "d0-edge-regexp-corners",
+        r#"console.log(/(?<=a)b/.test('ab'), /(?<=a)b/.test('cb'));
+console.log(/(a)\1/.test('aa'), /(\w+)\s\1/.exec('hi hi')[0]);
+const r = /a/y; r.lastIndex = 1; console.log(r.exec('baa')[0], r.lastIndex);
+const d = /(?<x>b)(c)/d.exec('abc'); console.log(JSON.stringify(d.indices), JSON.stringify(d.indices.groups));
+console.log('a1b2'.replace(/(\d)/g, (m, p1, off, s) => `[${m},${p1},${off}]`));
+console.log('a,b,c'.split(/,/, 2).join('|'), /x/.exec('abc'));
+const g = /a/g; console.log('aaa'.replace(g, 'b'), g.lastIndex);
+console.log(/\p{Script=Greek}/u.test('α'), /\p{Emoji}/u.test('😀'));
+console.log(RegExp.prototype.flags, /a/gimsuy.flags);
+console.log('foo'.match(/(o)/g).join(','), 'foo'.search(/o/));
+const sticky = /a/y; sticky.lastIndex = 0; console.log(sticky.test('a'), sticky.lastIndex, sticky.test('a'));
+"#,
+    ),
 ];
 
 const D0_CASES: &[(&str, &str)] = &[
@@ -8691,7 +8915,10 @@ fn d0_builtin_cases_vs_node() {
     std::fs::create_dir_all(&dir).unwrap();
     let mut failures: Vec<String> = Vec::new();
     for (name, src) in D0_BUILTIN_CASES {
-        let outcome = anagama_syntax::parse_source_keep_await(src);
+        let outcome = anagama_syntax::parse_source_with_path_keep_await(
+            src,
+            std::path::Path::new(&format!("{name}.cjs")),
+        );
         let hard: Vec<_> = outcome
             .errors
             .iter()
@@ -8748,7 +8975,10 @@ fn d0_builtin_host_cases_vs_node() {
     std::fs::create_dir_all(&dir).unwrap();
     let mut failures: Vec<String> = Vec::new();
     for (name, src) in D0_HOST_CASES {
-        let outcome = anagama_syntax::parse_source_keep_await(src);
+        let outcome = anagama_syntax::parse_source_with_path_keep_await(
+            src,
+            std::path::Path::new(&format!("{name}.cjs")),
+        );
         let hard: Vec<_> = outcome
             .errors
             .iter()
@@ -9703,6 +9933,36 @@ console.log(d, a);
                 ),
             ],
         ),
+        (
+            "cjs-cache-export-alias",
+            "main.cjs",
+            &[
+                (
+                    "main.cjs",
+                    r#"const a = require('./a.cjs');
+const b = require('./a.cjs');
+console.log(a === b, a.count);
+a.inc();
+console.log(require('./a.cjs').count, b.count);
+const e = require('./esm.mjs');
+console.log(Object.keys(e).sort().join(','), e.default, e.x, e.y);
+"#,
+                ),
+                (
+                    "a.cjs",
+                    r#"exports.count = 0;
+exports.inc = function () { exports.count++; };
+"#,
+                ),
+                (
+                    "esm.mjs",
+                    r#"export default 7;
+export let x = 1;
+export { x as y };
+"#,
+                ),
+            ],
+        ),
     ];
     let dir = std::env::temp_dir().join(format!("anagama-d0-mod-{}", std::process::id()));
     for (name, entry, files) in cases {
@@ -9890,7 +10150,10 @@ fn d0_runtime_edges_vs_node() {
     let dir = std::env::temp_dir().join(format!("anagama-d0edge-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     for (name, src) in D0_RUNTIME_EDGE_CASES {
-        let outcome = anagama_syntax::parse_source_keep_await(src);
+        let outcome = anagama_syntax::parse_source_with_path_keep_await(
+            src,
+            std::path::Path::new(&format!("{name}.mjs")),
+        );
         let hard: Vec<_> = outcome
             .errors
             .iter()
@@ -9931,7 +10194,10 @@ fn d0_subset_vs_node() {
     for (name, src) in D0_CASES {
         // D0 uses native async frames: keep `await` nodes instead of the
         // promise-chain desugar.
-        let outcome = anagama_syntax::parse_source_keep_await(src);
+        let outcome = anagama_syntax::parse_source_with_path_keep_await(
+            src,
+            std::path::Path::new(&format!("{name}.mjs")),
+        );
         let hard: Vec<_> = outcome
             .errors
             .iter()
@@ -9968,7 +10234,10 @@ fn d0_typed_signature_edges_vs_node() {
     let dir = std::env::temp_dir().join(format!("anagama-d0sig-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     for (name, src) in D0_TYPED_SIG_CASES {
-        let outcome = anagama_syntax::parse_source_keep_await(src);
+        let outcome = anagama_syntax::parse_source_with_path_keep_await(
+            src,
+            std::path::Path::new(&format!("{name}.mjs")),
+        );
         let hard: Vec<_> = outcome
             .errors
             .iter()

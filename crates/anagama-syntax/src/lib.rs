@@ -7896,9 +7896,17 @@ fn convert_class_inner(
                         Box::new(Expr::Ident("Object".to_string())),
                         "create".to_string(),
                     )),
-                    vec![Expr::Member(
-                        Box::new(Expr::Ident(sup.clone())),
-                        "prototype".to_string(),
+                    vec![Expr::Ternary(
+                        Box::new(Expr::BinOp(
+                            BinOpKind::Eq,
+                            Box::new(Expr::Ident(sup.clone())),
+                            Box::new(Expr::Ident("null".to_string())),
+                        )),
+                        Box::new(Expr::Ident("null".to_string())),
+                        Box::new(Expr::Member(
+                            Box::new(Expr::Ident(sup.clone())),
+                            "prototype".to_string(),
+                        )),
                     )],
                 ),
             },
@@ -7918,7 +7926,7 @@ fn convert_class_inner(
         ));
         // The constructor's [[Prototype]] is the superclass constructor
         // (static inheritance / new.target chain).
-        body.push(synth_stmt(
+        let set_proto_stmt = synth_stmt(
             ctx,
             StmtKind::ExprStmt(Expr::Call(
                 Box::new(Expr::Member(
@@ -7927,6 +7935,18 @@ fn convert_class_inner(
                 )),
                 vec![Expr::Ident(inner.clone()), Expr::Ident(sup.clone())],
             )),
+        );
+        body.push(synth_stmt(
+            ctx,
+            StmtKind::If {
+                cond: Expr::BinOp(
+                    BinOpKind::Ne,
+                    Box::new(Expr::Ident(sup.clone())),
+                    Box::new(Expr::Ident("null".to_string())),
+                ),
+                then: vec![set_proto_stmt],
+                els: Vec::new(),
+            },
         ));
         // Inherit static members by descriptor, not by enumerable
         // for-in (Batch PAH53): class static accessors/methods are
@@ -7940,7 +7960,7 @@ fn convert_class_inner(
         ] {
             let seq = ctx.id();
             let list = ctx.declare(&format!("__anagama_static_{list_fn}_{seq}"));
-            body.push(synth_stmt(
+            let list_stmt = synth_stmt(
                 ctx,
                 StmtKind::VarDecl {
                     name: list.clone(),
@@ -7953,6 +7973,18 @@ fn convert_class_inner(
                         vec![Expr::Ident(sup.clone())],
                     ),
                     is_var: false,
+                },
+            );
+            body.push(synth_stmt(
+                ctx,
+                StmtKind::If {
+                    cond: Expr::BinOp(
+                        BinOpKind::Ne,
+                        Box::new(Expr::Ident(sup.clone())),
+                        Box::new(Expr::Ident("null".to_string())),
+                    ),
+                    then: vec![list_stmt],
+                    els: Vec::new(),
                 },
             ));
             let i = ctx.declare(&format!("__anagama_static_i_{seq}"));
@@ -8067,7 +8099,18 @@ fn convert_class_inner(
                     body: vec![key_decl, guarded],
                 },
             );
-            body.push(for_stmt);
+            body.push(synth_stmt(
+                ctx,
+                StmtKind::If {
+                    cond: Expr::BinOp(
+                        BinOpKind::Ne,
+                        Box::new(Expr::Ident(sup.clone())),
+                        Box::new(Expr::Ident("null".to_string())),
+                    ),
+                    then: vec![for_stmt],
+                    els: Vec::new(),
+                },
+            ));
         }
     }
     for m in &methods {

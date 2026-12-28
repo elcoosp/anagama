@@ -5233,11 +5233,57 @@ pub fn to_int32_js(v: &Value) -> i32 {
 const MAX_JSON_DEPTH: usize = 512;
 
 pub fn parse_json(s: &str) -> Result<Json, String> {
+    parse_json_impl(s, false).map(|(v, _)| v)
+}
+
+/// Raw source text of each primitive token, in parse-tree shape. Used by
+/// the ES2026 JSON.parse reviver context `source` property.
+#[derive(Debug, Clone, Default)]
+pub enum JsonSrc {
+    Raw(String),
+    Arr(Vec<JsonSrc>),
+    Obj(Vec<(String, JsonSrc)>),
+    #[default]
+    None,
+}
+
+impl JsonSrc {
+    pub fn get(&self, key: &str) -> &JsonSrc {
+        match self {
+            JsonSrc::Obj(entries) => entries
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v)
+                .unwrap_or(&JsonSrc::None),
+            _ => &JsonSrc::None,
+        }
+    }
+    pub fn at(&self, index: usize) -> &JsonSrc {
+        match self {
+            JsonSrc::Arr(items) => items.get(index).unwrap_or(&JsonSrc::None),
+            _ => &JsonSrc::None,
+        }
+    }
+    pub fn raw(&self) -> Option<&str> {
+        match self {
+            JsonSrc::Raw(s) => Some(s),
+            _ => None,
+        }
+    }
+}
+
+/// Parse JSON while also recording each primitive token's raw source text.
+pub fn parse_json_with_source(s: &str) -> Result<(Json, JsonSrc), String> {
+    parse_json_impl(s, true)
+}
+
+fn parse_json_impl(s: &str, with_source: bool) -> Result<(Json, JsonSrc), String> {
     let decoded = js_json_text(s);
     let mut p = JsonParser {
         b: decoded.as_bytes(),
         i: 0,
         depth: 0,
+        source: with_source,
     };
     let v = p.value()?;
     p.ws();
@@ -5298,6 +5344,7 @@ struct JsonParser<'a> {
     b: &'a [u8],
     i: usize,
     depth: usize,
+    source: bool,
 }
 
 impl JsonParser<'_> {
@@ -5313,7 +5360,7 @@ impl JsonParser<'_> {
             .copied()
             .ok_or_else(|| "unexpected end of JSON".to_string())
     }
-    fn value(&mut self) -> Result<Json, String> {
+    fn value(&mut self) -> Result<(Json, JsonSrc), String> {
         match self.peek()? {
             b'{' => {
                 if self.depth >= MAX_JSON_DEPTH {
@@ -5322,13 +5369,19 @@ impl JsonParser<'_> {
                 self.depth += 1;
                 self.i += 1;
                 let mut m = JsonObj::new();
+                let mut src_entries: Vec<(String, JsonSrc)> = Vec::new();
                 if self.peek()? == b'}' {
                     self.i += 1;
                     self.depth -= 1;
-                    return Ok(Json::Obj(m));
+                    let src = if self.source {
+                        JsonSrc::Obj(src_entries)
+                    } else {
+                        JsonSrc::None
+                    };
+                    return Ok((Json::Obj(m), src));
                 }
                 loop {
-                    let k = match self.value()? {
+                    let k = match self.value()?.0 {
                         Json::Str(s) => s,
                         _ => return Err("JSON object key must be string".into()),
                     };
@@ -5336,8 +5389,20 @@ impl JsonParser<'_> {
                         return Err("expected : in JSON object".into());
                     }
                     self.i += 1;
-                    let v = self.value()?;
-                    m.insert(k, v);
+                    let (v, vsrc) = self.value()?;
+                    let existing = m
+                        .keys()
+                        .enumerate()
+                        .find(|(_, ek)| **ek == k)
+                        .map(|(i, _)| i);
+                    m.insert(k.clone(), v);
+                    if self.source {
+                        if let Some(i) = existing {
+                            src_entries[i].1 = vsrc;
+                        } else {
+                            src_entries.push((k, vsrc));
+                        }
+                    }
                     match self.peek()? {
                         b',' => self.i += 1,
                         b'}' => {
@@ -5348,7 +5413,12 @@ impl JsonParser<'_> {
                     }
                 }
                 self.depth -= 1;
-                Ok(Json::Obj(m))
+                let src = if self.source {
+                    JsonSrc::Obj(src_entries)
+                } else {
+                    JsonSrc::None
+                };
+                Ok((Json::Obj(m), src))
             }
             b'[' => {
                 if self.depth >= MAX_JSON_DEPTH {
@@ -5357,13 +5427,23 @@ impl JsonParser<'_> {
                 self.depth += 1;
                 self.i += 1;
                 let mut a = Vec::new();
+                let mut srcs = Vec::new();
                 if self.peek()? == b']' {
                     self.i += 1;
                     self.depth -= 1;
-                    return Ok(Json::Arr(a));
+                    let src = if self.source {
+                        JsonSrc::Arr(srcs)
+                    } else {
+                        JsonSrc::None
+                    };
+                    return Ok((Json::Arr(a), src));
                 }
                 loop {
-                    a.push(self.value()?);
+                    let (v, vsrc) = self.value()?;
+                    a.push(v);
+                    if self.source {
+                        srcs.push(vsrc);
+                    }
                     match self.peek()? {
                         b',' => self.i += 1,
                         b']' => {
@@ -5374,9 +5454,27 @@ impl JsonParser<'_> {
                     }
                 }
                 self.depth -= 1;
-                Ok(Json::Arr(a))
+                let src = if self.source {
+                    JsonSrc::Arr(srcs)
+                } else {
+                    JsonSrc::None
+                };
+                Ok((Json::Arr(a), src))
             }
-            b'"' => Ok(Json::Str(self.string()?)),
+            b'"' => {
+                let start = self.i;
+                let text = self.string()?;
+                let src = if self.source {
+                    JsonSrc::Raw(
+                        std::str::from_utf8(&self.b[start..self.i])
+                            .map_err(|_| "bad utf8")?
+                            .to_string(),
+                    )
+                } else {
+                    JsonSrc::None
+                };
+                Ok((Json::Str(text), src))
+            }
             b't' => self.lit("true", Json::Bool(true)),
             b'f' => self.lit("false", Json::Bool(false)),
             b'n' => self.lit("null", Json::Void),
@@ -5394,16 +5492,32 @@ impl JsonParser<'_> {
                 if !is_json_number(txt) {
                     return Err(format!("invalid JSON number: {txt}"));
                 }
-                txt.parse::<f64>()
-                    .map(Json::Num)
-                    .map_err(|e| format!("bad JSON number: {e}"))
+                let n = txt
+                    .parse::<f64>()
+                    .map_err(|e| format!("bad JSON number: {e}"))?;
+                let src = if self.source {
+                    JsonSrc::Raw(txt.to_string())
+                } else {
+                    JsonSrc::None
+                };
+                Ok((Json::Num(n), src))
             }
         }
     }
-    fn lit(&mut self, word: &str, v: Json) -> Result<Json, String> {
+    fn lit(&mut self, word: &str, v: Json) -> Result<(Json, JsonSrc), String> {
         if self.b[self.i..].starts_with(word.as_bytes()) {
+            let start = self.i;
             self.i += word.len();
-            Ok(v)
+            let src = if self.source {
+                JsonSrc::Raw(
+                    std::str::from_utf8(&self.b[start..self.i])
+                        .map_err(|_| "bad utf8")?
+                        .to_string(),
+                )
+            } else {
+                JsonSrc::None
+            };
+            Ok((v, src))
         } else {
             Err(format!("expected {word}"))
         }
