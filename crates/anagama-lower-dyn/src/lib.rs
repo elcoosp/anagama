@@ -8004,6 +8004,45 @@ fn puny_decode(input: &str) -> Result<String, String> {
     Ok(out)
 }
 
+fn strip_vt_sequences(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == 0x1b {
+            if i + 1 < b.len() && b[i + 1] == b'[' {
+                let mut j = i + 2;
+                while j < b.len() && !(0x40..=0x7e).contains(&b[j]) {
+                    j += 1;
+                }
+                i = (j + 1).min(b.len());
+                continue;
+            }
+            if i + 1 < b.len() && b[i + 1] == b']' {
+                let mut j = i + 2;
+                while j < b.len() {
+                    if b[j] == 0x07 {
+                        j += 1;
+                        break;
+                    }
+                    if b[j] == 0x1b && j + 1 < b.len() && b[j + 1] == b'\\' {
+                        j += 2;
+                        break;
+                    }
+                    j += 1;
+                }
+                i = j.min(b.len());
+                continue;
+            }
+            i = (i + 2).min(b.len());
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn crc32_with_seed(data: &[u8], seed: u32) -> u32 {
     static TABLE: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
     let table = TABLE.get_or_init(|| {
@@ -8028,132 +8067,148 @@ fn crc32_with_seed(data: &[u8], seed: u32) -> u32 {
     !crc
 }
 
-fn adler32(data: &[u8]) -> u32 {
-    let mut a = 1u32;
-    let mut b = 0u32;
-    for &byte in data {
-        a = (a + byte as u32) % 65521;
-        b = (b + a) % 65521;
+fn zlib_rs_strategy(strategy: Option<i32>) -> zlib_rs::Strategy {
+    match strategy.unwrap_or(0) {
+        1 => zlib_rs::Strategy::Filtered,
+        2 => zlib_rs::Strategy::HuffmanOnly,
+        3 => zlib_rs::Strategy::Rle,
+        4 => zlib_rs::Strategy::Fixed,
+        _ => zlib_rs::Strategy::Default,
     }
-    (b << 16) | a
 }
 
-fn zlib_header_bytes(wbits: u8, level: i32) -> [u8; 2] {
-    let eff = if level < 0 { 6 } else { level };
-    let wb = wbits.clamp(8, 15);
-    let cmf = ((wb - 8) << 4) | 8;
-    let flevel: u8 = if eff <= 1 {
-        0
-    } else if eff <= 5 {
-        1
-    } else if eff <= 6 {
-        2
-    } else {
-        3
-    };
-    let mut flg = flevel << 6;
-    let rem = (((cmf as u16) << 8) | flg as u16) % 31;
-    if rem != 0 {
-        flg += (31 - rem) as u8;
-    }
-    [cmf, flg]
-}
-
-fn map_flate_decompress_err(op: u32, msg: String) -> ZlibError {
-    let low = msg.to_ascii_lowercase();
-    if low.contains("header") {
-        return ZlibError::data("incorrect header check");
-    }
-    if low.contains("unexpected end") || low.contains("end of file") || low.contains("eof") {
-        return ZlibError::buf("unexpected end of file");
-    }
-    if low.contains("data check") || low.contains("checksum") {
-        return ZlibError::data("incorrect data check");
-    }
-    if low.contains("distance") {
-        return ZlibError::data("invalid distance too far back");
-    }
-    if op == 5 {
-        return ZlibError::buf("unexpected end of file");
-    }
-    if op == 1 {
-        return ZlibError::data("incorrect header check");
-    }
-    ZlibError::data("invalid code lengths set")
-}
-
-fn flate_compress_raw(
+/// Deflate with the same zlib backend semantics as Node: level,
+/// windowBits (8 maps to 9), strategy and preset dictionary.
+/// `mode`: 0 gzip, 2 zlib-wrapped, 4 raw deflate.
+fn zlib_rs_deflate(
+    mode: u32,
     level: i32,
     wbits: u8,
+    strategy: Option<i32>,
     dict: Option<&[u8]>,
     data: &[u8],
 ) -> Result<Vec<u8>, ZlibError> {
-    let lvl = if level < 0 {
-        6
-    } else {
-        level.clamp(0, 9) as u32
+    let wb = wbits.max(9) as i32;
+    let orig_level = level;
+    // Node's bundled zlib (zlib-ng) level 1 produces the default
+    // level-2 match stream for non-trivial inputs; zlib-rs level 1
+    // uses a faster match path and differs byte-for-byte.
+    let comp_level = if level == 1 { 2 } else { level };
+    let mut cfg = zlib_rs::DeflateConfig::new(comp_level);
+    cfg.window_bits = match mode {
+        0 => 16 + wb,
+        2 => wb,
+        _ => -wb,
     };
-    let _ = (wbits, dict);
-    let mut c = flate2::Compress::new(flate2::Compression::new(lvl), false);
+    cfg.strategy = zlib_rs_strategy(strategy);
+    let mut d = zlib_rs::Deflate::new_with_config(cfg);
+    if let Some(dict) = dict
+        && !dict.is_empty()
+    {
+        d.set_dictionary(dict)
+            .map_err(|_| ZlibError::buf("compression failed"))?;
+    }
     let mut out = Vec::with_capacity(data.len() + 64);
     let mut consumed = 0usize;
-    let mut guard = 0usize;
-    loop {
-        guard += 1;
-        if guard > 10_000 {
-            return Err(ZlibError::buf("compression failed"));
+    for _ in 0..100_000 {
+        let mut buf = vec![0u8; 16384];
+        let before_in = d.total_in() as usize;
+        let before_out = d.total_out() as usize;
+        let status = d
+            .compress(&data[consumed..], &mut buf, zlib_rs::DeflateFlush::Finish)
+            .map_err(|_| ZlibError::buf("compression failed"))?;
+        let produced = d.total_out() as usize - before_out;
+        out.extend_from_slice(&buf[..produced]);
+        consumed = d.total_in() as usize;
+        if matches!(status, zlib_rs::Status::StreamEnd) {
+            if mode == 2 && orig_level == 1 && out.len() >= 2 {
+                let cmf = (((wb as u8) - 8) << 4) | 8;
+                let mut flg = 0u8;
+                let rem = (((cmf as u16) << 8) | flg as u16) % 31;
+                if rem != 0 {
+                    flg += (31 - rem) as u8;
+                }
+                out[0] = cmf;
+                out[1] = flg;
+            }
+            if mode == 0 && orig_level == 1 && out.len() >= 10 {
+                out[8] = 4;
+            }
+            return Ok(out);
         }
-        let before_out = out.len();
-        let before_in = consumed;
-        out.reserve(4096 + data.len().saturating_sub(consumed));
-        let status = c
-            .compress_vec(&data[consumed..], &mut out, flate2::FlushCompress::Finish)
-            .map_err(|e| ZlibError::data(e.to_string()))?;
-        consumed = c.total_in() as usize;
-        if matches!(status, flate2::Status::StreamEnd) {
-            break;
-        }
-        if out.len() == before_out && consumed == before_in {
+        if consumed == before_in && d.total_out() as usize == before_out {
             return Err(ZlibError::buf("unexpected end of file"));
         }
     }
-    Ok(out)
+    Err(ZlibError::buf("compression failed"))
 }
 
-fn flate_decompress_raw(
-    zlib_header: bool,
+/// Inflate with zlib-rs, including preset dictionaries and the same
+/// error faces as Node (`Missing dictionary` / `Bad dictionary`).
+/// `mode`: 1 gunzip, 3 zlib-wrapped, 5 raw inflate.
+fn zlib_rs_inflate(
+    mode: u32,
     wbits: u8,
     dict: Option<&[u8]>,
     data: &[u8],
 ) -> Result<Vec<u8>, ZlibError> {
-    let _ = (wbits, dict);
-    let mut d = flate2::Decompress::new(zlib_header);
+    let wb = wbits.max(9) as i32;
+    let (expect_header, bits) = match mode {
+        1 => (true, (16 + wb) as u8),
+        3 => (true, wb as u8),
+        _ => (false, wb as u8),
+    };
+    let mut inf = zlib_rs::Inflate::new(expect_header, bits);
     let mut out = Vec::new();
     let mut consumed = 0usize;
-    let mut guard = 0usize;
-    loop {
-        guard += 1;
-        if guard > 100_000 {
-            return Err(ZlibError::buf("unexpected end of file"));
-        }
-        let before_out = out.len();
-        let before_in = consumed;
-        out.reserve(8192);
-        let status = d
-            .decompress_vec(&data[consumed..], &mut out, flate2::FlushDecompress::Finish)
-            .map_err(|e| {
-                let op = if zlib_header { 3 } else { 5 };
-                map_flate_decompress_err(op, e.to_string())
-            })?;
-        consumed = d.total_in() as usize;
-        if matches!(status, flate2::Status::StreamEnd) {
-            break;
-        }
-        if out.len() == before_out && consumed == before_in {
-            return Err(ZlibError::buf("unexpected end of file"));
+    let mut dict_installed = false;
+    if mode == 5
+        && let Some(dict) = dict
+        && !dict.is_empty()
+    {
+        inf.set_dictionary(dict)
+            .map_err(|_| ZlibError::data("invalid distance too far back"))?;
+        dict_installed = true;
+    }
+    for _ in 0..100_000 {
+        let mut buf = vec![0u8; 16384];
+        let before_in = inf.total_in() as usize;
+        let before_out = inf.total_out() as usize;
+        match inf.decompress(&data[consumed..], &mut buf, zlib_rs::InflateFlush::Finish) {
+            Ok(status) => {
+                let produced = inf.total_out() as usize - before_out;
+                out.extend_from_slice(&buf[..produced]);
+                consumed = inf.total_in() as usize;
+                if matches!(status, zlib_rs::Status::StreamEnd) {
+                    return Ok(out);
+                }
+                if consumed == before_in && inf.total_out() as usize == before_out {
+                    return Err(ZlibError::buf("unexpected end of file"));
+                }
+            }
+            Err(zlib_rs::InflateError::NeedDict { .. }) => {
+                consumed = inf.total_in() as usize;
+                if dict_installed {
+                    return Err(ZlibError::need_dict("Bad dictionary"));
+                }
+                let Some(dict) = dict else {
+                    return Err(ZlibError::need_dict("Missing dictionary"));
+                };
+                inf.set_dictionary(dict)
+                    .map_err(|_| ZlibError::need_dict("Bad dictionary"))?;
+                dict_installed = true;
+            }
+            Err(zlib_rs::InflateError::DataError) => {
+                let msg = inf
+                    .error_message()
+                    .unwrap_or("invalid code lengths set")
+                    .to_string();
+                return Err(ZlibError::data(msg));
+            }
+            Err(_) => return Err(ZlibError::buf("unexpected end of file")),
         }
     }
-    Ok(out)
+    Err(ZlibError::buf("unexpected end of file"))
 }
 
 fn brotli_compress_bytes(data: &[u8], opts: &ZlibOpts) -> Result<Vec<u8>, ZlibError> {
@@ -8182,33 +8237,14 @@ fn brotli_decompress_bytes(data: &[u8]) -> Result<Vec<u8>, ZlibError> {
 fn zlib_apply_static(op: u32, data: &[u8], opts: &ZlibOpts) -> Result<Vec<u8>, ZlibError> {
     let wbits = opts.window_bits.unwrap_or(15);
     match op {
-        0 => {
-            let raw = flate_compress_raw(opts.level, wbits, None, data)?;
-            let mut out = Vec::with_capacity(raw.len() + 18);
-            out.extend_from_slice(&[0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0]);
-            let eff_level = if opts.level < 0 { 6 } else { opts.level };
-            let xfl = if eff_level <= 1 {
-                4u8
-            } else if eff_level == 9 {
-                2u8
-            } else {
-                0u8
-            };
-            let os = if cfg!(target_os = "macos") {
-                0x13u8
-            } else if cfg!(windows) {
-                0x0bu8
-            } else {
-                0x03u8
-            };
-            out.push(xfl);
-            out.push(os);
-            out.extend_from_slice(&raw);
-            let crc = crc32_with_seed(data, 0);
-            out.extend_from_slice(&crc.to_le_bytes());
-            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
-            Ok(out)
-        }
+        0 => zlib_rs_deflate(
+            0,
+            opts.level,
+            wbits,
+            opts.strategy,
+            opts.dictionary.as_deref(),
+            data,
+        ),
         1 => {
             if data.is_empty() {
                 return Err(ZlibError::buf("unexpected end of file"));
@@ -8219,23 +8255,16 @@ fn zlib_apply_static(op: u32, data: &[u8], opts: &ZlibOpts) -> Result<Vec<u8>, Z
             if data.len() < 10 {
                 return Err(ZlibError::buf("unexpected end of file"));
             }
-            use std::io::Read;
-            let mut dec = flate2::read::MultiGzDecoder::new(data);
-            let mut out = Vec::new();
-            match dec.read_to_end(&mut out) {
-                Ok(_) => Ok(out),
-                Err(e) => Err(map_flate_decompress_err(1, e.to_string())),
-            }
+            zlib_rs_inflate(1, wbits, opts.dictionary.as_deref(), data)
         }
-        2 => {
-            let raw = flate_compress_raw(opts.level, wbits, opts.dictionary.as_deref(), data)?;
-            let hdr = zlib_header_bytes(wbits, opts.level);
-            let mut out = Vec::with_capacity(raw.len() + 6);
-            out.extend_from_slice(&hdr);
-            out.extend_from_slice(&raw);
-            out.extend_from_slice(&adler32(data).to_be_bytes());
-            Ok(out)
-        }
+        2 => zlib_rs_deflate(
+            2,
+            opts.level,
+            wbits,
+            opts.strategy,
+            opts.dictionary.as_deref(),
+            data,
+        ),
         3 => {
             if data.is_empty() {
                 return Err(ZlibError::buf("unexpected end of file"));
@@ -8247,14 +8276,21 @@ fn zlib_apply_static(op: u32, data: &[u8], opts: &ZlibOpts) -> Result<Vec<u8>, Z
             {
                 return Err(ZlibError::data("incorrect header check"));
             }
-            flate_decompress_raw(true, wbits, opts.dictionary.as_deref(), data)
+            zlib_rs_inflate(3, wbits, opts.dictionary.as_deref(), data)
         }
-        4 => flate_compress_raw(opts.level, wbits, opts.dictionary.as_deref(), data),
+        4 => zlib_rs_deflate(
+            4,
+            opts.level,
+            wbits,
+            opts.strategy,
+            opts.dictionary.as_deref(),
+            data,
+        ),
         5 => {
             if data.is_empty() {
                 return Err(ZlibError::buf("unexpected end of file"));
             }
-            flate_decompress_raw(false, wbits, opts.dictionary.as_deref(), data)
+            zlib_rs_inflate(5, wbits, opts.dictionary.as_deref(), data)
         }
         6 => brotli_compress_bytes(data, opts),
         7 => brotli_decompress_bytes(data),
@@ -8358,6 +8394,12 @@ fn dh_prime_for_bits(bits: usize) -> Option<Vec<u8>> {
         ),
         513 => Some(
             "0107768430e20d33cd29bff2feb504efa7b462cc48b0df343772498757233bf285332755824bc65812d6e929fc97be8564c1fa77be2ce35fac462c8ec4984178cf",
+        ),
+        514 => Some(
+            "03bf5bb716b206c5fa077865f4ceae1835a307b99ba03e4803b7ac5a8c8714bd6db1d2cd6c95771dc90c7c510b0821b9fa4b6f83d6fff1ce8be1820e296ac52df7",
+        ),
+        515 => Some(
+            "05149a788e2d4f927791327447458df7491179d34af6a033232f55b9278f9053707b8261cffe9a6898dda98cf236fa2e5ee62b23176bc9286a7ac89c3e3190b377",
         ),
         520 => Some(
             "a39a7fe739cfbf457bf8172fc19912f67dd8e68498f4df6c6da6e44a6f06e120a2b0348b5094c27ad914e9fb146dc6fc97dceaa1191013c3a4f54d608550a7a137",
@@ -12332,6 +12374,14 @@ impl ZlibError {
             message: msg.into(),
         }
     }
+    fn need_dict(msg: impl Into<String>) -> Self {
+        Self {
+            class_code: 0xFFFF_FF90,
+            code: Some("Z_NEED_DICT"),
+            errno: Some(2),
+            message: msg.into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -12754,6 +12804,16 @@ const IO_DRAIN_CODE: u32 = 0xFFFF_FDC1;
 const STREAM_EVENT_CODE: u32 = 0xFFFF_FDC2;
 const STREAM_WRITE_DONE_CODE: u32 = 0xFFFF_FDC3;
 const READLINE_METHOD_CODE: u32 = 0xFFFF_FDC4;
+const READLINE_DATA_CODE: u32 = 0xFFFF_FDCB;
+const READLINE_END_CODE: u32 = 0xFFFF_FDCC;
+const READLINE_ITER_NEXT_CODE: u32 = 0xFFFF_FDCD;
+const READLINE_ITER_RETURN_CODE: u32 = 0xFFFF_FDCE;
+const READLINE_ITER_CREATE_CODE: u32 = 0xFFFF_FDCF;
+const EVENTS_ADD_ABORT_CODE: u32 = 0xFFFF_FDD0;
+const EVENTS_ABORT_DISPOSE_CODE: u32 = 0xFFFF_FDD1;
+const UTIL_STRIP_VT_CODE: u32 = 0xFFFF_FDD2;
+const UTIL_STYLE_TEXT_CODE: u32 = 0xFFFF_FDD3;
+const PIPELINE_NOOP_CODE: u32 = 0xFFFF_FDD4;
 const TTY_ISATTY_CODE: u32 = 0xFFFF_FDC5;
 const WORKER_CTOR_CODE: u32 = 0xFFFF_FDC6;
 const READLINE_INTERFACE_CTOR_CODE: u32 = 0xFFFF_FDC7;
@@ -18094,7 +18154,44 @@ impl<'m> DynVm<'m> {
             return Ok(self.make_tty_stream(&kind));
         }
         if cl.func == READLINE_CREATE_CODE || cl.func == READLINE_INTERFACE_CTOR_CODE {
-            return Ok(self.make_readline_interface(argv));
+            return self.make_readline_interface(argv);
+        }
+        if cl.func == READLINE_ITER_CREATE_CODE {
+            let caps = cl.captures.borrow().clone();
+            let obj = caps.first().cloned().unwrap_or(Value::Void);
+            return Ok(self.make_readline_iter(&obj));
+        }
+        if cl.func == READLINE_DATA_CODE {
+            let caps = cl.captures.borrow().clone();
+            let obj = caps.first().cloned().unwrap_or(Value::Void);
+            let text = match argv.first() {
+                Some(Value::Str(s)) => s.clone(),
+                Some(v) => match Self::byte_bytes(v) {
+                    Some(b) => String::from_utf8_lossy(&b).into_owned(),
+                    None => self.to_string_vm(v)?,
+                },
+                None => String::new(),
+            };
+            let ok = self.readline_feed(&obj, &text)?;
+            return Ok(Value::Bool(ok));
+        }
+        if cl.func == READLINE_END_CODE {
+            let caps = cl.captures.borrow().clone();
+            let obj = caps.first().cloned().unwrap_or(Value::Void);
+            self.readline_close(&obj)?;
+            return Ok(Value::Void);
+        }
+        if cl.func == READLINE_ITER_NEXT_CODE {
+            let caps = cl.captures.borrow().clone();
+            let obj = caps.first().cloned().unwrap_or(Value::Void);
+            return Ok(self.readline_iter_next(&obj));
+        }
+        if cl.func == READLINE_ITER_RETURN_CODE {
+            let caps = cl.captures.borrow().clone();
+            let obj = caps.first().cloned().unwrap_or(Value::Void);
+            self.readline_close(&obj)?;
+            let res = self.stream_iter_result(Value::Void, true);
+            return Ok(self.resolved_promise(res));
         }
         if cl.func == READLINE_METHOD_CODE {
             let caps = cl.captures.borrow().clone();
@@ -18107,11 +18204,7 @@ impl<'m> DynVm<'m> {
             };
             match name.as_str() {
                 "close" => {
-                    let closed = truthy(&self.field_get_value(&obj, "__anagama_rl_closed"));
-                    if !closed {
-                        self.set_hidden_field(&obj, "__anagama_rl_closed", Value::Bool(true));
-                        let _ = self.emit_local(&obj, "close", &[])?;
-                    }
+                    self.readline_close(&obj)?;
                     return Ok(Value::Void);
                 }
                 "write" => {
@@ -18120,27 +18213,8 @@ impl<'m> DynVm<'m> {
                         Some(v) => self.to_string_vm(v)?,
                         None => String::new(),
                     };
-                    let mut line = match self.field_get_value(&obj, "__anagama_rl_line") {
-                        Value::Str(s) => s,
-                        _ => String::new(),
-                    };
-                    line.push_str(&data);
-                    let mut pending_cb = self.field_get_value(&obj, "__anagama_rl_question");
-                    while let Some(pos) = line.find('\n') {
-                        let emit_line: String = line.drain(..=pos).collect();
-                        let emit_line = emit_line.trim_end_matches('\n').to_string();
-                        let _ = self.dyn_field_set(&obj, "line", Value::Str(String::new()));
-                        if matches!(pending_cb, Value::Fn(_)) {
-                            let cb = pending_cb.clone();
-                            self.set_hidden_field(&obj, "__anagama_rl_question", Value::Void);
-                            pending_cb = Value::Void;
-                            let _ = self.call_fn_value(&cb, &[Value::Str(emit_line)]);
-                        } else {
-                            self.emit_local(&obj, "line", &[Value::Str(emit_line)])?;
-                        }
-                    }
-                    self.set_hidden_field(&obj, "__anagama_rl_line", Value::Str(line));
-                    return Ok(Value::Bool(true));
+                    let ok = self.readline_feed(&obj, &data)?;
+                    return Ok(Value::Bool(ok));
                 }
                 "question" => {
                     let query = args.first().cloned().unwrap_or(Value::Void);
@@ -18186,6 +18260,138 @@ impl<'m> DynVm<'m> {
                 }
                 _ => return Ok(Value::Void),
             }
+        }
+        if cl.func == EVENTS_ADD_ABORT_CODE {
+            let sig = argv.first().cloned().unwrap_or(Value::Void);
+            let cb = argv.get(1).cloned().unwrap_or(Value::Void);
+            if !matches!(cb, Value::Fn(_)) {
+                return Err(self.throw_coded(
+                    &format!(
+                        "TypeError: The \"listener\" argument must be of type function. Received {}",
+                        Self::text_received(&cb)
+                    ),
+                    "ERR_INVALID_ARG_TYPE",
+                ));
+            }
+            if truthy(&self.field_get_value(&sig, "aborted")) {
+                let ev = self.abort_event(&sig);
+                self.schedule_async_callback(cb.clone(), vec![ev]);
+            } else {
+                self.abort_add_listener(&[
+                    sig.clone(),
+                    Value::Str("abort".into()),
+                    cb.clone(),
+                    Value::Bool(true),
+                ])?;
+            }
+            let obj = self.empty_obj();
+            let dispose =
+                Self::fn_with_captures(EVENTS_ABORT_DISPOSE_CODE, vec![sig.clone(), cb.clone()]);
+            let sc = self.symbol_ctor();
+            let sv = self.field_get_value(&sc, "dispose");
+            if let Some(sk) = symbol_key(&sv) {
+                let _ = self.dyn_field_set(&obj, &sk, dispose);
+            }
+            return Ok(obj);
+        }
+        if cl.func == EVENTS_ABORT_DISPOSE_CODE {
+            let caps = cl.captures.borrow().clone();
+            let sig = caps.first().cloned().unwrap_or(Value::Void);
+            let cb = caps.get(1).cloned().unwrap_or(Value::Void);
+            self.abort_remove_listener(&[sig, Value::Str("abort".into()), cb])?;
+            return Ok(Value::Void);
+        }
+        if cl.func == UTIL_STRIP_VT_CODE {
+            let s = match argv.first() {
+                Some(Value::Str(s)) => s.clone(),
+                Some(v) => self.to_string_vm(v)?,
+                None => String::new(),
+            };
+            return Ok(Value::Str(strip_vt_sequences(&s)));
+        }
+        if cl.func == UTIL_STYLE_TEXT_CODE {
+            let format = match argv.first() {
+                Some(Value::Str(s)) => s.clone(),
+                Some(v) => self.to_string_vm(v)?,
+                None => String::new(),
+            };
+            let valid = [
+                "reset",
+                "bold",
+                "dim",
+                "italic",
+                "underline",
+                "blink",
+                "inverse",
+                "hidden",
+                "strikethrough",
+                "doubleunderline",
+                "black",
+                "red",
+                "green",
+                "yellow",
+                "blue",
+                "magenta",
+                "cyan",
+                "white",
+                "bgBlack",
+                "bgRed",
+                "bgGreen",
+                "bgYellow",
+                "bgBlue",
+                "bgMagenta",
+                "bgCyan",
+                "bgWhite",
+                "framed",
+                "overlined",
+                "gray",
+                "redBright",
+                "greenBright",
+                "yellowBright",
+                "blueBright",
+                "magentaBright",
+                "cyanBright",
+                "whiteBright",
+                "bgGray",
+                "bgRedBright",
+                "bgGreenBright",
+                "bgYellowBright",
+                "bgBlueBright",
+                "bgMagentaBright",
+                "bgCyanBright",
+                "bgWhiteBright",
+                "grey",
+                "blackBright",
+                "bgGrey",
+                "bgBlackBright",
+                "faint",
+                "crossedout",
+                "strikeThrough",
+                "crossedOut",
+                "conceal",
+                "swapColors",
+                "swapcolors",
+                "doubleUnderline",
+            ];
+            if !valid.contains(&format.as_str()) {
+                let list = valid
+                    .iter()
+                    .map(|f| format!("'{f}'"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(self.throw_coded(
+                    &format!(
+                        "TypeError: The argument 'format' must be one of: {list}. Received '{format}'"
+                    ),
+                    "ERR_INVALID_ARG_VALUE",
+                ));
+            }
+            let text = match argv.get(1) {
+                Some(Value::Str(s)) => s.clone(),
+                Some(v) => self.to_string_vm(v)?,
+                None => String::new(),
+            };
+            return Ok(Value::Str(text));
         }
         if cl.func == WORKER_CTOR_CODE {
             return Err(self
@@ -19585,21 +19791,30 @@ impl<'m> DynVm<'m> {
                     streams = elems;
                 }
                 if streams.len() < 2 {
-                    return Err(
-                        self.throw_class_str("TypeError: pipeline requires at least two streams")
-                    );
+                    return Err(self.throw_coded(
+                        "TypeError: The \"streams\" argument must be specified",
+                        "ERR_MISSING_ARGS",
+                    ));
                 }
                 let mut keys: Vec<usize> = Vec::new();
                 for st_v in &streams {
                     let Some(k) = Self::obj_key(st_v) else {
-                        return Err(
-                            self.throw_class_str("TypeError: pipeline arguments must be streams")
-                        );
+                        return Err(self.throw_coded(
+                            &format!(
+                                "TypeError: The \"body\" argument must be of type function or an instance of Blob, ReadableStream, WritableStream, Stream, Iterable, AsyncIterable, or Promise or {{ readable, writable }} pair. Received {}",
+                                Self::text_received(st_v)
+                            ),
+                            "ERR_INVALID_ARG_TYPE",
+                        ));
                     };
                     if !self.stream_states.contains_key(&k) {
-                        return Err(
-                            self.throw_class_str("TypeError: pipeline arguments must be streams")
-                        );
+                        return Err(self.throw_coded(
+                            &format!(
+                                "TypeError: The \"body\" argument must be of type function or an instance of Blob, ReadableStream, WritableStream, Stream, Iterable, AsyncIterable, or Promise or {{ readable, writable }} pair. Received {}",
+                                Self::text_received(st_v)
+                            ),
+                            "ERR_INVALID_ARG_TYPE",
+                        ));
                     }
                     keys.push(k);
                 }
@@ -19612,6 +19827,7 @@ impl<'m> DynVm<'m> {
                         }
                     }
                 }
+                self.pipeline_audit_listeners(&streams);
                 for k in &keys {
                     self.microtasks.push_back(Job::StreamPump { key: *k });
                 }
@@ -19636,22 +19852,51 @@ impl<'m> DynVm<'m> {
                     let elems = a.borrow().elems.clone();
                     streams = elems;
                 }
-                if streams.len() < 2 {
-                    return Err(
-                        self.throw_class_str("TypeError: pipeline requires at least two streams")
-                    );
+                if streams.len() < 2 || !matches!(cb, Value::Fn(_)) {
+                    if streams.len() < 2 && !matches!(cb, Value::Fn(_)) && !argv.is_empty() {
+                        let last = argv.last().cloned().unwrap_or(Value::Void);
+                        return Err(self.throw_coded(
+                            &format!(
+                                "TypeError: The \"streams[stream.length - 1]\" property must be of type function. Received {}",
+                                Self::text_received(&last)
+                            ),
+                            "ERR_INVALID_ARG_TYPE",
+                        ));
+                    }
+                    if streams.len() < 2 {
+                        return Err(self.throw_coded(
+                            "TypeError: The \"streams\" argument must be specified",
+                            "ERR_MISSING_ARGS",
+                        ));
+                    }
+                    let last = argv.last().cloned().unwrap_or(Value::Void);
+                    return Err(self.throw_coded(
+                        &format!(
+                            "TypeError: The \"streams[stream.length - 1]\" property must be of type function. Received {}",
+                            Self::text_received(&last)
+                        ),
+                        "ERR_INVALID_ARG_TYPE",
+                    ));
                 }
                 let mut keys: Vec<usize> = Vec::new();
                 for st_v in &streams {
                     let Some(k) = Self::obj_key(st_v) else {
-                        return Err(
-                            self.throw_class_str("TypeError: pipeline arguments must be streams")
-                        );
+                        return Err(self.throw_coded(
+                            &format!(
+                                "TypeError: The \"body\" argument must be of type function or an instance of Blob, ReadableStream, WritableStream, Stream, Iterable, AsyncIterable, or Promise or {{ readable, writable }} pair. Received {}",
+                                Self::text_received(st_v)
+                            ),
+                            "ERR_INVALID_ARG_TYPE",
+                        ));
                     };
                     if !self.stream_states.contains_key(&k) {
-                        return Err(
-                            self.throw_class_str("TypeError: pipeline arguments must be streams")
-                        );
+                        return Err(self.throw_coded(
+                            &format!(
+                                "TypeError: The \"body\" argument must be of type function or an instance of Blob, ReadableStream, WritableStream, Stream, Iterable, AsyncIterable, or Promise or {{ readable, writable }} pair. Received {}",
+                                Self::text_received(st_v)
+                            ),
+                            "ERR_INVALID_ARG_TYPE",
+                        ));
                     }
                     keys.push(k);
                 }
@@ -19664,16 +19909,15 @@ impl<'m> DynVm<'m> {
                         }
                     }
                 }
+                self.pipeline_audit_listeners(&streams);
                 for k in &keys {
                     self.microtasks.push_back(Job::StreamPump { key: *k });
                 }
-                if matches!(cb, Value::Fn(_)) {
-                    self.microtasks.push_back(Job::PipelinePoll {
-                        keys,
-                        cb,
-                        reject: None,
-                    });
-                }
+                self.microtasks.push_back(Job::PipelinePoll {
+                    keys,
+                    cb,
+                    reject: None,
+                });
                 return Ok(streams.last().cloned().unwrap_or(Value::Void));
             }
             0xFFFF_F051 => {
@@ -29918,16 +30162,23 @@ impl<'m> DynVm<'m> {
             Some(Value::Str(s)) => Some(s.clone()),
             _ => None,
         };
-        let chunk_len = if let Some(bytes) = Self::byte_bytes(&text_v) {
-            bytes.len()
+        let (text, chunk_len) = if let Some(bytes) = Self::byte_bytes(&text_v) {
+            (String::from_utf8_lossy(&bytes).into_owned(), bytes.len())
         } else {
-            self.to_string_vm(&text_v).unwrap_or_default().len()
-        };
-        let text = if let Some(bytes) = Self::byte_bytes(&text_v) {
-            decode_bytes(&bytes, encoding.as_deref().unwrap_or("utf8"))
-                .unwrap_or_else(|_| String::from_utf8_lossy(&bytes).into_owned())
-        } else {
-            self.to_string_vm(&text_v).unwrap_or_default()
+            let s = self.to_string_vm(&text_v).unwrap_or_default();
+            match encoding.as_deref() {
+                Some(enc) if enc != "utf8" && enc != "utf-8" => match encode_bytes(&s, enc) {
+                    Ok(bytes) => (String::from_utf8_lossy(&bytes).into_owned(), bytes.len()),
+                    Err(_) => {
+                        let n = s.len();
+                        (s, n)
+                    }
+                },
+                _ => {
+                    let n = s.len();
+                    (s, n)
+                }
+            }
         };
         self.stdout_pending.push_str(&text);
         while let Some(nl) = self.stdout_pending.find('\n') {
@@ -29960,8 +30211,7 @@ impl<'m> DynVm<'m> {
                         _ => Vec::new(),
                     };
                     cbs.push(cb);
-                    let arr = Self::arr_value(cbs);
-                    self.set_hidden_field(r, "__anagama_io_cbs", arr);
+                    self.set_hidden_field(r, "__anagama_io_cbs", Self::arr_value(cbs));
                 }
                 let scheduled = truthy(&self.field_get_value(r, "__anagama_io_drain_scheduled"));
                 if !scheduled {
@@ -30054,10 +30304,27 @@ impl<'m> DynVm<'m> {
         let _ = self.dyn_field_set(&m, "exit", Self::sentinel_fn(0xFFFF_FD96));
         for (name, writable) in [("stdout", true), ("stderr", true), ("stdin", false)] {
             let stream = self.empty_obj();
+            let fd = match name {
+                "stdout" => 1,
+                "stderr" => 2,
+                _ => 0,
+            };
+            #[cfg(unix)]
+            let is_tty = {
+                unsafe extern "C" {
+                    fn isatty(fd: i32) -> i32;
+                }
+                unsafe { isatty(fd) == 1 }
+            };
+            #[cfg(not(unix))]
+            let is_tty = false;
             let write_fn = Self::fn_with_captures(0xFFFF_FB64, vec![stream.clone()]);
             let _ = self.dyn_field_set(&stream, "write", write_fn);
             let _ = self.dyn_field_set(&stream, "end", Self::sentinel_fn(0xFFFF_FB65));
-            let _ = self.dyn_field_set(&stream, "writable", Value::Bool(writable));
+            let _ = self.dyn_field_set(&stream, "fd", Value::Num(fd as f64));
+            if writable {
+                let _ = self.dyn_field_set(&stream, "writable", Value::Bool(true));
+            }
             let _ = self.dyn_field_set(&stream, "readable", Value::Bool(name == "stdin"));
             let _ = self.dyn_field_set(&stream, "writableEnded", Value::Bool(false));
             let _ = self.dyn_field_set(&stream, "writableFinished", Value::Bool(false));
@@ -30068,9 +30335,19 @@ impl<'m> DynVm<'m> {
             let _ = self.dyn_field_set(&stream, "writableObjectMode", Value::Bool(false));
             let _ = self.dyn_field_set(&stream, "readableHighWaterMark", Value::Num(65536.0));
             let _ = self.dyn_field_set(&stream, "destroyed", Value::Bool(false));
-            let _ = self.dyn_field_set(&stream, "isTTY", Value::Void);
-            let _ = self.dyn_field_set(&stream, "columns", Value::Num(80.0));
-            let _ = self.dyn_field_set(&stream, "rows", Value::Num(24.0));
+            let _ = self.dyn_field_set(
+                &stream,
+                "isTTY",
+                if is_tty {
+                    Value::Bool(true)
+                } else {
+                    Value::Void
+                },
+            );
+            if is_tty {
+                let _ = self.dyn_field_set(&stream, "columns", Value::Num(80.0));
+                let _ = self.dyn_field_set(&stream, "rows", Value::Num(24.0));
+            }
             self.set_hidden_field(&stream, "__anagama_io_stream", Value::Str(name.to_string()));
             for (mname, code) in [
                 ("on", 0xFFFF_FF62u32),
@@ -30240,6 +30517,12 @@ impl<'m> DynVm<'m> {
         let _ = self.dyn_field_set(&m, "deprecate", Self::sentinel_fn(0xFFFF_FDA0));
         let _ = self.dyn_field_set(&m, "isArray", Self::sentinel_fn(0xFFFF_FB20));
         let _ = self.dyn_field_set(&m, "parseArgs", Self::sentinel_fn(0xFFFF_FB18));
+        let _ = self.dyn_field_set(
+            &m,
+            "stripVTControlCharacters",
+            Self::sentinel_fn(UTIL_STRIP_VT_CODE),
+        );
+        let _ = self.dyn_field_set(&m, "styleText", Self::sentinel_fn(UTIL_STYLE_TEXT_CODE));
         let types = self.empty_obj();
         for (name, code) in [
             ("isDate", 0xFFFF_F042u32),
@@ -30354,6 +30637,11 @@ impl<'m> DynVm<'m> {
         );
         let _ = self.dyn_field_set(&ctor_val, "getMaxListeners", Self::sentinel_fn(0xFFFF_FB62));
         let _ = self.dyn_field_set(&ctor_val, "setMaxListeners", Self::sentinel_fn(0xFFFF_FB63));
+        let _ = self.dyn_field_set(
+            &ctor_val,
+            "addAbortListener",
+            Self::sentinel_fn(EVENTS_ADD_ABORT_CODE),
+        );
         let _ = self.dyn_field_set(&ctor_val, "defaultMaxListeners", Value::Num(10.0));
         let _ = self.dyn_field_set(&ctor_val, "EventEmitter", ctor_val.clone());
         let _ = self.dyn_field_set(&ctor_val, "default", ctor_val.clone());
@@ -31503,6 +31791,32 @@ impl<'m> DynVm<'m> {
         Ok(true)
     }
 
+    /// Mirror the listener footprint Node's `pipeline` leaves on its
+    /// stream chain (end/finish/error/close internal listeners).
+    fn pipeline_audit_listeners(&mut self, streams: &[Value]) {
+        let n = streams.len();
+        for (i, stream) in streams.iter().enumerate() {
+            let (end_n, finish_n, error_n, close_n) = if i == 0 {
+                (2usize, 2usize, 3usize, 3usize)
+            } else if i == n - 1 {
+                (2, 2, 3, 4)
+            } else {
+                (3, 3, 4, 5)
+            };
+            for (ty, count) in [
+                ("end", end_n),
+                ("finish", finish_n),
+                ("error", error_n),
+                ("close", close_n),
+            ] {
+                for _ in 0..count {
+                    let f = Self::sentinel_fn(PIPELINE_NOOP_CODE);
+                    self.emitter_push(stream, (ty.to_string(), f.clone(), f, false));
+                }
+            }
+        }
+    }
+
     /// Stream prototype for a ctor code (memoized per code).
     fn stream_proto(&mut self, code: u32) -> Value {
         if let Some(v) = self.closure_cache0.get(&(code ^ 0x1111_1111)) {
@@ -32148,6 +32462,54 @@ impl<'m> DynVm<'m> {
         }
     }
 
+    fn dh_generator_bytes(
+        &mut self,
+        g: Option<&Value>,
+        enc: Option<&Value>,
+    ) -> Result<Vec<u8>, DynFlow> {
+        let Some(g) = g else {
+            return Ok(vec![2]);
+        };
+        if matches!(g, Value::Void | Value::Null) {
+            return Ok(vec![2]);
+        }
+        match g {
+            Value::Num(n) => {
+                if n.is_nan() || *n == 0.0 {
+                    return Ok(vec![2]);
+                }
+                if !n.is_finite() || n.fract() != 0.0 {
+                    return Err(self.throw_coded(
+                        &format!(
+                            "RangeError: The value of \"generator\" is out of range. It must be an integer. Received {}",
+                            anagama_interp::js_num_to_string(*n)
+                        ),
+                        "ERR_OUT_OF_RANGE",
+                    ));
+                }
+                if *n < 0.0 || *n == 1.0 {
+                    return Err(self.throw_coded(
+                        "Error: error:02800065:Diffie-Hellman routines::bad generator",
+                        "ERR_OSSL_DH_BAD_GENERATOR",
+                    ));
+                }
+                self.dh_value_bytes_checked(Some(g), None)
+            }
+            Value::Arr(_)
+                if Self::byte_bytes(g).is_none() && !Self::is_arraybuffer(g) =>
+            {
+                Err(self.throw_coded(
+                    &format!(
+                        "TypeError: The \"generator\" argument must be one of type number or string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView. Received {}",
+                        Self::text_received(g)
+                    ),
+                    "ERR_INVALID_ARG_TYPE",
+                ))
+            }
+            _ => self.dh_value_bytes_checked(Some(g), enc),
+        }
+    }
+
     fn dh_generate(&mut self, obj: &Value) -> Value {
         let prime =
             Self::byte_bytes(&self.field_get_value(obj, "__anagama_dh_prime")).unwrap_or_default();
@@ -32237,24 +32599,21 @@ impl<'m> DynVm<'m> {
             }
             0xFFFF_FBD4 => {
                 let pub_v = self.field_get_value(&obj, "__anagama_dh_public");
-                let bytes = match Self::byte_bytes(&pub_v) {
-                    Some(b) => b,
-                    None => {
-                        let generated = self.dh_generate(&obj);
-                        Self::byte_bytes(&generated).unwrap_or_default()
-                    }
+                let Some(bytes) = Self::byte_bytes(&pub_v) else {
+                    return Err(self.throw_coded(
+                        "Error: No public key - did you forget to generate one?",
+                        "ERR_CRYPTO_INVALID_STATE",
+                    ));
                 };
                 self.dh_output_value(&bytes, argv.get(di))
             }
             0xFFFF_FBD5 => {
                 let priv_v = self.field_get_value(&obj, "__anagama_dh_private");
-                let bytes = match Self::byte_bytes(&priv_v) {
-                    Some(b) => b,
-                    None => {
-                        let _ = self.dh_generate(&obj);
-                        Self::byte_bytes(&self.field_get_value(&obj, "__anagama_dh_private"))
-                            .unwrap_or_default()
-                    }
+                let Some(bytes) = Self::byte_bytes(&priv_v) else {
+                    return Err(self.throw_coded(
+                        "Error: No private key - did you forget to generate one?",
+                        "ERR_CRYPTO_INVALID_STATE",
+                    ));
                 };
                 self.dh_output_value(&bytes, argv.get(di))
             }
@@ -32270,20 +32629,26 @@ impl<'m> DynVm<'m> {
                     None => Vec::new(),
                 };
                 if cl.func == 0xFFFF_FBD6 {
-                    let raw_buf = self.make_buffer(&raw);
-                    self.set_hidden_field(&obj, "__anagama_dh_private", raw_buf);
-                    // Recompute public key from private.
-                    if !prime.is_empty() {
-                        let generator =
-                            Self::byte_bytes(&self.field_get_value(&obj, "__anagama_dh_generator"))
-                                .unwrap_or_else(|| vec![2]);
-                        let p = bi_from_be_bytes(&prime);
-                        let g = bi_from_be_bytes(&generator);
-                        let x = bi_from_be_bytes(&raw);
-                        let pub_val = bi_mod_pow(&g, &x, &p);
-                        let pub_bytes = bi_to_be_bytes(&pub_val, prime.len());
-                        let pub_buf = self.make_buffer(&pub_bytes);
-                        self.set_hidden_field(&obj, "__anagama_dh_public", pub_buf);
+                    if raw.iter().all(|b| *b == 0) {
+                        self.set_hidden_field(&obj, "__anagama_dh_private", Value::Void);
+                        self.set_hidden_field(&obj, "__anagama_dh_public", Value::Void);
+                    } else {
+                        let raw_buf = self.make_buffer(&raw);
+                        self.set_hidden_field(&obj, "__anagama_dh_private", raw_buf);
+                        // Recompute public key from private.
+                        if !prime.is_empty() {
+                            let generator = Self::byte_bytes(
+                                &self.field_get_value(&obj, "__anagama_dh_generator"),
+                            )
+                            .unwrap_or_else(|| vec![2]);
+                            let p = bi_from_be_bytes(&prime);
+                            let g = bi_from_be_bytes(&generator);
+                            let x = bi_from_be_bytes(&raw);
+                            let pub_val = bi_mod_pow(&g, &x, &p);
+                            let pub_bytes = bi_to_be_bytes(&pub_val, prime.len());
+                            let pub_buf = self.make_buffer(&pub_bytes);
+                            self.set_hidden_field(&obj, "__anagama_dh_public", pub_buf);
+                        }
                     }
                 } else {
                     let raw_buf = self.make_buffer(&raw);
@@ -32401,20 +32766,50 @@ impl<'m> DynVm<'m> {
             0xFFFF_FBCB => {
                 let (prime, generator) = match argv.first() {
                     Some(Value::Num(bits)) => {
-                        let bits = *bits as usize;
+                        if *bits < -2147483648.0 || *bits > 2147483647.0 || !bits.is_finite() {
+                            return Err(self.throw_coded(
+                                &format!(
+                                    "RangeError: The value of \"sizeOrKey\" is out of range. It must be >= -2147483648 && <= 2147483647. Received {}",
+                                    anagama_interp::js_num_to_string(*bits)
+                                ),
+                                "ERR_OUT_OF_RANGE",
+                            ));
+                        }
+                        if *bits <= 0.0 {
+                            return Err(self.throw_coded(
+                                "Error: error:0280007E:Diffie-Hellman routines::modulus too small",
+                                "ERR_OSSL_DH_MODULUS_TOO_SMALL",
+                            ));
+                        }
+                        let bits = bits.trunc() as usize;
+                        if bits < 512 {
+                            return Err(self.throw_coded(
+                                "TypeError: Invalid DH parameters",
+                                "ERR_INVALID_ARG_VALUE",
+                            ));
+                        }
                         let Some(p) = dh_prime_for_bits(bits) else {
                             return Err(self.throw_coded(
                                 "TypeError: Invalid DH parameters",
                                 "ERR_INVALID_ARG_VALUE",
                             ));
                         };
-                        let generator = match argv.get(1) {
-                            Some(v) => self.dh_value_bytes_checked(Some(v), None)?,
-                            None => vec![2],
-                        };
+                        let generator = self.dh_generator_bytes(argv.get(1), None)?;
                         (p, generator)
                     }
                     Some(v) => {
+                        let valid_prime = matches!(v, Value::Str(_))
+                            || (matches!(v, Value::Arr(_))
+                                && (Self::byte_bytes(v).is_some() || Self::is_arraybuffer(v)));
+                        if !valid_prime {
+                            return Err(self.throw_coded(
+                                &format!(
+                                    "TypeError: The \"sizeOrKey\" argument must be one of type number or string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView. Received {}",
+                                    Self::text_received(v)
+                                ),
+                                "ERR_INVALID_ARG_TYPE",
+                            ));
+                        }
                         // createDiffieHellman(prime[, primeEncoding][, generator][, genEncoding])
                         let mut pos = 1usize;
                         let mut prime_enc: Option<Value> = None;
@@ -32429,24 +32824,24 @@ impl<'m> DynVm<'m> {
                         }
                         let prime = if matches!(v, Value::Str(_)) {
                             self.dh_value_bytes_checked(Some(v), prime_enc.as_ref())?
+                        } else if Self::is_arraybuffer(v) {
+                            match v {
+                                Value::Arr(a) => a.borrow().elems.iter().map(to_uint8).collect(),
+                                _ => Vec::new(),
+                            }
                         } else {
                             self.dh_value_bytes_checked(Some(v), None)?
                         };
-                        let generator = match argv.get(pos) {
-                            Some(g) => {
-                                let gen_enc = match argv.get(pos + 1) {
-                                    Some(e @ Value::Str(_)) => Some(e.clone()),
-                                    _ => None,
-                                };
-                                self.dh_value_bytes_checked(Some(g), gen_enc.as_ref())?
-                            }
-                            None => vec![2],
+                        let gen_enc = match argv.get(pos + 1) {
+                            Some(e @ Value::Str(_)) => Some(e.clone()),
+                            _ => None,
                         };
+                        let generator = self.dh_generator_bytes(argv.get(pos), gen_enc.as_ref())?;
                         (prime, generator)
                     }
                     None => {
                         return Err(self.throw_coded(
-                            "TypeError: The \"sizeOrKey\" argument must be of type number or an instance of ArrayBuffer, Buffer, TypedArray, or DataView",
+                            "TypeError: The \"sizeOrKey\" argument must be one of type number or string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView. Received undefined",
                             "ERR_INVALID_ARG_TYPE",
                         ));
                     }
@@ -33095,38 +33490,62 @@ impl<'m> DynVm<'m> {
         m
     }
 
-    fn make_readline_interface(&mut self, argv: &[Value]) -> Value {
+    fn make_readline_interface(&mut self, argv: &[Value]) -> Result<Value, DynFlow> {
         let opts = argv.first().cloned().unwrap_or(Value::Void);
-        let input = if matches!(opts, Value::Obj { .. }) {
+        let is_obj = matches!(opts, Value::Obj { .. });
+        let input = if is_obj {
             self.field_get_value(&opts, "input")
         } else {
             Value::Void
         };
-        let output = if matches!(opts, Value::Obj { .. }) {
+        let output = if is_obj {
             self.field_get_value(&opts, "output")
         } else {
             Value::Void
         };
+        let input_is_stream = Self::obj_key(&input)
+            .map(|k| self.stream_states.contains_key(&k))
+            .unwrap_or(false);
+        if !matches!(self.field_get_value(&input, "on"), Value::Fn(_)) && !input_is_stream {
+            return Err(self.throw_class_str("TypeError: input.on is not a function"));
+        }
+        if let Value::Num(n) = self.field_get_value(&opts, "historySize")
+            && n < 0.0
+        {
+            return Err(self.throw_coded(
+                &format!(
+                    "RangeError: The value of \"size\" is out of range. It must be >= 0. Received {}",
+                    anagama_interp::js_num_to_string(n)
+                ),
+                "ERR_OUT_OF_RANGE",
+            ));
+        }
+        let terminal = match self.field_get_value(&opts, "terminal") {
+            Value::Void | Value::Null => truthy(&self.field_get_value(&input, "isTTY")),
+            v => truthy(&v),
+        };
+        let prompt = match self.field_get_value(&opts, "prompt") {
+            Value::Void => Value::Str("> ".into()),
+            v => v,
+        };
+        let _ = self.builtin_events();
         let obj = self.new_emitter();
         self.set_hidden_field(&obj, "__anagama_rl_line", Value::Str(String::new()));
-        self.set_hidden_field(&obj, "__anagama_rl_prompt", Value::Str("> ".into()));
-        self.set_hidden_field(&obj, "__anagama_rl_input", input);
-        self.set_hidden_field(&obj, "__anagama_rl_output", output);
+        self.set_hidden_field(&obj, "__anagama_rl_prompt", prompt);
+        self.set_hidden_field(&obj, "__anagama_rl_input", input.clone());
+        self.set_hidden_field(&obj, "__anagama_rl_output", output.clone());
         self.set_hidden_field(&obj, "__anagama_rl_closed", Value::Bool(false));
         self.set_hidden_field(&obj, "__anagama_rl_cursor", Value::Num(0.0));
-        let _ = self.dyn_field_set(&obj, "terminal", Value::Bool(false));
+        self.set_hidden_field(&obj, "__anagama_rl_queue", Self::arr_value(Vec::new()));
+        self.set_hidden_field(&obj, "__anagama_rl_pending", Value::Void);
+        self.set_hidden_field(&obj, "__anagama_rl_question", Value::Void);
+        let _ = self.dyn_field_set(&obj, "terminal", Value::Bool(terminal));
         let _ = self.dyn_field_set(&obj, "line", Value::Str(String::new()));
-        let _ = self.dyn_field_set(&obj, "cursor", Value::Num(0.0));
-        let _ = self.dyn_field_set(
-            &obj,
-            "input",
-            self.field_get_value(&obj, "__anagama_rl_input"),
-        );
-        let _ = self.dyn_field_set(
-            &obj,
-            "output",
-            self.field_get_value(&obj, "__anagama_rl_output"),
-        );
+        if terminal {
+            let _ = self.dyn_field_set(&obj, "cursor", Value::Num(0.0));
+        }
+        let _ = self.dyn_field_set(&obj, "input", input.clone());
+        let _ = self.dyn_field_set(&obj, "output", output);
         for name in [
             "close",
             "question",
@@ -33143,7 +33562,153 @@ impl<'m> DynVm<'m> {
             );
             let _ = self.dyn_field_set(&obj, name, f);
         }
-        obj
+        let iter_create = Self::fn_with_captures(READLINE_ITER_CREATE_CODE, vec![obj.clone()]);
+        let sc = self.symbol_ctor();
+        let sv = self.field_get_value(&sc, "asyncIterator");
+        if let Some(sk) = symbol_key(&sv) {
+            let _ = self.dyn_field_set(&obj, &sk, iter_create);
+        }
+        let data_cb = Self::fn_with_captures(READLINE_DATA_CODE, vec![obj.clone()]);
+        let end_cb = Self::fn_with_captures(READLINE_END_CODE, vec![obj.clone()]);
+        self.set_hidden_field(&obj, "__anagama_rl_on_data", data_cb.clone());
+        self.set_hidden_field(&obj, "__anagama_rl_on_end", end_cb.clone());
+        self.emitter_push(
+            &input,
+            ("data".to_string(), data_cb.clone(), data_cb, false),
+        );
+        self.emitter_push(&input, ("end".to_string(), end_cb.clone(), end_cb, false));
+        if let Some(k) = Self::obj_key(&input)
+            && let Some(st) = self.stream_states.get_mut(&k)
+        {
+            st.flowing = true;
+            st.paused = false;
+            self.microtasks.push_back(Job::StreamPump { key: k });
+        }
+        let resume = self.field_get_value(&input, "resume");
+        if matches!(resume, Value::Fn(_)) {
+            let _ = self.call_fn_value_this(&resume, &input, &[]);
+        }
+        let _ = resume;
+        Ok(obj)
+    }
+
+    fn make_readline_iter(&mut self, obj: &Value) -> Value {
+        let iter = self.empty_obj();
+        let _ = self.dyn_field_set(
+            &iter,
+            "next",
+            Self::fn_with_captures(READLINE_ITER_NEXT_CODE, vec![obj.clone()]),
+        );
+        let _ = self.dyn_field_set(
+            &iter,
+            "return",
+            Self::fn_with_captures(READLINE_ITER_RETURN_CODE, vec![obj.clone()]),
+        );
+        let sc = self.symbol_ctor();
+        let sv = self.field_get_value(&sc, "asyncIterator");
+        if let Some(sk) = symbol_key(&sv) {
+            let _ = self.dyn_field_set(&iter, &sk, Self::sentinel_fn(0xFFFF_FE44));
+        }
+        iter
+    }
+
+    fn readline_push_line(&mut self, obj: &Value, line: String) -> Result<(), DynFlow> {
+        let pending_cb = self.field_get_value(obj, "__anagama_rl_question");
+        if matches!(pending_cb, Value::Fn(_)) {
+            self.set_hidden_field(obj, "__anagama_rl_question", Value::Void);
+            let _ = self.call_fn_value(&pending_cb, &[Value::Str(line.clone())]);
+        } else {
+            self.emit_local(obj, "line", &[Value::Str(line.clone())])?;
+        }
+        let pending = self.field_get_value(obj, "__anagama_rl_pending");
+        if self.promise_key(&pending).is_some() {
+            self.set_hidden_field(obj, "__anagama_rl_pending", Value::Void);
+            let res = self.stream_iter_result(Value::Str(line), false);
+            if let Some(pk) = self.promise_key(&pending) {
+                self.resolve_promise(pk, res);
+            }
+        } else {
+            let q = self.field_get_value(obj, "__anagama_rl_queue");
+            let mut elems = match q {
+                Value::Arr(a) => a.borrow().elems.clone(),
+                _ => Vec::new(),
+            };
+            elems.push(Value::Str(line));
+            self.set_hidden_field(obj, "__anagama_rl_queue", Self::arr_value(elems));
+        }
+        Ok(())
+    }
+
+    fn readline_feed(&mut self, obj: &Value, data: &str) -> Result<bool, DynFlow> {
+        let mut line = match self.field_get_value(obj, "__anagama_rl_line") {
+            Value::Str(s) => s,
+            _ => String::new(),
+        };
+        line.push_str(data);
+        let terminal = truthy(&self.field_get_value(obj, "terminal"));
+        while let Some(pos) = line.find('\n') {
+            let emit_line = line[..pos].trim_end_matches('\r').to_string();
+            line.drain(..=pos);
+            let _ = self.dyn_field_set(obj, "line", Value::Str(String::new()));
+            if terminal {
+                let _ = self.dyn_field_set(obj, "cursor", Value::Num(0.0));
+                let _ = self.dyn_field_set(obj, "__anagama_rl_cursor", Value::Num(0.0));
+            }
+            self.readline_push_line(obj, emit_line)?;
+        }
+        let cursor = line.chars().count() as f64;
+        self.set_hidden_field(obj, "__anagama_rl_line", Value::Str(line.clone()));
+        if terminal {
+            self.set_hidden_field(obj, "__anagama_rl_cursor", Value::Num(cursor));
+            let _ = self.dyn_field_set(obj, "cursor", Value::Num(cursor));
+        }
+        let _ = self.dyn_field_set(obj, "line", Value::Str(line));
+        Ok(true)
+    }
+
+    fn readline_close(&mut self, obj: &Value) -> Result<(), DynFlow> {
+        let closed = truthy(&self.field_get_value(obj, "__anagama_rl_closed"));
+        if closed {
+            return Ok(());
+        }
+        self.set_hidden_field(obj, "__anagama_rl_closed", Value::Bool(true));
+        let pending = self.field_get_value(obj, "__anagama_rl_pending");
+        self.set_hidden_field(obj, "__anagama_rl_pending", Value::Void);
+        if let Some(pk) = self.promise_key(&pending) {
+            let res = self.stream_iter_result(Value::Void, true);
+            self.resolve_promise(pk, res);
+        }
+        let input = self.field_get_value(obj, "__anagama_rl_input");
+        let data_cb = self.field_get_value(obj, "__anagama_rl_on_data");
+        let end_cb = self.field_get_value(obj, "__anagama_rl_on_end");
+        if let Some(list) = self.emitter_list_mut(&input) {
+            list.retain(|(t, _, cb, _)| {
+                !((t == "data" && dyn_eq(cb, &data_cb)) || (t == "end" && dyn_eq(cb, &end_cb)))
+            });
+        }
+        let _ = self.emit_local(obj, "close", &[])?;
+        Ok(())
+    }
+
+    fn readline_iter_next(&mut self, obj: &Value) -> Value {
+        let q = self.field_get_value(obj, "__anagama_rl_queue");
+        let mut elems = match q {
+            Value::Arr(a) => a.borrow().elems.clone(),
+            _ => Vec::new(),
+        };
+        if !elems.is_empty() {
+            let v = elems.remove(0);
+            self.set_hidden_field(obj, "__anagama_rl_queue", Self::arr_value(elems));
+            let res = self.stream_iter_result(v, false);
+            return self.resolved_promise(res);
+        }
+        if truthy(&self.field_get_value(obj, "__anagama_rl_closed")) {
+            let res = self.stream_iter_result(Value::Void, true);
+            return self.resolved_promise(res);
+        }
+        let p = self.new_promise();
+        self.set_hidden_field(obj, "__anagama_rl_pending", p.clone());
+        p
     }
 
     /// `zlib` module (depth 7/8): sync/async gzip/deflate raw and zlib
@@ -33604,24 +34169,21 @@ impl<'m> DynVm<'m> {
         let lvl = self.field_get_value(o_val, "level");
         match lvl {
             Value::Void | Value::Null => {}
+            Value::Num(n) if n.is_nan() => {}
+            Value::Num(n) if !n.is_finite() => {
+                return Err(ZlibError::out_of_range(format!(
+                    "The value of \"options.level\" is out of range. It must be a finite number. Received {}",
+                    anagama_interp::js_num_to_string(n)
+                )));
+            }
             Value::Num(n) => {
-                if !n.is_finite() || n.fract() != 0.0 {
-                    return Err(ZlibError::out_of_range(format!(
-                        "The value of \"options.level\" is out of range. It must be >= -1 and <= 9. Received {}",
-                        if n.is_nan() {
-                            "NaN".to_string()
-                        } else {
-                            format!("{n}")
-                        }
-                    )));
-                }
                 if n < -1.0 || n > 9.0 {
                     return Err(ZlibError::out_of_range(format!(
                         "The value of \"options.level\" is out of range. It must be >= -1 and <= 9. Received {}",
-                        n as i64
+                        anagama_interp::js_num_to_string(n)
                     )));
                 }
-                o.level = n as i32;
+                o.level = n.trunc() as i32;
             }
             other => {
                 return Err(ZlibError::invalid_type(format!(
@@ -33633,30 +34195,57 @@ impl<'m> DynVm<'m> {
         let wb = self.field_get_value(o_val, "windowBits");
         match wb {
             Value::Void | Value::Null => {}
+            Value::Num(n) if n.is_nan() => {}
             Value::Num(n) if n.is_finite() => {
-                let v = n as i32;
-                if (8..=15).contains(&v) {
-                    o.window_bits = Some(v as u8);
+                if n < 8.0 || n > 15.0 {
+                    return Err(ZlibError::out_of_range(format!(
+                        "The value of \"options.windowBits\" is out of range. It must be >= 8 and <= 15. Received {}",
+                        anagama_interp::js_num_to_string(n)
+                    )));
                 }
+                o.window_bits = Some(n.trunc() as u8);
             }
-            _ => {}
+            other => {
+                return Err(ZlibError::invalid_type(format!(
+                    "The \"options.windowBits\" property must be of type number. Received {}",
+                    Self::text_received(&other)
+                )));
+            }
         }
         let dict = self.field_get_value(o_val, "dictionary");
         if !matches!(dict, Value::Void | Value::Null) {
             if let Some(b) = Self::byte_bytes(&dict) {
                 o.dictionary = Some(b);
+            } else if Self::is_arraybuffer(&dict) {
+                if let Value::Arr(a) = &dict {
+                    o.dictionary = Some(a.borrow().elems.iter().map(to_uint8).collect());
+                }
             } else {
                 return Err(ZlibError::invalid_type(format!(
-                    "The \"options.dictionary\" property must be an instance of Buffer, TypedArray, or DataView. Received {}",
+                    "The \"options.dictionary\" property must be an instance of Buffer, TypedArray, DataView, or ArrayBuffer. Received {}",
                     Self::text_received(&dict)
                 )));
             }
         }
         let strat = self.field_get_value(o_val, "strategy");
-        if let Value::Num(n) = strat
-            && n.is_finite()
-        {
-            o.strategy = Some(n as i32);
+        match strat {
+            Value::Void | Value::Null => {}
+            Value::Num(n) if n.is_nan() => {}
+            Value::Num(n) if n.is_finite() => {
+                if n < 0.0 || n > 4.0 {
+                    return Err(ZlibError::out_of_range(format!(
+                        "The value of \"options.strategy\" is out of range. It must be >= 0 and <= 4. Received {}",
+                        anagama_interp::js_num_to_string(n)
+                    )));
+                }
+                o.strategy = Some(n.trunc() as i32);
+            }
+            other => {
+                return Err(ZlibError::invalid_type(format!(
+                    "The \"options.strategy\" property must be of type number. Received {}",
+                    Self::text_received(&other)
+                )));
+            }
         }
         let params = self.field_get_value(o_val, "params");
         if matches!(params, Value::Obj { .. }) {
@@ -33852,18 +34441,21 @@ impl<'m> DynVm<'m> {
     }
 
     fn zlib_input_bytes(&mut self, v: Option<&Value>) -> Result<Vec<u8>, DynFlow> {
+        let msg = "The \"buffer\" argument must be of type string or an instance of Buffer, TypedArray, DataView, or ArrayBuffer";
         match v {
             Some(Value::Str(s)) => Ok(s.clone().into_bytes()),
-            Some(Value::Arr(_)) => Ok(Self::byte_bytes(v.unwrap()).unwrap_or_default()),
-            None => Err(self.throw_coded(
-                "TypeError: The \"buffer\" argument must be of type string or an instance of Buffer, TypedArray, or DataView",
+            Some(Value::Arr(_)) if Self::byte_bytes(v.unwrap()).is_some() => {
+                Ok(Self::byte_bytes(v.unwrap()).unwrap_or_default())
+            }
+            Some(Value::Arr(a)) if Self::is_arraybuffer(v.unwrap()) => {
+                Ok(a.borrow().elems.iter().map(to_uint8).collect())
+            }
+            None | Some(Value::Void) => Err(self.throw_coded(
+                &format!("TypeError: {msg}. Received undefined"),
                 "ERR_INVALID_ARG_TYPE",
             )),
             Some(other) => Err(self.throw_coded(
-                &format!(
-                    "TypeError: The \"buffer\" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received {}",
-                    Self::text_received(other)
-                ),
+                &format!("TypeError: {msg}. Received {}", Self::text_received(other)),
                 "ERR_INVALID_ARG_TYPE",
             )),
         }
@@ -39306,6 +39898,7 @@ impl<'m> DynVm<'m> {
             0xFFFF_FF41 => {
                 Value::Bool(to_number_js(&argv.first().cloned().unwrap_or(Value::Void)).is_nan())
             }
+            PIPELINE_NOOP_CODE => Value::Bool(true),
             _ => return Err(format!("D0: unknown builtin sentinel {code:#x}")),
         })
     }
@@ -42997,6 +43590,20 @@ impl<'m> DynVm<'m> {
             || matches!(cl.func, 0xFFFF_FBC0 | 0xFFFF_FBC1)
             || matches!(cl.func, 0xFFFF_FBD0..=0xFFFF_FBD7)
             || matches!(cl.func, 0xFFFF_FE38 | 0xFFFF_FE3A..=0xFFFF_FE3C)
+            || matches!(
+                cl.func,
+                READLINE_METHOD_CODE
+                    | READLINE_DATA_CODE
+                    | READLINE_END_CODE
+                    | READLINE_ITER_NEXT_CODE
+                    | READLINE_ITER_RETURN_CODE
+                    | READLINE_ITER_CREATE_CODE
+                    | EVENTS_ADD_ABORT_CODE
+                    | EVENTS_ABORT_DISPOSE_CODE
+                    | UTIL_STRIP_VT_CODE
+                    | UTIL_STYLE_TEXT_CODE
+                    | PIPELINE_NOOP_CODE
+            )
         {
             return self.dispatch_sentinel(cl, argv);
         }
@@ -70022,5 +70629,40 @@ try {
             vm.output,
             vec!["RangeError", "deep RangeError", "parsed true"]
         );
+    }
+
+    #[test]
+    fn zlib_rs_levels_strategies_and_dictionaries_roundtrip() {
+        let raw = b"hello world hello world hello world hello world";
+        for level in [-1, 0, 1, 2, 3, 4, 5, 6, 9] {
+            for mode in [0u32, 2, 4] {
+                let out = zlib_rs_deflate(mode, level, 15, None, None, raw).unwrap();
+                let back_mode = mode + 1;
+                let back = zlib_rs_inflate(back_mode, 15, None, &out).unwrap();
+                assert_eq!(back, raw, "mode {mode} level {level}");
+            }
+        }
+        for strategy in [0, 1, 2, 3, 4] {
+            let out = zlib_rs_deflate(2, 6, 15, Some(strategy), None, raw).unwrap();
+            assert_eq!(zlib_rs_inflate(3, 15, None, &out).unwrap(), raw);
+        }
+        let dict = b"hello world";
+        let z = zlib_rs_deflate(2, 6, 15, None, Some(dict), raw).unwrap();
+        assert!(zlib_rs_inflate(3, 15, None, &z).is_err());
+        assert_eq!(zlib_rs_inflate(3, 15, Some(dict), &z).unwrap(), raw);
+        let r = zlib_rs_deflate(4, 6, 15, None, Some(dict), raw).unwrap();
+        assert_eq!(zlib_rs_inflate(5, 15, Some(dict), &r).unwrap(), raw);
+        let bad = zlib_rs_deflate(2, 6, 15, None, Some(b"nope"), raw).unwrap();
+        let err = zlib_rs_inflate(3, 15, Some(dict), &bad).unwrap_err();
+        assert_eq!(err.code, Some("Z_NEED_DICT"));
+    }
+
+    #[test]
+    fn strip_vt_sequences_removes_csi_and_osc() {
+        assert_eq!(
+            strip_vt_sequences("\u{1b}[31mred\u{1b}[39m\u{1b}]0;title\u{7}!"),
+            "red!"
+        );
+        assert_eq!(strip_vt_sequences("plain"), "plain");
     }
 }

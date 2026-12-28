@@ -9494,6 +9494,162 @@ const wt = require('worker_threads');
 console.log(4, wt.isMainThread, wt.threadId, wt.workerData, wt.parentPort, typeof wt.Worker);
 "#,
     ),
+    (
+        "d0-builtin-zlib-levels-strategy-dict-depth9",
+        r#"const zlib = require('zlib');
+const raw = Buffer.from('hello world hello world hello world hello world');
+for (const lvl of [1, 2, 3, 4, 5]) {
+  console.log('gz', lvl, zlib.gzipSync(raw, { level: lvl }).toString('hex'));
+  console.log('df', lvl, zlib.deflateSync(raw, { level: lvl }).toString('hex'));
+  console.log('dr', lvl, zlib.deflateRawSync(raw, { level: lvl }).toString('hex'));
+}
+for (const s of [0, 1, 2, 3, 4]) {
+  console.log('st', s, zlib.deflateSync(raw, { strategy: s }).toString('hex'));
+}
+const dict = Buffer.from('hello world');
+const dd = zlib.deflateSync(raw, { dictionary: dict });
+console.log('dict-enc', dd.toString('hex'));
+console.log('dict-dec', zlib.inflateSync(dd, { dictionary: dict }).toString());
+const rawd = zlib.deflateRawSync(raw, { dictionary: dict });
+console.log('rawd', rawd.toString('hex'), zlib.inflateRawSync(rawd, { dictionary: dict }).toString());
+const show = (fn) => { try { const r = fn(); return 'ok:' + (Buffer.isBuffer(r) ? r.length : r); } catch (e) { return e.name + '|' + (e.code === undefined ? 'u' : e.code) + '|' + (e.errno === undefined ? 'u' : e.errno) + '|' + e.message; } };
+console.log('nodict', show(() => zlib.inflateSync(dd)));
+console.log('baddict', show(() => zlib.inflateSync(dd, { dictionary: Buffer.from('nope') })));
+console.log('rawd-nodict', show(() => zlib.inflateRawSync(rawd)));
+console.log('wb16', show(() => zlib.deflateSync(raw, { windowBits: 16 })));
+console.log('wb7', show(() => zlib.deflateSync(raw, { windowBits: 7 })));
+console.log('wbstr', show(() => zlib.deflateSync(raw, { windowBits: 'x' })));
+console.log('strat99', show(() => zlib.deflateSync(raw, { strategy: 99 })));
+console.log('stratstr', show(() => zlib.deflateSync(raw, { strategy: 'x' })));
+console.log('lvlstr', show(() => zlib.gzipSync('x', { level: 'x' })));
+console.log('lvl-2', show(() => zlib.gzipSync('x', { level: -2 })));
+console.log('lvl-1.5', show(() => zlib.gzipSync('x', { level: -1.5 })));
+console.log('lvlInf', show(() => zlib.gzipSync('x', { level: Infinity })));
+console.log('dictstr', show(() => zlib.deflateSync(raw, { dictionary: 'x' })));
+console.log('badinput', show(() => zlib.gzipSync(123)));
+console.log('noinput', show(() => zlib.gzipSync()));
+console.log('arrinput', show(() => zlib.gzipSync([1, 2, 3])));
+console.log('fracend', show(() => zlib.gzipSync(raw, { level: 1.5, windowBits: 9.5, strategy: 0.5 }).length));
+"#,
+    ),
+    (
+        "d0-builtin-crypto-dh-validation-depth9",
+        r#"const crypto = require('crypto');
+const show = (fn) => { try { const r = fn(); return 'ok:' + (typeof r === 'object' && r && r.length !== undefined ? r.length : String(r)); } catch (e) { return e.name + '|' + (e.code === undefined ? 'u' : e.code) + '|' + e.message; } };
+const p512 = crypto.createDiffieHellman(512).getPrime();
+console.log('neg', show(() => crypto.createDiffieHellman(-1)));
+console.log('zero', show(() => crypto.createDiffieHellman(0)));
+console.log('small', show(() => crypto.createDiffieHellman(256)));
+console.log('bigsize', show(() => crypto.createDiffieHellman(2 ** 40)).split('|').slice(0, 2).join('|'));
+console.log('bool', show(() => crypto.createDiffieHellman(true)));
+console.log('arr', show(() => crypto.createDiffieHellman([1, 2])));
+for (const bits of [514, 515]) {
+  const dh = crypto.createDiffieHellman(bits);
+  console.log('bits', bits, dh.getPrime().length, dh.getGenerator().toString('hex'));
+}
+console.log('genneg', show(() => crypto.createDiffieHellman(p512, -1)));
+console.log('genone', show(() => crypto.createDiffieHellman(p512, 1)));
+console.log('genfrac', show(() => crypto.createDiffieHellman(p512, 2.5)));
+console.log('geninf', show(() => crypto.createDiffieHellman(p512, Infinity)));
+console.log('genzero', crypto.createDiffieHellman(p512, 0).getGenerator('hex'));
+console.log('gennan', crypto.createDiffieHellman(p512, NaN).getGenerator('hex'));
+console.log('genarr', show(() => crypto.createDiffieHellman(p512, [2])));
+console.log('genbuf', crypto.createDiffieHellman(p512, Buffer.from([0xff])).getGenerator('hex'));
+console.log('genstr', crypto.createDiffieHellman(p512, '0200').getGenerator('hex'));
+console.log('freshpriv', show(() => crypto.createDiffieHellman(512).getPrivateKey()));
+console.log('freshpub', show(() => crypto.createDiffieHellman(512).getPublicKey()));
+const d = crypto.createDiffieHellman(512);
+console.log('setzero', show(() => { d.setPrivateKey(Buffer.from([0])); return 'x'; }));
+console.log('getafterzero', show(() => d.getPrivateKey()));
+"#,
+    ),
+    (
+        "d0-builtin-stdout-fd-tty-sync-depth9",
+        r#"console.log(1, process.stdout.writableLength, process.stdout.writableHighWaterMark, process.stdout.writableNeedDrain, process.stdout.isTTY, process.stdout.fd, process.stdout.writable, process.stdout.columns, process.stdout.rows);
+console.log(2, process.stderr.fd, process.stderr.writable, process.stderr.readable, process.stdin.fd, process.stdin.readable, process.stdin.writable);
+const ev = [];
+process.stdout.on('drain', () => ev.push('drain'));
+const r1 = process.stdout.write('hello\n');
+console.log(3, r1, process.stdout.writableLength, process.stdout.writableNeedDrain);
+const r2 = process.stdout.write('tail\n', () => ev.push('cb'));
+process.nextTick(() => ev.push('tick'));
+Promise.resolve().then(() => ev.push('micro'));
+setTimeout(() => console.log(4, r2, process.stdout.writableLength, process.stdout.writableNeedDrain, ev.join(',')), 20);
+"#,
+    ),
+    (
+        "d0-builtin-stream-pipeline-listeners-depth9",
+        r#"const { Readable, Writable, pipeline } = require('stream');
+const counts = (s) => ['end', 'finish', 'error', 'close'].map((e) => e + ':' + s.listenerCount(e)).join(',');
+(async () => {
+  const src = Readable.from(['a', 'b']);
+  const dst = new Writable({ write(c, e, cb) { cb(); } });
+  await new Promise((res, rej) => pipeline(src, dst, (e) => e ? rej(e) : res()));
+  console.log(1, counts(src), counts(dst));
+  const src2 = Readable.from(['a']);
+  const dst2 = new Writable({ write(c, e, cb) { cb(new Error('bad')); } });
+  await new Promise((res) => pipeline(src2, dst2, () => res()));
+  console.log(2, counts(src2), counts(dst2));
+  const show = (fn) => { try { fn(); return 'ok'; } catch (e) { return e.name + '|' + e.code; } };
+  console.log(3, show(() => pipeline(src)), show(() => pipeline(() => {})), show(() => pipeline(src2, 123, () => {})), show(() => pipeline(src2, dst2, 5)));
+})();
+"#,
+    ),
+    (
+        "d0-builtin-readline-async-iterator-depth9",
+        r#"const rl = require('readline');
+const { PassThrough } = require('stream');
+(async () => {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  output.on('data', () => {});
+  const i = rl.createInterface({ input, output });
+  const ev = [];
+  i.on('line', (l) => ev.push('line:' + l));
+  i.write('one\ntwo\n');
+  console.log(1, i.terminal, i.getPrompt(), JSON.stringify(i.line), i.cursor, typeof i[Symbol.asyncIterator]);
+  console.log(2, ev.join('|'));
+  const input2 = new PassThrough();
+  const output2 = new PassThrough();
+  const j = rl.createInterface({ input: input2, output: output2 });
+  const got = [];
+  const done = (async () => { for await (const l of j) got.push(l); })();
+  input2.write('a\nb\n');
+  input2.end();
+  await done;
+  console.log(3, got.join(','));
+  const show = (fn) => { try { const r = fn(); return 'ok:' + String(r); } catch (e) { return e.name + '|' + e.code + '|' + e.message; } };
+  console.log(4, show(() => rl.createInterface({ input: null })));
+  console.log(5, show(() => rl.createInterface({})));
+  console.log(6, show(() => rl.createInterface({ input: new PassThrough(), historySize: -1 })));
+  console.log(7, rl.createInterface({ input: new PassThrough(), prompt: 5 }).getPrompt());
+})();
+"#,
+    ),
+    (
+        "d0-builtin-util-events-crypto-edges-depth9",
+        r#"const util = require('util');
+const { addAbortListener } = require('events');
+const crypto = require('crypto');
+console.log(1, JSON.stringify(util.stripVTControlCharacters('\u001b[31mred\u001b[39m\u001b]0;title\u0007!')));
+const show = (fn) => { try { const r = fn(); return 'ok:' + (Buffer.isBuffer(r) ? r.length : String(r)); } catch (e) { return e.name + '|' + (e.code === undefined ? 'u' : e.code); } };
+console.log(2, show(() => util.styleText('red', 'x')));
+console.log(3, show(() => util.styleText('nope', 'x')));
+const c = new AbortController();
+const ev = [];
+const d = addAbortListener(c.signal, () => ev.push('a'));
+c.abort();
+console.log(4, ev.join(','), typeof d[Symbol.dispose]);
+const c2 = new AbortController();
+const ev2 = [];
+const d2 = addAbortListener(c2.signal, () => ev2.push('a'));
+d2[Symbol.dispose]();
+c2.abort();
+console.log(5, ev2.length);
+console.log(6, show(() => crypto.timingSafeEqual(Buffer.from('a'), Buffer.from('ab'))));
+console.log(7, crypto.hash('sha256', 'abc').toString('hex'));
+"#,
+    ),
 ];
 
 #[test]
