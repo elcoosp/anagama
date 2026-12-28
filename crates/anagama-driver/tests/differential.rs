@@ -4593,6 +4593,10 @@ fn d0_non_array_method_receiver_type_errors_match_node() {
 try { true.join(","); } catch (e) { console.log(e.name); console.log(e.message); }
 try { (5).map(function (x) { return x; }); } catch (e) { console.log(e.name); }
 try { /a/.join(","); } catch (e) { console.log(e.name); }
+try { "abc".map(function (x) { return x; }); } catch (e) { console.log(e.name); console.log(e.message); }
+try { "abc".join(","); } catch (e) { console.log(e.name); console.log(e.message); }
+console.log("abc".indexOf("b"));
+console.log("abc".concat("d"));
 function f(x) { try { x.join(","); } catch (e) { console.log(e.name); } }
 f(1); f(false);
 "#,
@@ -4610,7 +4614,7 @@ f(1); f(false);
     let d0 = String::from_utf8_lossy(&out.stdout).into_owned();
     assert_eq!(
         d0,
-        "TypeError\n5.join is not a function\nTypeError\ntrue.join is not a function\nTypeError\nTypeError\nTypeError\nTypeError\n"
+        "TypeError\n5.join is not a function\nTypeError\ntrue.join is not a function\nTypeError\nTypeError\nTypeError\n\"abc\".map is not a function\nTypeError\n\"abc\".join is not a function\n1\nabcd\nTypeError\nTypeError\n"
     );
     if let Some(node) = node_path() {
         let out = Command::new(node).arg(&file).output().unwrap();
@@ -4724,6 +4728,122 @@ console.log(arr[1].flags);
                 d1,
                 String::from_utf8_lossy(&out.stdout),
                 "regexp case {i}: d1 vs node"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn d1_residual_wave8_union_and_regexp_metadata_parity() {
+    // Wave 8: generic tagged unions (Str|Fn, Num+Str+Null, Bool|Obj)
+    // across captures/params/returns/globals and RegExp hidden-metadata
+    // behavior (JSON/search skip, global .index/.input undefined,
+    // match arrays in fields/returns). D1 must agree with D0 and Node.
+    let bin = env!("CARGO_BIN_EXE_anagama");
+    let dir = std::env::temp_dir().join(format!("anagama-wave8-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sources = [
+        r#"function mk(c) { const fn = () => 1; const v = c ? "s" : fn; console.log(v); console.log(typeof v); console.log(!v); return v; }
+mk(true); mk(false);
+function show(v) { console.log(v); console.log(typeof v); console.log(v === "s"); }
+show("s"); show(() => 2);
+function ret(c) { if (c) return "x"; return () => 3; }
+console.log(typeof ret(true)); console.log(typeof ret(false)); console.log(typeof ret(false));
+let g = "a"; g = () => 4; console.log(typeof g); console.log(g);
+"#,
+        r#"function mk(c) { const v = c === 0 ? 1 : c === 1 ? "s" : null; const g = () => { console.log(v); console.log(typeof v); console.log(v === null); console.log(v === "s"); console.log(v === 1); console.log(JSON.stringify(v)); }; g(); }
+mk(0); mk(1); mk(2);
+function show(v) { console.log(v); console.log(typeof v); console.log(v === null); console.log(v === 1); }
+show(1); show("a"); show(null);
+function ret(c) { if (c === 0) return 1; if (c === 1) return "s"; return null; }
+console.log(ret(0)); console.log(ret(1)); console.log(ret(2));
+"#,
+        r#"let g = true; g = {a: 1}; console.log(typeof g); console.log(g ? "t" : "f"); g = false; console.log(g); console.log(typeof g);
+"#,
+        r#"function f() {
+  const m = /(a)(b)?/.exec("xa");
+  console.log(m.length);
+  console.log(JSON.stringify(m));
+  console.log(m.indexOf("a"));
+  console.log(m.includes("a"));
+  console.log(m.includes("x"));
+  console.log(m.indexOf("x"));
+  console.log(m.indexOf("xa"));
+}
+f();
+function g() {
+  const m = "a1b2".match(/\d/g);
+  console.log(m.index);
+  console.log(m.input);
+  console.log(JSON.stringify(m));
+  console.log(m.indexOf("2"));
+  console.log(m.includes("1"));
+}
+g();
+function h() {
+  const z = /q/.exec("ab");
+  console.log(JSON.stringify(z));
+  try { console.log(z.length); } catch (e) { console.log(e.name); }
+}
+h();
+function mk() { return /b/.exec("ab"); }
+function k() {
+  const m = mk();
+  console.log(m.index);
+  console.log(m.input);
+  console.log(JSON.stringify(m));
+  console.log(m[0]);
+}
+k();
+function mkz() { return /q/.exec("ab"); }
+function kz() {
+  const m = mkz();
+  console.log(m === null);
+  try { console.log(m.length); } catch (e) { console.log(e.name); }
+}
+kz();
+function fo() {
+  const o = {m: /b/.exec("ab")};
+  console.log(o.m.index);
+  console.log(JSON.stringify(o.m));
+  const p = {m: /q/.exec("ab")};
+  console.log(p.m === null);
+  try { console.log(p.m.length); } catch (e) { console.log(e.name); }
+}
+fo();
+"#,
+    ];
+    let run_tier = |file: &std::path::Path, tier: &str| {
+        let out = Command::new(bin)
+            .args(["run", file.to_str().unwrap(), "--tier", tier])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "--tier {tier} {}: {}",
+            file.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    for (i, src) in sources.iter().enumerate() {
+        let file = dir.join(format!("wave8_{i}.js"));
+        std::fs::write(&file, src).unwrap();
+        let d1 = run_tier(&file, "d1");
+        let d0 = run_tier(&file, "d0");
+        assert_eq!(d1, d0, "wave8 case {i}: d1 vs d0");
+        if let Some(node) = node_path() {
+            let out = Command::new(node).arg(&file).output().unwrap();
+            assert!(
+                out.status.success(),
+                "node wave8 case {i}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                d1,
+                String::from_utf8_lossy(&out.stdout),
+                "wave8 case {i}: d1 vs node"
             );
         }
     }

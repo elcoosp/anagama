@@ -50287,19 +50287,24 @@ impl<'m> DynVm<'m> {
                     method == "concat" && matches!(&recv, Value::Fn(cl) if cl.func == 0xFFFF_FFAF);
                 let keep = Self::regex_of(&recv).is_none()
                     && (buffer_concat
-                        || matches!(
-                            recv,
+                        || match recv {
+                            // Strings only own indexOf and concat among
+                            // the names the converter routes to ArrCall.
+                            Value::Str(_) => matches!(method.as_str(), "indexOf" | "concat"),
                             Value::Arr(_)
-                                | Value::Obj { .. }
-                                | Value::ObjRt { .. }
-                                | Value::Str(_)
-                                | Value::Void
-                                | Value::Null
-                        ));
+                            | Value::Obj { .. }
+                            | Value::ObjRt { .. }
+                            | Value::Void
+                            | Value::Null => true,
+                            _ => false,
+                        });
                 if !keep {
+                    let recv_display = match &recv {
+                        Value::Str(s) => format!("\"{s}\""),
+                        _ => recv.to_display(),
+                    };
                     let flow = self.throw_class_str(&format!(
-                        "TypeError: {}.{method} is not a function",
-                        recv.to_display()
+                        "TypeError: {recv_display}.{method} is not a function"
                     ));
                     if let DynFlow::Throw(tv) = flow {
                         unwind(handlers, stack, pc, tv)?;
@@ -67014,6 +67019,10 @@ mod fuzz_security_tests {
 try { true.join(","); } catch (e) { console.log(e.name); console.log(e.message); }
 try { (5).map(function (x) { return x; }); } catch (e) { console.log(e.name); }
 try { /a/.join(","); } catch (e) { console.log(e.name); }
+try { "abc".map(function (x) { return x; }); } catch (e) { console.log(e.name); console.log(e.message); }
+try { "abc".join(","); } catch (e) { console.log(e.name); console.log(e.message); }
+console.log("abc".indexOf("b"));
+console.log("abc".concat("d"));
 function f(x) { try { x.join(","); } catch (e) { console.log(e.name); } }
 f(1); f(false);
 "#;
@@ -67030,6 +67039,12 @@ f(1); f(false);
                 "true.join is not a function",
                 "TypeError",
                 "TypeError",
+                "TypeError",
+                "\"abc\".map is not a function",
+                "TypeError",
+                "\"abc\".join is not a function",
+                "1",
+                "abcd",
                 "TypeError",
                 "TypeError",
             ]
