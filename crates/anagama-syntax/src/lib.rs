@@ -8264,8 +8264,27 @@ fn convert_class_inner(
                 let out = match &p.key {
                     PropertyKey::PrivateIdentifier(id) => private_key_or_err(ctx, id.name.as_str())
                         .map(|key| define_hidden(ctx, Expr::Ident(inner.clone()), &key, value)),
-                    key => class_key_expr(ctx, Expr::Ident(inner.clone()), key)
-                        .map(|target| synth_stmt(ctx, StmtKind::Assign { target, value })),
+                    key => class_key_expr(ctx, Expr::Ident(inner.clone()), key).map(|target| {
+                        let key_expr = match &target {
+                            Expr::Member(_, name) => Expr::Str(name.clone()),
+                            Expr::Index(_, idx) => (**idx).clone(),
+                            _ => Expr::Str(String::new()),
+                        };
+                        let desc = Expr::ObjectLit(vec![
+                            ("value".to_string(), value),
+                            ("writable".to_string(), Expr::Bool(true)),
+                            ("enumerable".to_string(), Expr::Bool(true)),
+                            ("configurable".to_string(), Expr::Bool(true)),
+                        ]);
+                        let call = Expr::Call(
+                            Box::new(Expr::Member(
+                                Box::new(Expr::Ident("Object".to_string())),
+                                "defineProperty".to_string(),
+                            )),
+                            vec![Expr::Ident(inner.clone()), key_expr, desc],
+                        );
+                        synth_stmt(ctx, StmtKind::ExprStmt(call))
+                    }),
                 };
                 ctx.class_stack.pop();
                 body.push(out?);
@@ -8366,6 +8385,20 @@ fn convert_class_expr_inferred(
         None => format!("__class_{}", ctx.id()),
     };
     let expr = convert_class(ctx, class, &name, true)?;
+    let has_static_name_field = class.body.body.iter().any(|el| {
+        let ClassElement::PropertyDefinition(p) = el else {
+            return false;
+        };
+        p.r#static
+            && match &p.key {
+                PropertyKey::StaticIdentifier(id) => id.name == "name",
+                PropertyKey::StaticStringLiteral(s) => s.value == "name",
+                _ => false,
+            }
+    });
+    if has_static_name_field {
+        return Some(expr);
+    }
     Some(Expr::Call(
         Box::new(Expr::Member(
             Box::new(Expr::Ident("Object".to_string())),

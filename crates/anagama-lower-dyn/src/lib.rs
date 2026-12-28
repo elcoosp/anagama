@@ -564,6 +564,10 @@ struct Lower {
     finally_sites: u32,
     /// Lowering an async frame body: `await` lowers to a suspension.
     in_async: bool,
+    /// Lowering an async generator body: explicit returns are tagged so
+    /// the driver awaits the return value while normal completion does
+    /// not.
+    in_async_gen: bool,
     /// Inside an arrow template: `new.target` is a lexical capture.
     in_arrow: bool,
     /// Inferred named-evaluation name for the next anonymous function
@@ -988,6 +992,7 @@ impl Lower {
             handler_depth: 0,
             finally_sites: 0,
             in_async: is_async,
+            in_async_gen: is_async && generator,
             in_arrow: arrow,
             infer_name: None,
             call_sites,
@@ -3578,6 +3583,12 @@ impl Lower {
                         self.emit(ByteInst::ConstVoid);
                     }
                 }
+                if self.in_async_gen {
+                    self.emit(ByteInst::ConstStr(
+                        "__anagama_explicit_return__".to_string(),
+                    ));
+                    self.emit(ByteInst::ArrayNew { len: 2 });
+                }
                 self.emit(ByteInst::Return);
             }
             StmtKind::If { cond, then, els } => {
@@ -4131,6 +4142,7 @@ pub fn lower_dyn(module: &SyntaxModule) -> Result<DynModule, Vec<String>> {
             handler_depth: 0,
             finally_sites: 0,
             in_async: is_async,
+            in_async_gen: is_async && generator,
             in_arrow: false,
             infer_name: None,
             call_sites: source_call_sites(&source_spans, name),
@@ -11659,10 +11671,10 @@ enum Job {
         value: Value,
         thrown: bool,
     },
-    /// Array.fromAsync progress step (PAH59): advance the state keyed
-    /// by the result promise id.
-    FromAsyncStep {
-        key: usize,
+    /// Resume an async generator queue on a later microtask (a queued
+    /// return after a yield resumes one job after `next` does).
+    AsyncGenPump {
+        id: usize,
     },
     /// Deferred dynamic `import()` evaluation: Node evaluates the module
     /// on a microtask after the `import()` call returns.
@@ -11844,13 +11856,19 @@ struct FromAsyncState {
 
 #[derive(Debug, Clone)]
 enum FromAsyncMode {
-    /// Sync iterable or array-like already materialized.
-    Elems { elems: Vec<Value>, index: usize },
+    /// Array-like source (no @@iterator): each index is read lazily.
+    ArrayLike {
+        src: Value,
+        len: usize,
+        index: usize,
+    },
+    /// Sync iterator: `next()` is called lazily; its value is awaited
+    /// through the AsyncFromSyncIterator unwrap hop.
+    SyncIter { iterator: Value, pending_done: bool },
     /// Async iterable: drive `next()` and await each step.
     AsyncIter {
         iterator: Value,
         state: AsyncIterState,
-        last: Option<Value>,
     },
 }
 
@@ -15145,12 +15163,23 @@ impl<'m> DynVm<'m> {
         }
     }
 
+    /// True when `obj` has explicit non-default attributes recorded for
+    /// `name` (used to let a defineProperty override of a function's
+    /// name/length report the stored descriptor).
+    fn has_recorded_attrs(&self, obj: &Value, name: &str) -> bool {
+        let Some(k) = Self::obj_key(obj) else {
+            return false;
+        };
+        match self.prop_attrs.get(&(k, name.to_string())) {
+            Some((token, _)) => Self::weak_key_matches(token, obj),
+            None => false,
+        }
+    }
+
     fn set_prop_attrs(&mut self, obj: &Value, name: &str, attrs: PropAttrs) {
         let Some(k) = Self::obj_key(obj) else { return };
         let key = (k, name.to_string());
-        if attrs == PropAttrs::DATA {
-            self.prop_attrs.remove(&key);
-        } else if let Some(token) = Self::weak_key_of(obj) {
+        if let Some(token) = Self::weak_key_of(obj) {
             self.prop_attrs.insert(key, (token, attrs));
         }
     }
@@ -15534,7 +15563,9 @@ impl<'m> DynVm<'m> {
                     configurable: false,
                 }
             }
-            Value::Fn(_) if k == "length" || k == "name" => {
+            Value::Fn(_)
+                if (k == "length" || k == "name") && !self.has_recorded_attrs(target, &k) =>
+            {
                 attrs = PropAttrs {
                     writable: false,
                     enumerable: false,
@@ -16727,7 +16758,21 @@ impl<'m> DynVm<'m> {
         let test = Self::fn_with_captures(0xFFFF_FE30, vec![Value::Str("test".to_string())]);
         let _ = self.dyn_field_set(&m, "exec", exec);
         let _ = self.dyn_field_set(&m, "test", test);
-        let _ = self.dyn_field_set(&m, "flags", Value::Str(String::new()));
+        let _ = self.dyn_field_set(&m, "toString", Self::fn_with_captures(0xFFFF_FEB0, vec![]));
+        self.set_prop_attrs(
+            &m,
+            "toString",
+            PropAttrs {
+                writable: true,
+                enumerable: false,
+                configurable: true,
+            },
+        );
+        let flags_getter = Self::fn_with_captures(0xFFFF_FEAF, vec![]);
+        let mut acc_val = anagama_interp::ArrVal::new(vec![flags_getter, Value::Void]);
+        acc_val.set_prop("__anagama_accessor", Value::Bool(true));
+        let flags_acc = Value::Arr(Rc::new(RefCell::new(acc_val)));
+        let _ = self.dyn_field_set(&m, "flags", flags_acc);
         self.set_prop_attrs(
             &m,
             "flags",
@@ -16898,6 +16943,37 @@ impl<'m> DynVm<'m> {
                 e => Err(e),
             },
         }
+    }
+
+    /// `get RegExp.prototype.flags`: generic per spec — regex values
+    /// report their normalized flags, any other object reads the eight
+    /// flag properties in canonical order.
+    fn regexp_flags_get(&mut self, recv: &Value) -> Result<Value, DynFlow> {
+        if let Some((_, flags)) = Self::regex_of(recv) {
+            return Ok(Value::Str(flags));
+        }
+        if matches!(recv, Value::Null | Value::Void | Value::Tdz) {
+            return Err(self.throw_class_str(
+                "TypeError: Method get RegExp.prototype.flags called on incompatible receiver",
+            ));
+        }
+        let mut out = String::new();
+        for (name, flag) in [
+            ("hasIndices", 'd'),
+            ("global", 'g'),
+            ("ignoreCase", 'i'),
+            ("multiline", 'm'),
+            ("dotAll", 's'),
+            ("unicode", 'u'),
+            ("unicodeSets", 'v'),
+            ("sticky", 'y'),
+        ] {
+            let v = self.async_source_get(recv, &Value::Str(name.to_string()))?;
+            if truthy(&v) {
+                out.push(flag);
+            }
+        }
+        Ok(Value::Str(out))
     }
 
     /// `s.replace(re, fn)`: RegExp pattern with a function replacement.
@@ -17799,7 +17875,7 @@ impl<'m> DynVm<'m> {
                 .unwrap_or_default();
             return self.buffer_numeric_dispatch(&name, argv);
         }
-        if cl.func == 0xFFFF_FE30 {
+        if cl.func == 0xFFFF_FE30 || cl.func == 0xFFFF_FEAF || cl.func == 0xFFFF_FEB0 {
             // Batch PAH19: String.prototype method value.
             let name = cl
                 .captures
@@ -21330,6 +21406,42 @@ impl<'m> DynVm<'m> {
                 // Iterator @@iterator: returns the receiver (this).
                 return Ok(argv.first().cloned().unwrap_or(Value::Void));
             }
+            0xFFFF_FEB0 => {
+                // RegExp.prototype.toString (generic over source/flags).
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                if let Some((pat, flags)) = Self::regex_of(&recv) {
+                    return Ok(Value::Str(format!(
+                        "/{}/{}",
+                        inspect_regex_source(&pat),
+                        flags
+                    )));
+                }
+                if dyn_eq(&self.regexp_proto(), &recv) {
+                    return Ok(Value::Str("/(?:)/".to_string()));
+                }
+                let src = match self.async_source_get(&recv, &Value::Str("source".to_string())) {
+                    Ok(v) => v,
+                    Err(DynFlow::Throw(e)) => return Err(DynFlow::Throw(e)),
+                    Err(e) => return Err(e),
+                };
+                let flags = match self.async_source_get(&recv, &Value::Str("flags".to_string())) {
+                    Ok(v) => v,
+                    Err(DynFlow::Throw(e)) => return Err(DynFlow::Throw(e)),
+                    Err(e) => return Err(e),
+                };
+                let src_s = self
+                    .to_string_vm(&src)
+                    .unwrap_or_else(|_| "undefined".to_string());
+                let flags_s = self
+                    .to_string_vm(&flags)
+                    .unwrap_or_else(|_| "undefined".to_string());
+                return Ok(Value::Str(format!("/{src_s}/{flags_s}")));
+            }
+            0xFFFF_FEAF => {
+                // get RegExp.prototype.flags (generic; direct .call form).
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                return self.regexp_flags_get(&recv);
+            }
             0xFFFF_FFED => {
                 // Map.get(key); argv = [recv, key].
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
@@ -21348,6 +21460,42 @@ impl<'m> DynVm<'m> {
                     })
                     .unwrap_or(Value::Void);
                 return Ok(found);
+            }
+            0xFFFF_FE7E | 0xFFFF_FE7F => {
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let Some(id) = self.coll_key(&recv, "__anagama_map_id") else {
+                    let nm = if code == 0xFFFF_FE7E {
+                        "getOrInsert"
+                    } else {
+                        "getOrInsertComputed"
+                    };
+                    return Err(self.throw_class_str(&format!(
+                        "TypeError: Map.prototype.{nm} called on incompatible receiver"
+                    )));
+                };
+                let raw_key = argv.get(1).cloned().unwrap_or(Value::Void);
+                let key = normalize_map_key(raw_key);
+                let cb = argv.get(2).cloned().unwrap_or(Value::Void);
+                if code == 0xFFFF_FE7F && !matches!(cb, Value::Fn(_)) {
+                    return Err(self.throw_class_str("TypeError: callbackfn is not a function"));
+                }
+                let existing = self.map_states.get(&id).and_then(|es| {
+                    es.iter()
+                        .find(|(k, _)| same_value_zero(k, &key))
+                        .map(|(_, v)| v.clone())
+                });
+                if let Some(v) = existing {
+                    return Ok(v);
+                }
+                let val = if code == 0xFFFF_FE7E {
+                    cb
+                } else {
+                    self.call_fn_value_this(&cb, &Value::Void, std::slice::from_ref(&key))?
+                };
+                if let Some(entries) = self.map_states.get_mut(&id) {
+                    entries.push((key, val.clone()));
+                }
+                return Ok(val);
             }
             0xFFFF_FFEE => {
                 // Map.set(key, value) -> this; argv = [recv, k, v].
@@ -24439,17 +24587,17 @@ impl<'m> DynVm<'m> {
                             || cl.func == 0xFFFF_FFDC
                         || matches!(cl.func, 0xFFFF_FB52..=0xFFFF_FB54 | 0xFFFF_FB56 | 0xFFFF_FB6C | 0xFFFF_FB6D | 0xFFFF_FB6E | 0xFFFF_FB6F | 0xFFFF_FB8A..=0xFFFF_FB8D | 0xFFFF_FB95..=0xFFFF_FB97 | 0xFFFF_FBC0 | 0xFFFF_FBC1)
                         || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func) || cl.func == 0xFFFF_FE40
-                        || cl.func == 0xFFFF_FE30 || cl.func == 0xFFFF_FE42
+                        || cl.func == 0xFFFF_FE30 || cl.func == 0xFFFF_FEAF || cl.func == 0xFFFF_FEB0 || cl.func == 0xFFFF_FE42
                         || (0xFFFF_FEB8..=0xFFFF_FEBA).contains(&cl.func)
                         || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF1F | 0xFFFF_FF5F | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FF0F | 0xFFFF_FF31..=0xFFFF_FF3F | 0xFFFF_FE48..=0xFFFF_FE4B | 0xFFFF_FE4D..=0xFFFF_FE51 | 0xFFFF_FE55 | 0xFFFF_FE75 | 0xFFFF_FE37 | 0xFFFF_FF69..=0xFFFF_FF6F | 0xFFFF_FF72 | 0xFFFF_FF73..=0xFFFF_FF7B | 0xFFFF_FF7C..=0xFFFF_FF7F | 0xFFFF_FF9E | 0xFFFF_FF9F | 0xFFFF_FF8D..=0xFFFF_FF8F | 0xFFFF_FF0B | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
                         || (0xFFFF_FFE7..=0xFFFF_FFEA).contains(&cl.func)
-                        || (0xFFFF_FFED..=0xFFFF_FFFC).contains(&cl.func)
+                        || (0xFFFF_FFED..=0xFFFF_FFFC).contains(&cl.func) || matches!(cl.func, 0xFFFF_FE7E | 0xFFFF_FE7F)
                         || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func)
                         || (0xFFFF_FE60..=0xFFFF_FE6F).contains(&cl.func)
                         || (0xFFFF_FEE2..=0xFFFF_FEEE).contains(&cl.func)
                         || (0xFFFF_FEC7..=0xFFFF_FECC).contains(&cl.func)
                         || (0xFFFF_FE91..=0xFFFF_FE97).contains(&cl.func) || (0xFFFF_FE17..=0xFFFF_FE1F).contains(&cl.func)
-                        || cl.func == 0xFFFF_FE75 || cl.func == 0xFFFF_FE77 || cl.func == 0xFFFF_FE30
+                        || cl.func == 0xFFFF_FE75 || cl.func == 0xFFFF_FE77 || cl.func == 0xFFFF_FE30 || cl.func == 0xFFFF_FEAF || cl.func == 0xFFFF_FEB0
                         || (0xFFFF_FE91..=0xFFFF_FE97).contains(&cl.func) || (0xFFFF_FE17..=0xFFFF_FE1F).contains(&cl.func)
                         || cl.func == 0xFFFF_FE75 || cl.func == 0xFFFF_FE77
                         || (0xFFFF_FECD..=0xFFFF_FED0).contains(&cl.func))
@@ -24520,17 +24668,17 @@ impl<'m> DynVm<'m> {
                             || cl.func == 0xFFFF_FFDC
                         || matches!(cl.func, 0xFFFF_FB52..=0xFFFF_FB54 | 0xFFFF_FB56 | 0xFFFF_FB6C | 0xFFFF_FB6D | 0xFFFF_FB6E | 0xFFFF_FB6F | 0xFFFF_FB8A..=0xFFFF_FB8D | 0xFFFF_FB95..=0xFFFF_FB97 | 0xFFFF_FBC0 | 0xFFFF_FBC1)
                         || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func) || cl.func == 0xFFFF_FE40
-                        || cl.func == 0xFFFF_FE30 || cl.func == 0xFFFF_FE42
+                        || cl.func == 0xFFFF_FE30 || cl.func == 0xFFFF_FEAF || cl.func == 0xFFFF_FEB0 || cl.func == 0xFFFF_FE42
                         || (0xFFFF_FEB8..=0xFFFF_FEBA).contains(&cl.func)
                         || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF1F | 0xFFFF_FF5F | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FF0F | 0xFFFF_FF31..=0xFFFF_FF3F | 0xFFFF_FE48..=0xFFFF_FE4B | 0xFFFF_FE4D..=0xFFFF_FE51 | 0xFFFF_FE55 | 0xFFFF_FE75 | 0xFFFF_FE37 | 0xFFFF_FF69..=0xFFFF_FF6F | 0xFFFF_FF72 | 0xFFFF_FF73..=0xFFFF_FF7B | 0xFFFF_FF7C..=0xFFFF_FF7F | 0xFFFF_FF9E | 0xFFFF_FF9F | 0xFFFF_FF8D..=0xFFFF_FF8F | 0xFFFF_FF0B | 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
                         || (0xFFFF_FFE7..=0xFFFF_FFEA).contains(&cl.func)
-                        || (0xFFFF_FFED..=0xFFFF_FFFC).contains(&cl.func)
+                        || (0xFFFF_FFED..=0xFFFF_FFFC).contains(&cl.func) || matches!(cl.func, 0xFFFF_FE7E | 0xFFFF_FE7F)
                         || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func)
                         || (0xFFFF_FE60..=0xFFFF_FE6F).contains(&cl.func)
                         || (0xFFFF_FEE2..=0xFFFF_FEEE).contains(&cl.func)
                         || (0xFFFF_FEC7..=0xFFFF_FECC).contains(&cl.func)
                         || (0xFFFF_FE91..=0xFFFF_FE97).contains(&cl.func) || (0xFFFF_FE17..=0xFFFF_FE1F).contains(&cl.func)
-                        || cl.func == 0xFFFF_FE75 || cl.func == 0xFFFF_FE77 || cl.func == 0xFFFF_FE30
+                        || cl.func == 0xFFFF_FE75 || cl.func == 0xFFFF_FE77 || cl.func == 0xFFFF_FE30 || cl.func == 0xFFFF_FEAF || cl.func == 0xFFFF_FEB0
                         || (0xFFFF_FE91..=0xFFFF_FE97).contains(&cl.func) || (0xFFFF_FE17..=0xFFFF_FE1F).contains(&cl.func)
                         || cl.func == 0xFFFF_FE75 || cl.func == 0xFFFF_FE77
                         || (0xFFFF_FECD..=0xFFFF_FED0).contains(&cl.func))
@@ -34416,28 +34564,7 @@ impl<'m> DynVm<'m> {
                         work.push(src.iterator.clone());
                     }
                 }
-                Job::FromAsyncStep { key } => {
-                    // The queued step will settle the result promise and
-                    // still needs its state (source items, mapFn, ...).
-                    Self::promise_reach(*key, &mut promise_keep, &mut promise_queue);
-                    if let Some(st) = self.from_async.get(key) {
-                        work.push(st.derived.clone());
-                        work.push(st.map_fn.clone());
-                        work.push(st.this_arg.clone());
-                        work.extend(st.out.iter().cloned());
-                        match &st.mode {
-                            FromAsyncMode::Elems { elems, .. } => {
-                                work.extend(elems.iter().cloned())
-                            }
-                            FromAsyncMode::AsyncIter { iterator, last, .. } => {
-                                work.push(iterator.clone());
-                                if let Some(v) = last {
-                                    work.push(v.clone());
-                                }
-                            }
-                        }
-                    }
-                }
+                Job::AsyncGenPump { .. } => {}
             }
         }
         for t in &self.timers {
@@ -35533,6 +35660,10 @@ impl<'m> DynVm<'m> {
             0xFFFF_FFFD => "WeakMap",
             0xFFFF_FFFE => "WeakSet",
             0xFFFF_FE9F => "fromAsync",
+            0xFFFF_FEAF => "get flags",
+            0xFFFF_FEB0 => "toString",
+            0xFFFF_FE7E => "getOrInsert",
+            0xFFFF_FE7F => "getOrInsertComputed",
             0xFFFF_FEA4 => "AbortController",
             0xFFFF_FEA5 => "AbortSignal",
             0xFFFF_FEA6 => "abort",
@@ -35705,7 +35836,7 @@ impl<'m> DynVm<'m> {
             let Some(target) = target else { return Some(1) };
             return Some(self.fn_arity(&target).unwrap_or(0).saturating_sub(preset));
         }
-        if cl.func == 0xFFFF_FE30 {
+        if cl.func == 0xFFFF_FE30 || cl.func == 0xFFFF_FEAF || cl.func == 0xFFFF_FEB0 {
             let name = cl
                 .captures
                 .borrow()
@@ -35836,6 +35967,7 @@ impl<'m> DynVm<'m> {
             0xFFFF_FFCF => 1,
             // Map / Set prototype.
             0xFFFF_FFED => 1,
+            0xFFFF_FE7E | 0xFFFF_FE7F => 2,
             0xFFFF_FFEE => 2,
             0xFFFF_FFEF | 0xFFFF_FFF0 | 0xFFFF_FFF5 => 1,
             0xFFFF_FFF6..=0xFFFF_FFFC => match code {
@@ -35860,7 +35992,7 @@ impl<'m> DynVm<'m> {
             let base = self.fn_display_name(&target).unwrap_or_default();
             return Some(format!("bound {base}"));
         }
-        if cl.func == 0xFFFF_FE30
+        if (cl.func == 0xFFFF_FE30 || cl.func == 0xFFFF_FEAF || cl.func == 0xFFFF_FEB0)
             && let Some(name) = cl.captures.borrow().first()
         {
             return Some(name.to_display());
@@ -41048,6 +41180,8 @@ impl<'m> DynVm<'m> {
                 || cl.func == 0xFFFF_FE14
                 || cl.func == 0xFFFF_FFDC
                 || cl.func == 0xFFFF_FE30
+                || cl.func == 0xFFFF_FEAF
+                || cl.func == 0xFFFF_FEB0
                 || cl.func == 0xFFFF_FE42
                 || (0xFFFF_FEB8..=0xFFFF_FEBA).contains(&cl.func)
                 || cl.func == 0xFFFF_FE21
@@ -41062,7 +41196,7 @@ impl<'m> DynVm<'m> {
                 || matches!(cl.func, 0xFFFF_FB52..=0xFFFF_FB54 | 0xFFFF_FB56 | 0xFFFF_FB6C | 0xFFFF_FB6D | 0xFFFF_FB6E | 0xFFFF_FB6F | 0xFFFF_FB8A..=0xFFFF_FB8D | 0xFFFF_FB95..=0xFFFF_FB97 | 0xFFFF_FBC2..=0xFFFF_FBC4 | 0xFFFF_FBD0..=0xFFFF_FBD7 | 0xFFFF_FB9B | 0xFFFF_FB9C)
                 || (0xFFFF_FFB1..=0xFFFF_FFB2).contains(&cl.func)
                 || cl.func == 0xFFFF_FE40
-                || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF1F | 0xFFFF_FF5F | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FFE7..=0xFFFF_FFEA | 0xFFFF_FFED..=0xFFFF_FFFC | 0xFFFF_FFCB..=0xFFFF_FFCD | 0xFFFF_FE43..=0xFFFF_FE44 | 0xFFFF_FE48..=0xFFFF_FE4B | 0xFFFF_FE4D..=0xFFFF_FE51 | 0xFFFF_FE55 | 0xFFFF_FE75 | 0xFFFF_FE77 | 0xFFFF_FE37 | 0xFFFF_FE79..=0xFFFF_FE7B)
+                || matches!(cl.func, 0xFFFF_FFC3 | 0xFFFF_FFC5 | 0xFFFF_FF8C | 0xFFFF_FF0D | 0xFFFF_FF1D | 0xFFFF_FF1E | 0xFFFF_FF1F | 0xFFFF_FF5F | 0xFFFF_FF2A..=0xFFFF_FF2F | 0xFFFF_FFE7..=0xFFFF_FFEA | 0xFFFF_FFED..=0xFFFF_FFFC | 0xFFFF_FE7E | 0xFFFF_FE7F | 0xFFFF_FFCB..=0xFFFF_FFCD | 0xFFFF_FE43..=0xFFFF_FE44 | 0xFFFF_FE48..=0xFFFF_FE4B | 0xFFFF_FE4D..=0xFFFF_FE51 | 0xFFFF_FE55 | 0xFFFF_FE75 | 0xFFFF_FE77 | 0xFFFF_FE37 | 0xFFFF_FE79..=0xFFFF_FE7B)
                 || (0xFFFF_FE60..=0xFFFF_FE6F).contains(&cl.func)
                 || (0xFFFF_FEE2..=0xFFFF_FEEE).contains(&cl.func)
                 || (0xFFFF_FE91..=0xFFFF_FE97).contains(&cl.func)
@@ -41654,11 +41788,20 @@ impl<'m> DynVm<'m> {
             self.reject_promise(key, e);
             return Ok(derived);
         }
-        // Async iteration is checked before the sync iterator.
+        // Async iteration is checked before the sync iterator. Proxy and
+        // accessor properties go through the ordinary Get path.
         let sym_ctor = self.symbol_ctor();
-        if let Some(sym) = symbol_key(&self.field_get_value(&sym_ctor, "asyncIterator")) {
-            let method = self.field_get_value(&src, &sym);
-            if !matches!(method, Value::Void) {
+        let async_sym = self.field_get_value(&sym_ctor, "asyncIterator");
+        if symbol_key(&async_sym).is_some() {
+            let method = match self.async_source_get(&src, &async_sym) {
+                Ok(v) => v,
+                Err(DynFlow::Throw(e)) => {
+                    self.reject_promise(key, e);
+                    return Ok(derived);
+                }
+                Err(e) => return Err(e),
+            };
+            if !matches!(method, Value::Void | Value::Null) {
                 if !matches!(method, Value::Fn(_)) {
                     let e = self.make_error(
                         0xFFFF_FF91,
@@ -41682,7 +41825,6 @@ impl<'m> DynVm<'m> {
                                 mode: FromAsyncMode::AsyncIter {
                                     iterator,
                                     state: AsyncIterState::NeedNext,
-                                    last: None,
                                 },
                             },
                         );
@@ -41694,13 +41836,114 @@ impl<'m> DynVm<'m> {
                 return Ok(derived);
             }
         }
-        let elems = match self.async_elems(&src) {
+        // Sync iterator lookup (GetMethod @@iterator); missing method
+        // falls back to the array-like length path.
+        let iter_sym = self.iterator_symbol();
+        let sync_method = match self.async_source_get(&src, &iter_sym) {
             Ok(v) => v,
             Err(DynFlow::Throw(e)) => {
                 self.reject_promise(key, e);
                 return Ok(derived);
             }
             Err(e) => return Err(e),
+        };
+        if matches!(sync_method, Value::Void | Value::Null)
+            && matches!(src, Value::Arr(_) | Value::Str(_))
+        {
+            match self.get_iterator(&src) {
+                Ok(it) => {
+                    self.from_async.insert(
+                        key,
+                        FromAsyncState {
+                            derived: derived.clone(),
+                            out: Vec::new(),
+                            map_fn,
+                            this_arg,
+                            mode: FromAsyncMode::SyncIter {
+                                iterator: it,
+                                pending_done: false,
+                            },
+                        },
+                    );
+                    if let Err(e) = self.async_source_start_sync(key) {
+                        match e {
+                            DynFlow::Throw(ev) => self.reject_promise(key, ev),
+                            other => return Err(other),
+                        }
+                    }
+                    return Ok(derived);
+                }
+                Err(DynFlow::Throw(e)) => {
+                    self.reject_promise(key, e);
+                    return Ok(derived);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if !matches!(sync_method, Value::Void | Value::Null) {
+            if !matches!(sync_method, Value::Fn(_)) {
+                let e = self.make_error(
+                    0xFFFF_FF91,
+                    &[Value::Str(format!(
+                        "{} is not a function",
+                        sync_method.to_display()
+                    ))],
+                );
+                self.reject_promise(key, e);
+                return Ok(derived);
+            }
+            match self.call_fn_value_this(&sync_method, &src, &[]) {
+                Ok(iterator) => {
+                    self.from_async.insert(
+                        key,
+                        FromAsyncState {
+                            derived: derived.clone(),
+                            out: Vec::new(),
+                            map_fn,
+                            this_arg,
+                            mode: FromAsyncMode::SyncIter {
+                                iterator,
+                                pending_done: false,
+                            },
+                        },
+                    );
+                    if let Err(e) = self.async_source_start_sync(key) {
+                        match e {
+                            DynFlow::Throw(ev) => self.reject_promise(key, ev),
+                            other => return Err(other),
+                        }
+                    }
+                    return Ok(derived);
+                }
+                Err(DynFlow::Throw(e)) => {
+                    self.reject_promise(key, e);
+                    return Ok(derived);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        // Array-like path: LengthOfArrayLike is read synchronously; the
+        // elements are pulled one at a time as the awaits resolve.
+        let len_v = match self.async_source_get(&src, &Value::Str("length".to_string())) {
+            Ok(v) => v,
+            Err(DynFlow::Throw(e)) => {
+                self.reject_promise(key, e);
+                return Ok(derived);
+            }
+            Err(e) => return Err(e),
+        };
+        let len_f = match self.to_number_vm(&len_v) {
+            Ok(n) => n,
+            Err(DynFlow::Throw(e)) => {
+                self.reject_promise(key, e);
+                return Ok(derived);
+            }
+            Err(e) => return Err(e),
+        };
+        let len = if len_f.is_nan() || len_f <= 0.0 {
+            0
+        } else {
+            len_f.min(9_007_199_254_740_991.0) as usize
         };
         self.from_async.insert(
             key,
@@ -41709,38 +41952,117 @@ impl<'m> DynVm<'m> {
                 out: Vec::new(),
                 map_fn,
                 this_arg,
-                mode: FromAsyncMode::Elems { elems, index: 0 },
+                mode: FromAsyncMode::ArrayLike { src, len, index: 0 },
             },
         );
-        self.microtasks.push_back(Job::FromAsyncStep { key });
+        if let Err(e) = self.async_source_start_sync(key) {
+            match e {
+                DynFlow::Throw(ev) => self.reject_promise(key, ev),
+                other => return Err(other),
+            }
+        }
         Ok(derived)
     }
 
-    /// Materialize a sync source: known iterables first, then a custom
-    /// @@iterator, then the array-like `length` path.
-    fn async_elems(&mut self, src: &Value) -> Result<Vec<Value>, DynFlow> {
-        match self.iterable_elems(src) {
-            Ok(v) => return Ok(v),
-            Err(DynFlow::Error(_)) => {}
-            Err(e) => return Err(e),
-        }
-        if let Some(items) = self.array_from_iter(src, None, &Value::Void)? {
-            return Ok(items);
-        }
-        let len_f = to_number_js(&self.field_get_value(src, "length"));
-        let len = if len_f.is_nan() || len_f < 0.0 {
-            0
+    /// Property Get for Array.fromAsync sources: objects/arrays/functions
+    /// go through Reflect.get semantics (accessors + proxy traps), other
+    /// primitives have no properties here.
+    fn async_source_get(&mut self, obj: &Value, key: &Value) -> Result<Value, DynFlow> {
+        if Self::is_object_value(obj) {
+            self.reflect_get_value(obj, key, None)
         } else {
-            len_f.trunc() as usize
-        };
-        if len > 1_000_000 {
-            return Err(
-                self.throw_class_str("RangeError: Array.fromAsync length too large (subset cap)")
-            );
+            Ok(Value::Void)
         }
-        Ok((0..len)
-            .map(|i| self.field_get_value(src, &i.to_string()))
-            .collect())
+    }
+
+    /// Start the next sync-source step: array-like index Get or sync
+    /// iterator `next()` call, run synchronously at the call site and
+    /// again after each mapped value.
+    fn async_source_start_sync(&mut self, key: usize) -> Result<(), DynFlow> {
+        let mode = self.from_async.get(&key).map(|s| s.mode.clone());
+        match mode {
+            Some(FromAsyncMode::ArrayLike { src, len, index }) => {
+                if index >= len {
+                    self.async_finish(key);
+                    return Ok(());
+                }
+                if let Some(st) = self.from_async.get_mut(&key)
+                    && let FromAsyncMode::ArrayLike { index, .. } = &mut st.mode
+                {
+                    *index += 1;
+                }
+                let v = match self.async_source_get(&src, &Value::Num(index as f64)) {
+                    Ok(v) => v,
+                    Err(DynFlow::Throw(e)) => {
+                        self.async_fail(key, e);
+                        return Ok(());
+                    }
+                    Err(e) => return Err(e),
+                };
+                self.async_await(v, key, 2)?;
+            }
+            Some(FromAsyncMode::SyncIter { iterator, .. }) => {
+                let next = match self.async_source_get(&iterator, &Value::Str("next".to_string())) {
+                    Ok(v) => v,
+                    Err(DynFlow::Throw(e)) => {
+                        self.async_fail(key, e);
+                        return Ok(());
+                    }
+                    Err(e) => return Err(e),
+                };
+                if !matches!(next, Value::Fn(_)) {
+                    let e = self.make_error(
+                        0xFFFF_FF91,
+                        &[Value::Str(format!(
+                            "{} is not a function",
+                            next.to_display()
+                        ))],
+                    );
+                    self.async_fail(key, e);
+                    return Ok(());
+                }
+                let res = match self.call_fn_value_this(&next, &iterator, &[]) {
+                    Ok(r) => r,
+                    Err(DynFlow::Throw(e)) => {
+                        self.async_fail(key, e);
+                        return Ok(());
+                    }
+                    Err(e) => return Err(e),
+                };
+                if !Self::is_object_value(&res) {
+                    let e = self.make_error(
+                        0xFFFF_FF91,
+                        &[Value::Str("iterator result is not an object".to_string())],
+                    );
+                    self.async_fail(key, e);
+                    return Ok(());
+                }
+                let done = match self.async_source_get(&res, &Value::Str("done".to_string())) {
+                    Ok(v) => truthy(&v),
+                    Err(DynFlow::Throw(e)) => {
+                        self.async_fail(key, e);
+                        return Ok(());
+                    }
+                    Err(e) => return Err(e),
+                };
+                let value = match self.async_source_get(&res, &Value::Str("value".to_string())) {
+                    Ok(v) => v,
+                    Err(DynFlow::Throw(e)) => {
+                        self.async_fail(key, e);
+                        return Ok(());
+                    }
+                    Err(e) => return Err(e),
+                };
+                if let Some(st) = self.from_async.get_mut(&key)
+                    && let FromAsyncMode::SyncIter { pending_done, .. } = &mut st.mode
+                {
+                    *pending_done = done;
+                }
+                self.async_await(value, key, 4)?;
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     /// Start one async iterator `next()` step synchronously, then await
@@ -41773,32 +42095,6 @@ impl<'m> DynVm<'m> {
             }
             Err(DynFlow::Throw(e)) => self.async_fail(key, e),
             Err(e) => return Err(e),
-        }
-        Ok(())
-    }
-
-    /// One Array.fromAsync sync-source step: pull the next raw element
-    /// through the AsyncFromSyncIterator unwrap await. The mapFn runs
-    /// in the following reaction, matching Node's interleaved order.
-    fn array_from_async_step(&mut self, key: usize) -> Result<(), DynFlow> {
-        let el = {
-            let Some(st) = self.from_async.get_mut(&key) else {
-                return Ok(());
-            };
-            match &mut st.mode {
-                FromAsyncMode::Elems { elems, index } => {
-                    let el = elems.get(*index).cloned();
-                    if el.is_some() {
-                        *index += 1;
-                    }
-                    el
-                }
-                FromAsyncMode::AsyncIter { .. } => None,
-            }
-        };
-        match el {
-            Some(v) => self.async_await(v, key, 2)?,
-            None => self.async_await(Value::Void, key, 3)?,
         }
         Ok(())
     }
@@ -42769,6 +43065,12 @@ impl<'m> DynVm<'m> {
         let Some(frame) = self.async_gen_states.get(&id).map(|st| st.frame) else {
             return Ok(());
         };
+        let frame_started = self
+            .gen_states
+            .get(&frame)
+            .map(|st| st.started)
+            .unwrap_or(false);
+        let incoming_is_return = matches!(&incoming, GenIncoming::Return(_));
         let r = self.gen_step_id(frame, incoming);
         match r {
             Err(DynFlow::Await(v)) => {
@@ -42789,8 +43091,25 @@ impl<'m> DynVm<'m> {
             Err(DynFlow::Yield(v)) => self.async_gen_settle(id, v, false),
             Ok(res) => {
                 let done = truthy(&self.field_get_value(&res, "done"));
-                let v = self.field_get_value(&res, "value");
-                self.async_gen_settle(id, v, done)
+                let mut v = self.field_get_value(&res, "value");
+                let mut explicit_return = incoming_is_return && !frame_started;
+                if done && let Value::Arr(a) = &v {
+                    let elems = a.borrow().elems.clone();
+                    if elems.len() == 2
+                        && matches!(&elems[1], Value::Str(s) if s == "__anagama_explicit_return__")
+                    {
+                        explicit_return = true;
+                        v = elems[0].clone();
+                    }
+                }
+                let thenable = self.promise_key(&v).is_some()
+                    || (matches!(v, Value::Obj { .. } | Value::Arr(_) | Value::Fn(_))
+                        && matches!(self.field_get_value(&v, "then"), Value::Fn(_)));
+                if done && !explicit_return && !thenable {
+                    self.async_gen_complete_normal(id, v)
+                } else {
+                    self.async_gen_settle(id, v, done)
+                }
             }
             Err(DynFlow::Throw(v)) => {
                 if let Some(st) = self.async_gen_states.get_mut(&id) {
@@ -42876,6 +43195,15 @@ impl<'m> DynVm<'m> {
             }
             let r = self.gen_result(value, false);
             self.resolve_promise(pk, r);
+            let defer_return = self
+                .async_gen_states
+                .get(&id)
+                .and_then(|st| st.queue.front().map(|q| q.0))
+                == Some(1);
+            if defer_return {
+                self.microtasks.push_back(Job::AsyncGenPump { id });
+                return Ok(());
+            }
             return self.async_gen_pump(id);
         }
         if let Some(st) = self.async_gen_states.get_mut(&id) {
@@ -42885,6 +43213,23 @@ impl<'m> DynVm<'m> {
         }
         let r = self.gen_result(value, true);
         self.resolve_promise(pk, r);
+        self.async_gen_drain(id)
+    }
+
+    /// Complete a request when the frame finished without an explicit
+    /// `return` (normal or `throw`-caught completion): the result
+    /// promise resolves immediately without awaiting the completion
+    /// value.
+    fn async_gen_complete_normal(&mut self, id: usize, value: Value) -> Result<(), DynFlow> {
+        let cur = self.async_gen_states.get_mut(&id).and_then(|st| {
+            st.done = true;
+            st.running = false;
+            st.current.take()
+        });
+        if let Some((_, pk)) = cur {
+            let r = self.gen_result(value, true);
+            self.resolve_promise(pk, r);
+        }
         self.async_gen_drain(id)
     }
 
@@ -45212,20 +45557,6 @@ impl<'m> DynVm<'m> {
     /// years read as Jan 1 UTC (JS ISO); no-zone date-times are
     /// read as UTC (local-time divergence recorded). NaN else.
     fn parse_date_iso(s: &str) -> f64 {
-        fn days_in_month(y: i64, m: u32) -> u32 {
-            match m {
-                1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-                4 | 6 | 9 | 11 => 30,
-                2 => {
-                    if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 {
-                        29
-                    } else {
-                        28
-                    }
-                }
-                _ => 0,
-            }
-        }
         fn digits(s: &str, lo: usize, hi: usize) -> Option<i64> {
             if s.len() < lo || s.len() > hi || !s.bytes().all(|b| b.is_ascii_digit()) {
                 return None;
@@ -45276,7 +45607,7 @@ impl<'m> DynVm<'m> {
             _ => return f64::NAN,
         };
         let year = year * year_sign;
-        if !(1..=12).contains(&month) || day < 1 || day > days_in_month(year, month as u32) as i64 {
+        if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
             return f64::NAN;
         }
         let mut ms = Self::days_from_civil(year, month, day) as f64 * 86_400_000.0;
@@ -45406,7 +45737,26 @@ impl<'m> DynVm<'m> {
     fn date_zone_paren(ms: f64, off_ms: i64) -> String {
         let abbr = Self::tz_abbreviation(ms);
         if !abbr.is_empty() {
-            return format!("({abbr})");
+            let name = match abbr {
+                "UTC" | "GMT" | "Z" => Some("Coordinated Universal Time"),
+                "CET" => Some("Central European Standard Time"),
+                "CEST" => Some("Central European Summer Time"),
+                "WET" => Some("Western European Standard Time"),
+                "WEST" => Some("Western European Summer Time"),
+                "EET" => Some("Eastern European Standard Time"),
+                "EEST" => Some("Eastern European Summer Time"),
+                "EST" => Some("Eastern Standard Time"),
+                "EDT" => Some("Eastern Daylight Time"),
+                "CST" => Some("Central Standard Time"),
+                "CDT" => Some("Central Daylight Time"),
+                "MST" => Some("Mountain Standard Time"),
+                "MDT" => Some("Mountain Daylight Time"),
+                "PST" => Some("Pacific Standard Time"),
+                "PDT" => Some("Pacific Daylight Time"),
+                "BST" => Some("British Summer Time"),
+                _ => None,
+            };
+            return format!("({})", name.unwrap_or(abbr));
         }
         let mins = off_ms / 60_000;
         let sign = if mins < 0 { '-' } else { '+' };
@@ -45775,8 +46125,21 @@ impl<'m> DynVm<'m> {
             ("values", 0xFFFF_FFF3),
             ("entries", 0xFFFF_FFF4),
             ("forEach", 0xFFFF_FFF5),
+            ("getOrInsert", 0xFFFF_FE7E),
+            ("getOrInsertComputed", 0xFFFF_FE7F),
         ] {
             let _ = self.dyn_field_set(&m, name, Self::sentinel_fn(code));
+        }
+        for name in ["getOrInsert", "getOrInsertComputed"] {
+            self.set_prop_attrs(
+                &m,
+                name,
+                PropAttrs {
+                    writable: true,
+                    enumerable: false,
+                    configurable: true,
+                },
+            );
         }
         // Batch PAH24: @@iterator is entries (same value in JS).
         // A3: reuse the very value stored under "entries" so
@@ -46130,16 +46493,7 @@ impl<'m> DynVm<'m> {
             return Err("D0 accessor is not a function".into());
         };
         if cl.func == 0xFFFF_FEAF {
-            if let Some((_, flags)) = Self::regex_of(recv) {
-                return Ok(Value::Str(flags));
-            }
-            let proto = self.regexp_proto();
-            if dyn_eq(&proto, recv) {
-                return Ok(Value::Str(String::new()));
-            }
-            return Err(self.throw_class_str(
-                "TypeError: Method get RegExp.prototype.flags called on incompatible receiver",
-            ));
+            return self.regexp_flags_get(recv);
         }
         if cl.func >= 0xFFFF_F000 {
             // URL and Object.prototype.__proto__ accessors need the
@@ -47157,38 +47511,63 @@ impl<'m> DynVm<'m> {
                         }
                         match phase {
                             1 => {
-                                let done = truthy(&self.field_get_value(&arg, "done"));
+                                let done = match self
+                                    .async_source_get(&arg, &Value::Str("done".to_string()))
+                                {
+                                    Ok(v) => truthy(&v),
+                                    Err(DynFlow::Throw(e)) => {
+                                        self.async_fail(skey, e);
+                                        return Ok(());
+                                    }
+                                    Err(e) => return Err(e),
+                                };
                                 if done {
                                     self.async_finish(skey);
                                 } else {
-                                    let value = self.field_get_value(&arg, "value");
+                                    let value = match self
+                                        .async_source_get(&arg, &Value::Str("value".to_string()))
+                                    {
+                                        Ok(v) => v,
+                                        Err(DynFlow::Throw(e)) => {
+                                            self.async_fail(skey, e);
+                                            return Ok(());
+                                        }
+                                        Err(e) => return Err(e),
+                                    };
                                     self.async_deliver(skey, value)?;
                                 }
                             }
                             2 => {
                                 self.async_deliver(skey, arg)?;
                             }
-                            3 => {
-                                self.async_finish(skey);
+                            4 => {
+                                let pending_done = matches!(
+                                    self.from_async.get(&skey).map(|s| &s.mode),
+                                    Some(FromAsyncMode::SyncIter {
+                                        pending_done: true,
+                                        ..
+                                    })
+                                );
+                                let wrapped = self.gen_result(arg, pending_done);
+                                self.async_await(wrapped, skey, 1)?;
                             }
                             _ => {
-                                let is_elems = match self.from_async.get_mut(&skey) {
-                                    Some(st) => {
-                                        if let FromAsyncMode::AsyncIter { state, .. } = &mut st.mode
-                                        {
-                                            *state = AsyncIterState::NeedNext;
-                                        }
-                                        let is_elems =
-                                            matches!(&st.mode, FromAsyncMode::Elems { .. });
-                                        st.out.push(arg);
-                                        is_elems
+                                let mode = self.from_async.get(&skey).map(|s| s.mode.clone());
+                                let Some(_) = mode else { return Ok(()) };
+                                let is_async = matches!(
+                                    self.from_async.get(&skey).map(|s| &s.mode),
+                                    Some(FromAsyncMode::AsyncIter { .. })
+                                );
+                                if let Some(st) = self.from_async.get_mut(&skey) {
+                                    if let FromAsyncMode::AsyncIter { state, .. } = &mut st.mode {
+                                        *state = AsyncIterState::NeedNext;
                                     }
-                                    None => return Ok(()),
-                                };
-                                if is_elems {
-                                    self.microtasks.push_back(Job::FromAsyncStep { key: skey });
-                                } else {
+                                    st.out.push(arg);
+                                }
+                                if is_async {
                                     self.async_iter_start_next(skey)?;
+                                } else {
+                                    self.async_source_start_sync(skey)?;
                                 }
                             }
                         }
@@ -47602,7 +47981,7 @@ impl<'m> DynVm<'m> {
                 }
                 Ok(())
             }
-            Job::FromAsyncStep { key } => self.array_from_async_step(key),
+            Job::AsyncGenPump { id } => self.async_gen_pump(id),
             Job::DynamicImport { key, spec } => {
                 match self.require_module_mode_inner(&spec, SpecMode::Import, Some(key), true) {
                     Ok(ModuleOutcome::Ready(ns)) => {
@@ -54193,11 +54572,14 @@ impl<'m> DynVm<'m> {
                             || (0xFFFF_FB80..=0xFFFF_FB87).contains(&cl.func)
                             || matches!(cl.func, 0xFFFF_FB52..=0xFFFF_FB54 | 0xFFFF_FB56 | 0xFFFF_FB6C | 0xFFFF_FB6D | 0xFFFF_FB6E | 0xFFFF_FB6F | 0xFFFF_FB8A..=0xFFFF_FB8D | 0xFFFF_FB95..=0xFFFF_FB97 | 0xFFFF_FBC0 | 0xFFFF_FBC1)
                             || (0xFFFF_FFED..=0xFFFF_FFFC).contains(&cl.func)
+                            || matches!(cl.func, 0xFFFF_FE7E | 0xFFFF_FE7F)
                             || matches!(cl.func, 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
                             || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func)
                             || cl.func == 0xFFFF_FFC7
                             || cl.func == 0xFFFF_FE21
                             || cl.func == 0xFFFF_FE30
+                            || cl.func == 0xFFFF_FEAF
+                            || cl.func == 0xFFFF_FEB0
                             || cl.func == 0xFFFF_FE42
                             || (0xFFFF_FE43..=0xFFFF_FE44).contains(&cl.func)
                             || (0xFFFF_FE79..=0xFFFF_FE7B).contains(&cl.func)
@@ -54384,6 +54766,8 @@ impl<'m> DynVm<'m> {
                             || cl.func == 0xFFFF_FFC7
                             || cl.func == 0xFFFF_FE21
                             || cl.func == 0xFFFF_FE30
+                            || cl.func == 0xFFFF_FEAF
+                            || cl.func == 0xFFFF_FEB0
                             || cl.func == 0xFFFF_FE42
                             || (0xFFFF_FE43..=0xFFFF_FE44).contains(&cl.func)
                             || (0xFFFF_FE79..=0xFFFF_FE7B).contains(&cl.func)
@@ -58257,7 +58641,7 @@ p('fn-undef-arr', JSON.stringify([function(){}, undefined, Symbol('y')]));
         }
         assert_eq!(
             out[4],
-            "local=Thu Jan 01 1970 01:00:00 GMT+0100 (CET)|01:00:00 GMT+0100 (CET)|Thu Jan 01 1970|Wed Jul 01 2020 12:00:00 GMT+0200 (CEST)|Thu Jan 01 1970 00:00:00 GMT+0100 (CET)"
+            "local=Thu Jan 01 1970 01:00:00 GMT+0100 (Central European Standard Time)|01:00:00 GMT+0100 (Central European Standard Time)|Thu Jan 01 1970|Wed Jul 01 2020 12:00:00 GMT+0200 (Central European Summer Time)|Thu Jan 01 1970 00:00:00 GMT+0100 (Central European Standard Time)"
         );
     }
 
