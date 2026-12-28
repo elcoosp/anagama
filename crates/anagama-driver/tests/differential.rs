@@ -4963,3 +4963,97 @@ fo();
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn d1_residual_wave9_union_fn_regexp_parity() {
+    // Wave 9: generic union function-arm calls/equality and
+    // undefined/function JSON serialization, RegExp named-groups
+    // callback argument, runtime single-param function replacers,
+    // replaceAll non-global TypeError, and u/v empty-match code-point
+    // advancement. D1 must agree with D0 and Node.
+    let bin = env!("CARGO_BIN_EXE_anagama");
+    let dir = std::env::temp_dir().join(format!("anagama-wave9-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sources = [
+        r#"function f(c) {
+  const fn = (x) => x + 1;
+  const v = c ? fn : "s";
+  console.log(typeof v);
+  if (typeof v === "function") console.log(v(4));
+  console.log(v === fn);
+  console.log(v === "s");
+}
+f(true); f(false);
+function mk(c) { const k = 2; const fn = (x) => x + k; const v = c ? fn : "s"; if (typeof v === "function") console.log(v(3)); console.log(v === "s"); }
+mk(true); mk(false);
+function j(c) { const v = c === 0 ? 3 : c === 1 ? undefined : () => 1; console.log(JSON.stringify(v)); console.log(JSON.stringify(v) === undefined); }
+j(0); j(1); j(2);
+"#,
+        r#"function a1() {
+  console.log("ab".replace(/(?<x>[a-z])(?<y>\d)?/, (m, x, y, off, s, g) => JSON.stringify(g) + ":" + (g.y === undefined) + ":" + x + ":" + (y === undefined)));
+}
+function a2() {
+  console.log("a1b".replace(/(?<x>[a-z])(?<y>\d)?/g, (m, x, y, off, s, g) => g.x + g.y));
+}
+function a3() {
+  console.log("a".replace(/(?<x>a)/, (m, x, off, s, g) => g.x + m + x + String(off) + s));
+}
+a1(); a2(); a3();
+"#,
+        r#"function u1() { console.log("\u{1F600}".replace(/(?:)/gu, "-")); }
+function u2() { console.log("\u{1F600}".replace(/(?=.)/gu, "-")); }
+function u3() { console.log("a\u{1F600}b".replace(/(?:)/gu, "-")); }
+u1(); u2(); u3();
+"#,
+        r#"function e1() {
+  try { console.log("aaa".replaceAll(/a/, (m) => "b")); } catch (e) { console.log(e.name); console.log(e.message); }
+}
+function e2() {
+  try { console.log("aaa".replaceAll(/a/, "b")); } catch (e) { console.log(e.name); }
+}
+function e3() {
+  const p = "\\d";
+  console.log("a1b2".replace(new RegExp(p, "g"), (m) => "[" + m + "]"));
+}
+function e4() {
+  const p = "\\d";
+  console.log("a1b2".replace(new RegExp(p), (m) => "[" + m + "]"));
+}
+e1(); e2(); e3(); e4();
+"#,
+    ];
+    let run_tier = |file: &std::path::Path, tier: &str| {
+        let out = Command::new(bin)
+            .args(["run", file.to_str().unwrap(), "--tier", tier])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "--tier {tier} {}: {}",
+            file.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    for (i, src) in sources.iter().enumerate() {
+        let file = dir.join(format!("wave9_{i}.js"));
+        std::fs::write(&file, src).unwrap();
+        let d1 = run_tier(&file, "d1");
+        let d0 = run_tier(&file, "d0");
+        assert_eq!(d1, d0, "wave9 case {i}: d1 vs d0");
+        if let Some(node) = node_path() {
+            let out = Command::new(node).arg(&file).output().unwrap();
+            assert!(
+                out.status.success(),
+                "node wave9 case {i}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                d1,
+                String::from_utf8_lossy(&out.stdout),
+                "wave9 case {i}: d1 vs node"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -122,15 +122,19 @@
 //!
 //! Function replacements lower through an LIR exec/callback loop for a
 //! statically known RegExp literal: the closure is called with
-//! `(match, captures..., offset, string)` (missing trailing params are
-//! not supplied; a non-participating capture arrives as the undefined
-//! sentinel) and its result is ToString'd into the output. Named
-//! groups are not passed, a runtime-constructed RegExp cannot expose a
-//! static capture count (explicit Err), `replaceAll` function
-//! replacement requires the `g` flag, and an empty match advances one
-//! UTF-16 unit (not a full code point under `u`/`v`). Builtin method
-//! values (`s.replace`), String/Error as callbacks, and other
-//! non-closure replacement values remain explicit Errs.
+//! `(match, captures..., offset, string[, groups])` (missing trailing
+//! params are not supplied; a non-participating capture arrives as the
+//! undefined sentinel; when the pattern has named groups and the
+//! callback requests the trailing argument, `groups` is a static-shape
+//! Num|Str-fields object) and its result is ToString'd into the
+//! output. A runtime-constructed RegExp has no static capture count,
+//! so it lowers only single-parameter (match-only) callbacks and leaves
+//! wider callbacks an explicit Err. `replaceAll` with a non-global
+//! RegExp throws a catchable TypeError (Node), and an empty match
+//! advances one code point under `u`/`v` (two UTF-16 units at a
+//! surrogate pair), one unit otherwise. Builtin method values
+//! (`s.replace`), String/Error as callbacks, and other non-closure
+//! replacement values remain explicit Errs.
 //!
 //! Closures (D1): Phase 1 zero-capture `MakeClosure`/`MakeClosureMemo`
 //! materialize as `Kind::Fn { func, ncaptures: 0 }` values (LIR
@@ -164,9 +168,16 @@
 //! serializes as undefined, array elements as null), ArrCall join/
 //! indexOf on a checked-get array result guards the OOB arm with a
 //! TypeError, and a checked-get regex method call on an OOB element
-//! throws a catchable TypeError. Families with no shared pair
-//! representation (e.g. Str/Fn, multi-family parameter unions or
-//! global Bool/Obj conflicts) stay explicit Errs.
+//! throws a catchable TypeError. Generic tagged unions also cover
+//! Str/Fn and multi-family combinations; the fn arm carries the stable
+//! function identity (env pointer, or the raw code pointer for a
+//! memoized declaration) and the union kind records its concrete
+//! function templates, so `===` compares identity, `JSON.stringify`
+//! serializes undefined/function arms as undefined, and a call through
+//! the union dispatches at runtime across the recorded templates
+//! (non-function tags throw a catchable TypeError). Union calls stay
+//! an explicit Err when the candidate set is unknown (>63 templates)
+//! or candidates disagree on arity/return kind.
 //! NumStr object fields travel as a Ptr to a `[flag, bits]` pair (and
 //! JSON.stringify serializes them by arm); Obj|Null fields use a
 //! `[flag, ptr]` pair and Obj|Null options unions read the object arm's
@@ -314,11 +325,15 @@ pub(crate) enum Kind {
     StrNull,
     /// Generic pair-backed union over any combination of scalar arms
     /// (undefined/null/num/str/bool/obj/regex/fn). `arms` is the
-    /// bitmask of possible arms; the pair payload is I64 bits and the
-    /// flag is a shared tag (0 undefined, 1 null, 2 num, 3 str,
-    /// 4 bool, 5 obj, 6 regex, 7 fn).
+    /// bitmask of possible arms; `fns` is a bitmask of concrete
+    /// function templates that can occupy the fn arm (`u64::MAX` when
+    /// the set overflowed the 63-template mask, making union calls an
+    /// explicit Err). The pair payload is I64 bits and the flag is a
+    /// shared tag (0 undefined, 1 null, 2 num, 3 str, 4 bool, 5 obj,
+    /// 6 regex, 7 env fn, 10 raw memo fn).
     Union {
         arms: u16,
+        fns: u64,
     },
     /// Object with a static DynModule shape (Batch EE slice):
     /// created by ObjectNew in this fn; field kinds recorded at
@@ -459,6 +474,12 @@ const TAG_BOOL: i64 = 4;
 const TAG_OBJ: i64 = 7;
 const TAG_REGEX: i64 = 8;
 const TAG_FN: i64 = 9;
+/// Function arm payload is a raw `CONST_FN` code pointer (top-level
+/// `MakeClosureMemo` declaration) rather than a heap env pointer.
+const TAG_FN_RAW: i64 = 10;
+/// Candidate-mask overflow sentinel: union calls stay an explicit Err.
+const UNION_FNS_MANY: u64 = u64::MAX;
+const UNION_FNS_MASK_BITS: u32 = 63;
 
 /// Arm bitmask of a kind that can participate in a generic tagged
 /// union. Returns `None` for shapes/layouts the generic pair cannot
@@ -473,7 +494,7 @@ fn kind_union_arms(k: Kind) -> Option<u16> {
         Kind::Obj { .. } => ARM_OBJ,
         Kind::Regex(_) => ARM_REGEX,
         Kind::Fn { .. } => ARM_FN,
-        Kind::Union { arms } => arms,
+        Kind::Union { arms, .. } => arms,
         Kind::NumStr => ARM_UNDEF | ARM_NUM | ARM_STR,
         Kind::VoidNum => ARM_UNDEF | ARM_NUM,
         Kind::StrBool => ARM_STR | ARM_BOOL,
@@ -486,10 +507,38 @@ fn kind_union_arms(k: Kind) -> Option<u16> {
     })
 }
 
+/// Concrete function templates that can occupy the fn arm of `k`.
+/// Values outside the 63-bit mask mark the candidate set as unknown,
+/// so a union call through them stays an explicit Err.
+fn kind_union_fns(k: Kind) -> u64 {
+    match k {
+        Kind::Fn { func, .. } => {
+            if func < UNION_FNS_MASK_BITS {
+                1u64 << func
+            } else {
+                UNION_FNS_MANY
+            }
+        }
+        Kind::Union { fns, .. } => fns,
+        _ => 0,
+    }
+}
+
+fn merge_union_fns(a: u64, b: u64) -> u64 {
+    if a == UNION_FNS_MANY || b == UNION_FNS_MANY {
+        UNION_FNS_MANY
+    } else {
+        a | b
+    }
+}
+
 fn generic_union_merge(a: Kind, b: Kind) -> Option<Kind> {
     let arms = kind_union_arms(a)? | kind_union_arms(b)?;
     if arms.count_ones() >= 2 {
-        Some(Kind::Union { arms })
+        Some(Kind::Union {
+            arms,
+            fns: merge_union_fns(kind_union_fns(a), kind_union_fns(b)),
+        })
     } else {
         None
     }
@@ -784,6 +833,9 @@ struct FnLower {
     capture_sites: CaptureSites,
     /// Per-callee inferred capture kinds for strict creation-site checks.
     callee_capture_kinds: std::collections::HashMap<u32, Vec<Kind>>,
+    /// Per-template capture counts (from MakeClosure sites), needed to
+    /// dispatch generic-union fn values whose Kind was widened.
+    capture_counts: Vec<u32>,
     /// Per-callee ArrIdx capture element kinds (parallel to the above).
     callee_capture_eks: std::collections::HashMap<u32, Vec<Option<Kind>>>,
     /// Local index -> ArrIdx element kind (capture locals seeded from
@@ -1355,13 +1407,153 @@ impl FnLower {
         }
         Ok(())
     }
+    /// Throw a catchable TypeError when `flags_v` lacks the `g` flag
+    /// (String.prototype.replaceAll with a non-global RegExp).
+    fn guard_replace_all_global(&mut self, flags_v: u32, fname: &str) -> Result<(), String> {
+        let g = self.const_str("g");
+        let has_g = self.fresh(op::STR_INCLUDES, LTy::I64, flags_v, g, 0, 0, 0);
+        let (throw_b, join_b) = self.new_blocks2();
+        let cur = self.cur_block;
+        self.blocks[cur].term = LTerm::CondBranch {
+            cond: has_g,
+            then_block: join_b,
+            then_args: vec![],
+            else_block: throw_b,
+            else_args: vec![],
+        };
+        let saved_stack = self.stack.clone();
+        let saved_kinds = self.kinds.clone();
+        let saved_handlers = self.handlers.clone();
+        self.cur_block = throw_b;
+        self.throw_error(
+            "TypeError",
+            "String.prototype.replaceAll called with a non-global RegExp argument",
+            fname,
+        )?;
+        let dead = self.cur_block;
+        self.blocks[dead].term = LTerm::Branch {
+            block: join_b,
+            args: vec![],
+        };
+        self.stack = saved_stack;
+        self.kinds = saved_kinds;
+        self.handlers = saved_handlers;
+        self.cur_block = join_b;
+        Ok(())
+    }
+    /// Build the JS named-capture groups object for the current match
+    /// array `m`. Each field is a Num|Str pair (flag 0 undefined when
+    /// the group did not participate, flag 3 with the capture string).
+    fn emit_named_groups_object(
+        &mut self,
+        m: u32,
+        spec: &[(String, Vec<usize>)],
+        fname: &str,
+    ) -> Result<u32, String> {
+        let names: Vec<String> = spec.iter().map(|(n, _)| n.clone()).collect();
+        let shape = self
+            .dyn_shapes
+            .iter()
+            .rposition(|s| *s == names)
+            .ok_or_else(|| format!("D1 internal: missing named-groups shape in {fname}"))?
+            as u32;
+        let kinds = vec![Kind::NumStr; names.len()];
+        if let Some(prev) = self.obj_kinds.get(&shape)
+            && *prev != kinds
+        {
+            return Err(format!(
+                "D1 internal: named-groups shape kind conflict in {fname}"
+            ));
+        }
+        self.obj_kinds.insert(shape, kinds);
+        let n = names.len() as u32;
+        let obj = self.fresh(op::ALLOC_OBJ, LTy::Ptr, 0, 0, 0, shape as i64, n);
+        for (slot, (_name, idxs)) in spec.iter().enumerate() {
+            let fslot = self.alloc_tmp_n(1)?;
+            let bslot = self.alloc_tmp_n(1)?;
+            let zero = self.const_i(0);
+            self.store_local(fslot, zero);
+            self.store_local(bslot, zero);
+            let join_b = self.new_block();
+            let mut test_b = self.cur_block;
+            for &ci in idxs {
+                let ci_v = self.const_i(ci as i64);
+                let p = self.fresh(op::LOAD_ARR, LTy::Ptr, m, ci_v, 0, 0, 0);
+                let m1 = self.const_i(-1);
+                let present = self.fresh(op::CMP_I, LTy::I64, p, m1, 0, 0, 1);
+                let (found_b, next_b) = self.new_blocks2();
+                self.blocks[test_b].term = LTerm::CondBranch {
+                    cond: present,
+                    then_block: found_b,
+                    then_args: vec![],
+                    else_block: next_b,
+                    else_args: vec![],
+                };
+                self.cur_block = found_b;
+                let three = self.const_i(3);
+                self.store_local(fslot, three);
+                let bits = self.bitcast(p, LTy::I64)?;
+                self.store_local(bslot, bits);
+                self.blocks[found_b].term = LTerm::Branch {
+                    block: join_b,
+                    args: vec![],
+                };
+                self.cur_block = next_b;
+                test_b = next_b;
+            }
+            self.cur_block = test_b;
+            self.blocks[test_b].term = LTerm::Branch {
+                block: join_b,
+                args: vec![],
+            };
+            self.cur_block = join_b;
+            let flag = self.load_local_typed(fslot, LTy::I64);
+            let bits = self.load_local_typed(bslot, LTy::I64);
+            let pair = self.fresh(op::ALLOC_ARR, LTy::Ptr, 0, 0, 0, 0, 2);
+            let i0 = self.const_i(0);
+            self.emit(LInst::new(
+                op::STORE_ARR,
+                LTy::I64,
+                u32::MAX,
+                pair,
+                i0,
+                flag,
+                0,
+                0,
+            ));
+            let i1 = self.const_i(1);
+            self.emit(LInst::new(
+                op::STORE_ARR,
+                LTy::I64,
+                u32::MAX,
+                pair,
+                i1,
+                bits,
+                0,
+                0,
+            ));
+            self.emit(LInst::new(
+                op::STORE_SLOT,
+                LTy::Void,
+                u32::MAX,
+                obj,
+                pair,
+                0,
+                0,
+                slot as u32,
+            ));
+        }
+        Ok(obj)
+    }
     /// Lower `s.replace(re, fn)` / `s.replaceAll(re, fn)` in LIR: run
     /// the host exec loop, call the D1 closure with JS's replace
-    /// arguments (match, captures..., offset, string), ToString the
-    /// result and concatenate the pieces. `ncap` is the pattern's
-    /// static capture count; the match array layout is
-    /// `[full, captures..., index, input]` so the two trailing metadata
-    /// slots are never passed to the callback.
+    /// arguments (match, captures..., offset, string[, groups]), ToString
+    /// the result and concatenate the pieces. `ncap` is the pattern's
+    /// static capture count (None for a runtime RegExp, which only
+    /// supports single-parameter callbacks); the match array layout is
+    /// `[full, captures..., index, input]`. Global behavior, unicode
+    /// empty-match advancement and the replaceAll global-flag TypeError
+    /// are read from the runtime flags payload.
     #[allow(clippy::too_many_arguments)]
     fn emit_regex_fn_replace(
         &mut self,
@@ -1373,8 +1565,9 @@ impl FnLower {
         func: u32,
         closure_caps: u32,
         memo: bool,
-        global: bool,
-        ncap: usize,
+        method: &str,
+        ncap: Option<usize>,
+        groups: Option<Vec<(String, Vec<usize>)>>,
     ) -> Result<u32, String> {
         let fname = f.name.as_str();
         let nparams = module
@@ -1394,19 +1587,31 @@ impl FnLower {
         self.store_local(out_slot, empty);
         let zero_i = self.const_i(0);
         self.store_local(pos_slot, zero_i);
-        // String.replace with a global regex starts from lastIndex 0.
         let i0 = self.const_i(0);
-        let zr = self.const_i(0);
         self.emit(LInst::new(
             op::STORE_ARR,
             LTy::Void,
             u32::MAX,
             rv,
             i0,
-            zr,
+            zero_i,
             0,
             0,
         ));
+        let flags_v = self.regex_payload_get(rv, 2);
+        let g_s = self.const_str("g");
+        let has_g = self.fresh(op::STR_INCLUDES, LTy::I64, flags_v, g_s, 0, 0, 0);
+        let repeat = if method == "replaceAll" {
+            self.guard_replace_all_global(flags_v, fname)?;
+            self.const_i(1)
+        } else {
+            has_g
+        };
+        let u_s = self.const_str("u");
+        let has_u = self.fresh(op::STR_INCLUDES, LTy::I64, flags_v, u_s, 0, 0, 0);
+        let v_s = self.const_str("v");
+        let has_v = self.fresh(op::STR_INCLUDES, LTy::I64, flags_v, v_s, 0, 0, 0);
+        let unicode = self.fresh(op::OR_I, LTy::I64, has_u, has_v, 0, 0, 0);
         let (head_b, body_b, done_b) = self.new_blocks3();
         self.blocks[self.cur_block].term = LTerm::Branch {
             block: head_b,
@@ -1425,7 +1630,6 @@ impl FnLower {
             else_args: vec![],
         };
         self.cur_block = body_b;
-        // Match index is the len-2 hidden metadata slot.
         let mlen2 = self.fresh(op::ARR_LEN, LTy::I64, m, 0, 0, 0, 0);
         let two = self.const_i(2);
         let mi = self.fresh(op::SUB_I, LTy::I64, mlen2, two, 0, 0, 0);
@@ -1438,24 +1642,49 @@ impl FnLower {
         let prefix = self.fresh(op::STR_SLICE, LTy::Ptr, subject, pos, off_i, 0, 0);
         let out0 = self.load_local_typed(out_slot, LTy::Ptr);
         let out1 = self.fresh(op::STR_CONCAT, LTy::Ptr, out0, prefix, 0, 0, 0);
-        // Full match string (index 0) for length + callback arg.
         let zi = self.const_i(0);
         let full = self.fresh(op::LOAD_ARR, LTy::Ptr, m, zi, 0, 0, 0);
         let full_len = self.fresh(op::STR_LEN, LTy::I64, full, 0, 0, 0, 0);
         let und_i = self.const_i(-1);
         let und_p = self.bitcast(und_i, LTy::Ptr)?;
+        let groups_val = match (&groups, ncap) {
+            (Some(spec), Some(nc)) if nparams as usize > nc + 3 && !spec.is_empty() => {
+                let shape = self
+                    .dyn_shapes
+                    .iter()
+                    .rposition(|s| {
+                        let names: Vec<String> = spec.iter().map(|(n, _)| n.clone()).collect();
+                        *s == names
+                    })
+                    .ok_or_else(|| format!("D1 internal: missing named-groups shape in {fname}"))?
+                    as u32;
+                let gobj = self.emit_named_groups_object(m, spec, fname)?;
+                Some((gobj, Kind::Obj { shape }))
+            }
+            _ => None,
+        };
         let mut argvk: Vec<(u32, Kind)> = Vec::new();
         for i in 0..nparams {
             if i == 0 {
                 argvk.push((full, Kind::Str));
-            } else if (i as usize) <= ncap {
-                let ci = self.const_i(i as i64);
-                let cap = self.fresh(op::LOAD_ARR, LTy::Ptr, m, ci, 0, 0, 0);
-                argvk.push((cap, Kind::Str));
-            } else if i as usize == ncap + 1 {
-                argvk.push((off_f, Kind::Num));
-            } else if i as usize == ncap + 2 {
-                argvk.push((subject, Kind::Str));
+            } else if let Some(nc) = ncap {
+                if (i as usize) <= nc {
+                    let ci = self.const_i(i as i64);
+                    let cap = self.fresh(op::LOAD_ARR, LTy::Ptr, m, ci, 0, 0, 0);
+                    argvk.push((cap, Kind::Str));
+                } else if i as usize == nc + 1 {
+                    argvk.push((off_f, Kind::Num));
+                } else if i as usize == nc + 2 {
+                    argvk.push((subject, Kind::Str));
+                } else if i as usize == nc + 3 {
+                    if let Some((gv, gk)) = groups_val {
+                        argvk.push((gv, gk));
+                    } else {
+                        argvk.push((und_p, Kind::Str));
+                    }
+                } else {
+                    argvk.push((und_p, Kind::Str));
+                }
             } else {
                 argvk.push((und_p, Kind::Str));
             }
@@ -1479,6 +1708,7 @@ impl FnLower {
             }
             Kind::Void => self.const_str("undefined"),
             Kind::Null => self.const_str("null"),
+            Kind::NumStr => self.numstr_str_value(rret)?,
             other => {
                 return Err(format!(
                     "D1 v0: replace callback return kind {other:?} unsupported in {fname}"
@@ -1489,35 +1719,48 @@ impl FnLower {
         self.store_local(out_slot, out2);
         let endpos = self.fresh(op::ADD_I, LTy::I64, off_i, full_len, 0, 0, 0);
         self.store_local(pos_slot, endpos);
-        if global {
-            // Empty matches advance one unit; otherwise continue from
-            // the end of the match (the host already wrote end, but
-            // this keeps the empty-match advance exact).
-            let empty_flag = self.fresh(op::CMP_I, LTy::I64, full_len, zero_i, 0, 0, 0);
-            let next = self.fresh(op::ADD_I, LTy::I64, endpos, empty_flag, 0, 0, 0);
-            let r0 = self.const_i(0);
-            self.emit(LInst::new(
-                op::STORE_ARR,
-                LTy::Void,
-                u32::MAX,
-                rv,
-                r0,
-                next,
-                0,
-                0,
-            ));
-            let cur = self.cur_block;
-            self.blocks[cur].term = LTerm::Branch {
-                block: head_b,
-                args: vec![],
-            };
-        } else {
-            let cur = self.cur_block;
-            self.blocks[cur].term = LTerm::Branch {
-                block: done_b,
-                args: vec![],
-            };
-        }
+        // JS AdvanceStringIndex: a zero-length match advances one code
+        // point under u/v (two UTF-16 units at a surrogate pair), one
+        // unit otherwise.
+        let one_i = self.const_i(1);
+        let cc0 = self.fresh(op::STR_CHAR_CODE, LTy::F64, subject, endpos, 0, 0, 1);
+        let hi_lo = self.const_f(55296.0);
+        let hi_hi = self.const_f(56319.0);
+        let ge_hi = self.fresh(op::CMP_F, LTy::I64, cc0, hi_lo, 0, 0, 5);
+        let le_hi = self.fresh(op::CMP_F, LTy::I64, cc0, hi_hi, 0, 0, 3);
+        let is_hi = self.fresh(op::AND_I, LTy::I64, ge_hi, le_hi, 0, 0, 0);
+        let nextpos = self.fresh(op::ADD_I, LTy::I64, endpos, one_i, 0, 0, 0);
+        let cc1 = self.fresh(op::STR_CHAR_CODE, LTy::F64, subject, nextpos, 0, 0, 1);
+        let lo_lo = self.const_f(56320.0);
+        let lo_hi = self.const_f(57343.0);
+        let ge_lo = self.fresh(op::CMP_F, LTy::I64, cc1, lo_lo, 0, 0, 5);
+        let le_lo = self.fresh(op::CMP_F, LTy::I64, cc1, lo_hi, 0, 0, 3);
+        let is_lo = self.fresh(op::AND_I, LTy::I64, ge_lo, le_lo, 0, 0, 0);
+        let pair = self.fresh(op::AND_I, LTy::I64, is_hi, is_lo, 0, 0, 0);
+        let uni_pair = self.fresh(op::AND_I, LTy::I64, unicode, pair, 0, 0, 0);
+        let step = self.fresh(op::ADD_I, LTy::I64, one_i, uni_pair, 0, 0, 0);
+        let empty_flag = self.fresh(op::CMP_I, LTy::I64, full_len, zero_i, 0, 0, 0);
+        let add = self.fresh(op::MUL_I, LTy::I64, empty_flag, step, 0, 0, 0);
+        let next = self.fresh(op::ADD_I, LTy::I64, endpos, add, 0, 0, 0);
+        let r0 = self.const_i(0);
+        self.emit(LInst::new(
+            op::STORE_ARR,
+            LTy::Void,
+            u32::MAX,
+            rv,
+            r0,
+            next,
+            0,
+            0,
+        ));
+        let cur = self.cur_block;
+        self.blocks[cur].term = LTerm::CondBranch {
+            cond: repeat,
+            then_block: head_b,
+            then_args: vec![],
+            else_block: done_b,
+            else_args: vec![],
+        };
         self.cur_block = done_b;
         let len_s = self.fresh(op::STR_LEN, LTy::I64, subject, 0, 0, 0, 0);
         let pos_end = self.load_local_typed(pos_slot, LTy::I64);
@@ -2125,7 +2368,7 @@ impl FnLower {
             Kind::Void => Ok(self.const_str("")),
             Kind::Null => Ok(self.const_str("null")),
             Kind::StrNull => self.strnull_str_value(v),
-            Kind::Union { arms } => self.union_str_value(v, arms),
+            Kind::Union { arms, .. } => self.union_str_value(v, arms),
             Kind::Error => self.display_error(v),
             _ => Err(format!("D1 v0: Error message kind {k:?} unsupported")),
         }
@@ -2163,7 +2406,7 @@ impl FnLower {
             Kind::RegexStr => self.regexstr_str_value(v),
             Kind::NullNum => self.nullnum_str_value(v),
             Kind::StrNull => self.strnull_str_value(v),
-            Kind::Union { arms } => self.union_str_value(v, arms),
+            Kind::Union { arms, .. } => self.union_str_value(v, arms),
             Kind::Regex(_) => Ok(self.regex_display(v)),
             Kind::Error => self.display_error(v),
             Kind::Fn { func, .. } => Ok(self.const_str(&self.fn_display(func))),
@@ -2564,7 +2807,7 @@ impl FnLower {
                 Kind::RegexStr => Kind::RegexStr,
                 Kind::NullNum => Kind::NullNum,
                 Kind::StrNull => Kind::StrNull,
-                Kind::Union { .. } => Kind::Union { arms: 0 },
+                Kind::Union { .. } => Kind::Union { arms: 0, fns: 0 },
                 Kind::ArrIdx => ek_hint.unwrap_or(Kind::Num),
                 Kind::PhiBool | Kind::VoidNum => Kind::Num,
                 _ => Kind::Num,
@@ -2572,7 +2815,7 @@ impl FnLower {
             let cell_ek = if k == Kind::NumStr {
                 Kind::NumStr
             } else if matches!(k, Kind::Union { .. }) {
-                Kind::Union { arms: 0 }
+                Kind::Union { arms: 0, fns: 0 }
             } else {
                 ek
             };
@@ -2688,9 +2931,12 @@ impl FnLower {
                 let (flag, ptr) = self.strnull_pack_value(v, k)?;
                 self.cell_put_pair(cell, flag, ptr, Kind::StrNull);
             }
-            (Kind::Union { arms }, k) if kind_union_arms(k).is_some_and(|a| a & !arms == 0) => {
+            (Kind::Union { arms, fns }, k)
+                if kind_union_arms(k).is_some_and(|a| a & !arms == 0) =>
+            {
                 let (flag, bits) = self.union_pack_value(v, k)?;
-                self.cell_put_pair(cell, flag, bits, Kind::Union { arms });
+                let fns = merge_union_fns(fns, kind_union_fns(k));
+                self.cell_put_pair(cell, flag, bits, Kind::Union { arms, fns });
             }
             (Kind::PhiBool | Kind::ArrIdx, Kind::ArrIdx) => {
                 let (fs, es, ek) = *self
@@ -3938,7 +4184,12 @@ impl FnLower {
             Kind::Bool => Ok((self.const_i(TAG_BOOL), self.bitcast(v, LTy::I64)?)),
             Kind::Obj { .. } => Ok((self.const_i(TAG_OBJ), self.bitcast(v, LTy::I64)?)),
             Kind::Regex(_) => Ok((self.const_i(TAG_REGEX), self.bitcast(v, LTy::I64)?)),
-            Kind::Fn { func, .. } => Ok((self.const_i(TAG_FN), self.const_i(func as i64))),
+            Kind::Fn {
+                ncaptures: 0,
+                memo: true,
+                ..
+            } => Ok((self.const_i(TAG_FN_RAW), self.bitcast(v, LTy::I64)?)),
+            Kind::Fn { .. } => Ok((self.const_i(TAG_FN), self.bitcast(v, LTy::I64)?)),
             Kind::NumStr
             | Kind::VoidNum
             | Kind::StrBool
@@ -3993,10 +4244,60 @@ impl FnLower {
             _ => TAG_FN,
         }
     }
-    /// Static function display for a generic-union fn payload (the
-    /// payload carries the template index; named declarations print
-    /// `[Function: name]`, anonymous templates `[Function (anonymous)]`).
-    fn union_fn_display_value(&mut self, func_v: u32) -> Result<u32, String> {
+    /// Runtime test that a union tag is the given arm. The fn arm has
+    /// two tags (env pointer vs memoized raw code pointer).
+    fn arm_tag_test(&mut self, flag: u32, arm: u16) -> u32 {
+        if arm == ARM_FN {
+            let t1 = self.const_i(TAG_FN);
+            let c1 = self.fresh(op::CMP_I, LTy::I64, flag, t1, 0, 0, 0);
+            let t2 = self.const_i(TAG_FN_RAW);
+            let c2 = self.fresh(op::CMP_I, LTy::I64, flag, t2, 0, 0, 0);
+            self.fresh(op::OR_I, LTy::I64, c1, c2, 0, 0, 0)
+        } else {
+            let tag_v = self.const_i(Self::arm_tag(arm));
+            self.fresh(op::CMP_I, LTy::I64, flag, tag_v, 0, 0, 0)
+        }
+    }
+    /// Resolve a generic-union fn payload to its raw code pointer
+    /// (`CONST_FN` value): env closures load slot 0, memo declarations
+    /// already carry the raw pointer.
+    fn union_fn_code_value(&mut self, flag: u32, bits: u32) -> Result<u32, String> {
+        let tmp = self.alloc_tmp_n(1)?;
+        let (raw_b, env_b, join_b) = self.new_blocks3();
+        let raw_tag = self.const_i(TAG_FN_RAW);
+        let is_raw = self.fresh(op::CMP_I, LTy::I64, flag, raw_tag, 0, 0, 0);
+        let cur = self.cur_block;
+        self.blocks[cur].term = LTerm::CondBranch {
+            cond: is_raw,
+            then_block: raw_b,
+            then_args: vec![],
+            else_block: env_b,
+            else_args: vec![],
+        };
+        self.cur_block = raw_b;
+        self.store_local(tmp, bits);
+        self.blocks[raw_b].term = LTerm::Branch {
+            block: join_b,
+            args: vec![],
+        };
+        self.cur_block = env_b;
+        let p = self.bitcast(bits, LTy::Ptr)?;
+        let z = self.const_i(0);
+        let code = self.fresh(op::LOAD_ARR, LTy::I64, p, z, 0, 0, 0);
+        self.store_local(tmp, code);
+        self.blocks[env_b].term = LTerm::Branch {
+            block: join_b,
+            args: vec![],
+        };
+        self.cur_block = join_b;
+        Ok(self.load_local_typed(tmp, LTy::I64))
+    }
+    /// Function display for a generic-union fn payload (env or memo raw
+    /// pointer resolved to the template code pointer; named declarations
+    /// print `[Function: name]`, anonymous templates
+    /// `[Function (anonymous)]`).
+    fn union_fn_display_value(&mut self, flag: u32, bits: u32) -> Result<u32, String> {
+        let code_v = self.union_fn_code_value(flag, bits)?;
         let tmp = self.alloc_tmp_n(1)?;
         let join_b = self.new_block();
         let mut test_b = self.cur_block;
@@ -4004,8 +4305,8 @@ impl FnLower {
             .map(|i| self.fn_display(i as u32))
             .collect();
         for (idx, disp) in disps.iter().enumerate() {
-            let idx_v = self.const_i(idx as i64);
-            let cmp = self.fresh(op::CMP_I, LTy::I64, func_v, idx_v, 0, 0, 0);
+            let fp_v = self.fresh(op::CONST_FN, LTy::I64, 0, 0, 0, 0, idx as u32);
+            let cmp = self.fresh(op::CMP_I, LTy::I64, code_v, fp_v, 0, 0, 0);
             let (tb, next_b) = self.new_blocks2();
             self.blocks[test_b].term = LTerm::CondBranch {
                 cond: cmp,
@@ -4047,9 +4348,7 @@ impl FnLower {
             if arms & arm == 0 {
                 continue;
             }
-            let tag = FnLower::arm_tag(arm);
-            let tag_v = self.const_i(tag);
-            let cmp = self.fresh(op::CMP_I, LTy::I64, flag, tag_v, 0, 0, 0);
+            let cmp = self.arm_tag_test(flag, arm);
             let (tb, next_b) = self.new_blocks2();
             self.blocks[test_b].term = LTerm::CondBranch {
                 cond: cmp,
@@ -4077,7 +4376,7 @@ impl FnLower {
                     let p = self.bitcast(bits, LTy::Ptr)?;
                     self.regex_display(p)
                 }
-                _ => self.union_fn_display_value(bits)?,
+                _ => self.union_fn_display_value(flag, bits)?,
             };
             let tail = self.cur_block;
             self.store_local(tmp, sv);
@@ -4111,9 +4410,7 @@ impl FnLower {
             if arms & arm == 0 {
                 continue;
             }
-            let tag = FnLower::arm_tag(arm);
-            let tag_v = self.const_i(tag);
-            let cmp = self.fresh(op::CMP_I, LTy::I64, flag, tag_v, 0, 0, 0);
+            let cmp = self.arm_tag_test(flag, arm);
             let (tb, next_b) = self.new_blocks2();
             self.blocks[test_b].term = LTerm::CondBranch {
                 cond: cmp,
@@ -4166,9 +4463,7 @@ impl FnLower {
             if arms & arm == 0 {
                 continue;
             }
-            let tag = FnLower::arm_tag(arm);
-            let tag_v = self.const_i(tag);
-            let cmp = self.fresh(op::CMP_I, LTy::I64, flag, tag_v, 0, 0, 0);
+            let cmp = self.arm_tag_test(flag, arm);
             let (tb, next_b) = self.new_blocks2();
             self.blocks[test_b].term = LTerm::CondBranch {
                 cond: cmp,
@@ -4218,25 +4513,22 @@ impl FnLower {
         self.cur_block = join_b;
         Ok(self.load_local_typed(tmp, LTy::I64))
     }
-    /// JSON.stringify scalar for a generic union value.
-    fn union_json_value(&mut self, v: u32, arms: u16, fname: &str) -> Result<u32, String> {
-        if arms & (ARM_UNDEF | ARM_FN) != 0 {
-            return Err(format!(
-                "D1 v0: JSON.stringify of generic union with undefined/function arm unsupported in {fname}"
-            ));
-        }
+    /// JSON.stringify scalar for a generic union value. Top-level
+    /// undefined/function arms serialize as JS `undefined` (the Str
+    /// sentinel, which prints/compares as undefined), matching Node.
+    fn union_json_value(&mut self, v: u32, arms: u16, _fname: &str) -> Result<u32, String> {
         let (flag, bits) = self.union_parts(v)?;
         let tmp = self.alloc_tmp_n(1)?;
         let join_b = self.new_block();
         let mut test_b = self.cur_block;
-        const ORDER: [u16; 6] = [ARM_NULL, ARM_NUM, ARM_STR, ARM_BOOL, ARM_OBJ, ARM_REGEX];
+        const ORDER: [u16; 8] = [
+            ARM_UNDEF, ARM_NULL, ARM_NUM, ARM_STR, ARM_BOOL, ARM_OBJ, ARM_REGEX, ARM_FN,
+        ];
         for arm in ORDER {
             if arms & arm == 0 {
                 continue;
             }
-            let tag = FnLower::arm_tag(arm);
-            let tag_v = self.const_i(tag);
-            let cmp = self.fresh(op::CMP_I, LTy::I64, flag, tag_v, 0, 0, 0);
+            let cmp = self.arm_tag_test(flag, arm);
             let (tb, next_b) = self.new_blocks2();
             self.blocks[test_b].term = LTerm::CondBranch {
                 cond: cmp,
@@ -4247,6 +4539,10 @@ impl FnLower {
             };
             self.cur_block = tb;
             let sv = match arm {
+                ARM_UNDEF | ARM_FN => {
+                    let m1 = self.const_i(-1);
+                    self.bitcast(m1, LTy::Ptr)?
+                }
                 ARM_NULL => self.const_str("null"),
                 ARM_NUM => {
                     let f = self.bitcast(bits, LTy::F64)?;
@@ -4292,19 +4588,13 @@ impl FnLower {
         negate: bool,
     ) -> Result<u32, String> {
         let arms = match kx {
-            Kind::Union { arms } => arms,
+            Kind::Union { arms, .. } => arms,
             _ => match ky {
-                Kind::Union { arms } => arms,
+                Kind::Union { arms, .. } => arms,
                 _ => return Err("D1 internal: union_eq without union".into()),
             },
         };
-        let fn_risk = arms & ARM_FN != 0
-            && (matches!(kx, Kind::Fn { .. })
-                || matches!(ky, Kind::Fn { .. })
-                || (matches!(kx, Kind::Union { .. }) && matches!(ky, Kind::Union { .. })));
-        if fn_risk {
-            return Err("D1 v0: generic union === with function arm unsupported".into());
-        }
+        let _ = arms;
         let (fx, bx) = if matches!(kx, Kind::Union { .. }) {
             self.union_parts(x)?
         } else {
@@ -4880,7 +5170,7 @@ impl FnLower {
             Kind::Union { .. } => {
                 let bits = self.bitcast(v, LTy::I64)?;
                 self.store_local(es, bits);
-                Kind::Union { arms: 0 }
+                Kind::Union { arms: 0, fns: 0 }
             }
             _ => {
                 self.store_local(es, v);
@@ -5480,7 +5770,7 @@ impl FnLower {
                     let ev = self.load_local_typed(pe, ty);
                     self.store_local(eslot, ev);
                 }
-                (PhiSlot::Pair(fslot, eslot, _, Kind::Union { arms }), k) => {
+                (PhiSlot::Pair(fslot, eslot, _, Kind::Union { arms, .. }), k) => {
                     if kind_union_arms(k).is_none_or(|a| a & !arms != 0) {
                         self.cur_block = saved;
                         return Err("D1 v0: generic union kind mismatch at leader merge".into());
@@ -5654,12 +5944,16 @@ impl FnLower {
                 && preds
                     .iter()
                     .any(|p| matches!(p.2[i], Kind::Str | Kind::IdxStr | Kind::StrNull));
-            let union_phi_arms: Option<u16> = {
+            let union_phi_arms: Option<(u16, u64)> = {
                 let mut arms = 0u16;
+                let mut fns = 0u64;
                 let mut ok = true;
                 for p in &preds {
                     match kind_union_arms(p.2[i]) {
-                        Some(a) => arms |= a,
+                        Some(a) => {
+                            arms |= a;
+                            fns = merge_union_fns(fns, kind_union_fns(p.2[i]));
+                        }
                         None => {
                             ok = false;
                             break;
@@ -5667,7 +5961,7 @@ impl FnLower {
                     }
                 }
                 if ok && arms.count_ones() >= 2 {
-                    Some(arms)
+                    Some((arms, fns))
                 } else {
                     None
                 }
@@ -5766,13 +6060,13 @@ impl FnLower {
                 continue;
             }
             if union_widening {
-                let arms = union_phi_arms.unwrap();
+                let (arms, fns) = union_phi_arms.unwrap();
                 let base = self.alloc_tmp_n(2)?;
                 slots.push(PhiSlot::Pair(
                     base,
                     base + 1,
-                    Kind::Union { arms },
-                    Kind::Union { arms },
+                    Kind::Union { arms, fns },
+                    Kind::Union { arms, fns },
                 ));
                 continue;
             }
@@ -6193,7 +6487,7 @@ impl FnLower {
                     "D1 v0: Obj|Null union as call argument unsupported in {}",
                     fname
                 ));
-            } else if let Some(Kind::Union { arms }) = self
+            } else if let Some(Kind::Union { arms, .. }) = self
                 .callee_param_kinds
                 .get(&func)
                 .and_then(|ks| ks.get(pos))
@@ -6350,6 +6644,168 @@ impl FnLower {
         }
         self.emit_post_call_exception_check(func, fname)?;
         Ok((v, rk))
+    }
+    /// Runtime dispatch for calling a generic tag-union whose fn arm
+    /// carries a concrete function. The candidate templates recorded
+    /// in the union's kind select the static CALL_INDIRECT signature;
+    /// a non-function tag throws a catchable TypeError like Node.
+    #[allow(clippy::too_many_arguments)]
+    fn call_union_fn_value(
+        &mut self,
+        module: &DynModule,
+        f: &DynFn,
+        flag: u32,
+        bits: u32,
+        fns: u64,
+        argvk: Vec<(u32, Kind)>,
+        argc: u32,
+    ) -> Result<(u32, Kind), String> {
+        let fname = f.name.as_str();
+        if fns == 0 || fns == UNION_FNS_MANY {
+            return Err(format!(
+                "D1 v0: generic union function call lacks static templates in {fname}"
+            ));
+        }
+        let cands: Vec<u32> = (0..UNION_FNS_MASK_BITS)
+            .filter(|i| fns & (1u64 << i) != 0)
+            .collect();
+        let mut rk: Option<Kind> = None;
+        for &func in &cands {
+            let params = module
+                .functions
+                .get(func as usize)
+                .ok_or_else(|| {
+                    format!("D1 v0: union function index {func} out of range in {fname}")
+                })?
+                .params
+                .len() as u32;
+            if params != argc {
+                return Err(format!(
+                    "D1 v0: union call arity {argc} vs function {func} params {params} unsupported in {fname}"
+                ));
+            }
+            let r = self.call_ret_kinds.get(&func).copied().unwrap_or(Kind::Num);
+            if let Some(prev) = rk
+                && prev != r
+            {
+                return Err(format!(
+                    "D1 v0: union call candidates return mixed kinds {prev:?}/{r:?} in {fname}"
+                ));
+            }
+            rk = Some(r);
+        }
+        let rk = rk.unwrap();
+        if matches!(
+            rk,
+            Kind::VoidNum
+                | Kind::NumStr
+                | Kind::StrBool
+                | Kind::RegexStr
+                | Kind::NullNum
+                | Kind::StrNull
+                | Kind::PhiBool
+                | Kind::ObjNull { .. }
+                | Kind::Union { .. }
+        ) {
+            return Err(format!(
+                "D1 v0: union call pair return kind {rk:?} unsupported in {fname}"
+            ));
+        }
+        let code_v = self.union_fn_code_value(flag, bits)?;
+        let tmp = self.alloc_tmp_n(1)?;
+        let zero = self.const_i(0);
+        self.store_local(tmp, zero);
+        let join_b = self.new_block();
+        let mut test_b = self.cur_block;
+        for &func in &cands {
+            let fp_v = self.fresh(op::CONST_FN, LTy::I64, 0, 0, 0, 0, func);
+            let cmp = self.fresh(op::CMP_I, LTy::I64, code_v, fp_v, 0, 0, 0);
+            let (call_b, next_b) = self.new_blocks2();
+            self.blocks[test_b].term = LTerm::CondBranch {
+                cond: cmp,
+                then_block: call_b,
+                then_args: vec![],
+                else_block: next_b,
+                else_args: vec![],
+            };
+            let ncap = self.capture_counts.get(func as usize).copied().unwrap_or(0);
+            if ncap == 0 {
+                self.cur_block = call_b;
+                let raw_tag = self.const_i(TAG_FN_RAW);
+                let is_raw = self.fresh(op::CMP_I, LTy::I64, flag, raw_tag, 0, 0, 0);
+                let (raw_b, env_b) = self.new_blocks2();
+                self.blocks[call_b].term = LTerm::CondBranch {
+                    cond: is_raw,
+                    then_block: raw_b,
+                    then_args: vec![],
+                    else_block: env_b,
+                    else_args: vec![],
+                };
+                self.cur_block = raw_b;
+                let (rv, kr) = self.call_closure_indirect(
+                    module,
+                    f,
+                    bits,
+                    func,
+                    0,
+                    true,
+                    argvk.clone(),
+                    argc,
+                )?;
+                if kr != rk {
+                    return Err(format!(
+                        "D1 v0: union call candidate return kind {kr:?} unsupported in {fname}"
+                    ));
+                }
+                self.store_local(tmp, rv);
+                self.blocks[self.cur_block].term = LTerm::Branch {
+                    block: join_b,
+                    args: vec![],
+                };
+                self.cur_block = env_b;
+            } else {
+                self.cur_block = call_b;
+            }
+            let env_p = self.bitcast(bits, LTy::Ptr)?;
+            let (rv2, kr2) = self.call_closure_indirect(
+                module,
+                f,
+                env_p,
+                func,
+                ncap,
+                false,
+                argvk.clone(),
+                argc,
+            )?;
+            if kr2 != rk {
+                return Err(format!(
+                    "D1 v0: union call candidate return kind {kr2:?} unsupported in {fname}"
+                ));
+            }
+            self.store_local(tmp, rv2);
+            self.blocks[self.cur_block].term = LTerm::Branch {
+                block: join_b,
+                args: vec![],
+            };
+            self.cur_block = next_b;
+            test_b = next_b;
+        }
+        self.cur_block = test_b;
+        let saved_stack = self.stack.clone();
+        let saved_kinds = self.kinds.clone();
+        let saved_handlers = self.handlers.clone();
+        self.throw_error("TypeError", "value is not a function", fname)?;
+        let dead = self.cur_block;
+        self.blocks[dead].term = LTerm::Branch {
+            block: join_b,
+            args: vec![],
+        };
+        self.stack = saved_stack;
+        self.kinds = saved_kinds;
+        self.handlers = saved_handlers;
+        self.cur_block = join_b;
+        let rv = self.load_local_typed(tmp, kind_lty(rk));
+        Ok((rv, rk))
     }
     fn emit_post_call_exception_check(&mut self, func: u32, fname: &str) -> Result<(), String> {
         // Exception check (Batch FJ): if the callee threw
@@ -7805,6 +8261,48 @@ fn eliminate_finally(f: &DynFn) -> Result<DynFn, String> {
     Ok(g)
 }
 
+/// Named capture groups of a compiled regex, in first-occurrence
+/// order, with the capture indices for each name (duplicate names in
+/// disjoint alternatives map to multiple indices).
+fn regex_named_group_spec(pattern: &str, flags: &str) -> Result<Vec<(String, Vec<usize>)>, String> {
+    let re = anagama_lir::regex_engine::compile(pattern, flags)?;
+    let mut out: Vec<(String, Vec<usize>)> = Vec::new();
+    for (i, name) in re.capture_names().enumerate().skip(1) {
+        let Some(name) = name else { continue };
+        if let Some(entry) = out.iter_mut().find(|(n, _)| n == name) {
+            entry.1.push(i);
+        } else {
+            out.push((name.to_string(), vec![i]));
+        }
+    }
+    Ok(out)
+}
+
+/// Module dyn shapes plus synthetic object shapes for regex named
+/// capture groups (Num|Str fields: matched group or undefined). The
+/// synthetic shapes are appended so rposition finds them even when a
+/// user shape happens to share the same field names.
+fn extend_shapes_for_named_groups(m: &DynModule) -> Result<Vec<Vec<String>>, String> {
+    let mut shapes = m.shapes.clone();
+    let base = shapes.len();
+    for f in &m.functions {
+        for inst in &f.code {
+            if let ByteInst::MakeRegExp { pattern, flags } = inst {
+                let flags = anagama_lir::regex_engine::normalize_flags(flags)?;
+                let spec = regex_named_group_spec(pattern, &flags)?;
+                if spec.is_empty() {
+                    continue;
+                }
+                let names: Vec<String> = spec.into_iter().map(|(n, _)| n).collect();
+                if !shapes[base..].contains(&names) {
+                    shapes.push(names);
+                }
+            }
+        }
+    }
+    Ok(shapes)
+}
+
 pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
     // Unique packed-global module id per lowered module (Batch FI):
     // host stores key by (id, index) so parallel tests cannot collide.
@@ -7829,6 +8327,7 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
         }
         lits
     };
+    let all_shapes = extend_shapes_for_named_groups(m)?;
     let mut merged_global_kinds: std::collections::HashMap<u32, Kind> =
         std::collections::HashMap::new();
     // Batch PS: elem kinds for ArrIdx/PhiBool globals.
@@ -7923,6 +8422,7 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                 pass_a: true,
                 global_elem_kinds: Vec::new(),
                 regex_lits: &regex_lits,
+                dyn_shapes: &all_shapes,
                 global_exec: &merged_global_exec,
                 call_ret_exec: &merged_call_ret_exec,
                 field_exec: &merged_field_exec,
@@ -8365,6 +8865,7 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                         pass_a: false,
                         global_elem_kinds: elem_seed.clone(),
                         regex_lits: &regex_lits,
+                        dyn_shapes: &all_shapes,
                         global_exec: &merged_global_exec,
                         call_ret_exec: &merged_call_ret_exec,
                         field_exec: &merged_field_exec,
@@ -8632,8 +9133,8 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                 // Batch PS: merge recollected elem kinds.
                 for (gi, gk) in &ge2 {
                     let before = merged_global_elem_kinds.get(gi).copied();
-                    if let Some(&Kind::Union { arms }) = merged_global_kinds.get(gi) {
-                        let mk = Kind::Union { arms };
+                    if let Some(&Kind::Union { arms, fns }) = merged_global_kinds.get(gi) {
+                        let mk = Kind::Union { arms, fns };
                         if merged_global_elem_kinds.get(gi).copied() != Some(mk) {
                             merged_global_elem_kinds.insert(*gi, mk);
                             changed = true;
@@ -8818,6 +9319,7 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
                     pass_a: false,
                     global_elem_kinds: elem_seed.clone(),
                     regex_lits: &regex_lits,
+                    dyn_shapes: &all_shapes,
                     global_exec: &merged_global_exec,
                     call_ret_exec: &merged_call_ret_exec,
                     field_exec: &merged_field_exec,
@@ -8882,11 +9384,11 @@ pub fn lower_dyn_to_lir(m: &DynModule) -> Result<LirModule, String> {
     // allocators use aux field counts). Index 0 keeps the dummy
     // when no dyn shape 0 was recorded.
     let max_recorded = merged.keys().max().copied().map(|m| m + 1).unwrap_or(0);
-    let total = std::cmp::max(m.shapes.len(), max_recorded as usize);
+    let total = std::cmp::max(all_shapes.len(), max_recorded as usize);
     let mut shapes: Vec<LShape> = Vec::new();
     for sid in 0..total {
         if let Some(ks) = merged.get(&(sid as u32)) {
-            let names = m.shapes.get(sid).cloned().unwrap_or_default();
+            let names = all_shapes.get(sid).cloned().unwrap_or_default();
             let fields = names
                 .iter()
                 .zip(ks.iter())
@@ -8960,6 +9462,7 @@ pub fn lower_fn_report(module: &DynModule, f: &DynFn) -> Result<(LirFunction, u3
     let empty = ObjKindMap::new();
     let params = vec![Kind::Num; f.params.len()];
     let capture_counts = template_capture_counts(module)?;
+    let named_shapes = extend_shapes_for_named_groups(module)?;
     let ncap = module
         .functions
         .iter()
@@ -9017,6 +9520,7 @@ pub fn lower_fn_report(module: &DynModule, f: &DynFn) -> Result<(LirFunction, u3
             global_kinds: Vec::new(),
             global_elem_kinds: Vec::new(),
             regex_lits: &[],
+            dyn_shapes: &named_shapes,
             global_exec: &no_match_prov,
             call_ret_exec: &no_match_prov,
             field_exec: &no_field_prov,
@@ -9075,6 +9579,8 @@ struct LowerSeeds<'a> {
     /// `Kind::Regex` indexes this shared table, so a regex value may
     /// cross a function or module-global boundary.
     regex_lits: &'a [(String, String)],
+    /// Module dyn shapes plus synthetic named-capture groups shapes.
+    dyn_shapes: &'a [Vec<String>],
     /// PAH54: module globals holding exec-shaped match arrays
     /// (`.index`/`.input` provenance across a store/load).
     global_exec: &'a HashMap<u32, MatchProv>,
@@ -9307,12 +9813,13 @@ fn lower_fn_full(
         local_idx_pairs: HashMap::new(),
         global_idx_pairs: HashMap::new(),
         phi_preds: HashMap::new(),
-        dyn_shapes: module.shapes.clone(),
+        dyn_shapes: seeds.dyn_shapes.to_vec(),
         module_shape_kinds: module.shape_kinds.clone(),
         obj_kinds: seeds.seed_kinds.clone(),
         call_sites: Vec::new(),
         capture_sites: Vec::new(),
         callee_capture_kinds: seeds.callee_capture_kinds.clone(),
+        capture_counts: template_capture_counts(module)?,
         callee_capture_eks: seeds.callee_capture_eks.clone(),
         local_arr_elem: HashMap::new(),
         cell_ptr_elem: HashMap::new(),
@@ -12281,7 +12788,7 @@ fn lower_fn_full(
                         lo.push_k(r, Kind::Str);
                         continue;
                     }
-                    if let Kind::Union { arms } = k {
+                    if let Kind::Union { arms, .. } = k {
                         let r = lo.union_typeof_value(v, arms)?;
                         lo.push_k(r, Kind::Str);
                         continue;
@@ -12510,7 +13017,7 @@ fn lower_fn_full(
                         lo.push_k(v, Kind::Bool);
                         continue;
                     }
-                    if let Kind::Union { arms } = kx {
+                    if let Kind::Union { arms, .. } = kx {
                         let t = lo.union_truthy(x, arms)?;
                         let one_i = lo.const_i(1);
                         let r = lo.fresh(op::SUB_I, LTy::I64, one_i, t, 0, 0, 0);
@@ -12756,7 +13263,7 @@ fn lower_fn_full(
                             lo.fresh(op::OR_I, LTy::I64, is_null, num_falsy, 0, 0, 0),
                             true,
                         )
-                    } else if let Kind::Union { arms } = kc {
+                    } else if let Kind::Union { arms, .. } = kc {
                         let t = lo.union_truthy(c, arms)?;
                         let one_i = lo.const_i(1);
                         let falsy = lo.fresh(op::SUB_I, LTy::I64, one_i, t, 0, 0, 0);
@@ -13147,6 +13654,13 @@ fn lower_fn_full(
                         }
                         lo.push_k(v, rk);
                         lo.emit_post_call_exception_check(func, &f.name)?;
+                    } else if let Kind::Union { arms, fns } = ck
+                        && arms & ARM_FN != 0
+                    {
+                        let (flag, bits) = lo.union_parts(callee)?;
+                        let (v, rk) =
+                            lo.call_union_fn_value(module, f, flag, bits, fns, argvk, *argc)?;
+                        lo.push_k(v, rk);
                     } else if lo.probe_obj {
                         // Probe pass: callee kind comes from param inference
                         // later; keep the simulation going.
@@ -13561,31 +14075,54 @@ fn lower_fn_full(
                                 memo,
                             } = rk
                             {
-                                let Kind::Regex(Some(idx)) = argvk[0].1 else {
-                                    return Err(format!(
-                                        "D1 v0: {method} function replacement with runtime RegExp unsupported in {}",
-                                        f.name
-                                    ));
+                                let v = match argvk[0].1 {
+                                    Kind::Regex(Some(idx)) => {
+                                        let (pat, flags) =
+                                            lo.regex_lit(Some(idx)).ok_or_else(|| {
+                                                format!(
+                                                    "D1 v0: {method} function replacement regex literal missing in {}",
+                                                    f.name
+                                                )
+                                            })?;
+                                        let ncap =
+                                            anagama_lir::regex_engine::compile(&pat, &flags)?
+                                                .capture_count();
+                                        let spec = regex_named_group_spec(&pat, &flags)?;
+                                        let groups =
+                                            if spec.is_empty() { None } else { Some(spec) };
+                                        lo.emit_regex_fn_replace(
+                                            module,
+                                            f,
+                                            argvk[0].0,
+                                            recv,
+                                            rarg,
+                                            func,
+                                            ncaptures,
+                                            memo,
+                                            method,
+                                            Some(ncap),
+                                            groups,
+                                        )?
+                                    }
+                                    Kind::Regex(None) => {
+                                        let nparams = module
+                                            .functions
+                                            .get(func as usize)
+                                            .map(|t| t.params.len())
+                                            .unwrap_or(0);
+                                        if nparams > 1 {
+                                            return Err(format!(
+                                                "D1 v0: {method} function replacement with runtime RegExp requires a callback with at most 1 parameter in {}",
+                                                f.name
+                                            ));
+                                        }
+                                        lo.emit_regex_fn_replace(
+                                            module, f, argvk[0].0, recv, rarg, func, ncaptures,
+                                            memo, method, None, None,
+                                        )?
+                                    }
+                                    _ => unreachable!(),
                                 };
-                                let (pat, flags) = lo.regex_lit(Some(idx)).ok_or_else(|| {
-                                    format!(
-                                        "D1 v0: {method} function replacement regex literal missing in {}",
-                                        f.name
-                                    )
-                                })?;
-                                if method == "replaceAll" && !flags.contains('g') {
-                                    return Err(format!(
-                                        "D1 v0: replaceAll function replacement requires a global RegExp in {}",
-                                        f.name
-                                    ));
-                                }
-                                let ncap = anagama_lir::regex_engine::compile(&pat, &flags)?
-                                    .capture_count();
-                                let is_global = method == "replaceAll" || flags.contains('g');
-                                let v = lo.emit_regex_fn_replace(
-                                    module, f, argvk[0].0, recv, rarg, func, ncaptures, memo,
-                                    is_global, ncap,
-                                )?;
                                 lo.push_k(v, Kind::Str);
                                 continue;
                             }
@@ -13594,6 +14131,10 @@ fn lower_fn_full(
                                     "D1 v0: {method} replacement kind {rk:?} unsupported in {}",
                                     f.name
                                 ));
+                            }
+                            if method == "replaceAll" {
+                                let flags_v = lo.regex_payload_get(argvk[0].0, 2);
+                                lo.guard_replace_all_global(flags_v, &f.name)?;
                             }
                             let aux = if method == "replaceAll" { 6 } else { 5 };
                             let v = lo.emit_regex(aux, argvk[0].0, recv, Some(rarg), LTy::Ptr)?;
@@ -14230,7 +14771,7 @@ fn lower_fn_full(
                             let n = lo.fresh(op::MUL_F, LTy::F64, e, ff, 0, 0, 0);
                             lo.push_k(n, Kind::Num);
                         }
-                        Kind::Union { arms } => {
+                        Kind::Union { arms, .. } => {
                             let (flag, bits) = lo.union_parts(v)?;
                             let tmp = lo.alloc_tmp_n(1)?;
                             let join_b = lo.new_block();
@@ -14243,9 +14784,7 @@ fn lower_fn_full(
                                 if arms & arm == 0 {
                                     continue;
                                 }
-                                let tag = FnLower::arm_tag(arm);
-                                let tag_v = lo.const_i(tag);
-                                let cmp = lo.fresh(op::CMP_I, LTy::I64, flag, tag_v, 0, 0, 0);
+                                let cmp = lo.arm_tag_test(flag, arm);
                                 let (tb, next_b) = lo.new_blocks2();
                                 lo.blocks[test_b].term = LTerm::CondBranch {
                                     cond: cmp,
@@ -14388,7 +14927,7 @@ fn lower_fn_full(
                             let s = lo.strnull_str_value(v)?;
                             lo.push_k(s, Kind::Str);
                         }
-                        Kind::Union { arms } => {
+                        Kind::Union { arms, .. } => {
                             let s = lo.union_str_value(v, arms)?;
                             lo.push_k(s, Kind::Str);
                         }
@@ -14824,7 +15363,7 @@ fn lower_fn_full(
                         obj = lo.load_local_typed(elem_slot, LTy::Ptr);
                         kobj = Kind::Obj { shape };
                     }
-                    if let Kind::Union { arms } = kobj
+                    if let Kind::Union { arms, .. } = kobj
                         && arms & ARM_REGEX != 0
                     {
                         return Err(format!(
@@ -15789,7 +16328,7 @@ fn lower_fn_full(
                         lo.push_k(s, Kind::Str);
                         continue;
                     }
-                    if let Kind::Union { arms } = kobj {
+                    if let Kind::Union { arms, .. } = kobj {
                         let s = lo.union_json_value(obj, arms, &f.name)?;
                         lo.push_k(s, Kind::Str);
                         continue;
@@ -17253,7 +17792,7 @@ fn lower_fn_full(
                                         0,
                                     ));
                                 }
-                                Kind::Union { arms } => {
+                                Kind::Union { arms, .. } => {
                                     let s = lo.union_str_value(v, arms)?;
                                     lo.emit(LInst::new(
                                         op::PRINT_STR,
@@ -18352,7 +18891,7 @@ fn lower_fn_full(
                         Ok((v, k))
                             if matches!(lo.own_ret_kind, Kind::Union { .. })
                                 && kind_union_arms(k).is_some_and(|a| {
-                                    matches!(lo.own_ret_kind, Kind::Union { arms } if a & !arms == 0)
+                                    matches!(lo.own_ret_kind, Kind::Union { arms, .. } if a & !arms == 0)
                                 }) =>
                         {
                             let (flag, bits) = lo.union_pack_value(v, k)?;
@@ -21355,11 +21894,12 @@ console.log(/b/i);
                 "console.log(\"ab\".replace(/b/, Error));\n",
                 "replace replacement kind Num",
             ),
-            // A runtime RegExp has no static capture count, so the JS
-            // callback argument layout cannot be lowered soundly.
+            // A runtime RegExp has no static capture count, so the full
+            // callback argument layout cannot be lowered soundly; only
+            // single-parameter callbacks (match only) lower.
             (
-                "const p = \"b\";\nconsole.log(\"ab\".replace(new RegExp(p), (m) => \"x\"));\n",
-                "function replacement with runtime RegExp unsupported",
+                "const p = \"b\";\nconsole.log(\"ab\".replace(new RegExp(p), (m, off) => \"x\"));\n",
+                "requires a callback with at most 1 parameter",
             ),
             // `.flags` is a getter-only accessor: Node throws a
             // catchable TypeError (strict) or no-ops (sloppy), while D1
@@ -21381,6 +21921,8 @@ console.log(/b/i);
             "console.log(\"ab\".replaceAll(/b/g, \"x\"));\n",
             "console.log(\"ab\".replace(/b/, (m) => \"x\"));\n",
             "function rep(m) { return \"x\"; }\nconsole.log(\"ab\".replace(/b/, rep));\n",
+            "const p = \"b\";\nconsole.log(\"ab\".replace(new RegExp(p), (m) => \"x\"));\n",
+            "try { console.log(\"ab\".replaceAll(/b/, (m) => \"x\")); } catch (e) { console.log(e.name); }\n",
             "const o = {r: /b/};\no.r.lastIndex = 2;\nconsole.log(o.r.lastIndex);\n",
         ] {
             lowers(src);
@@ -28250,6 +28792,95 @@ function fo() {
 fo();
 "#,
             "3\n[\"a\",\"a\",null]\n0\ntrue\nfalse\n-1\n-1\nundefined\nundefined\n[\"1\",\"2\"]\n1\ntrue\nnull\nTypeError\n1\nab\n[\"b\"]\nb\ntrue\nTypeError\n1\n[\"b\"]\ntrue\nTypeError\n",
+        );
+    }
+
+    #[test]
+    fn d1_residual_wave9_union_fn_calls_equality_and_json() {
+        // Generic union function arms now carry identity (env pointer or
+        // raw memoized code pointer), so strict equality and direct
+        // calls through the union dispatch soundly; JSON.stringify
+        // serializes undefined/function arms as undefined. Node-verified.
+        let src = r#"function f(c) {
+  const fn = (x) => x + 1;
+  const v = c ? fn : "s";
+  console.log(typeof v);
+  if (typeof v === "function") console.log(v(4));
+  console.log(v === fn);
+  console.log(v === "s");
+}
+f(true); f(false);
+function mk(c) { const k = 2; const fn = (x) => x + k; const v = c ? fn : "s"; if (typeof v === "function") console.log(v(3)); console.log(v === "s"); }
+mk(true); mk(false);
+function g(c) { const v = c ? (x) => x * 2 : null; if (typeof v === "function") console.log(v(3)); console.log(v === null); }
+g(true); g(false);
+function j(c) { const v = c === 0 ? 3 : c === 1 ? undefined : () => 1; console.log(JSON.stringify(v)); console.log(JSON.stringify(v) === undefined); }
+j(0); j(1); j(2);
+"#;
+        d1_string_backends(
+            src,
+            "function\n5\ntrue\nfalse\nstring\nfalse\ntrue\n5\nfalse\ntrue\n6\nfalse\ntrue\n3\nfalse\nundefined\ntrue\nundefined\ntrue\n",
+        );
+    }
+
+    #[test]
+    fn d1_residual_wave9_regexp_named_groups() {
+        // Named capture groups pass the groups object as the trailing
+        // callback argument (after offset and string). Node-verified.
+        let src = r#"function a1() {
+  console.log("ab".replace(/(?<x>[a-z])(?<y>\d)?/, (m, x, y, off, s, g) => JSON.stringify(g) + ":" + (g.y === undefined) + ":" + x + ":" + (y === undefined)));
+}
+function a2() {
+  console.log("a1b".replace(/(?<x>[a-z])(?<y>\d)?/g, (m, x, y, off, s, g) => g.x + g.y));
+}
+function a3() {
+  console.log("a".replace(/(?<x>a)/, (m, x, off, s, g) => g.x + m + x + String(off) + s));
+}
+a1(); a2(); a3();
+"#;
+        d1_string_backends(src, "{\"x\":\"a\"}:true:a:trueb\na1bundefined\naaa0a\n");
+    }
+
+    #[test]
+    fn d1_residual_wave9_regexp_unicode_empty_match_and_replace_all() {
+        // u/v empty matches advance a whole code point; replaceAll with
+        // a non-global RegExp throws a catchable TypeError; runtime
+        // RegExp single-parameter function replacers lower. Node-verified.
+        let unicode = r#"function u1() { console.log("\u{1F600}".replace(/(?:)/gu, "-")); }
+function u2() { console.log("\u{1F600}".replace(/(?=.)/gu, "-")); }
+function u3() { console.log("a\u{1F600}b".replace(/(?:)/gu, "-")); }
+u1(); u2(); u3();
+"#;
+        d1_string_backends(unicode, "-\u{1F600}-\n-\u{1F600}\n-a-\u{1F600}-b-\n");
+        let repl = r#"function e1() {
+  try { console.log("aaa".replaceAll(/a/, (m) => "b")); } catch (e) { console.log(e.name); console.log(e.message); }
+}
+function e2() {
+  try { console.log("aaa".replaceAll(/a/, "b")); } catch (e) { console.log(e.name); }
+}
+function e3() {
+  try { console.log("aaa".replaceAll(new RegExp("a"), (m) => "b")); } catch (e) { console.log(e.name); }
+}
+function e4() {
+  try { console.log("aaa".replaceAll(new RegExp("a"), "b")); } catch (e) { console.log(e.name); }
+}
+function e5() {
+  const p = "\\d";
+  console.log("a1b2".replace(new RegExp(p, "g"), (m) => "[" + m + "]"));
+}
+function e6() {
+  const p = "\\d";
+  console.log("a1b2".replace(new RegExp(p), (m) => "[" + m + "]"));
+}
+function e7() {
+  const p = "\\d";
+  console.log("a1b2".replaceAll(new RegExp(p, "g"), (m) => "[" + m + "]"));
+}
+e1(); e2(); e3(); e4(); e5(); e6(); e7();
+"#;
+        d1_string_backends(
+            repl,
+            "TypeError\nString.prototype.replaceAll called with a non-global RegExp argument\nTypeError\nTypeError\nTypeError\na[1]b[2]\na[1]b2\na[1]b[2]\n",
         );
     }
 }
