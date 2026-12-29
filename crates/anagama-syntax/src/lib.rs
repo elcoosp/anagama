@@ -1430,10 +1430,14 @@ pub enum PathModuleKind {
 /// The nearest package.json wins even when it has no `type` (Node stops
 /// there; it does not keep climbing).
 pub fn nearest_package_type(path: &std::path::Path) -> Option<String> {
+    const MAX_PACKAGE_JSON_BYTES: u64 = 8 * 1024 * 1024;
     let mut dir = path.parent();
     while let Some(d) = dir {
         let pj = d.join("package.json");
-        if let Ok(text) = std::fs::read_to_string(&pj) {
+        let small = std::fs::metadata(&pj)
+            .ok()
+            .is_some_and(|m| m.len() <= MAX_PACKAGE_JSON_BYTES);
+        if small && let Ok(text) = std::fs::read_to_string(&pj) {
             let parsed: serde_json::Value = serde_json::from_str(&text).ok()?;
             return match parsed.get("type") {
                 Some(serde_json::Value::String(t)) => Some(t.clone()),

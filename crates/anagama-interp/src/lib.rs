@@ -5006,29 +5006,42 @@ pub enum Json {
 /// `HashMap` is not enough. `insert` replaces a duplicate key in place,
 /// matching `JSON.parse` (last value wins, first position kept).
 #[derive(Debug, Clone, Default)]
-pub struct JsonObj(Vec<(String, Json)>);
+pub struct JsonObj {
+    entries: Vec<(String, Json)>,
+    index: std::collections::HashMap<String, usize>,
+}
 
 impl JsonObj {
     pub fn new() -> Self {
-        Self(Vec::new())
+        Self::default()
     }
     pub fn get(&self, key: &str) -> Option<&Json> {
-        self.0.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+        self.index
+            .get(key)
+            .and_then(|&i| self.entries.get(i))
+            .map(|(_, v)| v)
     }
     pub fn contains_key(&self, key: &str) -> bool {
-        self.get(key).is_some()
+        self.index.contains_key(key)
     }
     pub fn insert(&mut self, key: String, value: Json) {
-        match self.0.iter_mut().find(|(k, _)| *k == key) {
-            Some((_, v)) => *v = value,
-            None => self.0.push((key, value)),
+        match self.index.get(&key) {
+            Some(&i) => {
+                if let Some((_, v)) = self.entries.get_mut(i) {
+                    *v = value;
+                }
+            }
+            None => {
+                self.index.insert(key.clone(), self.entries.len());
+                self.entries.push((key, value));
+            }
         }
     }
     pub fn keys(&self) -> impl Iterator<Item = &String> {
-        self.0.iter().map(|(k, _)| k)
+        self.entries.iter().map(|(k, _)| k)
     }
     pub fn values(&self) -> impl Iterator<Item = &Json> {
-        self.0.iter().map(|(_, v)| v)
+        self.entries.iter().map(|(_, v)| v)
     }
 }
 
@@ -5036,7 +5049,7 @@ impl<'a> IntoIterator for &'a JsonObj {
     type Item = &'a (String, Json);
     type IntoIter = std::slice::Iter<'a, (String, Json)>;
     fn into_iter(self) -> Self::IntoIter {
-        self.0.iter()
+        self.entries.iter()
     }
 }
 
@@ -5467,6 +5480,8 @@ impl JsonParser<'_> {
                 self.i += 1;
                 let mut m = JsonObj::new();
                 let mut src_entries: Vec<(String, JsonSrc)> = Vec::new();
+                let mut src_index: std::collections::HashMap<String, usize> =
+                    std::collections::HashMap::new();
                 if self.peek()? == b'}' {
                     self.i += 1;
                     self.depth -= 1;
@@ -5487,19 +5502,15 @@ impl JsonParser<'_> {
                     }
                     self.i += 1;
                     let (v, vsrc) = self.value()?;
-                    let existing = m
-                        .keys()
-                        .enumerate()
-                        .find(|(_, ek)| **ek == k)
-                        .map(|(i, _)| i);
-                    m.insert(k.clone(), v);
                     if self.source {
-                        if let Some(i) = existing {
+                        if let Some(&i) = src_index.get(&k) {
                             src_entries[i].1 = vsrc;
                         } else {
-                            src_entries.push((k, vsrc));
+                            src_index.insert(k.clone(), src_entries.len());
+                            src_entries.push((k.clone(), vsrc));
                         }
                     }
+                    m.insert(k, v);
                     match self.peek()? {
                         b',' => self.i += 1,
                         b'}' => {

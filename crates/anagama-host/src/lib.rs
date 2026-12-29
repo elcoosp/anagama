@@ -79,9 +79,80 @@ impl CapTable {
         }
     }
     pub fn allows(&self, path: &str) -> bool {
-        self.read_prefixes.iter().any(|p| path.starts_with(p))
+        let path = normalize_cap_path(path);
+        self.read_prefixes.iter().any(|prefix| {
+            let prefix = normalize_cap_path(prefix);
+            if prefix.is_empty() {
+                return true;
+            }
+            if prefix == "/" {
+                return path.starts_with('/');
+            }
+            path == prefix
+                || path
+                    .strip_prefix(&prefix)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
     }
 }
+
+/// Lexically normalize a path for capability checks: collapse `.`/`..`
+/// and duplicate separators so an allowed prefix cannot be escaped with
+/// `/allowed/../secret`. Leading `..` on relative paths is preserved.
+fn normalize_cap_path(path: &str) -> String {
+    use std::path::Component;
+    let mut absolute = false;
+    let mut parts: Vec<String> = Vec::new();
+    for comp in std::path::Path::new(path).components() {
+        match comp {
+            Component::Prefix(p) => parts.push(p.as_os_str().to_string_lossy().into_owned()),
+            Component::RootDir => absolute = true,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if parts.last().is_some_and(|last| last != "..") {
+                    parts.pop();
+                } else if !absolute {
+                    parts.push("..".into());
+                }
+            }
+            Component::Normal(seg) => parts.push(seg.to_string_lossy().into_owned()),
+        }
+    }
+    let joined = parts.join("/");
+    if absolute {
+        format!("/{joined}")
+    } else {
+        joined
+    }
+}
+
+/// Resolve symlinks in the existing prefix of `path`, appending any
+/// non-existent tail lexically. Used to re-check capabilities after
+/// symlink resolution so a link inside an allowed directory cannot
+/// point outside it.
+fn resolve_existing_ancestor(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    let mut cur = path.to_path_buf();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if let Ok(real) = std::fs::canonicalize(&cur) {
+            let mut out = real;
+            for seg in tail.iter().rev() {
+                out.push(seg);
+            }
+            return Some(out);
+        }
+        tail.push(cur.file_name()?.to_os_string());
+        if !cur.pop() {
+            return None;
+        }
+    }
+}
+
+/// Maximum bytes a `RealHost` read returns in one call. Bounds
+/// allocation from host-file reads; larger files fail explicitly.
+pub const MAX_HOST_READ_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum directory entries returned by one `read_dir` call.
+pub const MAX_HOST_READ_DIR_ENTRIES: usize = 100_000;
 
 /// Production host: wall clock, OS randomness entropy via splitmix seeded
 /// from time, real filesystem reads gated by the cap table.
@@ -103,6 +174,34 @@ impl RealHost {
     }
     pub fn allow_all() -> Self {
         Self::new(CapTable::allow_all())
+    }
+    /// Capability check that also accounts for symlinks: the lexical
+    /// path must be allowed and its resolved real path must also fall
+    /// inside an allowed prefix (with prefixes canonicalized the same
+    /// way so a symlinked allowed root still matches).
+    fn allows_real(&self, path: &str) -> bool {
+        if !self.caps.allows(path) {
+            return false;
+        }
+        let Some(real) = resolve_existing_ancestor(std::path::Path::new(path)) else {
+            return true;
+        };
+        let Some(real_str) = real.to_str() else {
+            return false;
+        };
+        if self.caps.allows(real_str) {
+            return true;
+        }
+        self.caps.read_prefixes.iter().any(|prefix| {
+            resolve_existing_ancestor(std::path::Path::new(prefix))
+                .and_then(|canon| canon.to_str().map(str::to_string))
+                .is_some_and(|canon| {
+                    CapTable {
+                        read_prefixes: vec![canon],
+                    }
+                    .allows(real_str)
+                })
+        })
     }
 }
 
@@ -135,13 +234,24 @@ impl Host for RealHost {
         (splitmix(&mut self.rng_state) >> 11) as f64 / (1u64 << 53) as f64
     }
     fn read_file(&mut self, path: &str) -> Result<String, String> {
-        if !self.caps.allows(path) {
+        if !self.allows_real(path) {
             return Err(format!("capability denied: read {path}"));
         }
-        std::fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))
+        use std::io::Read;
+        let file = std::fs::File::open(path).map_err(|e| format!("read {path}: {e}"))?;
+        let mut text = String::new();
+        file.take(MAX_HOST_READ_BYTES + 1)
+            .read_to_string(&mut text)
+            .map_err(|e| format!("read {path}: {e}"))?;
+        if text.len() as u64 > MAX_HOST_READ_BYTES {
+            return Err(format!(
+                "read {path}: file exceeds {MAX_HOST_READ_BYTES} bytes"
+            ));
+        }
+        Ok(text)
     }
     fn readlink(&mut self, path: &str) -> Result<String, String> {
-        if !self.caps.allows(path) {
+        if !self.allows_real(path) {
             return Err(format!("capability denied: readlink {path}"));
         }
         std::fs::read_link(path)
@@ -149,33 +259,33 @@ impl Host for RealHost {
             .map_err(|e| format!("readlink {path}: {e}"))
     }
     fn stat(&mut self, path: &str) -> Result<StatInfo, String> {
-        if !self.caps.allows(path) {
+        if !self.allows_real(path) {
             return Err(format!("capability denied: stat {path}"));
         }
         let md = std::fs::metadata(path).map_err(|e| format!("stat {path}: {e}"))?;
         Ok(real_stat_info(&md))
     }
     fn lstat(&mut self, path: &str) -> Result<StatInfo, String> {
-        if !self.caps.allows(path) {
+        if !self.allows_real(path) {
             return Err(format!("capability denied: lstat {path}"));
         }
         let md = std::fs::symlink_metadata(path).map_err(|e| format!("lstat {path}: {e}"))?;
         Ok(real_stat_info(&md))
     }
     fn write_file(&mut self, path: &str, content: &str) -> Result<(), String> {
-        if !self.caps.allows(path) {
+        if !self.allows_real(path) {
             return Err(format!("capability denied: write {path}"));
         }
         std::fs::write(path, content).map_err(|e| format!("write {path}: {e}"))
     }
     fn remove_file(&mut self, path: &str) -> Result<(), String> {
-        if !self.caps.allows(path) {
+        if !self.allows_real(path) {
             return Err(format!("capability denied: remove {path}"));
         }
         std::fs::remove_file(path).map_err(|e| format!("remove {path}: {e}"))
     }
     fn mkdir(&mut self, path: &str, recursive: bool) -> Result<(), String> {
-        if !self.caps.allows(path) {
+        if !self.allows_real(path) {
             return Err(format!("capability denied: mkdir {path}"));
         }
         let r = if recursive {
@@ -186,17 +296,22 @@ impl Host for RealHost {
         r.map_err(|e| format!("mkdir {path}: {e}"))
     }
     fn remove_dir_all(&mut self, path: &str) -> Result<(), String> {
-        if !self.caps.allows(path) {
+        if !self.allows_real(path) {
             return Err(format!("capability denied: remove {path}"));
         }
         std::fs::remove_dir_all(path).map_err(|e| format!("remove {path}: {e}"))
     }
     fn read_dir(&mut self, path: &str) -> Result<Vec<String>, String> {
-        if !self.caps.allows(path) {
+        if !self.allows_real(path) {
             return Err(format!("capability denied: readdir {path}"));
         }
         let mut names = Vec::new();
         for ent in std::fs::read_dir(path).map_err(|e| format!("readdir {path}: {e}"))? {
+            if names.len() >= MAX_HOST_READ_DIR_ENTRIES {
+                return Err(format!(
+                    "readdir {path}: exceeds {MAX_HOST_READ_DIR_ENTRIES} entries"
+                ));
+            }
             let ent = ent.map_err(|e| format!("readdir {path}: {e}"))?;
             names.push(ent.file_name().to_string_lossy().to_string());
         }
@@ -330,6 +445,9 @@ impl Host for SimHost {
             return Err(format!("capability denied: read {path}"));
         }
         let real = self.follow_links(path);
+        if !self.caps.allows(&real) {
+            return Err(format!("capability denied: read {path}"));
+        }
         self.files
             .get(path)
             .or_else(|| self.files.get(&real))
@@ -341,6 +459,10 @@ impl Host for SimHost {
         if !self.caps.allows(path) {
             return Err(format!("capability denied: readlink {path}"));
         }
+        let real = self.follow_links(path);
+        if !self.caps.allows(&real) {
+            return Err(format!("capability denied: readlink {path}"));
+        }
         self.links
             .get(path)
             .cloned()
@@ -349,6 +471,10 @@ impl Host for SimHost {
     fn stat(&mut self, path: &str) -> Result<StatInfo, String> {
         self.calls.push(format!("stat:{path}"));
         if !self.caps.allows(path) {
+            return Err(format!("capability denied: stat {path}"));
+        }
+        let real_check = self.follow_links(path);
+        if !self.caps.allows(&real_check) {
             return Err(format!("capability denied: stat {path}"));
         }
         if self.dirs.contains(path) {
@@ -384,6 +510,9 @@ impl Host for SimHost {
     }
     fn lstat(&mut self, path: &str) -> Result<StatInfo, String> {
         self.calls.push(format!("lstat:{path}"));
+        if !self.caps.allows(path) {
+            return Err(format!("capability denied: lstat {path}"));
+        }
         if let Some(target) = self.links.get(path) {
             return Ok(StatInfo {
                 mode: 0o120777,
@@ -405,12 +534,20 @@ impl Host for SimHost {
         if !self.caps.allows(path) {
             return Err(format!("capability denied: write {path}"));
         }
+        let real = self.follow_links(path);
+        if !self.caps.allows(&real) {
+            return Err(format!("capability denied: write {path}"));
+        }
         self.files.insert(path.to_string(), content.to_string());
         Ok(())
     }
     fn remove_file(&mut self, path: &str) -> Result<(), String> {
         self.calls.push(format!("remove_file:{path}"));
         if !self.caps.allows(path) {
+            return Err(format!("capability denied: remove {path}"));
+        }
+        let real = self.follow_links(path);
+        if !self.caps.allows(&real) {
             return Err(format!("capability denied: remove {path}"));
         }
         self.files
@@ -423,12 +560,20 @@ impl Host for SimHost {
         if !self.caps.allows(path) {
             return Err(format!("capability denied: mkdir {path}"));
         }
+        let real = self.follow_links(path);
+        if !self.caps.allows(&real) {
+            return Err(format!("capability denied: mkdir {path}"));
+        }
         self.dirs.insert(path.to_string());
         Ok(())
     }
     fn remove_dir_all(&mut self, path: &str) -> Result<(), String> {
         self.calls.push(format!("remove_dir_all:{path}"));
         if !self.caps.allows(path) {
+            return Err(format!("capability denied: remove {path}"));
+        }
+        let real = self.follow_links(path);
+        if !self.caps.allows(&real) {
             return Err(format!("capability denied: remove {path}"));
         }
         let prefix = format!("{path}/");
@@ -440,6 +585,10 @@ impl Host for SimHost {
     fn read_dir(&mut self, path: &str) -> Result<Vec<String>, String> {
         self.calls.push(format!("read_dir:{path}"));
         if !self.caps.allows(path) {
+            return Err(format!("capability denied: readdir {path}"));
+        }
+        let real = self.follow_links(path);
+        if !self.caps.allows(&real) {
             return Err(format!("capability denied: readdir {path}"));
         }
         let prefix = format!("{path}/");

@@ -797,7 +797,7 @@ fn split_top_level_arrow(s: &str) -> Option<(&str, &str)> {
 }
 
 fn strip_outer_parens(mut s: &str) -> &str {
-    loop {
+    for _ in 0..512 {
         let t = s.trim();
         if !(t.starts_with('(') && t.ends_with(')')) {
             return t;
@@ -830,6 +830,7 @@ fn strip_outer_parens(mut s: &str) -> &str {
         }
         s = &t[1..t.len() - 1];
     }
+    s.trim()
 }
 
 fn call_sig_return(part: &str) -> Option<String> {
@@ -861,34 +862,49 @@ fn call_sig_return(part: &str) -> Option<String> {
         .map(|r| r.to_string())
 }
 
+const MAX_TYPE_DEPTH: usize = 128;
+
 fn parse_ts_type(raw: &str) -> Result<TyExpr, String> {
+    parse_ts_type_depth(raw, 0)
+}
+
+fn parse_ts_type_depth(raw: &str, depth: usize) -> Result<TyExpr, String> {
+    if depth >= MAX_TYPE_DEPTH {
+        return Err("unsupported type: nesting too deep".into());
+    }
     let s = strip_outer_parens(raw.trim());
     if s.is_empty() {
         return Err("unsupported type: empty".into());
     }
     if let Some((_, ret)) = split_top_level_arrow(s) {
-        return Ok(TyExpr::Fn(Box::new(parse_ts_type(ret)?)));
+        return Ok(TyExpr::Fn(Box::new(parse_ts_type_depth(ret, depth + 1)?)));
     }
     let parts = split_top_level(s, '|');
     if parts.len() > 1 {
         let mut ts = Vec::with_capacity(parts.len());
         for p in parts {
-            ts.push(parse_ts_type(&p)?);
+            ts.push(parse_ts_type_depth(&p, depth + 1)?);
         }
         return Ok(TyExpr::Union(ts));
     }
     if let Some(inner) = s.strip_prefix("readonly ").map(str::trim) {
-        return parse_ts_type(inner);
+        return parse_ts_type_depth(inner, depth + 1);
     }
     if let Some(inner) = s.strip_suffix("[]") {
-        return Ok(TyExpr::Arr(Box::new(parse_ts_type(inner)?)));
+        return Ok(TyExpr::Arr(Box::new(parse_ts_type_depth(
+            inner,
+            depth + 1,
+        )?)));
     }
     if let Some(inner) = s
         .strip_prefix("Array<")
         .or_else(|| s.strip_prefix("ReadonlyArray<"))
         .and_then(|x| x.strip_suffix('>'))
     {
-        return Ok(TyExpr::Arr(Box::new(parse_ts_type(inner)?)));
+        return Ok(TyExpr::Arr(Box::new(parse_ts_type_depth(
+            inner,
+            depth + 1,
+        )?)));
     }
     if s.starts_with('{') && s.ends_with('}') {
         let inner = &s[1..s.len() - 1];
@@ -904,7 +920,10 @@ fn parse_ts_type(raw: &str) -> Result<TyExpr, String> {
         if members.len() == 1
             && let Some(ret) = call_sig_return(&members[0])
         {
-            return Ok(TyExpr::Fn(Box::new(parse_ts_type(ret.trim())?)));
+            return Ok(TyExpr::Fn(Box::new(parse_ts_type_depth(
+                ret.trim(),
+                depth + 1,
+            )?)));
         }
         let mut fields = Vec::new();
         for f in members {
@@ -918,7 +937,7 @@ fn parse_ts_type(raw: &str) -> Result<TyExpr, String> {
             if name.is_empty() {
                 return Err(format!("unsupported type: {s}"));
             }
-            fields.push((name, parse_ts_type(ty)?));
+            fields.push((name, parse_ts_type_depth(ty, depth + 1)?));
         }
         return Ok(TyExpr::Obj(fields));
     }
@@ -1082,7 +1101,7 @@ pub fn apply_external_types(
     module: &mut SyntaxModule,
     types_path: &Path,
 ) -> Result<AppliedExternalTypes, String> {
-    let text = std::fs::read_to_string(types_path).map_err(|e| {
+    let text = crate::read_text_limited(types_path, crate::MAX_SOURCE_BYTES).map_err(|e| {
         format!(
             "unreadable external declarations {}: {e}",
             types_path.display()
@@ -1593,5 +1612,30 @@ declare function make(K: new (n: number) => number): number;
         assert!(applied2.functions.is_empty());
         assert_eq!(applied2.skipped.len(), 1);
         assert!(applied2.skipped[0].1.contains("arity mismatch"));
+    }
+
+    #[test]
+    fn declaration_type_nesting_is_bounded() {
+        let deep_arr = format!(
+            "declare function f(x: number{}): number;\n",
+            "[]".repeat(500)
+        );
+        let parsed = parse_declarations(&deep_arr).unwrap();
+        assert!(parsed.functions.is_empty());
+        assert!(
+            parsed
+                .skipped
+                .iter()
+                .any(|(_, why)| why.contains("nesting too deep")),
+            "{:?}",
+            parsed.skipped
+        );
+        let deep_parens = format!(
+            "declare function g(x: {}number{}): number;\n",
+            "(".repeat(5_000),
+            ")".repeat(5_000)
+        );
+        let parsed = parse_declarations(&deep_parens).unwrap();
+        assert!(parsed.functions.is_empty());
     }
 }

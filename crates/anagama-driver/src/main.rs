@@ -1,5 +1,23 @@
 use anagama_driver::{compile_clif, compile_source, run_t0};
+use std::io::Read as _;
 use std::process::ExitCode;
+
+/// Maximum source file size the CLI will load. Bounds allocation from a
+/// hostile or accidentally huge input file.
+const MAX_SOURCE_BYTES: u64 = 32 * 1024 * 1024;
+
+fn read_source_limited(path: &str) -> std::io::Result<String> {
+    let file = std::fs::File::open(path)?;
+    let mut text = String::new();
+    file.take(MAX_SOURCE_BYTES + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > MAX_SOURCE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("source exceeds {MAX_SOURCE_BYTES} bytes"),
+        ));
+    }
+    Ok(text)
+}
 
 fn usage() -> ! {
     eprintln!(
@@ -33,7 +51,7 @@ fn real_main() -> ExitCode {
     let flag = |name: &str| -> Option<String> {
         args.windows(2).find(|w| w[0] == name).map(|w| w[1].clone())
     };
-    let source = match std::fs::read_to_string(&file) {
+    let source = match read_source_limited(&file) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("anagama: cannot read {file}: {e}");

@@ -1204,6 +1204,7 @@ fn build_bt_program(src: &BtSource) -> Result<BtProgram, String> {
         names: src.names.clone(),
         subs: Vec::new(),
         next_scratch: 0,
+        depth: 0,
     };
     let ast = p.parse()?;
     let base = 2 * p.names.len();
@@ -2531,6 +2532,7 @@ pub fn compile(pattern: &str, flags: &str) -> Result<JsRegex, String> {
             names,
             subs: Vec::new(),
             next_scratch: 0,
+            depth: 0,
         };
         let ast = p.parse()?;
         let base = 2 * p.names.len();
@@ -3304,6 +3306,10 @@ pub fn host_replace(
 
 const BT_STEP_BUDGET: usize = 1_000_000;
 const BT_MAX_REPEAT: u32 = 100_000;
+/// Maximum group/class nesting accepted by the backtracking parser and
+/// the duplicate-name prescan. Deeper patterns return a SyntaxError
+/// instead of recursing until the native stack overflows.
+const MAX_REGEX_NESTING: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum BtLook {
@@ -3970,6 +3976,7 @@ struct BtParser<'a> {
     names: Vec<Option<String>>,
     subs: Vec<Vec<BtInst>>,
     next_scratch: usize,
+    depth: usize,
 }
 
 impl BtParser<'_> {
@@ -4252,6 +4259,10 @@ impl<'a> BtParser<'a> {
     }
 
     fn parse_group(&mut self) -> Result<Vec<BtNode>, String> {
+        if self.depth >= MAX_REGEX_NESTING {
+            return Err("SyntaxError: regex nesting too deep".to_string());
+        }
+        self.depth += 1;
         self.i += 1; // '('
         let saved = (self.icase, self.dot_all, self.multiline);
         let node = if self.eat('?') {
@@ -4310,6 +4321,7 @@ impl<'a> BtParser<'a> {
                 if self.eat(')') {
                     // `(?i)` applies to the rest of the enclosing group;
                     // that group's own save/restore unwinds it.
+                    self.depth -= 1;
                     return Ok(vec![BtNode::Empty]);
                 }
                 self.expect(':')?;
@@ -4327,6 +4339,7 @@ impl<'a> BtParser<'a> {
         self.icase = saved.0;
         self.dot_all = saved.1;
         self.multiline = saved.2;
+        self.depth -= 1;
         Ok(vec![node])
     }
 
@@ -4676,6 +4689,10 @@ impl<'a> BtParser<'a> {
     /// and `--` (subtraction), evaluated over code points and string
     /// sequences.
     fn parse_v_class(&mut self) -> Result<BtClass, String> {
+        if self.depth >= MAX_REGEX_NESTING {
+            return Err("SyntaxError: regex nesting too deep".to_string());
+        }
+        self.depth += 1;
         self.i += 1; // '['
         let negated = self.eat('^');
         enum VTok {
@@ -4824,6 +4841,7 @@ impl<'a> BtParser<'a> {
             } else {
                 chars
             };
+            self.depth -= 1;
             return Ok(BtClass {
                 negated: false,
                 ranges: Vec::new(),
@@ -4970,6 +4988,7 @@ impl<'a> BtParser<'a> {
             chars = ClassExpr::Not(Box::new(chars));
         }
         let raw_seqs = std::mem::take(&mut out.strings);
+        self.depth -= 1;
         Ok(BtClass {
             negated: false,
             ranges: Vec::new(),
@@ -5886,8 +5905,14 @@ enum VItem {
 
 struct VAlts(Vec<Vec<VItem>>);
 
-fn parse_v_alts(chars: &[char], i: &mut usize) -> VAlts {
+fn parse_v_alts_depth(chars: &[char], i: &mut usize, depth: usize, overflow: &mut bool) -> VAlts {
     let mut alts: Vec<Vec<VItem>> = Vec::new();
+    if depth >= MAX_REGEX_NESTING {
+        *overflow = true;
+        *i = chars.len();
+        alts.push(Vec::new());
+        return VAlts(alts);
+    }
     let mut cur: Vec<VItem> = Vec::new();
     while *i < chars.len() {
         match chars[*i] {
@@ -5936,7 +5961,7 @@ fn parse_v_alts(chars: &[char], i: &mut usize) -> VAlts {
                         }
                     }
                 }
-                let body = parse_v_alts(chars, i);
+                let body = parse_v_alts_depth(chars, i, depth + 1, overflow);
                 if *i < chars.len() && chars[*i] == ')' {
                     *i += 1;
                 }
@@ -5984,7 +6009,11 @@ fn collect_v_names(
 /// capturing groups).
 fn duplicate_names_valid(chars: &[char]) -> bool {
     let mut i = 0usize;
-    let tree = parse_v_alts(chars, &mut i);
+    let mut overflow = false;
+    let tree = parse_v_alts_depth(chars, &mut i, 0, &mut overflow);
+    if overflow {
+        return false;
+    }
     let mut path = Vec::new();
     let mut next_id = 0usize;
     let mut names = Vec::new();

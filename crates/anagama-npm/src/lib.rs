@@ -93,9 +93,36 @@ impl std::fmt::Display for ResolveError {
 }
 impl std::error::Error for ResolveError {}
 
+/// Maximum size of a package.json read by the resolver. Bounds
+/// allocation from untrusted package metadata.
+pub(crate) const MAX_PACKAGE_JSON_BYTES: u64 = 8 * 1024 * 1024;
+/// Maximum size of a JS/TS source or declaration file read by the
+/// resolver/promotion path.
+pub(crate) const MAX_SOURCE_BYTES: u64 = 32 * 1024 * 1024;
+
+pub(crate) fn read_text_limited(path: &Path, max: u64) -> std::io::Result<String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)?;
+    let mut text = String::new();
+    file.take(max + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > max {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file exceeds {max} bytes"),
+        ));
+    }
+    Ok(text)
+}
+
 pub(crate) fn read_json(path: &Path) -> Option<Json> {
-    let text = std::fs::read_to_string(path).ok()?;
+    let text = read_text_limited(path, MAX_PACKAGE_JSON_BYTES).ok()?;
     serde_json::from_str(&text).ok()
+}
+
+/// True when a package-relative target tries to leave its package root
+/// (`..` segments). `exports`/`imports` targets must stay contained.
+fn target_escapes_package(target: &str) -> bool {
+    target.split(['/', '\\']).any(|seg| seg == "..")
 }
 
 pub(crate) fn is_file(p: &Path) -> bool {
@@ -209,10 +236,17 @@ pub(crate) fn resolve_target(
                     msg: format!("exports target must start with ./: {s}"),
                 });
             }
-            Ok(Some(match capture {
+            let expanded = match capture {
                 Some(cap) => s.replace('*', cap),
                 None => s.clone(),
-            }))
+            };
+            if target_escapes_package(&expanded) {
+                return Err(ResolveError::InvalidConfig {
+                    path: pkg_path.to_path_buf(),
+                    msg: format!("exports target escapes package root: {expanded}"),
+                });
+            }
+            Ok(Some(expanded))
         }
         Json::Null => Ok(None),
         Json::Array(items) => {
@@ -452,7 +486,10 @@ fn resolve_imports(
             for (k, val) in map {
                 if let Some(star) = k.find('*') {
                     let (pre, post) = (&k[..star], &k[star + 1..]);
-                    if spec.starts_with(pre) && spec.ends_with(post) {
+                    if spec.starts_with(pre)
+                        && spec.ends_with(post)
+                        && spec.len() >= pre.len() + post.len()
+                    {
                         let cap = &spec[pre.len()..spec.len() - post.len()];
                         if let Ok(Some(t)) = resolve_target(val, conditions, Some(cap), &pj)
                             && best
@@ -519,6 +556,15 @@ fn resolve_bare(
     conditions: &[String],
 ) -> Result<Resolved, ResolveError> {
     let (pkg_name, subpath) = split_package_spec(spec);
+    if subpath
+        .split(['/', '\\'])
+        .any(|seg| matches!(seg, ".." | "."))
+    {
+        return Err(ResolveError::NotFound {
+            spec: spec.into(),
+            from: from_file.to_path_buf(),
+        });
+    }
     let from_dir = from_file.parent().unwrap_or(Path::new("."));
     // LOAD_SELF_REFERENCE: a package resolves itself by name through
     // its own `exports` before any node_modules walk (Node

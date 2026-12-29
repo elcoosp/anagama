@@ -135,7 +135,7 @@ impl PromotionOutcome {
 /// Execute a promotion attempt for a resolved entry with known types.
 /// Compile-only: parse, seal-classify, lower when every function is S/G.
 pub fn attempt_promotion(r: &Resolved, types: &Path) -> PromotionOutcome {
-    let src = match std::fs::read_to_string(&r.path) {
+    let src = match crate::read_text_limited(&r.path, crate::MAX_SOURCE_BYTES) {
         Ok(s) => s,
         Err(e) => {
             return PromotionOutcome::StayDynamic {

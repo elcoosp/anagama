@@ -50967,6 +50967,7 @@ impl<'m> DynVm<'m> {
                     let (pre, post) = (&k[..star], &k[star + 1..]);
                     if spec.starts_with(pre)
                         && spec.ends_with(post)
+                        && spec.len() >= pre.len() + post.len()
                         && best
                             .as_ref()
                             .map(|(bl, _, _)| pre.len() > *bl)
@@ -50984,7 +50985,13 @@ impl<'m> DynVm<'m> {
             }
         }
         match chosen {
-            Ok(Some(t)) if t.starts_with("./") => Ok(Some(ImportsTarget::Path(pkg_root.join(t)))),
+            Ok(Some(t)) if t.starts_with("./") => {
+                if t.split(['/', '\\']).any(|seg| seg == "..") {
+                    return Err(self.invalid_package_target(&t, &key));
+                }
+                Ok(Some(ImportsTarget::Path(pkg_root.join(t))))
+            }
+            Ok(Some(t)) if t.starts_with("../") => Err(self.invalid_package_target(&t, &key)),
             Ok(Some(t)) => Ok(Some(ImportsTarget::Bare(t))),
             Ok(None) => Err(self.package_import_not_defined(spec, Some(&pj), &cur_dir)),
             Err(msg) => Err(self.invalid_package_config(&key, &msg)),
@@ -51511,6 +51518,15 @@ impl<'m> DynVm<'m> {
         // Pre-resolve `#imports` and package `exports` to a concrete
         // file when the nearest package config defines them. Bare
         // targets from #imports re-enter the loop (bounded).
+        let rel_spec = spec.starts_with("./") || spec.starts_with("../") || spec.starts_with('/');
+        if !rel_spec && spec.split(['/', '\\']).any(|seg| matches!(seg, ".." | ".")) {
+            let base = self
+                .dir_stack
+                .last()
+                .cloned()
+                .unwrap_or_else(|| self.base_dir.clone());
+            return Err(self.module_not_found(spec, &base.to_string_lossy()));
+        }
         let mut spec_owned = spec.to_string();
         let mut forced: Option<std::path::PathBuf> = None;
         for _ in 0..8 {
@@ -52306,6 +52322,15 @@ impl<'m> DynVm<'m> {
         ) {
             return Ok(None);
         }
+        let rel_spec = spec.starts_with("./") || spec.starts_with("../") || spec.starts_with('/');
+        if !rel_spec && spec.split(['/', '\\']).any(|seg| matches!(seg, ".." | ".")) {
+            let base = self
+                .dir_stack
+                .last()
+                .cloned()
+                .unwrap_or_else(|| self.base_dir.clone());
+            return Err(self.module_not_found(spec, &base.to_string_lossy()));
+        }
         let mut spec_owned = spec.to_string();
         let mut forced: Option<std::path::PathBuf> = None;
         for _ in 0..8 {
@@ -52426,6 +52451,11 @@ impl<'m> DynVm<'m> {
         module: &SyntaxModule,
         seen: &mut HashSet<String>,
     ) -> Result<bool, DynFlow> {
+        // Bound graph traversal depth/width; too large a graph is treated
+        // conservatively as TLA-bearing so require() refuses it.
+        if seen.len() >= 512 {
+            return Ok(true);
+        }
         if !seen.insert(resolved.to_string()) {
             return Ok(false);
         }
