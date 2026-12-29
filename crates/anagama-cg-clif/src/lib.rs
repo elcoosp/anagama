@@ -1682,6 +1682,19 @@ export function calc(): number {
     }
 
     #[test]
+    fn console_log_any_null_prints_null() {
+        let _guard = print_test_lock();
+        let lir = pipeline("let x: any = null;\nconsole.log(x);\nconsole.log(\"a\", x, \"b\");\n");
+        anagama_lir::validate(&lir).unwrap();
+        let captured = crate::host::capture_prints();
+        let mut compiled = ClifBackend.compile(&lir).unwrap();
+        let r = compiled.call("main", &[]);
+        crate::host::stop_capture();
+        r.unwrap();
+        assert_eq!(captured.lock().unwrap().as_str(), "null\na null b\n");
+    }
+
+    #[test]
     fn hello_and_objects_jit() {
         let _guard = print_test_lock();
         let lir = pipeline(

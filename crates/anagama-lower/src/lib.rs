@@ -3322,6 +3322,21 @@ impl<'a> FnLower<'a> {
         ids[0]
     }
 
+    /// PAH61: null test for an `any`/dynamic slot. Dynamic null is a tagged
+    /// word, so compare it through the dynamic equality op rather than the
+    /// raw pointer representation used by statically typed nulls.
+    fn is_null_value(&mut self, v: u32) -> u32 {
+        let null = self.emit(Op::ConstNull, true);
+        let dyn_null = self.emit(
+            Op::BoxDyn {
+                kind: anagama_tir::DYN_KIND_NULL,
+                value: null,
+            },
+            true,
+        );
+        self.emit(Op::EqDyn(v, dyn_null), true)
+    }
+
     /// PAH61: print one `console.log` argument. A tainted Num uses the
     /// marker flag; `Any`/union slots test the marker and the Ptr
     /// sentinel at run time so non-numeric pointers stay on the dynamic
@@ -3333,10 +3348,35 @@ impl<'a> FnLower<'a> {
             return Ok(());
         }
         if matches!(ty, Ty::Any | Ty::Union(_)) {
+            let is_null = self.is_null_value(v);
+            let (null_b, _) = self.new_block(vec![]);
+            let (not_null_b, _) = self.new_block(vec![]);
+            let (join_b, _) = self.new_block(vec![]);
+            self.set_term(Terminator::CondBranch {
+                cond: is_null,
+                then: BranchTarget {
+                    block: null_b,
+                    args: vec![],
+                },
+                els: BranchTarget {
+                    block: not_null_b,
+                    args: vec![],
+                },
+            });
+            self.cur = null_b;
+            let null_s = self.emit(Op::ConstStr("null".into()), true);
+            self.emit(
+                Op::Print {
+                    value: null_s,
+                    newline,
+                },
+                false,
+            );
+            let null_end = self.cur;
+            self.cur = not_null_b;
             let flag = self.is_undef_value(v);
             let (then_b, _) = self.new_block(vec![]);
             let (else_b, _) = self.new_block(vec![]);
-            let (join_b, _) = self.new_block(vec![]);
             self.set_term(Terminator::CondBranch {
                 cond: flag,
                 then: BranchTarget {
@@ -3364,6 +3404,8 @@ impl<'a> FnLower<'a> {
             self.cur = then_end;
             self.branch_cur(join_b, vec![]);
             self.cur = else_end;
+            self.branch_cur(join_b, vec![]);
+            self.cur = null_end;
             self.branch_cur(join_b, vec![]);
             self.cur = join_b;
             return Ok(());
