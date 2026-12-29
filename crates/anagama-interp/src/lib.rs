@@ -1403,6 +1403,12 @@ enum Completion {
     Jump { target: usize, unwind_to: usize },
 }
 
+#[derive(Default)]
+struct PrintLine {
+    text: String,
+    has_arg: bool,
+}
+
 /// Per-frame handler stack plus one completion slot per finally site.
 #[derive(Debug, Default)]
 struct HandlerStack {
@@ -3049,7 +3055,7 @@ impl<'m> Vm<'m> {
         let mut handlers = HandlerStack::default();
         let mut caught: Option<Value> = None;
         let mut block_idx: usize = 0;
-        let mut partial_line = String::new();
+        let mut partial_line = PrintLine::default();
         let mut steps: u64 = 0;
         'outer: loop {
             steps += 1;
@@ -3075,8 +3081,8 @@ impl<'m> Vm<'m> {
                             continue 'outer;
                         }
                         Resume::Return(v) => {
-                            if !partial_line.is_empty() {
-                                self.output.push(std::mem::take(&mut partial_line));
+                            if !partial_line.text.is_empty() {
+                                self.output.push(std::mem::take(&mut partial_line.text));
                             }
                             return Ok(v);
                         }
@@ -3140,8 +3146,8 @@ impl<'m> Vm<'m> {
             match resume {
                 Resume::Block(b) => block_idx = b,
                 Resume::Return(v) => {
-                    if !partial_line.is_empty() {
-                        self.output.push(std::mem::take(&mut partial_line));
+                    if !partial_line.text.is_empty() {
+                        self.output.push(std::mem::take(&mut partial_line.text));
                     }
                     return Ok(v);
                 }
@@ -3315,7 +3321,7 @@ impl<'m> Vm<'m> {
         slots: &mut [Value],
         caught: &mut Option<Value>,
         handlers: &mut HandlerStack,
-        partial: &mut String,
+        partial: &mut PrintLine,
     ) -> Result<(), String> {
         let dst = inst.dst;
         let set = |v: Value, vals: &mut [Value]| {
@@ -4692,24 +4698,19 @@ impl<'m> Vm<'m> {
             }
             Op::Print { value, newline } => {
                 let s = js_decode_lossy(&vals[*value as usize].to_display());
+                if partial.has_arg {
+                    partial.text.push(' ');
+                }
+                partial.text.push_str(&s);
+                partial.has_arg = true;
                 if *newline {
-                    // The final argument still needs the separator
-                    // between it and earlier ones on the same line.
-                    if !partial.is_empty() {
-                        partial.push(' ');
-                    }
-                    partial.push_str(&s);
-                    let line = std::mem::take(partial);
+                    let line = std::mem::take(&mut partial.text);
+                    partial.has_arg = false;
                     if let Some(h) = self.host.as_mut() {
                         h.print(&line);
                     } else {
                         self.output.push(line);
                     }
-                } else {
-                    if !partial.is_empty() {
-                        partial.push(' ');
-                    }
-                    partial.push_str(&s);
                 }
             }
             Op::TryBegin {
@@ -6545,9 +6546,9 @@ console.log(t.codePointAt(1));
         // Node joins console.log arguments with one space, including the
         // last one before the newline.
         let (_, lines) = run_src_native(
-            "console.log(1, 2, \"x\");\nconsole.log(\"a\");\nconsole.log(\"p\", \"q\");\n",
+            "console.log(1, 2, \"x\");\nconsole.log(\"a\");\nconsole.log(\"p\", \"q\");\nconsole.log(\"\", \"x\");\nconsole.log(\"a\", \"\", \"b\");\nconsole.log(\"\", \"\");\nconsole.log();\n",
         );
-        assert_eq!(lines, vec!["1 2 x", "a", "p q"]);
+        assert_eq!(lines, vec!["1 2 x", "a", "p q", " x", "a  b", " ", ""]);
     }
 
     #[test]

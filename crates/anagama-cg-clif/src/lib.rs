@@ -1667,7 +1667,7 @@ export function calc(): number {
     fn console_log_joins_args_and_newlines() {
         let _guard = print_test_lock();
         let lir = pipeline(
-            "console.log(\"startup\", 6 * 7);\nconsole.log(\"str\", 1.5, true, false);\nconsole.log(\"null\", null, undefined);\nconsole.log();\n",
+            "console.log(\"startup\", 6 * 7);\nconsole.log(\"str\", 1.5, true, false);\nconsole.log(\"null\", null, undefined);\nconsole.log();\nconsole.log(\"\", \"x\");\nconsole.log(\"\", \"\");\n",
         );
         anagama_lir::validate(&lir).unwrap();
         let captured = crate::host::capture_prints();
@@ -1677,7 +1677,7 @@ export function calc(): number {
         r.unwrap();
         assert_eq!(
             captured.lock().unwrap().as_str(),
-            "startup 42\nstr 1.5 true false\nnull null undefined\n\n"
+            "startup 42\nstr 1.5 true false\nnull null undefined\n\n x\n \n"
         );
     }
 

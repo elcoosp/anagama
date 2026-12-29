@@ -2793,6 +2793,7 @@ pub struct RefVm<'m> {
     next_heap: i64,
     pub output: Vec<String>,
     line: String,
+    line_has_arg: bool,
     depth: usize,
     step_limit: u64,
 }
@@ -2835,6 +2836,7 @@ impl<'m> RefVm<'m> {
             next_heap: 1,
             output: Vec::new(),
             line: String::new(),
+            line_has_arg: false,
             depth: 0,
             host: None,
             step_limit: 200_000_000,
@@ -3909,16 +3911,19 @@ impl<'m> RefVm<'m> {
         self.line.is_empty()
     }
     pub fn take_line(&mut self) -> String {
+        self.line_has_arg = false;
         std::mem::take(&mut self.line)
     }
     fn push_out(&mut self, s: &str) {
         if s == "\n" {
             self.output.push(std::mem::take(&mut self.line));
+            self.line_has_arg = false;
         } else {
-            if !self.line.is_empty() {
+            if self.line_has_arg {
                 self.line.push(' ');
             }
             self.line.push_str(&anagama_interp::js_decode_lossy(s));
+            self.line_has_arg = true;
         }
     }
     fn str_of(&self, id: i64) -> String {
@@ -4379,6 +4384,22 @@ mod tests {
         let lines12: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();
         assert_eq!(lines02, lines12, "\n{}", lir2.to_text());
         assert_eq!(lines12, vec!["1,2,3,4".to_string(), "a,b,c".to_string()]);
+    }
+
+    #[test]
+    fn refvm_print_preserves_spaces_for_empty_args() {
+        let src = "console.log(\"\", \"x\");\nconsole.log(\"\", \"\");\n";
+        let out = anagama_syntax::parse_source(src);
+        let resolved = anagama_types::from_syntax(&out.module, "test");
+        let tir = anagama_lower::lower_module(&out.module, &resolved).unwrap();
+        anagama_tir::validate(&tir).unwrap();
+        let lir = lower_module(&tir).unwrap();
+        validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let (_, lines0) = anagama_interp::run_entry(&tir, "main").unwrap();
+        let mut vm = RefVm::new(&lir);
+        vm.call("main", &[]).unwrap();
+        assert_eq!(lines0, vec![" x", " "]);
+        assert_eq!(vm.output, lines0);
     }
 
     #[test]

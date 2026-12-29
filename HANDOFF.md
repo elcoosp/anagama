@@ -111,7 +111,9 @@ cross-tier soak tests that fixed D1 catch dispatch and T0 RT-heap union fields
 8; security 5. Wave 12 added the reproducible Node-vs-Anagama benchmark harness,
 fixed native AOT console.log argument joining and the D1 per-call frame leak
 (13.5 GiB -> 6.3 MiB on fib, 1.71s -> 0.08s), with an independent blind review
-reporting no blockers; workspace lib tests 745 (row 1185).
+reporting no blockers; workspace lib tests 745 (row 1185). Wave 13 fixed console.log
+empty-arg separation across T0/RefVm/native and arbitrary D1 arity, with a blind
+review catching and fixing the LIR/native gap; workspace lib tests 747 (row 1186).
 
 ## 1b. Follow-up defect-fix swarm (2026-12-24)
 
@@ -288,6 +290,6 @@ These are deliberate, documented gaps, not regressions:
 - Crates: 25 in the 27 envelope
 - Corpus: 496 libs (496 run, 0 pinned Err, 0 recorded divergent runs)
 - test262: 43 driver tests (D0 Node-compared cases + typed skeleton + module interop)
-- workspace lib tests: 745 (wave 12 native output + D1 frame fixes included)
+- workspace lib tests: 747 (wave 13 console argument parity included)
 - Gate: fmt, clippy `-D warnings`, `whizzler check --workspace`, workspace lib
   tests, test262 43, differential 53, soak 8, security 5, corpus 1 all pass.

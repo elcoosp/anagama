@@ -8,17 +8,20 @@ use std::sync::{Arc, Mutex};
 /// buffer instead of stdout. Default (None) preserves stdout behavior.
 static PRINT_CAPTURE: Mutex<Option<Arc<Mutex<String>>>> = Mutex::new(None);
 static PRINT_LINE: Mutex<String> = Mutex::new(String::new());
+static PRINT_LINE_HAS_ARG: Mutex<bool> = Mutex::new(false);
 
 pub fn capture_prints() -> Arc<Mutex<String>> {
     let buf = Arc::new(Mutex::new(String::new()));
     *PRINT_CAPTURE.lock().unwrap() = Some(buf.clone());
     PRINT_LINE.lock().unwrap().clear();
+    *PRINT_LINE_HAS_ARG.lock().unwrap() = false;
     buf
 }
 
 pub fn stop_capture() {
     *PRINT_CAPTURE.lock().unwrap() = None;
     PRINT_LINE.lock().unwrap().clear();
+    *PRINT_LINE_HAS_ARG.lock().unwrap() = false;
 }
 
 /// LIR print ops are line fragments: arguments are separated by one
@@ -31,6 +34,7 @@ fn emit_print(text: &str) {
     if text == "\n" {
         let mut out = std::mem::take(&mut *line);
         out.push('\n');
+        *PRINT_LINE_HAS_ARG.lock().unwrap() = false;
         drop(line);
         match cap {
             Some(buf) => buf.lock().unwrap().push_str(&out),
@@ -40,10 +44,12 @@ fn emit_print(text: &str) {
             }
         }
     } else {
-        if !line.is_empty() {
+        let mut has_arg = PRINT_LINE_HAS_ARG.lock().unwrap();
+        if *has_arg {
             line.push(' ');
         }
         line.push_str(text);
+        *has_arg = true;
     }
 }
 

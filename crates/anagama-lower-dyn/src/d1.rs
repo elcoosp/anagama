@@ -18129,10 +18129,31 @@ fn lower_fn_full(
                                 0,
                             ));
                         }
-                        _ => {
-                            return Err(format!(
-                                "D1 v0: multi-arg print (argc={argc}) unsupported in {}",
-                                f.name
+                        n => {
+                            // Generalize the two-argument join to any arity:
+                            // pop the args, stringify each via the same kind
+                            // conversion, and concatenate with single spaces.
+                            let mut args: Vec<(u32, Kind)> = Vec::with_capacity(n as usize);
+                            for _ in 0..n {
+                                args.push(lo.pop_k()?);
+                            }
+                            args.reverse();
+                            let mut text = lo.print_str_of(args[0].0, args[0].1, &f.name)?;
+                            for (v, k) in args.into_iter().skip(1) {
+                                let sp = lo.const_str(" ");
+                                let h = lo.fresh(op::STR_CONCAT, LTy::Ptr, text, sp, 0, 0, 0);
+                                let sv = lo.print_str_of(v, k, &f.name)?;
+                                text = lo.fresh(op::STR_CONCAT, LTy::Ptr, h, sv, 0, 0, 0);
+                            }
+                            lo.emit(LInst::new(
+                                op::PRINT_STR,
+                                LTy::Void,
+                                u32::MAX,
+                                text,
+                                0,
+                                0,
+                                0,
+                                0,
                             ));
                         }
                     }
@@ -21061,6 +21082,29 @@ mod tests {
         };
         assert_eq!(d0n, d1);
         d1
+    }
+
+    #[test]
+    fn d1_multi_arg_print_arity_and_empty_args() {
+        use anagama_cg::Backend as _;
+        let src = r#"function f() { console.log("a", "", "b", 1, true); console.log("", "x"); console.log("", ""); console.log(); }"#;
+        let out = anagama_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let mut d0 = crate::DynVm::new(&dynm);
+        d0.call("f", &[]).unwrap();
+        let expected = vec!["a  b 1 true", " x", " ", ""];
+        assert_eq!(d0.output, expected);
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        anagama_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let mut vm2 = anagama_lir::RefVm::new(&lir);
+        vm2.call("f", &[]).unwrap();
+        assert_eq!(vm2.output, d0.output);
+        let _guard = print_lock();
+        let captured = anagama_cg_clif::host::capture_prints();
+        let mut cc = anagama_cg_clif::ClifBackend.compile(&lir).unwrap();
+        let _ = cc.call("f", &[]);
+        anagama_cg_clif::host::stop_capture();
+        assert_eq!(captured.lock().unwrap().as_str(), "a  b 1 true\n x\n \n\n");
     }
 
     #[test]
