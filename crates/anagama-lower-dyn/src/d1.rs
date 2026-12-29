@@ -3278,7 +3278,7 @@ impl FnLower {
                 0,
                 packed_flag,
             ));
-            if let Some((catch_block, height)) = self.handlers.pop() {
+            if let Some((catch_block, height)) = self.handlers.last().copied() {
                 if k == Kind::Error {
                     let e = self.catch_cells.entry(catch_block).or_insert(thrown_cell);
                     if *e != thrown_cell {
