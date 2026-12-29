@@ -335,6 +335,9 @@ def write_results_md(meta, driver_build, native_builds, workload_results, md_pat
     for w in WORKLOADS:
         targets = workload_results[w["name"]]["targets"]
         node_median = targets.get("node", {}).get("median_ms")
+        if node_median is None:
+            unsupported.append("- `%s`: Node baseline unavailable or failed validation" % w["name"])
+            continue
         for tname in ["t0", "d0", "d1", "native"]:
             t = targets.get(tname)
             if not t:
@@ -376,7 +379,12 @@ def write_results_md(meta, driver_build, native_builds, workload_results, md_pat
     lines.append("- Native AOT is available only for the workloads whose sealed build succeeds; failed builds and output mismatches are listed above.")
     lines.append("- D0 has an execution-step fuel limit; the numeric loop is capped at 2,500,000 iterations so D0 completes. A 5,000,000-iteration variant was observed to fail with `D0 step limit exceeded (fuel)` and is not used in the table.")
     lines.append("- Host load average during the run: %s before, %s after; other processes were active on this shared machine, so absolute times are noisy." % (", ".join("%.2f" % x for x in env["loadavg_before"]), ", ".join("%.2f" % x for x in meta["loadavg_after"])))
-    lines.append("- The engine's D1 tier showed multi-gigabyte peak RSS on `fib` and `closures` (see the RSS column), while Node stayed near 60 MiB; the huge RSS reflects the engine's per-run allocation behavior.")
+    d1_rss = [r["targets"]["d1"].get("max_rss_kb", 0) for r in workload_results.values()
+              if r["targets"].get("d1", {}).get("status") == "ok"]
+    if d1_rss and max(d1_rss) > 512 * 1024:
+        lines.append("- The engine's D1 tier showed elevated peak RSS in this run (see the RSS column); D1 frame freeing is exercised by `d1_function_frames_are_exact_and_freed`.")
+    else:
+        lines.append("- D1 peak RSS stayed bounded in this run after the per-call frame-free fix.")
     lines.append("- Single host, single run. Timings include current host load and noise; medians are shown with min/max and RSS.")
     lines.append("")
     md_path.write_text("\n".join(lines) + "\n")
@@ -471,7 +479,14 @@ def main():
     meta = {
         "environment": env,
         "args": vars(args),
-        "invocation": "python3 benchmarks/run.py --samples %d --warmup %d" % (args.samples, args.warmup),
+        "invocation": "python3 benchmarks/run.py --samples %d --warmup %d%s%s%s%s" % (
+            args.samples,
+            args.warmup,
+            " --no-build" if args.no_build else "",
+            " --no-native" if args.no_native else "",
+            (" --native-out %s" % args.native_out) if args.native_out else "",
+            (" --out-md %s --out-json %s" % (args.out_md, args.out_json)),
+        ),
         "driver_build": driver_build,
         "native_builds": native_builds,
         "loadavg_after": list(os.getloadavg()),
@@ -483,8 +498,14 @@ def main():
     out_json.parent.mkdir(parents=True, exist_ok=True)
     out_json.write_text(json.dumps(meta, indent=2) + "\n")
     write_results_md(meta, driver_build, native_builds, workload_results, out_md)
-    print("wrote %s" % out_json.relative_to(ROOT))
-    print("wrote %s" % out_md.relative_to(ROOT))
+    def display(path):
+        try:
+            return str(path.relative_to(ROOT))
+        except ValueError:
+            return str(path)
+
+    print("wrote %s" % display(out_json))
+    print("wrote %s" % display(out_md))
 
 
 if __name__ == "__main__":

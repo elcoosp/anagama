@@ -11147,3 +11147,5 @@ will tell. DMS-specific risk flagged: Windows path handling in `TsgoOracle::find
   from older cranelift-frontend: FunctionBuilder::new signature, declare_var
   allocation model, MemFlagsData, symbol_value). Recorded here per ADR-46 rather
   than silently iterated; no shipped path contains todo!/unimplemented!.
+
+1185. **Benchmark harness and two measured fixes**: added reproducible Node-vs-Anagama harness (`benchmarks/run.py`, 9 workloads, per-tier RSS/timing, load metadata); fixed native AOT `console.log` argument joining (`startup 42`) and D1 per-call frame leak (fib D1 peak RSS ~13.5 GiB -> ~6.3 MiB, ~1.71s -> ~0.08s). Independent blind review found no blockers. Integration rerun: workspace lib tests 745, test262 43, differential 53, corpus 1, soak 8, security 5. CI Actions remains blocked by empty-job billing condition (latest run 52425445829); gate evidence is local.
