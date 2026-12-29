@@ -1,5 +1,9 @@
 # TS-Native Engine — Definitive Architecture v8
 
+> **Status:** target architecture specification. Some ADRs describe roadmap work
+> that is not implemented yet; the current implemented state is tracked in
+> `HANDOFF.md`, `STATUS.md`, and `rules/NOT-DOING.md`.
+
 _A self-contained consolidation of v1 (8 Nov 2026 blueprint), v2 (Perry/Forge), v3 (dispatch/claims/self-host/rooting), v4 (the frontier landscape), v5 (oxide seam), v6 (modular-first/live-patch/regions), v7 (Ibex: certificates/verified-core/cage/seam/process). Supersedes all prior versions. Every ADR is written out in full below; nothing is deferred to an earlier document. Prepared 11 Dec 2026._
 
 _Evidence tags: **[V-code]** verified in a repository's code/internal docs at HEAD (Perry, Forge, Ibex read in prior sessions); **[V]** verified in a primary source; **[M]** memory/knowledge, not re-verified; **[E]** engineering judgment; **[A]** assumption/target, not a measured claim. All third-party numbers are self-reported, not reproduced._

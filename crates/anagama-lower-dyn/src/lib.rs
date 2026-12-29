@@ -1,9 +1,10 @@
-//! `anagama-lower-dyn`: D0 skeleton (Q1 row 3 decision, ADR-50) — a bytecode
-//! interpreter for the *untyped* numeric/control/string/object subset.
-//! This is the D-tier semantic oracle in embryo: stack-machine bytecode
-//! over tagged values (reusing anagama-interp's `Value`), direct names only.
-//! NOT full ES semantics: no prototypes, getters, closures, `this`, or
-//! JSON (explicit errors, never silent wrong answers).
+//! `anagama-lower-dyn`: the dynamic tiers (ADR-50) — D0 is a stack-machine
+//! bytecode interpreter over tagged values reusing `anagama-interp::Value`,
+//! and D1 lowers the dynamic module to the shared LIR and backends.
+//!
+//! The supported dynamic subset is validated against Node on the vendored npm
+//! corpus (`examples/corpus/manifest.json`), with unsupported constructs
+//! returning explicit errors rather than silent wrong answers.
 
 pub mod coverage;
 pub mod d1;

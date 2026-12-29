@@ -2,6 +2,15 @@
 
 Moving an item off this list requires a dated trade naming what is removed instead (ADR-46).
 
+> Session-scoped entries below dated 2026-12-11 (M0/M1) record the constraints in force for
+> that session. Later trades supersede them where noted; current capability state lives in
+> `HANDOFF.md` and `STATUS.md`.
+>
+> **Dated trade 2026-12-29:** D0/D1 dynamic tiers and the `anagama-npm` resolver have
+> landed since the 2026-12-11 entries; those session bullets are retained as the decision
+> record. Full official test262 vendoring, GC integration into the T0/D0 heaps, N-API, and
+> an alternate backend remain off the doing-list.
+
 - **No JIT in the D1 pre-1.0 tier.** D1 is AOT/boxed when it lands; a baseline-JIT
   seam stays open at zero cost, but no JIT work ships pre-1.0. (2026-12-11, M0/M1)
 - **No N-API / native addons pre-1.0.** Exotic tail goes through FFI seam primitives

@@ -1,12 +1,15 @@
-//! `anagama-cg-patch`: copy-and-patch stencil prototype (Q1 row 2, ADR-11 T0.5).
+//! `anagama-cg-patch`: copy-and-patch stencil backend plus a wasm module
+//! emitter (ADR-11).
 //!
-//! Each LIR op shape has a fixed-size precompiled aarch64 stencil (byte
-//! templates in `stencil.rs`). Compilation = memcpy stencils into an
-//! executable buffer + patch immediates (slot offsets are baked in the
-//! template shape, branch/call/constant addresses patched in pass 2).
-//! Values live in a stack frame addressed by x19; block params are slots.
-//! Supported subset (explicit `Err` otherwise): arithmetic consts/cmp/cvt,
-//! internal calls, branches, return, COPY. Hosts: aarch64 only (prototype).
+//! Each LIR op shape has a fixed-size precompiled stencil (byte templates in
+//! `stencil.rs` for aarch64 and `stencil_x86.rs` for x86_64). Compilation
+//! copies stencils into an executable buffer and patches immediates (slot
+//! offsets are baked into the template shape, branch/call/constant addresses
+//! patched in pass 2). Values live in a stack frame addressed by the pinned
+//! register; block params are slots. Ops a stencil does not cover return an
+//! explicit `Err` naming the unsupported op.
+//!
+//! [`wasm::compile_wasm`] emits a wasm module for the same LIR subset.
 
 #[cfg(any(target_arch = "aarch64", all(target_arch = "x86_64", not(windows))))]
 mod exec;
