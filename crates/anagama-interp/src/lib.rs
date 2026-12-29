@@ -2087,7 +2087,7 @@ impl<'m> Vm<'m> {
             Value::ObjRt { rref, shape, .. } => {
                 let sid = shape.get() as usize;
                 if let Some(off) = self.module.shapes.get(sid).and_then(|s| s.offset(name)) {
-                    self.rt_encode(*rref, off as u32, &val);
+                    self.rt_store_dyn(*rref, off as u32, &val);
                     return Ok(());
                 }
                 self.dyn_field_set(&v, name, val)
@@ -2667,13 +2667,19 @@ impl<'m> Vm<'m> {
                 }
             }
             Value::ObjRt { shape, rref, .. } => {
-                let i = self
+                let (i, fty) = self
                     .module
                     .shapes
                     .get(shape.get() as usize)
-                    .and_then(|s| s.fields.iter().position(|(n, _)| n == name))
+                    .and_then(|s| {
+                        s.fields
+                            .iter()
+                            .enumerate()
+                            .find(|(_, (n, _))| n == name)
+                            .map(|(i, (_, t))| (i, t.clone()))
+                    })
                     .ok_or_else(|| format!("cannot add property {name} in sealed T0"))?;
-                self.rt_encode(*rref, i as u32, &val);
+                self.rt_encode_typed(*rref, i as u32, &val, &fty);
             }
             Value::Arr(a) => {
                 if let Some(i) = array_index_of(&Value::Str(name.to_string())) {
@@ -2939,6 +2945,23 @@ impl<'m> Vm<'m> {
                 self.rt_side.insert((rref, idx), other.clone());
                 h.set_slot(rref, idx as usize, 0);
             }
+        }
+    }
+
+    /// Store a full T0 value in the field side table (used for dynamic
+    /// (`Any`/union) field types and untyped writes, whose runtime kind
+    /// cannot be reconstructed from the raw arena slot).
+    fn rt_store_dyn(&mut self, rref: anagama_rt::CageRef, idx: u32, v: &Value) {
+        let heap = self.rt.clone().unwrap();
+        heap.borrow_mut().set_slot(rref, idx as usize, 0);
+        self.rt_side.insert((rref, idx), v.clone());
+    }
+
+    fn rt_encode_typed(&mut self, rref: anagama_rt::CageRef, idx: u32, v: &Value, ty: &Ty) {
+        if matches!(ty, Ty::Any | Ty::Union(_)) {
+            self.rt_store_dyn(rref, idx, v);
+        } else {
+            self.rt_encode(rref, idx, v);
         }
     }
 
@@ -3609,7 +3632,14 @@ impl<'m> Vm<'m> {
                 match &ov {
                     Value::ObjRt { rref, .. } => {
                         let v = vals[*val as usize].clone();
-                        self.rt_encode(*rref, *offset, &v);
+                        let fty = self
+                            .module
+                            .shapes
+                            .get(*shape as usize)
+                            .and_then(|s| s.fields.get(*offset as usize))
+                            .map(|(_, ty)| ty.clone())
+                            .unwrap_or(Ty::Any);
+                        self.rt_encode_typed(*rref, *offset, &v, &fty);
                     }
                     Value::Obj { fields, .. } => {
                         fields.borrow_mut()[*offset as usize] = vals[*val as usize].clone();
@@ -3630,8 +3660,8 @@ impl<'m> Vm<'m> {
                     let vals_in: Vec<Value> =
                         values.iter().map(|id| vals[*id as usize].clone()).collect();
                     for (i, v) in vals_in.iter().enumerate() {
-                        let _ = &field_tys;
-                        self.rt_encode(rref, i as u32, v);
+                        let fty = field_tys.get(i).cloned().unwrap_or(Ty::Any);
+                        self.rt_encode_typed(rref, i as u32, v, &fty);
                     }
                     set(
                         Value::ObjRt {
@@ -4562,7 +4592,7 @@ impl<'m> Vm<'m> {
                                     ));
                                 }
                             };
-                            self.rt_encode(rref, i as u32, &val);
+                            self.rt_encode_typed(rref, i as u32, &val, ty);
                         }
                     }
                     set(obj.clone(), vals);
@@ -4637,8 +4667,15 @@ impl<'m> Vm<'m> {
                             let lid = self.rt_layouts[shape];
                             let rref = heap.borrow_mut().alloc_obj(lid);
                             let fv: Vec<Value> = fields.borrow().clone();
+                            let ftys: Vec<Ty> = self
+                                .module
+                                .shapes
+                                .get(*shape as usize)
+                                .map(|s| s.fields.iter().map(|(_, t)| t.clone()).collect())
+                                .unwrap_or_default();
                             for (i, fv2) in fv.iter().enumerate() {
-                                self.rt_encode(rref, i as u32, fv2);
+                                let fty = ftys.get(i).cloned().unwrap_or(Ty::Any);
+                                self.rt_encode_typed(rref, i as u32, fv2, &fty);
                             }
                             Value::ObjRt {
                                 heap: heap.clone(),
