@@ -7,25 +7,43 @@ use std::sync::{Arc, Mutex};
 /// Optional print capture for tests: when set, anagama_print_* append to the
 /// buffer instead of stdout. Default (None) preserves stdout behavior.
 static PRINT_CAPTURE: Mutex<Option<Arc<Mutex<String>>>> = Mutex::new(None);
+static PRINT_LINE: Mutex<String> = Mutex::new(String::new());
 
 pub fn capture_prints() -> Arc<Mutex<String>> {
     let buf = Arc::new(Mutex::new(String::new()));
     *PRINT_CAPTURE.lock().unwrap() = Some(buf.clone());
+    PRINT_LINE.lock().unwrap().clear();
     buf
 }
 
 pub fn stop_capture() {
     *PRINT_CAPTURE.lock().unwrap() = None;
+    PRINT_LINE.lock().unwrap().clear();
 }
 
+/// LIR print ops are line fragments: arguments are separated by one
+/// space and a literal "\n" fragment flushes the buffered line. This
+/// mirrors the LIR reference VM's `push_out`, which the sealed LIR
+/// lowering relies on for multi-argument `console.log`.
 fn emit_print(text: &str) {
     let cap = PRINT_CAPTURE.lock().unwrap().clone();
-    match cap {
-        Some(buf) => buf.lock().unwrap().push_str(text),
-        None => {
-            print!("{text}");
-            let _ = std::io::stdout().flush();
+    let mut line = PRINT_LINE.lock().unwrap();
+    if text == "\n" {
+        let mut out = std::mem::take(&mut *line);
+        out.push('\n');
+        drop(line);
+        match cap {
+            Some(buf) => buf.lock().unwrap().push_str(&out),
+            None => {
+                print!("{out}");
+                let _ = std::io::stdout().flush();
+            }
         }
+    } else {
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(text);
     }
 }
 

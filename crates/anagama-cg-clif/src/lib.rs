@@ -1455,6 +1455,10 @@ mod tests {
             anagama_lower::lower_module(&out.module, &resolved).unwrap_or_else(|e| panic!("{e:?}"));
         anagama_lir::lower_module(&tir).unwrap_or_else(|e| panic!("{e:?}"))
     }
+    fn print_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
     #[test]
     fn fib_jit() {
         let lir = pipeline(
@@ -1655,7 +1659,26 @@ export function calc(): number {
     }
 
     #[test]
+    fn console_log_joins_args_and_newlines() {
+        let _guard = print_test_lock();
+        let lir = pipeline(
+            "console.log(\"startup\", 6 * 7);\nconsole.log(\"str\", 1.5, true, false);\nconsole.log(\"null\", null, undefined);\nconsole.log();\n",
+        );
+        anagama_lir::validate(&lir).unwrap();
+        let captured = crate::host::capture_prints();
+        let mut compiled = ClifBackend.compile(&lir).unwrap();
+        let r = compiled.call("main", &[]);
+        crate::host::stop_capture();
+        r.unwrap();
+        assert_eq!(
+            captured.lock().unwrap().as_str(),
+            "startup 42\nstr 1.5 true false\nnull null undefined\n\n"
+        );
+    }
+
+    #[test]
     fn hello_and_objects_jit() {
+        let _guard = print_test_lock();
         let lir = pipeline(
             "export type P = {x: number, y: number};\nexport function sum(p: P): number { return p.x + p.y; }\nconsole.log(sum({x: 20, y: 22}));\n",
         );

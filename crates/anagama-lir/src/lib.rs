@@ -2289,12 +2289,31 @@ fn lower_inst(
                     _ => None,
                 }
             };
+            let mut operand = lv;
             let opcode = if matches!(tir_ty.get(&lv), Some(anagama_tir::Ty::Obj(_))) {
                 // Object values print via PRINT_OBJ on every backend
                 // (PRINT_STR on an object pointer is garbage on CG tiers).
                 op::PRINT_OBJ
             } else if arr_kind_code.is_some() {
                 op::PRINT_ARR
+            } else if matches!(tir_ty.get(&lv), Some(anagama_tir::Ty::Null)) {
+                // ConstNull lowers to pointer 0, which has no string handle
+                // to render; print JS "null" directly.
+                if !em.strings.iter().any(|s| s == "null") {
+                    em.strings.push("null".into());
+                }
+                let idx = em.strings.iter().position(|s| s == "null").unwrap() as u32;
+                operand = em.const_str_plain(idx);
+                op::PRINT_STR
+            } else if matches!(tir_ty.get(&lv), Some(anagama_tir::Ty::Void)) && vt == LTy::Ptr {
+                // The undefined sentinel is a reserved pointer, not a
+                // string handle; print JS "undefined" directly.
+                if !em.strings.iter().any(|s| s == "undefined") {
+                    em.strings.push("undefined".into());
+                }
+                let idx = em.strings.iter().position(|s| s == "undefined").unwrap() as u32;
+                operand = em.const_str_plain(idx);
+                op::PRINT_STR
             } else {
                 match vt {
                     LTy::F64 => op::PRINT_NUM,
@@ -2310,7 +2329,7 @@ fn lower_inst(
             } else {
                 0
             };
-            em.emit(Inst::new(opcode, LTy::Void, NO_DST, lv, 0, 0, 0, aux));
+            em.emit(Inst::new(opcode, LTy::Void, NO_DST, operand, 0, 0, 0, aux));
             if *newline {
                 if !em.strings.iter().any(|s| s == "\n") {
                     em.strings.push("\n".into());

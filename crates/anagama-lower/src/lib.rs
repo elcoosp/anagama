@@ -4093,6 +4093,17 @@ impl<'a> FnLower<'a> {
             }
             if m == "log" && matches!(&**obj, Expr::Ident(n) if n == "console") {
                 let n = args.len();
+                if n == 0 {
+                    // Node prints an empty line for console.log().
+                    let empty = self.emit(Op::ConstStr(String::new()), true);
+                    self.emit(
+                        Op::Print {
+                            value: empty,
+                            newline: true,
+                        },
+                        false,
+                    );
+                }
                 for (i, a) in args.iter().enumerate() {
                     // PAH54/55: codePointAt OOB prints undefined on every
                     // tier; select the text before the print so in-range
