@@ -19,7 +19,6 @@ fn read_source_limited(path: &str) -> std::io::Result<String> {
     Ok(text)
 }
 
-
 fn usage_text() -> String {
     format!(
         "\
