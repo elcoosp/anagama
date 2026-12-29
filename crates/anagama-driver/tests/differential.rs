@@ -3842,6 +3842,45 @@ console.log(box.f(21));
 }
 
 #[test]
+fn any_return_null_string_bool_number_tiers() {
+    let bin = env!("CARGO_BIN_EXE_anagama");
+    let dir = std::env::temp_dir().join(format!("anagama-any-ret-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("prog.ts");
+    let src = r#"function sideNull(): any { return null; }
+function sideStr(): any { return "hi"; }
+function sideBool(): any { return true; }
+function sideNum(): any { return 42; }
+function pass(x: any): any { return x; }
+console.log(sideNull(), sideStr(), sideBool(), sideNum());
+console.log(typeof sideNull(), typeof sideStr(), typeof sideBool(), typeof sideNum());
+console.log(pass(null), pass("s"), pass(false), pass(7));
+console.log(sideNull() === null, sideStr() === "hi", sideBool() === true, sideNum() === 42);
+"#;
+    std::fs::write(&file, src).unwrap();
+    let run_tier = |tier: &str| {
+        let out = Command::new(bin)
+            .args(["run", file.to_str().unwrap(), "--tier", tier])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "--tier {tier}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let t0 = run_tier("t0");
+    assert_eq!(
+        t0,
+        "null hi true 42\nobject string boolean number\nnull s false 7\ntrue true true true\n"
+    );
+    assert_eq!(t0, run_tier("lir"));
+    assert_eq!(t0, run_tier("clif"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn sealed_dynamic_any_and_union_parity() {
     // PAH62: dynamic `typeof` on any, NaN-boxed mixed scalar unions
     // (number|string, number|null), Object.is on union/any values and

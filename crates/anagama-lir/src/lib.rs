@@ -4452,6 +4452,25 @@ mod tests {
     }
 
     #[test]
+    fn any_returns_null_string_bool_number_refvm() {
+        let src = "function sideNull(): any { return null; }\nfunction sideStr(): any { return \"hi\"; }\nfunction sideBool(): any { return true; }\nfunction sideNum(): any { return 42; }\nconsole.log(sideNull(), sideStr(), sideBool(), sideNum());\nconsole.log(typeof sideNull(), typeof sideStr(), typeof sideBool(), typeof sideNum());\n";
+        let out = anagama_syntax::parse_source(src);
+        let resolved = anagama_types::from_syntax(&out.module, "test");
+        let tir = anagama_lower::lower_module(&out.module, &resolved).unwrap();
+        anagama_tir::validate(&tir).unwrap();
+        let lir = lower_module(&tir).unwrap();
+        validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let (_, lines0) = anagama_interp::run_entry(&tir, "main").unwrap();
+        let mut vm = RefVm::new(&lir);
+        vm.call("main", &[]).unwrap();
+        assert_eq!(
+            lines0,
+            vec!["null hi true 42", "object string boolean number"]
+        );
+        assert_eq!(vm.output, lines0);
+    }
+
+    #[test]
     fn lir_matches_t0() {
         let src = "export function fib(n: number): number { if (n < 2) { return n; } return fib(n-1) + fib(n-2); }\nconsole.log(fib(12));\nconsole.log(\"hi\");\n";
         let out = anagama_syntax::parse_source(src);

@@ -3127,6 +3127,58 @@ class E { static { this.v = 9; } }
 console.log(E.v);
 "#,
     ),
+    (
+        "d0-edge-string-js-whitespace",
+        r#"const show = (s) => JSON.stringify(s);
+console.log(show('\ufeff abc \ufeff'.trim()), show('\u0085abc\u0085'.trim()));
+console.log(show('\ufeff abc'.trimStart()), show('abc \ufeff'.trimEnd()));
+console.log(show('\u00a0\u2003\u2028 abc \u3000\ufeff'.trim()));
+console.log(show('\u0085 abc \u0085'.trimStart()), show('\ufeff\u0085'.trim()));
+console.log(Number('\ufeff 12 '), Number('\u0085 12'), Number('\ufeff'), Number('\u00a0'));
+console.log(['\ufeff'.trim().length, '\u0085'.trim().length].join(','));
+"#,
+    ),
+    (
+        "d0-edge-string-split-limit-coercion",
+        r#"const s = 'a,b,c';
+console.log(s.split(',', Infinity).length, s.split(',', -Infinity).length);
+console.log(s.split(',', NaN).length, s.split(',', 0).length);
+console.log(s.split(',', -1).join('|'), s.split(',', undefined).join('|'));
+console.log(s.split(',', 2).join('|'), s.split(',', '2').join('|'), s.split(',', 'x').length);
+console.log('a1b2c'.split(/\d/, Infinity).length, 'a1b2c'.split(/\d/, 1).join('|'));
+console.log('a1b2'.split(/(\d)/, 2).join('|'), 'a1b2'.split(/(\d)/, -1).join('|'));
+"#,
+    ),
+    (
+        "d0-edge-regexp-test-custom-exec",
+        r#"const r1 = { exec(s) { console.log('exec1:' + s); return null; } };
+console.log(RegExp.prototype.test.call(r1, 'abc'));
+const r2 = { exec(s) { return ['x']; } };
+console.log(RegExp.prototype.test.call(r2, 'abc'));
+try { RegExp.prototype.test.call({ exec() { return 5; } }, 'a'); } catch (e) { console.log('nonobj', e.name); }
+try { RegExp.prototype.test.call({}, 'a'); } catch (e) { console.log('missing', e.name); }
+let seen = '';
+const r4 = { x: 7, exec(s) { seen = this.x + ':' + s; return null; } };
+console.log(RegExp.prototype.test.call(r4, 'z'), seen);
+const r3 = /a/;
+console.log(r3.test('a'), RegExp.prototype.test.call(r3, 'ba'), r3.lastIndex);
+const g = /a/g;
+g.lastIndex = 0;
+console.log(RegExp.prototype.test.call(g, 'ba'), g.lastIndex);
+"#,
+    ),
+    (
+        "d0-edge-date-invalid-timezone-offset",
+        r#"const bad = new Date(NaN);
+const bad2 = new Date('not a date');
+console.log(Number.isNaN(bad.getTimezoneOffset()), Number.isNaN(bad2.getTimezoneOffset()));
+console.log(Number.isNaN(bad.getFullYear()), Number.isNaN(bad.getHours()), Number.isNaN(bad.getMinutes()));
+console.log(Number.isNaN(new Date(8.64e15 + 1).getTimezoneOffset()));
+const ok = new Date(0);
+const off = ok.getTimezoneOffset();
+console.log(typeof off, Number.isInteger(off), off === off, Number.isNaN(off));
+"#,
+    ),
 ];
 
 const D0_CASES: &[(&str, &str)] = &[

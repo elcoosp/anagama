@@ -118,6 +118,10 @@ Wave 14 fixed `console.log` of an `any` holding null on LIR/Clif/native; blind r
 found no blockers; workspace lib tests 748 (row 1187).
 Wave 15 added LIR `PRINT_DYN` for any-typed primitives and arrays on RefVm/Clif,
 with a blind-review array-slot parity fix; workspace lib tests 749 (row 1188).
+Wave 16 integrated a three-agent swarm (D1 array/object print breadth, T0 any
+return verifier fix, D0 conformance wave 10), with a blind-review D1 block
+termination defect fixed before landing; workspace lib tests 754, differential
+54 (row 1189).
 
 ## 1b. Follow-up defect-fix swarm (2026-12-24)
 
@@ -294,6 +298,6 @@ These are deliberate, documented gaps, not regressions:
 - Crates: 25 in the 27 envelope
 - Corpus: 496 libs (496 run, 0 pinned Err, 0 recorded divergent runs)
 - test262: 43 driver tests (D0 Node-compared cases + typed skeleton + module interop)
-- workspace lib tests: 749 (wave 15 dynamic print included)
+- workspace lib tests: 754 (wave 16 hardening swarm included)
 - Gate: fmt, clippy `-D warnings`, `whizzler check --workspace`, workspace lib
   tests, test262 43, differential 53, soak 8, security 5, corpus 1 all pass.

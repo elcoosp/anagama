@@ -2413,10 +2413,315 @@ impl FnLower {
             Kind::Regex(_) => Ok(self.regex_display(v)),
             Kind::Error => self.display_error(v),
             Kind::Fn { func, .. } => Ok(self.const_str(&self.fn_display(func))),
-            _ => Err(format!(
-                "D1 v0: multi-arg print of kind {k:?} unsupported in {fname}"
-            )),
+            Kind::Arr { depth, leaf } => self.arr_display_str_value(v, depth, leaf, fname),
+            Kind::ArrIdx => self.arridx_display_str_value(v, fname),
+            Kind::Obj { .. } => Ok(self.const_str("[object Object]")),
+            Kind::ObjNull { .. } => self.objnull_str_value(v),
+            Kind::PhiBool => self.phibool_str_value(v),
         }
+    }
+    /// Multi-argument print display string for an array: matches
+    /// PRINT_ARR's comma-joined text (including nested arrays and
+    /// undefined element markers) and the no-match exec -> "null" rule.
+    fn arr_display_str_value(
+        &mut self,
+        v: u32,
+        depth: u8,
+        leaf: Leaf,
+        fname: &str,
+    ) -> Result<u32, String> {
+        if self.exec_sites.contains_key(&v) {
+            let len = self.fresh(op::ARR_LEN, LTy::I64, v, 0, 0, 0, 0);
+            let zero = self.const_i(0);
+            let empty = self.fresh(op::CMP_I, LTy::I64, len, zero, 0, 0, 0);
+            let tmp = self.alloc_tmp_n(1)?;
+            let (hit_b, miss_b, join_b) = self.new_blocks3();
+            let cur = self.cur_block;
+            self.blocks[cur].term = LTerm::CondBranch {
+                cond: empty,
+                then_block: miss_b,
+                then_args: vec![],
+                else_block: hit_b,
+                else_args: vec![],
+            };
+            self.cur_block = hit_b;
+            let sep = self.const_str(",");
+            let joined = emit_array_join(self, v, depth, leaf, sep, 0, 2, fname, false)?;
+            self.store_local(tmp, joined);
+            self.blocks[self.cur_block].term = LTerm::Branch {
+                block: join_b,
+                args: vec![],
+            };
+            self.cur_block = miss_b;
+            let nul = self.const_str("null");
+            self.store_local(tmp, nul);
+            self.blocks[miss_b].term = LTerm::Branch {
+                block: join_b,
+                args: vec![],
+            };
+            self.cur_block = join_b;
+            Ok(self.load_local_typed(tmp, LTy::Ptr))
+        } else {
+            let sep = self.const_str(",");
+            emit_array_join(self, v, depth, leaf, sep, 0, 0, fname, true)
+        }
+    }
+    /// Multi-argument print display for an Obj|Null pair: "null" on the
+    /// null flag and "[object Object]" on the object flag.
+    fn objnull_str_value(&mut self, v: u32) -> Result<u32, String> {
+        let (fs, _es, _ek) = *self
+            .idx_results
+            .get(&v)
+            .ok_or("D1 internal: ObjNull without slots")?;
+        let flag = self.load_local_typed(fs, LTy::I64);
+        let zero = self.const_i(0);
+        let is_obj = self.fresh(op::CMP_I, LTy::I64, flag, zero, 0, 0, 1);
+        let tmp = self.alloc_tmp_n(1)?;
+        let (obj_b, null_b, join_b) = self.new_blocks3();
+        let cur = self.cur_block;
+        self.blocks[cur].term = LTerm::CondBranch {
+            cond: is_obj,
+            then_block: obj_b,
+            then_args: vec![],
+            else_block: null_b,
+            else_args: vec![],
+        };
+        self.cur_block = obj_b;
+        let obj = self.const_str("[object Object]");
+        self.store_local(tmp, obj);
+        self.blocks[obj_b].term = LTerm::Branch {
+            block: join_b,
+            args: vec![],
+        };
+        self.cur_block = null_b;
+        let nul = self.const_str("null");
+        self.store_local(tmp, nul);
+        self.blocks[null_b].term = LTerm::Branch {
+            block: join_b,
+            args: vec![],
+        };
+        self.cur_block = join_b;
+        Ok(self.load_local_typed(tmp, LTy::Ptr))
+    }
+    /// Multi-argument print display for a PhiBool pair, matching
+    /// PRINT_PHIBOOL: flag 0 is undefined, flag 2 is boolean, otherwise
+    /// the numeric element payload.
+    fn phibool_str_value(&mut self, v: u32) -> Result<u32, String> {
+        let (fs, es, _ek) = *self
+            .idx_results
+            .get(&v)
+            .ok_or("D1 internal: PhiBool without slots")?;
+        let flag = self.load_local_typed(fs, LTy::I64);
+        let elem = self.load_local_typed(es, LTy::F64);
+        let tmp = self.alloc_tmp_n(1)?;
+        let zero_i = self.const_i(0);
+        let is_undef = self.fresh(op::CMP_I, LTy::I64, flag, zero_i, 0, 0, 0);
+        let two_i = self.const_i(2);
+        let is_bool = self.fresh(op::CMP_I, LTy::I64, flag, two_i, 0, 0, 0);
+        let (und_b, test_b, join_b) = self.new_blocks3();
+        let cur = self.cur_block;
+        self.blocks[cur].term = LTerm::CondBranch {
+            cond: is_undef,
+            then_block: und_b,
+            then_args: vec![],
+            else_block: test_b,
+            else_args: vec![],
+        };
+        self.cur_block = und_b;
+        let und = self.const_str("undefined");
+        self.store_local(tmp, und);
+        self.blocks[und_b].term = LTerm::Branch {
+            block: join_b,
+            args: vec![],
+        };
+        self.cur_block = test_b;
+        let (bool_b, num_b, join2_b) = self.new_blocks3();
+        self.blocks[test_b].term = LTerm::CondBranch {
+            cond: is_bool,
+            then_block: bool_b,
+            then_args: vec![],
+            else_block: num_b,
+            else_args: vec![],
+        };
+        self.cur_block = bool_b;
+        let zero_f = self.const_f(0.0);
+        let nonzero = self.fresh(op::CMP_F, LTy::I64, elem, zero_f, 0, 0, 1);
+        let not_nan = self.fresh(op::CMP_F, LTy::I64, elem, elem, 0, 0, 0);
+        let truth = self.fresh(op::AND_I, LTy::I64, nonzero, not_nan, 0, 0, 0);
+        let bs = self.fresh(op::BOOL_TO_STR, LTy::Ptr, truth, 0, 0, 0, 0);
+        self.store_local(tmp, bs);
+        self.blocks[bool_b].term = LTerm::Branch {
+            block: join2_b,
+            args: vec![],
+        };
+        self.cur_block = num_b;
+        let ns = self.fresh(op::NUM_TO_STR, LTy::Ptr, elem, 0, 0, 0, 0);
+        self.store_local(tmp, ns);
+        self.blocks[num_b].term = LTerm::Branch {
+            block: join2_b,
+            args: vec![],
+        };
+        self.blocks[join2_b].term = LTerm::Branch {
+            block: join_b,
+            args: vec![],
+        };
+        self.cur_block = join_b;
+        Ok(self.load_local_typed(tmp, LTy::Ptr))
+    }
+    /// Multi-argument print display for a checked-get result, matching
+    /// the one-argument ArrIdx print: OOB (or the undefined sentinel) is
+    /// "undefined", otherwise the element's printable form.
+    fn arridx_display_str_value(&mut self, v: u32, fname: &str) -> Result<u32, String> {
+        let (fs, es, ek) = *self
+            .idx_results
+            .get(&v)
+            .ok_or("D1 internal: ArrIdx without slots")?;
+        let flag = self.load_local_typed(fs, LTy::I64);
+        let zero = self.const_i(0);
+        let in_range = self.fresh(op::CMP_I, LTy::I64, flag, zero, 0, 0, 1);
+        let tmp = self.alloc_tmp_n(1)?;
+        let (in_b, oob_b, join_b) = self.new_blocks3();
+        let cur = self.cur_block;
+        self.blocks[cur].term = LTerm::CondBranch {
+            cond: in_range,
+            then_block: in_b,
+            then_args: vec![],
+            else_block: oob_b,
+            else_args: vec![],
+        };
+        self.cur_block = in_b;
+        match ek {
+            Kind::NumStr => {
+                let three = self.const_i(3);
+                let is_str = self.fresh(op::CMP_I, LTy::I64, flag, three, 0, 0, 0);
+                let bits = self.load_local_typed(es, LTy::I64);
+                let (sb, nb, jb) = self.new_blocks3();
+                self.blocks[in_b].term = LTerm::CondBranch {
+                    cond: is_str,
+                    then_block: sb,
+                    then_args: vec![],
+                    else_block: nb,
+                    else_args: vec![],
+                };
+                self.cur_block = sb;
+                let p = self.bitcast(bits, LTy::Ptr)?;
+                self.store_local(tmp, p);
+                self.blocks[sb].term = LTerm::Branch {
+                    block: jb,
+                    args: vec![],
+                };
+                self.cur_block = nb;
+                let zero_i = self.const_i(0);
+                let is_undef = self.fresh(op::CMP_I, LTy::I64, flag, zero_i, 0, 0, 0);
+                let (ub, numb, j2) = self.new_blocks3();
+                self.blocks[nb].term = LTerm::CondBranch {
+                    cond: is_undef,
+                    then_block: ub,
+                    then_args: vec![],
+                    else_block: numb,
+                    else_args: vec![],
+                };
+                self.cur_block = ub;
+                let undef_s = self.const_str("undefined");
+                self.store_local(tmp, undef_s);
+                self.blocks[ub].term = LTerm::Branch {
+                    block: j2,
+                    args: vec![],
+                };
+                self.cur_block = numb;
+                let f = self.bitcast(bits, LTy::F64)?;
+                let s = self.fresh(op::NUM_TO_STR, LTy::Ptr, f, 0, 0, 0, 0);
+                self.store_local(tmp, s);
+                self.blocks[numb].term = LTerm::Branch {
+                    block: j2,
+                    args: vec![],
+                };
+                self.blocks[j2].term = LTerm::Branch {
+                    block: jb,
+                    args: vec![],
+                };
+                self.blocks[jb].term = LTerm::Branch {
+                    block: join_b,
+                    args: vec![],
+                };
+            }
+            Kind::Str | Kind::IdxStr => {
+                let p = self.load_local_typed(es, LTy::Ptr);
+                self.store_local(tmp, p);
+                self.blocks[in_b].term = LTerm::Branch {
+                    block: join_b,
+                    args: vec![],
+                };
+            }
+            Kind::Arr { depth, leaf } => {
+                let p = self.load_local_typed(es, LTy::Ptr);
+                let sep = self.const_str(",");
+                let s = emit_array_join(self, p, depth, leaf, sep, 0, 0, fname, true)?;
+                self.store_local(tmp, s);
+                self.blocks[self.cur_block].term = LTerm::Branch {
+                    block: join_b,
+                    args: vec![],
+                };
+            }
+            Kind::Obj { .. } => {
+                let s = self.const_str("[object Object]");
+                self.store_local(tmp, s);
+                self.blocks[in_b].term = LTerm::Branch {
+                    block: join_b,
+                    args: vec![],
+                };
+            }
+            Kind::Regex(_) => {
+                let p = self.load_local_typed(es, LTy::Ptr);
+                let s = self.regex_display(p);
+                self.store_local(tmp, s);
+                self.blocks[in_b].term = LTerm::Branch {
+                    block: join_b,
+                    args: vec![],
+                };
+            }
+            Kind::Bool => {
+                let f = self.load_local_typed(es, LTy::F64);
+                let bi = self.fresh(op::TO_INT_F, LTy::I64, f, 0, 0, 0, 0);
+                let s = self.fresh(op::BOOL_TO_STR, LTy::Ptr, bi, 0, 0, 0, 0);
+                self.store_local(tmp, s);
+                self.blocks[in_b].term = LTerm::Branch {
+                    block: join_b,
+                    args: vec![],
+                };
+            }
+            Kind::Num | Kind::VoidNum => {
+                let f = self.load_local_typed(es, LTy::F64);
+                let s = self.fresh(op::NUM_TO_STR, LTy::Ptr, f, 0, 0, 0, 0);
+                self.store_local(tmp, s);
+                self.blocks[in_b].term = LTerm::Branch {
+                    block: join_b,
+                    args: vec![],
+                };
+            }
+            Kind::Null => {
+                let s = self.const_str("null");
+                self.store_local(tmp, s);
+                self.blocks[in_b].term = LTerm::Branch {
+                    block: join_b,
+                    args: vec![],
+                };
+            }
+            _ => {
+                return Err(format!(
+                    "D1 v0: multi-arg print of ArrIdx elem kind {ek:?} unsupported in {fname}"
+                ));
+            }
+        }
+        self.cur_block = oob_b;
+        let und = self.const_str("undefined");
+        self.store_local(tmp, und);
+        self.blocks[oob_b].term = LTerm::Branch {
+            block: join_b,
+            args: vec![],
+        };
+        self.cur_block = join_b;
+        Ok(self.load_local_typed(tmp, LTy::Ptr))
     }
     /// PAH57: lower `Error(msg)` / `new TypeError(msg)` etc. The
     /// payload carries the class name and the (optional) message.
@@ -17386,7 +17691,7 @@ fn lower_fn_full(
                                         let sep = lo.const_str(",");
                                         let joined = match k {
                                             Kind::Arr { depth, leaf } => emit_array_join(
-                                                &mut lo, v, depth, leaf, sep, 0, 2, &f.name,
+                                                &mut lo, v, depth, leaf, sep, 0, 2, &f.name, false,
                                             )?,
                                             _ => unreachable!("exec array kind checked"),
                                         };
@@ -19316,9 +19621,9 @@ fn lower_fn_full(
                             0
                         };
                         let v = match rkind {
-                            Kind::Arr { depth, leaf } => {
-                                emit_array_join(&mut lo, recv, depth, leaf, sep, 0, skip, &f.name)?
-                            }
+                            Kind::Arr { depth, leaf } => emit_array_join(
+                                &mut lo, recv, depth, leaf, sep, 0, skip, &f.name, false,
+                            )?,
                             _ => unreachable!("join on Arr kind checked above"),
                         };
                         lo.push_k(v, Kind::Str);
@@ -20659,6 +20964,7 @@ fn emit_array_join(
     nest_depth: usize,
     skip_tail: usize,
     fname: &str,
+    display: bool,
 ) -> Result<u32, String> {
     if nest_depth > 8 {
         return Err(format!("D1 v0: join nested too deep in {fname}"));
@@ -20720,7 +21026,7 @@ fn emit_array_join(
                 args: vec![],
             };
             lo.cur_block = undef_b;
-            let e = lo.const_str("");
+            let e = lo.const_str(if display { "undefined" } else { "" });
             lo.store_local(eslot, e);
             lo.blocks[undef_b].term = LTerm::Branch {
                 block: after_b,
@@ -20769,7 +21075,7 @@ fn emit_array_join(
                 else_args: vec![],
             };
             lo.cur_block = und_b;
-            let empty_s = lo.const_str("");
+            let empty_s = lo.const_str(if display { "undefined" } else { "" });
             lo.store_local(eslot, empty_s);
             lo.blocks[und_b].term = LTerm::Branch {
                 block: j2_b,
@@ -20797,7 +21103,7 @@ fn emit_array_join(
             leaf: l2,
         } => {
             let comma = lo.const_str(",");
-            emit_array_join(lo, elem, d2, l2, comma, nest_depth + 1, 0, fname)?
+            emit_array_join(lo, elem, d2, l2, comma, nest_depth + 1, 0, fname, display)?
         }
         // PAH54: a RegExp element joins as /pattern/flags.
         Kind::Regex(_) => {
@@ -24063,6 +24369,103 @@ console.log(s + 1);
             captured.lock().unwrap().as_str(),
             "a0f\na1t\na9f\ns0f\ns1t\n"
         );
+    }
+
+    #[test]
+    fn d1_multi_arg_print_arrays_objects_and_scalars() {
+        // D1 console.log joins multiple arguments with spaces and uses
+        // the same display text as the corresponding one-argument print
+        // (comma-joined arrays, [object Object], /pattern/flags).
+        let src = r#"function f() {
+  const a = [1, 2];
+  const o = {x: 1};
+  console.log("a", a, "b");
+  console.log(o, a);
+  console.log(a);
+  console.log(o);
+  console.log([1, 2], "x", true, null, undefined, /ab/gi);
+  const s = ["hi", "yo"];
+  console.log(s, 3);
+  const b = [true, false];
+  console.log(b, false);
+  const nested = [[1, 2], [3]];
+  console.log("n", nested);
+  const v = ["a".codePointAt(9), 5];
+  console.log("v", v);
+  console.log(v.join(","), "j");
+}
+f();
+"#;
+        let expect = "a 1,2 b\n[object Object] 1,2\n1,2\n[object Object]\n1,2 x true null undefined /ab/gi\nhi,yo 3\ntrue,false false\nn 1,2,3\nv undefined,5\n,5 j\n";
+        d1_string_backends(src, expect);
+    }
+
+    #[test]
+    fn d1_multi_arg_print_exec_array_matches_d0() {
+        let src = r#"function f() {
+  const m = /ab/.exec("ab");
+  console.log("m", m);
+  console.log("no", /z/.exec("ab"));
+}
+f();
+"#;
+        d1_string_backends(src, "m ab\nno null\n");
+    }
+
+    #[test]
+    fn d1_multi_arg_print_pair_backed_kinds() {
+        // Multi-arg print of checked-get (ArrIdx), Obj|Null, and PhiBool
+        // pair-backed values keeps the one-arg flag dispatch for every
+        // position in an arbitrary-arity join.
+        let src = r#"function num() {
+  const a = [10, 20];
+  console.log("n", a[0], a[9]);
+  const s = ["x", "y"];
+  console.log(s[0], s[9], "s");
+  const b = [true, false];
+  console.log("b", b[1], b[9]);
+  const rows = [[1, 2], [3]];
+  console.log("r", rows[0], rows[9]);
+  const v = ["a".codePointAt(9), 5];
+  console.log("v", v[0], v[1]);
+}
+function objnull() {
+  const o = {a: 1};
+  const q = true ? o : null;
+  console.log("q", q);
+  console.log(q, "end");
+  const r = false ? o : null;
+  console.log(r, 1, r);
+}
+function phibool(c, i) {
+  const a = [true, false];
+  return c && a[i];
+}
+function phinum(c, i) {
+  const a = [1, 2];
+  return c && a[i];
+}
+function pairs() {
+  console.log("b", phibool(true, 0), phibool(true, 5), phibool(false, 0));
+  console.log(phibool(true, 0), phibool(true, 5), phibool(false, 0), "end");
+  console.log("n", phinum(true, 0), phinum(true, 5), phinum(false, 0));
+}
+num(); objnull(); pairs();
+"#;
+        let expect = concat!(
+            "n 10 undefined\n",
+            "x undefined s\n",
+            "b false undefined\n",
+            "r 1,2 undefined\n",
+            "v undefined 5\n",
+            "q [object Object]\n",
+            "[object Object] end\n",
+            "null 1 null\n",
+            "b true undefined false\n",
+            "true undefined false end\n",
+            "n 1 undefined false\n",
+        );
+        d1_string_backends(src, expect);
     }
 
     #[test]

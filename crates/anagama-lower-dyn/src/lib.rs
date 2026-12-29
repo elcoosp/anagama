@@ -9365,6 +9365,40 @@ fn prim_display(v: &Value) -> String {
     }
 }
 
+fn js_whitespace(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0009}'
+            | '\u{000A}'
+            | '\u{000B}'
+            | '\u{000C}'
+            | '\u{000D}'
+            | '\u{0020}'
+            | '\u{00A0}'
+            | '\u{1680}'
+            | '\u{2000}'
+            ..='\u{200A}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202F}'
+                | '\u{205F}'
+                | '\u{3000}'
+                | '\u{FEFF}'
+    )
+}
+
+fn js_trim_start(s: &str) -> &str {
+    s.trim_start_matches(js_whitespace)
+}
+
+fn js_trim_end(s: &str) -> &str {
+    s.trim_end_matches(js_whitespace)
+}
+
+fn js_trim(s: &str) -> &str {
+    js_trim_end(js_trim_start(s))
+}
+
 fn to_number_js(v: &Value) -> f64 {
     match v {
         Value::Num(n) => *n,
@@ -9379,7 +9413,7 @@ fn to_number_js(v: &Value) -> f64 {
         Value::Void | Value::Tdz | Value::Hole => f64::NAN,
         Value::Cell(c) => to_number_js(&c.borrow().clone()),
         Value::Str(s) => {
-            let t = s.trim();
+            let t = js_trim(s);
             if t.is_empty() {
                 return 0.0;
             }
@@ -11077,15 +11111,15 @@ fn str_method_value_inner(
         }
         "trim" => {
             arity(0..=0)?;
-            Value::Str(s.trim().to_string())
+            Value::Str(js_trim(s).to_string())
         }
         "trimStart" => {
             arity(0..=0)?;
-            Value::Str(s.trim_start().to_string())
+            Value::Str(js_trim_start(s).to_string())
         }
         "trimEnd" => {
             arity(0..=0)?;
-            Value::Str(s.trim_end().to_string())
+            Value::Str(js_trim_end(s).to_string())
         }
         "includes" => {
             // Batch IH: optional fromIndex. D9: positions are
@@ -11302,12 +11336,19 @@ fn str_method_value_inner(
                     ));
                 }
             };
-            // Batch PO2: honor the limit via the canonical helper
-            // (undefined limit = unbounded; NaN -> 0 -> []).
+            // Batch PO2: honor the limit via the canonical helper.
+            // JS ToUint32: undefined -> 2^32-1, NaN/Infinity/0 -> 0.
             let limit: i64 = match args.get(1) {
-                None => -1,
-                Some(Value::Void) => -1,
-                Some(v) => to_number_js(v) as i64,
+                None | Some(Value::Void) => 0xFFFF_FFFF,
+                Some(v) => {
+                    let n = to_number_js(v);
+                    if !n.is_finite() || n == 0.0 {
+                        0
+                    } else {
+                        let m = n.trunc() % 4294967296.0;
+                        (if m < 0.0 { m + 4294967296.0 } else { m }) as i64
+                    }
+                }
             };
             let parts: Vec<Value> = anagama_interp::str_split(s, &sep, limit)
                 .into_iter()
@@ -19240,6 +19281,23 @@ impl<'m> DynVm<'m> {
                 };
             }
             if matches!(name.as_str(), "exec" | "test") && Self::regex_of(&recv).is_none() {
+                if name == "test"
+                    && let Some(exec) = self.get_method(&recv, "exec")?
+                    && matches!(exec, Value::Fn(_))
+                {
+                    let subject =
+                        self.to_string_vm(&argv.get(1).cloned().unwrap_or(Value::Void))?;
+                    let r = self.call_fn_value_this(&exec, &recv, &[Value::Str(subject)])?;
+                    return if matches!(r, Value::Null) {
+                        Ok(Value::Bool(false))
+                    } else if Self::is_object_value(&r) {
+                        Ok(Value::Bool(true))
+                    } else {
+                        Err(self.throw_class_str(
+                            "TypeError: RegExp exec method returned something other than an Object or null",
+                        ))
+                    };
+                }
                 return Err(self.throw_class_str(&format!(
                     "TypeError: RegExp.prototype.{name} called on incompatible receiver"
                 )));
@@ -22454,6 +22512,9 @@ impl<'m> DynVm<'m> {
                     return Err(self.throw_class_str("TypeError: Date method called on non-Date"));
                 };
                 if code == 0xFFFF_FF73 {
+                    if Self::date_parts(ms).is_none() {
+                        return Ok(Value::Num(f64::NAN));
+                    }
                     return Ok(Value::Num(-(Self::local_offset_ms(ms) as f64) / 60_000.0));
                 }
                 let parts = Self::date_parts(ms + Self::local_offset_ms(ms) as f64);

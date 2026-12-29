@@ -1732,6 +1732,7 @@ impl<'a> FnLower<'a> {
         }
         match ty {
             Ty::Str => self.emit(Op::ConstStr(String::new()), true),
+            Ty::Null => self.emit(Op::ConstNull, true),
             Ty::Bool | Ty::Obj(_) | Ty::Arr(_) | Ty::Union(_) => {
                 self.emit(Op::ConstBool(false), true)
             }
@@ -7949,6 +7950,33 @@ mod tests {
         assert!(m.function("main").is_some());
         assert!(m.to_text().contains("Call"));
     }
+    #[test]
+    fn any_null_return_fallthrough_uses_const_null() {
+        let m = lower("function side(): any { return null; }\nconsole.log(side());\n");
+        let f = m.function("side").unwrap();
+        assert_eq!(f.ret, Ty::Null);
+        let op = |id: u32| {
+            f.blocks
+                .iter()
+                .flat_map(|b| b.insts.iter())
+                .find(|i| i.dst == Some(id))
+                .map(|i| &i.op)
+                .unwrap()
+        };
+        let returns: Vec<_> = f
+            .blocks
+            .iter()
+            .filter_map(|b| match &b.term {
+                Terminator::Return(Some(id)) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(returns.len(), 2);
+        for id in returns {
+            assert!(matches!(op(id), Op::ConstNull), "{:?}", op(id));
+        }
+    }
+
     #[test]
     fn deep_binop_chain_lowers_on_test_thread() {
         // 500-term binop chain (just under the syntax converter
