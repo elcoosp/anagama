@@ -426,6 +426,9 @@ fn kind_lty(k: Kind) -> LTy {
     }
 }
 
+/// Upper bound on per-function scratch temp slots. The frame allocation
+/// is sized to the exact number of locals plus temp slots used; this is
+/// only the safety cap checked by `alloc_tmp_n`.
 const TEMP_RESERVE: u32 = 1024;
 
 /// Reserved quiet-NaN payload marking JS `undefined` in a VoidNum
@@ -9942,7 +9945,7 @@ fn lower_fn_full(
         term: LTerm::Return(None),
     });
     let nlocals = f.locals.len().max(eff_params) as u32;
-    lo.locals_arr = lo.fresh(op::ALLOC_ARR, LTy::Ptr, 0, 0, 0, 0, nlocals + TEMP_RESERVE);
+    lo.locals_arr = lo.fresh(op::ALLOC_ARR, LTy::Ptr, 0, 0, 0, 0, nlocals);
     for i in 0..eff_params {
         lo.store_local(i as u32, i as u32);
     }
@@ -19534,6 +19537,30 @@ fn lower_fn_full(
         }
     }
     let used = lo.tmp_used;
+    // Right-size the per-call locals frame to the exact slots this
+    // function uses and release it on every return path: otherwise
+    // every call leaks a fixed-size frame (the old 1024-slot reserve
+    // cost ~8 KiB per call) for the process lifetime.
+    let frame_slots = lo.tmp_base + used;
+    for b in lo.blocks.iter_mut() {
+        for inst in b.insts.iter_mut() {
+            if inst.op == op::ALLOC_ARR && inst.dst == lo.locals_arr {
+                inst.aux = frame_slots;
+            }
+        }
+        if matches!(b.term, LTerm::Return(_)) {
+            b.insts.push(LInst::new(
+                op::FREE_ARR,
+                LTy::Void,
+                u32::MAX,
+                lo.locals_arr,
+                0,
+                0,
+                0,
+                0,
+            ));
+        }
+    }
     let obj_kinds = std::mem::take(&mut lo.obj_kinds);
     let call_sites = std::mem::take(&mut lo.call_sites);
     let probe_used = lo.probe_used;
@@ -24969,6 +24996,58 @@ console.log(s + 1);
         let _ = c.call("f", &[]);
         anagama_cg_clif::host::stop_capture();
         assert_eq!(captured.lock().unwrap().as_str(), "yes\n20\n30\n");
+    }
+
+    #[test]
+    fn d1_function_frames_are_exact_and_freed() {
+        let src = r#"
+function add(x: number): number { return x + 1; }
+function main(): number {
+  let s: number = 0;
+  for (let i: number = 0; i < 10000; i++) { s = add(s); }
+  return s;
+}
+"#;
+        let out = anagama_syntax::parse_source(src);
+        let dynm = crate::lower_dyn(&out.module).unwrap();
+        let lir = lower_dyn_to_lir(&dynm).unwrap();
+        anagama_lir::validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        for f in &lir.functions {
+            let alloc = f.blocks[0]
+                .insts
+                .iter()
+                .find(|i| i.op == op::ALLOC_ARR)
+                .expect("function frame allocation");
+            assert!(
+                alloc.aux < TEMP_RESERVE,
+                "{} frame reserves {} slots; must be sized to actual use",
+                f.name,
+                alloc.aux
+            );
+            let mut freed = 0;
+            for b in &f.blocks {
+                if matches!(b.term, LTerm::Return(_)) {
+                    let last = b.insts.last().expect("return block has instructions");
+                    assert_eq!(
+                        last.op,
+                        op::FREE_ARR,
+                        "{} return must free its frame",
+                        f.name
+                    );
+                    assert_eq!(last.a, alloc.dst, "{} frees the wrong frame", f.name);
+                    freed += 1;
+                }
+            }
+            assert!(freed > 0, "{} has no return path", f.name);
+        }
+        let mut vm = anagama_lir::RefVm::new(&lir);
+        let r = vm.call("main", &[]).unwrap();
+        assert_eq!(f64::from_bits(r as u64), 10000.0);
+        assert!(
+            vm.heap.len() <= 4,
+            "per-call frames leaked in RefVm heap: {} live objects",
+            vm.heap.len()
+        );
     }
 
     #[test]

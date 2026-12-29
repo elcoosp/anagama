@@ -194,6 +194,10 @@ pub mod op {
     /// PAH62: array element read on a NaN-boxed value (a = raw bits,
     /// b = canonical I64 index, dst F64 raw element bits).
     pub const DYN_INDEX: u8 = 134;
+    /// Release an array allocation (a = array pointer). Emitted before
+    /// every D1 function return for its per-call locals frame; other
+    /// arrays live for the process lifetime under the bump-only model.
+    pub const FREE_ARR: u8 = 135;
 }
 
 /// PAH62: the runtime kind decoded from a NaN-boxed dynamic slot.
@@ -2520,7 +2524,9 @@ fn inst_uses(f: &LirFunction, inst: &Inst) -> Result<Vec<u32>, &'static str> {
         | op::NOP
         | op::CONST_FN
         | op::LOAD_GLOBAL => vec![],
-        op::JSON_STRINGIFY_OBJ | op::JSON_ESCAPE_STR | op::STORE_GLOBAL => vec![inst.a],
+        op::JSON_STRINGIFY_OBJ | op::JSON_ESCAPE_STR | op::STORE_GLOBAL | op::FREE_ARR => {
+            vec![inst.a]
+        }
         op::CALL_INDIRECT => {
             let (ok, start, cnt) = arg_pool_span(inst, f.arg_pool.len());
             if !ok {
@@ -3115,6 +3121,10 @@ impl<'m> RefVm<'m> {
                 v[0] = inst.aux as i64;
                 let id = self.alloc(HeapObj::Arr(v));
                 set(vals, inst, id);
+            }
+            op::FREE_ARR => {
+                let o = get(vals, inst.a);
+                self.heap.remove(&o);
             }
             op::LOAD_ARR => {
                 // Batch OD (agent6 S1): bounds-checked load —
@@ -4248,8 +4258,9 @@ mod tests {
             ("EQ_DYN", op::EQ_DYN),
             ("SAME_VALUE_DYN", op::SAME_VALUE_DYN),
             ("DYN_INDEX", op::DYN_INDEX),
+            ("FREE_ARR", op::FREE_ARR),
         ];
-        assert_eq!(all.len(), 87, "op const added/removed: update this list");
+        assert_eq!(all.len(), 88, "op const added/removed: update this list");
         let mut seen = std::collections::HashSet::new();
         for (name, v) in all {
             assert!(seen.insert(*v), "duplicate opcode {v} ({name})");
