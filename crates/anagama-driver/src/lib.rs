@@ -1,4 +1,10 @@
-//! `anagama-driver`: build/run pipeline for the M1 vertical slice.
+//! `anagama-driver`: the compiler pipeline and `anagama` CLI surface.
+//!
+//! [`compile_source`] parses TypeScript with Oxc, resolves types, places each
+//! function on the seal ladder, and lowers to TIR and LIR. The compiled
+//! [`Pipeline`] can be executed by the T0 oracle, the LIR reference
+//! interpreter, or the Cranelift backend; the `anagama` binary exposes those
+//! stages as `run`, `build`, and `explain`.
 
 pub mod jsemit;
 pub mod oxide_seam;

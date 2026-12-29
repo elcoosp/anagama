@@ -1,10 +1,48 @@
 use anagama_driver::{compile_clif, compile_source, run_t0};
 use std::process::ExitCode;
 
-fn usage() -> ! {
-    eprintln!(
-        "usage:\n  anagama run <file.ts> [--tier t0|lir|clif|d0|d1|patch|both] [--coverage[=text|json|html]|--coverage-json|--coverage-html] [--coverage-out <file>] [--profile]\n  anagama build <file.ts> [--out dir] [--native|--wasm]\n  anagama explain <file.ts>"
-    );
+fn usage_text() -> String {
+    format!(
+        "\
+anagama {} - TypeScript-native engine driver
+
+USAGE:
+  anagama run <file.ts> [OPTIONS]
+  anagama build <file.ts> [OPTIONS]
+  anagama explain <file.ts>
+  anagama --help | --version
+
+RUN OPTIONS:
+  --tier <TIER>            Execution tier: t0 (default, sealed interpreter), lir,
+                           clif, d0, d1, patch, both
+  --opt                    Run the aegraph optimizer before the selected tier
+  --coverage[=text|json|html], --coverage-json, --coverage-html
+                           D0-only coverage report (default format: text)
+  --coverage-out <file>    Write the coverage report to a file instead of stderr
+  --profile                D0-only execution profile
+
+BUILD OPTIONS:
+  --out <dir>              Output directory (default: anagama-out)
+  --native                 Link a native executable using the host runtime
+  --wasm                   Emit a wasm module
+
+EXAMPLES:
+  anagama run hello.ts
+  anagama run hello.ts --tier d0 --coverage
+  anagama build hello.ts --out out --native
+  anagama build hello.ts --out out --wasm
+  anagama explain hello.ts",
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
+fn help() -> ! {
+    println!("{}", usage_text());
+    std::process::exit(0)
+}
+
+fn usage_error() -> ! {
+    eprintln!("{}", usage_text());
     std::process::exit(2)
 }
 
@@ -25,10 +63,28 @@ fn main() -> ExitCode {
 
 fn real_main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
+    if args.len() < 2 {
+        usage_error();
+    }
+    match args[1].as_str() {
+        "-h" | "--help" | "help" => help(),
+        "-V" | "--version" => {
+            println!("anagama {}", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
+        }
+        _ => {}
+    }
+    if args.len() >= 3 && matches!(args[2].as_str(), "-h" | "--help") {
+        help();
+    }
     if args.len() < 3 {
-        usage();
+        usage_error();
     }
     let cmd = args[1].as_str();
+    if !matches!(cmd, "run" | "build" | "explain") {
+        eprintln!("anagama: unknown command {cmd}");
+        usage_error();
+    }
     let file = args[2].clone();
     let flag = |name: &str| -> Option<String> {
         args.windows(2).find(|w| w[0] == name).map(|w| w[1].clone())
@@ -743,7 +799,7 @@ fn real_main() -> ExitCode {
         }
         other => {
             eprintln!("anagama: unknown command {other}");
-            usage()
+            usage_error()
         }
     }
 }
