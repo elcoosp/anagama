@@ -9,8 +9,9 @@ on `pah61-async-complete`._
 ## 1. Where the project stands
 
 The tree is green. The blocking gate (fmt, clippy `-D warnings`, `cargo check`,
-workspace lib tests 742, docs zero-width check) passes, and the driver
-integration suites pass (test262 43, differential 53, corpus 496).
+workspace lib tests 743, docs zero-width check) passes, and the driver
+integration suites pass (test262 43, differential 53, soak 8, security 5,
+corpus 496).
 
 PAH61 ran a parallel wave: RegExp look-around/backreferences, D1 Error
 `.cause`, a closure-capture shadowing fix, corpus round 50, test262
@@ -102,7 +103,12 @@ union fn calls/RegExp wave-2 gaps, Node builtins depth 9 (zlib-rs/DH/process/
 stream/readline), D0 conformance wave 9 (RegExp accessors, resizable
 ArrayBuffer, Iterator.concat, Function.length), and security/fuzz hardening
 (parser nesting bound, JSON hook depth bound, new deterministic fuzz coverage)
-(rows 1176-1180). Workspace lib tests 742; test262 43; differential 53.
+(rows 1176-1180). Workspace lib tests 742; test262 43; differential 53. A product/security/soak
+wave added release docs/CLI help, a threat model with path/resolver/JSON/
+regex/limit hardening and adversarial security tests, and deterministic
+cross-tier soak tests that fixed D1 catch dispatch and T0 RT-heap union fields
+(rows 1181-1184). Workspace lib tests 743; test262 43; differential 53; soak
+8; security 5.
 
 ## 1b. Follow-up defect-fix swarm (2026-12-24)
 
@@ -279,6 +285,6 @@ These are deliberate, documented gaps, not regressions:
 - Crates: 25 in the 27 envelope
 - Corpus: 496 libs (496 run, 0 pinned Err, 0 recorded divergent runs)
 - test262: 43 driver tests (D0 Node-compared cases + typed skeleton + module interop)
-- workspace lib tests: 742 (latest four-agent wave included)
+- workspace lib tests: 743 (latest product/security/soak wave included)
 - Gate: fmt, clippy `-D warnings`, `whizzler check --workspace`, workspace lib
-  tests, test262 43, differential 53, corpus 1 all pass on this tree.
+  tests, test262 43, differential 53, soak 8, security 5, corpus 1 all pass.

@@ -7092,6 +7092,26 @@ D1 ByteInst coverage: 41 -> 43 of 71 handled.
     gate. Workspace lib tests 742, test262 43, differential 53, corpus 496;
     fmt, clippy `-D warnings` and check clean.
 
+1181. **Production readiness**: refreshed README claims and quickstart,
+    added CHANGELOG.md and examples hello/README, added CLI `--help`,
+    `--version` and subcommand help, and corrected stale crate-level docs and
+    target-status notes.
+
+1182. **Security threat model and audit**: added docs/THREAT-MODEL.md,
+    adversarial security test suites and tools/security-check.sh; fixed host
+    capability path-prefix/symlink escapes, package resolver `..`/wildcard
+    escapes, quadratic JSON parsing, unbounded regex/type nesting and oversized
+    reads, plus bounded module traversal.
+
+1183. **Zero-bug soak campaign**: fixed D1 multiple-throw catch-handler
+    dispatch and T0 RT-heap dynamic-field/union encoding, and added
+    deterministic cross-tier differential, determinism and parser/TIR/LIR
+    mutation soak tests.
+
+1184. **Integration wave 11**: merged production, security and soak
+    workstreams and reran the gate. Workspace lib tests 743, test262 43,
+    differential 53, soak 8, security 5, corpus 1; fmt, clippy and check clean.
+
 1014. **Class source in toString** (swarm fntostring2): the class
     constructor keeps the whole class source slice; FE0C prefers a stored
     source over the `class Name {}` brand (brand still drives the guard
