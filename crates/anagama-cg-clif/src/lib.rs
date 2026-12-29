@@ -163,6 +163,7 @@ const HOSTS: &[(&str, &[LTy], LTy)] = &[
     ("anagama_num_to_str", &[LTy::F64], LTy::Ptr),
     ("anagama_bool_to_str", &[LTy::I64], LTy::Ptr),
     ("anagama_print_num", &[LTy::F64], LTy::Void),
+    ("anagama_print_dyn", &[LTy::F64], LTy::Void),
     ("anagama_print_phibool", &[LTy::I64, LTy::F64], LTy::Void),
     ("anagama_print_str", &[LTy::Ptr], LTy::Void),
     ("anagama_print_bool", &[LTy::I64], LTy::Void),
@@ -272,6 +273,7 @@ fn host_ptr(name: &str) -> usize {
         "anagama_num_to_str" => host::anagama_num_to_str as *const () as usize,
         "anagama_bool_to_str" => host::anagama_bool_to_str as *const () as usize,
         "anagama_print_num" => host::anagama_print_num as *const () as usize,
+        "anagama_print_dyn" => host::anagama_print_dyn as *const () as usize,
         "anagama_print_phibool" => host::anagama_print_phibool as *const () as usize,
         "anagama_print_str" => host::anagama_print_str as *const () as usize,
         "anagama_print_bool" => host::anagama_print_bool as *const () as usize,
@@ -1149,6 +1151,9 @@ fn emit_inst<M: ClifModule>(
         op::PRINT_NUM => {
             host_call!("anagama_print_num", &[va.unwrap()]);
         }
+        op::PRINT_DYN => {
+            host_call!("anagama_print_dyn", &[va.unwrap()]);
+        }
         op::PRINT_STR => {
             host_call!("anagama_print_str", &[va.unwrap()]);
         }
@@ -1684,14 +1689,19 @@ export function calc(): number {
     #[test]
     fn console_log_any_null_prints_null() {
         let _guard = print_test_lock();
-        let lir = pipeline("let x: any = null;\nconsole.log(x);\nconsole.log(\"a\", x, \"b\");\n");
+        let lir = pipeline(
+            "let x: any = null;\nlet s: any = \"hi\";\nlet b: any = false;\nlet a: any = [\"a\", \"b\"];\nlet u: any = [1, undefined];\nconsole.log(x);\nconsole.log(\"a\", x, \"b\");\nconsole.log(s, b);\nconsole.log(a);\nconsole.log(u);\n",
+        );
         anagama_lir::validate(&lir).unwrap();
         let captured = crate::host::capture_prints();
         let mut compiled = ClifBackend.compile(&lir).unwrap();
         let r = compiled.call("main", &[]);
         crate::host::stop_capture();
         r.unwrap();
-        assert_eq!(captured.lock().unwrap().as_str(), "null\na null b\n");
+        assert_eq!(
+            captured.lock().unwrap().as_str(),
+            "null\na null b\nhi false\na,b\n1,undefined\n"
+        );
     }
 
     #[test]

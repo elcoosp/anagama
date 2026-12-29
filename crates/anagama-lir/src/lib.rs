@@ -198,6 +198,7 @@ pub mod op {
     /// every D1 function return for its per-call locals frame; other
     /// arrays live for the process lifetime under the bump-only model.
     pub const FREE_ARR: u8 = 135;
+    pub const PRINT_DYN: u8 = 136;
 }
 
 /// PAH62: the runtime kind decoded from a NaN-boxed dynamic slot.
@@ -2318,6 +2319,11 @@ fn lower_inst(
                 let idx = em.strings.iter().position(|s| s == "undefined").unwrap() as u32;
                 operand = em.const_str_plain(idx);
                 op::PRINT_STR
+            } else if matches!(tir_ty.get(&lv), Some(anagama_tir::Ty::Any)) && vt == LTy::F64 {
+                // Dynamic values carry their runtime kind in NaN-boxed
+                // bits; the host decodes str/bool/null/undefined before
+                // printing instead of treating every F64 as a number.
+                op::PRINT_DYN
             } else {
                 match vt {
                     LTy::F64 => op::PRINT_NUM,
@@ -3017,6 +3023,11 @@ impl<'m> RefVm<'m> {
             // PAH56: the raw 8-byte slot representation is already the
             // bit pattern for both F64 and I64, so a reinterpret is a move.
             op::BITCAST => set(vals, inst, get(vals, inst.a)),
+            op::PRINT_DYN => {
+                let bits = get(vals, inst.a);
+                let s = self.dyn_display(bits);
+                self.push_out(&s);
+            }
             op::TYPEOF_DYN => {
                 let bits = get(vals, inst.a);
                 let name = match dyn_kind(bits) {
@@ -3926,6 +3937,27 @@ impl<'m> RefVm<'m> {
             self.line_has_arg = true;
         }
     }
+    fn dyn_display(&self, bits: i64) -> String {
+        match dyn_kind(bits) {
+            DynKind::Num => fmt_num(frombits(bits)),
+            DynKind::Str => self.str_of(dyn_tag_payload(bits) as i64),
+            DynKind::Arr => self.dyn_arr_display(dyn_tag_payload(bits) as i64),
+            DynKind::Obj => "[object Object]".into(),
+            DynKind::Bool => (dyn_tag_payload(bits) != 0).to_string(),
+            DynKind::Null => "null".into(),
+            DynKind::Undef => "undefined".into(),
+        }
+    }
+    fn dyn_arr_display(&self, ptr: i64) -> String {
+        match self.heap.get(&ptr) {
+            Some(HeapObj::Arr(a)) => a[1..]
+                .iter()
+                .map(|v| self.dyn_display(*v))
+                .collect::<Vec<_>>()
+                .join(","),
+            _ => self.str_of(ptr),
+        }
+    }
     fn str_of(&self, id: i64) -> String {
         match self.heap.get(&id) {
             Some(HeapObj::Str(s)) => s.clone(),
@@ -4279,12 +4311,13 @@ mod tests {
             ("NOP", op::NOP),
             ("BITCAST", op::BITCAST),
             ("TYPEOF_DYN", op::TYPEOF_DYN),
+            ("PRINT_DYN", op::PRINT_DYN),
             ("EQ_DYN", op::EQ_DYN),
             ("SAME_VALUE_DYN", op::SAME_VALUE_DYN),
             ("DYN_INDEX", op::DYN_INDEX),
             ("FREE_ARR", op::FREE_ARR),
         ];
-        assert_eq!(all.len(), 88, "op const added/removed: update this list");
+        assert_eq!(all.len(), 89, "op const added/removed: update this list");
         let mut seen = std::collections::HashSet::new();
         for (name, v) in all {
             assert!(seen.insert(*v), "duplicate opcode {v} ({name})");
@@ -4384,6 +4417,22 @@ mod tests {
         let lines12: Vec<String> = vm2.output.into_iter().filter(|l| !l.is_empty()).collect();
         assert_eq!(lines02, lines12, "\n{}", lir2.to_text());
         assert_eq!(lines12, vec!["1,2,3,4".to_string(), "a,b,c".to_string()]);
+    }
+
+    #[test]
+    fn refvm_print_dynamic_array_slots_match_t0() {
+        let src = "const a: any = [\"a\", \"b\"];\nconst b: any = [1, undefined];\nconsole.log(a);\nconsole.log(b);\n";
+        let out = anagama_syntax::parse_source(src);
+        let resolved = anagama_types::from_syntax(&out.module, "test");
+        let tir = anagama_lower::lower_module(&out.module, &resolved).unwrap();
+        anagama_tir::validate(&tir).unwrap();
+        let lir = lower_module(&tir).unwrap();
+        validate(&lir).unwrap_or_else(|e| panic!("{e:?}\n{}", lir.to_text()));
+        let (_, lines0) = anagama_interp::run_entry(&tir, "main").unwrap();
+        let mut vm = RefVm::new(&lir);
+        vm.call("main", &[]).unwrap();
+        assert_eq!(lines0, vec!["a,b", "1,undefined"]);
+        assert_eq!(vm.output, lines0);
     }
 
     #[test]

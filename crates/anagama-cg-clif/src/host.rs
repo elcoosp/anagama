@@ -618,6 +618,47 @@ pub extern "C" fn anagama_print_bool(v: i64) {
     emit_print(if v != 0 { "true" } else { "false" });
 }
 
+fn fmt_dyn_slot(bits: i64) -> String {
+    match anagama_lir::dyn_kind(bits) {
+        anagama_lir::DynKind::Num => anagama_lir::fmt_num(f64::from_bits(bits as u64)),
+        anagama_lir::DynKind::Str => {
+            let ptr = anagama_lir::dyn_tag_payload(bits) as i64;
+            let bytes = unsafe { str_bytes(ptr) };
+            anagama_lir::js_decode_lossy(&String::from_utf8_lossy(&bytes))
+        }
+        anagama_lir::DynKind::Bool => {
+            if anagama_lir::dyn_tag_payload(bits) != 0 {
+                "true".to_string()
+            } else {
+                "false".to_string()
+            }
+        }
+        anagama_lir::DynKind::Null => "null".to_string(),
+        anagama_lir::DynKind::Undef => "undefined".to_string(),
+        anagama_lir::DynKind::Arr => {
+            let ptr = anagama_lir::dyn_tag_payload(bits) as i64;
+            if ptr == 0 {
+                String::new()
+            } else {
+                let p = ptr as *const i64;
+                let len = unsafe { *p as usize };
+                let slots = unsafe { std::slice::from_raw_parts(p.add(1), len) };
+                slots
+                    .iter()
+                    .map(|v| fmt_dyn_slot(*v))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            }
+        }
+        anagama_lir::DynKind::Obj => "[object Object]".to_string(),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn anagama_print_dyn(v: f64) {
+    emit_print(&fmt_dyn_slot(v.to_bits() as i64));
+}
+
 /// JS Array#toString for homogeneous scalar-element arrays (kind codes
 /// match LIR PRINT_ARR aux: 0 num, 1 bool, 2 str, 3 obj). Array layout:
 /// [len i64][slots...]. Nested arrays are excluded by the LIR Print
