@@ -1,0 +1,1146 @@
+{
+  "environment": {
+    "date_utc": "2026-12-29T02:00:24Z",
+    "cwd": "/Users/adm/.capy/work/anagama-particle-benchmark-harness",
+    "platform": "macOS-26.6.2-arm64-arm-64bit",
+    "machine": "arm64",
+    "processor": "arm",
+    "uname": "Darwin Mac-mini-2.local 25.6.0 Darwin Kernel Version 25.6.0: Fri Jul 31 19:11:03 PDT 2026; root:xnu-12377.161.14~5/RELEASE_ARM64_T8132 arm64 arm",
+    "node": "v26.15.0",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+    "python": "3.9.6",
+    "git_branch": "particle/benchmark-harness",
+    "git_commit": "cac526a2213192095fe74c431deabbc7261dbacf",
+    "git_status": "?? benchmarks/",
+    "driver_version": "anagama 0.1.0",
+    "loadavg_before": [
+      8.89892578125,
+      11.36865234375,
+      13.689453125
+    ],
+    "os_version": "26.6.2",
+    "os_build": "25G83",
+    "cpu_brand": "Apple M4",
+    "cpu_cores": "10",
+    "memory_bytes": "34359738368",
+    "loadavg_after": [
+      13.3125,
+      12.25927734375,
+      13.74853515625
+    ]
+  },
+  "args": {
+    "samples": 5,
+    "warmup": 1,
+    "timeout": 120.0,
+    "no_build": false,
+    "no_native": false,
+    "native_out": "/var/folders/qp/g5sz59qd7pd7dd9ghwn91h7r0000gn/T/anagama-bench-native",
+    "out_json": "benchmarks/results/latest.json",
+    "out_md": "benchmarks/RESULTS.md"
+  },
+  "invocation": "python3 benchmarks/run.py --samples 5 --warmup 1",
+  "driver_build": {
+    "command": "CARGO_TARGET_DIR=/Users/adm/.capy/work/anagama-particle-benchmark-harness/target cargo build --release -p anagama-driver",
+    "cwd": "/Users/adm/.capy/work/anagama-particle-benchmark-harness",
+    "returncode": 0,
+    "stdout_tail": [],
+    "stderr_tail": [
+      "Finished `release` profile [optimized] target(s) in 1.08s"
+    ]
+  },
+  "native_builds": {
+    "startup": {
+      "command": [
+        "/Users/adm/.capy/work/anagama-particle-benchmark-harness/target/release/anagama",
+        "build",
+        "benchmarks/workloads/startup.ts",
+        "--out",
+        "/var/folders/qp/g5sz59qd7pd7dd9ghwn91h7r0000gn/T/anagama-bench-native",
+        "--native"
+      ],
+      "cwd": "/Users/adm/.capy/work/anagama-particle-benchmark-harness",
+      "returncode": 0,
+      "binary": "/var/folders/qp/g5sz59qd7pd7dd9ghwn91h7r0000gn/T/anagama-bench-native/startup",
+      "built": true,
+      "stdout_tail": [
+        "native binary: /var/folders/qp/g5sz59qd7pd7dd9ghwn91h7r0000gn/T/anagama-bench-native/startup (377632 bytes)",
+        "built startup: oracle=tsgo-7.0.2 hash=cbf29ce484222325 in 10.795374083s (tir/lir/object in /var/folders/qp/g5sz59qd7pd7dd9ghwn91h7r0000gn/T/anagama-bench-native)"
+      ],
+      "stderr_tail": [
+        "   Compiling anagama-cg-clif v0.1.0 (/Users/adm/.capy/work/anagama-particle-benchmark-harness/crates/anagama-cg-clif)",
+        "   Compiling anagama-host-shim v0.1.0 (/private/var/folders/qp/g5sz59qd7pd7dd9ghwn91h7r0000gn/T/anagama-bench-native/host-shim)",
+        "    Finished `release` profile [optimized] target(s) in 9.77s"
+      ]
+    },
+    "fib": {
+      "command": [
+        "/Users/adm/.capy/work/anagama-particle-benchmark-harness/target/release/anagama",
+        "build",
+        "benchmarks/workloads/fib.ts",
+        "--out",
+        "/var/folders/qp/g5sz59qd7pd7dd9ghwn91h7r0000gn/T/anagama-bench-native",
+        "--native"
+      ],
+      "cwd": "/Users/adm/.capy/work/anagama-particle-benchmark-harness",
+      "returncode": 0,
+      "binary": "/var/folders/qp/g5sz59qd7pd7dd9ghwn91h7r0000gn/T/anagama-bench-native/fib",
+      "built": true,
+      "stdout_tail": [
+        "native binary: /var/folders/qp/g5sz59qd7pd7dd9ghwn91h7r0000gn/T/anagama-bench-native/fib (377632 bytes)",
+        "built fib: oracle=tsgo-7.0.2 hash=1940cf900de34a57 in 996.289209ms (tir/lir/object in /var/folders/qp/g5sz59qd7pd7dd9ghwn91h7r0000gn/T/anagama-bench-native)"
+      ],
+      "stderr_tail": [
+        "Compiling anagama-host-shim v0.1.0 (/private/var/folders/qp/g5sz59qd7pd7dd9ghwn91h7r0000gn/T/anagama-bench-native/host-shim)",
+        "    Finished `release` profile [optimized] target(s) in 0.44s"
+      ]
+    },
+    "numeric_loop": {
+      "command": [
+        "/Users/adm/.capy/work/anagama-particle-benchmark-harness/target/release/anagama",
+        "build",
+        "benchmarks/workloads/numeric_loop.ts",
+        "--out",
+        "/var/folders/qp/g5sz59qd7pd7dd9ghwn91h7r0000gn/T/anagama-bench-native",
+        "--native"
+      ],
+      "cwd": "/Users/adm/.capy/work/anagama-particle-benchmark-harness",
+      "returncode": 0,
+      "binary": "/var/folders/qp/g5sz59qd7pd7dd9ghwn91h7r0000gn/T/anagama-bench-native/numeric_loop",
+      "built": true,
+      "stdout_tail": [
+        "native binary: /var/folders/qp/g5sz59qd7pd7dd9ghwn91h7r0000gn/T/anagama-bench-native/numeric_loop (377696 bytes)",
+        "built numeric_loop: oracle=tsgo-7.0.2 hash=5552f5fe9478c255 in 934.492708ms (tir/lir/object in /var/folders/qp/g5sz59qd7pd7dd9ghwn91h7r0000gn/T/anagama-bench-native)"
+      ],
+      "stderr_tail": [
+        "Compiling anagama-host-shim v0.1.0 (/private/var/folders/qp/g5sz59qd7pd7dd9ghwn91h7r0000gn/T/anagama-bench-native/host-shim)",
+        "    Finished `release` profile [optimized] target(s) in 0.38s"
+      ]
+    },
+    "objects_arrays": {
+      "command": [
+        "/Users/adm/.capy/work/anagama-particle-benchmark-harness/target/release/anagama",
+        "build",
+        "benchmarks/workloads/objects_arrays.ts",
+        "--out",
+        "/var/folders/qp/g5sz59qd7pd7dd9ghwn91h7r0000gn/T/anagama-bench-native",
+        "--native"
+      ],
+      "cwd": "/Users/adm/.capy/work/anagama-particle-benchmark-harness",
+      "returncode": 0,
+      "binary": "/var/folders/qp/g5sz59qd7pd7dd9ghwn91h7r0000gn/T/anagama-bench-native/objects_arrays",
+      "built": true,
+      "stdout_tail": [
+        "native binary: /var/folders/qp/g5sz59qd7pd7dd9ghwn91h7r0000gn/T/anagama-bench-native/objects_arrays (394544 bytes)",
+        "built objects_arrays: oracle=tsgo-7.0.2 hash=6bd1660e17e577d7 in 959.60825ms (tir/lir/object in /var/folders/qp/g5sz59qd7pd7dd9ghwn91h7r0000gn/T/anagama-bench-native)"
+      ],
+      "stderr_tail": [
+        "Compiling anagama-host-shim v0.1.0 (/private/var/folders/qp/g5sz59qd7pd7dd9ghwn91h7r0000gn/T/anagama-bench-native/host-shim)",
+        "    Finished `release` profile [optimized] target(s) in 0.41s"
+      ]
+    },
+    "closures": {
+      "command": [
+        "/Users/adm/.capy/work/anagama-particle-benchmark-harness/target/release/anagama",
+        "build",
+        "benchmarks/workloads/closures.ts",
+        "--out",
+        "/var/folders/qp/g5sz59qd7pd7dd9ghwn91h7r0000gn/T/anagama-bench-native",
+        "--native"
+      ],
+      "cwd": "/Users/adm/.capy/work/anagama-particle-benchmark-harness",
+      "returncode": 1,
+      "binary": "/var/folders/qp/g5sz59qd7pd7dd9ghwn91h7r0000gn/T/anagama-bench-native/closures",
+      "built": false,
+      "stdout_tail": [],
+      "stderr_tail": [
+        "anagama: makeAdder: function values are T0-only (run --tier t0; D0 for dynamic tiers)",
+        "anagama: run: function values are T0-only (run --tier t0; D0 for dynamic tiers)"
+      ]
+    },
+    "json_parse": {
+      "command": [
+        "/Users/adm/.capy/work/anagama-particle-benchmark-harness/target/release/anagama",
+        "build",
+        "benchmarks/workloads/json_parse.ts",
+        "--out",
+        "/var/folders/qp/g5sz59qd7pd7dd9ghwn91h7r0000gn/T/anagama-bench-native",
+        "--native"
+      ],
+      "cwd": "/Users/adm/.capy/work/anagama-particle-benchmark-harness",
+      "returncode": 1,
+      "binary": "/var/folders/qp/g5sz59qd7pd7dd9ghwn91h7r0000gn/T/anagama-bench-native/json_parse",
+      "built": false,
+      "stdout_tail": [],
+      "stderr_tail": [
+        "error: aborting due to 1 previous error",
+        "",
+        "anagama build --native: rustc link failed"
+      ]
+    },
+    "json_roundtrip": {
+      "command": [
+        "/Users/adm/.capy/work/anagama-particle-benchmark-harness/target/release/anagama",
+        "build",
+        "benchmarks/workloads/json.ts",
+        "--out",
+        "/var/folders/qp/g5sz59qd7pd7dd9ghwn91h7r0000gn/T/anagama-bench-native",
+        "--native"
+      ],
+      "cwd": "/Users/adm/.capy/work/anagama-particle-benchmark-harness",
+      "returncode": 1,
+      "binary": "/var/folders/qp/g5sz59qd7pd7dd9ghwn91h7r0000gn/T/anagama-bench-native/json",
+      "built": false,
+      "stdout_tail": [],
+      "stderr_tail": [
+        "anagama: roundtrip: unknown identifier JSON"
+      ]
+    },
+    "regex": {
+      "command": [
+        "/Users/adm/.capy/work/anagama-particle-benchmark-harness/target/release/anagama",
+        "build",
+        "benchmarks/workloads/regex.ts",
+        "--out",
+        "/var/folders/qp/g5sz59qd7pd7dd9ghwn91h7r0000gn/T/anagama-bench-native",
+        "--native"
+      ],
+      "cwd": "/Users/adm/.capy/work/anagama-particle-benchmark-harness",
+      "returncode": 1,
+      "binary": "/var/folders/qp/g5sz59qd7pd7dd9ghwn91h7r0000gn/T/anagama-bench-native/regex",
+      "built": false,
+      "stdout_tail": [],
+      "stderr_tail": [
+        "anagama: main: regex literals unsupported in sealed tier (D0 only, Batch FT)"
+      ]
+    },
+    "async_microtasks": {
+      "command": [
+        "/Users/adm/.capy/work/anagama-particle-benchmark-harness/target/release/anagama",
+        "build",
+        "benchmarks/workloads/async_microtasks.ts",
+        "--out",
+        "/var/folders/qp/g5sz59qd7pd7dd9ghwn91h7r0000gn/T/anagama-bench-native",
+        "--native"
+      ],
+      "cwd": "/Users/adm/.capy/work/anagama-particle-benchmark-harness",
+      "returncode": 1,
+      "binary": "/var/folders/qp/g5sz59qd7pd7dd9ghwn91h7r0000gn/T/anagama-bench-native/async_microtasks",
+      "built": false,
+      "stdout_tail": [],
+      "stderr_tail": [
+        "anagama: compute: unknown identifier __anagama_tdz__"
+      ]
+    }
+  },
+  "loadavg_after": [
+    13.3125,
+    12.25927734375,
+    13.74853515625
+  ],
+  "workloads": {
+    "startup": {
+      "targets": {
+        "native": {
+          "status": "output_mismatch",
+          "error": "startup42",
+          "observed_stdout": "startup42",
+          "command": [
+            "/var/folders/qp/g5sz59qd7pd7dd9ghwn91h7r0000gn/T/anagama-bench-native/startup"
+          ]
+        },
+        "node": {
+          "status": "ok",
+          "command": [
+            "node",
+            "benchmarks/workloads/startup.ts"
+          ],
+          "samples": 5,
+          "times_ms": [
+            67.83187499999954,
+            54.66158300000146,
+            61.06908299999958,
+            59.863416999998975,
+            53.88895900000179
+          ],
+          "median_ms": 59.863416999998975,
+          "min_ms": 53.88895900000179,
+          "max_ms": 67.83187499999954,
+          "stdev_ms": 5.632527039849685,
+          "median_rss_kb": 52896.0,
+          "max_rss_kb": 53040.0,
+          "stdout": "startup 42"
+        },
+        "t0": {
+          "status": "ok",
+          "command": [
+            "./target/release/anagama",
+            "run",
+            "benchmarks/workloads/startup.ts",
+            "--tier",
+            "t0"
+          ],
+          "samples": 5,
+          "times_ms": [
+            104.61241699999846,
+            97.63229100000004,
+            118.27100000000002,
+            69.50158399999751,
+            76.33641700000027
+          ],
+          "median_ms": 97.63229100000004,
+          "min_ms": 69.50158399999751,
+          "max_ms": 118.27100000000002,
+          "stdev_ms": 20.15200881293385,
+          "median_rss_kb": 50384.0,
+          "max_rss_kb": 50832.0,
+          "stdout": "startup 42"
+        },
+        "d0": {
+          "status": "ok",
+          "command": [
+            "./target/release/anagama",
+            "run",
+            "benchmarks/workloads/startup.ts",
+            "--tier",
+            "d0"
+          ],
+          "samples": 5,
+          "times_ms": [
+            5.100625000000747,
+            5.109541999999578,
+            4.766874999997839,
+            3.3530000000006055,
+            3.506334000000777
+          ],
+          "median_ms": 4.766874999997839,
+          "min_ms": 3.3530000000006055,
+          "max_ms": 5.109541999999578,
+          "stdev_ms": 0.8686794378381154,
+          "median_rss_kb": 4496.0,
+          "max_rss_kb": 4528.0,
+          "stdout": "startup 42"
+        },
+        "d1": {
+          "status": "ok",
+          "command": [
+            "./target/release/anagama",
+            "run",
+            "benchmarks/workloads/startup.ts",
+            "--tier",
+            "d1"
+          ],
+          "samples": 5,
+          "times_ms": [
+            3.8632080000020608,
+            4.162541999999547,
+            4.682500000001255,
+            2.8321249999976317,
+            4.908125000000041
+          ],
+          "median_ms": 4.162541999999547,
+          "min_ms": 2.8321249999976317,
+          "max_ms": 4.908125000000041,
+          "stdev_ms": 0.8153727344418183,
+          "median_rss_kb": 5552.0,
+          "max_rss_kb": 5552.0,
+          "stdout": "startup 42"
+        }
+      }
+    },
+    "fib": {
+      "targets": {
+        "node": {
+          "status": "ok",
+          "command": [
+            "node",
+            "benchmarks/workloads/fib.ts"
+          ],
+          "samples": 5,
+          "times_ms": [
+            70.90637499999985,
+            96.25295800000089,
+            57.1687919999988,
+            103.86679100000151,
+            95.80662500000159
+          ],
+          "median_ms": 95.80662500000159,
+          "min_ms": 57.1687919999988,
+          "max_ms": 103.86679100000151,
+          "stdev_ms": 19.826592184382104,
+          "median_rss_kb": 58256.0,
+          "max_rss_kb": 58384.0,
+          "stdout": "514229"
+        },
+        "t0": {
+          "status": "ok",
+          "command": [
+            "./target/release/anagama",
+            "run",
+            "benchmarks/workloads/fib.ts",
+            "--tier",
+            "t0"
+          ],
+          "samples": 5,
+          "times_ms": [
+            1676.123916999998,
+            1479.3264999999992,
+            1197.2439159999979,
+            1843.9356250000003,
+            1485.8676249999974
+          ],
+          "median_ms": 1485.8676249999974,
+          "min_ms": 1197.2439159999979,
+          "max_ms": 1843.9356250000003,
+          "stdev_ms": 242.35234615524266,
+          "median_rss_kb": 50192.0,
+          "max_rss_kb": 51760.0,
+          "stdout": "514229"
+        },
+        "d0": {
+          "status": "ok",
+          "command": [
+            "./target/release/anagama",
+            "run",
+            "benchmarks/workloads/fib.ts",
+            "--tier",
+            "d0"
+          ],
+          "samples": 5,
+          "times_ms": [
+            1411.2114590000006,
+            980.8494159999981,
+            1214.8037080000051,
+            1493.3897920000022,
+            1142.5461249999955
+          ],
+          "median_ms": 1214.8037080000051,
+          "min_ms": 980.8494159999981,
+          "max_ms": 1493.3897920000022,
+          "stdev_ms": 206.42462903761677,
+          "median_rss_kb": 5312.0,
+          "max_rss_kb": 5328.0,
+          "stdout": "514229"
+        },
+        "d1": {
+          "status": "ok",
+          "command": [
+            "./target/release/anagama",
+            "run",
+            "benchmarks/workloads/fib.ts",
+            "--tier",
+            "d1"
+          ],
+          "samples": 5,
+          "times_ms": [
+            2020.6715839999988,
+            1713.698208000004,
+            1700.152917000004,
+            1729.604166999998,
+            1566.587042000002
+          ],
+          "median_ms": 1713.698208000004,
+          "min_ms": 1566.587042000002,
+          "max_ms": 2020.6715839999988,
+          "stdev_ms": 166.61900457734316,
+          "median_rss_kb": 13517072.0,
+          "max_rss_kb": 13758224.0,
+          "stdout": "514229"
+        },
+        "native": {
+          "status": "ok",
+          "command": [
+            "/var/folders/qp/g5sz59qd7pd7dd9ghwn91h7r0000gn/T/anagama-bench-native/fib"
+          ],
+          "samples": 5,
+          "times_ms": [
+            14.608958000000172,
+            8.204500000005055,
+            7.65512499999943,
+            8.767208000001858,
+            8.541166999997074
+          ],
+          "median_ms": 8.541166999997074,
+          "min_ms": 7.65512499999943,
+          "max_ms": 14.608958000000172,
+          "stdev_ms": 2.85588600751949,
+          "median_rss_kb": 1552.0,
+          "max_rss_kb": 1552.0,
+          "stdout": "514229"
+        }
+      }
+    },
+    "numeric_loop": {
+      "targets": {
+        "node": {
+          "status": "ok",
+          "command": [
+            "node",
+            "benchmarks/workloads/numeric_loop.ts"
+          ],
+          "samples": 5,
+          "times_ms": [
+            59.549375000003124,
+            82.7959579999984,
+            77.48687499999818,
+            109.15054100000532,
+            61.41058299999713
+          ],
+          "median_ms": 77.48687499999818,
+          "min_ms": 59.549375000003124,
+          "max_ms": 109.15054100000532,
+          "stdev_ms": 20.057567725639345,
+          "median_rss_kb": 58480.0,
+          "max_rss_kb": 58640.0,
+          "stdout": "3684375"
+        },
+        "t0": {
+          "status": "ok",
+          "command": [
+            "./target/release/anagama",
+            "run",
+            "benchmarks/workloads/numeric_loop.ts",
+            "--tier",
+            "t0"
+          ],
+          "samples": 5,
+          "times_ms": [
+            484.43445899999915,
+            714.1782910000031,
+            450.0294999999994,
+            717.7734999999998,
+            485.2198749999985
+          ],
+          "median_ms": 485.2198749999985,
+          "min_ms": 450.0294999999994,
+          "max_ms": 717.7734999999998,
+          "stdev_ms": 133.72163635327703,
+          "median_rss_kb": 50320.0,
+          "max_rss_kb": 51824.0,
+          "stdout": "3684375"
+        },
+        "d0": {
+          "status": "ok",
+          "command": [
+            "./target/release/anagama",
+            "run",
+            "benchmarks/workloads/numeric_loop.ts",
+            "--tier",
+            "d0"
+          ],
+          "samples": 5,
+          "times_ms": [
+            1663.9470830000037,
+            775.6171670000001,
+            1442.6645409999992,
+            794.5018329999982,
+            1745.1822500000062
+          ],
+          "median_ms": 1442.6645409999992,
+          "min_ms": 775.6171670000001,
+          "max_ms": 1745.1822500000062,
+          "stdev_ms": 469.1172877687678,
+          "median_rss_kb": 4976.0,
+          "max_rss_kb": 5040.0,
+          "stdout": "3684375"
+        },
+        "d1": {
+          "status": "ok",
+          "command": [
+            "./target/release/anagama",
+            "run",
+            "benchmarks/workloads/numeric_loop.ts",
+            "--tier",
+            "d1"
+          ],
+          "samples": 5,
+          "times_ms": [
+            39.37670799999893,
+            25.509999999997035,
+            42.267124999995076,
+            25.519666000000996,
+            36.6752920000053
+          ],
+          "median_ms": 36.6752920000053,
+          "min_ms": 25.509999999997035,
+          "max_ms": 42.267124999995076,
+          "stdev_ms": 7.879131964996858,
+          "median_rss_kb": 6720.0,
+          "max_rss_kb": 6768.0,
+          "stdout": "3684375"
+        },
+        "native": {
+          "status": "ok",
+          "command": [
+            "/var/folders/qp/g5sz59qd7pd7dd9ghwn91h7r0000gn/T/anagama-bench-native/numeric_loop"
+          ],
+          "samples": 5,
+          "times_ms": [
+            45.85633300000325,
+            43.09233299999704,
+            55.126832999995656,
+            44.7818750000053,
+            45.00099999999918
+          ],
+          "median_ms": 45.00099999999918,
+          "min_ms": 43.09233299999704,
+          "max_ms": 55.126832999995656,
+          "stdev_ms": 4.77699350351353,
+          "median_rss_kb": 1552.0,
+          "max_rss_kb": 1552.0,
+          "stdout": "3684375"
+        }
+      }
+    },
+    "objects_arrays": {
+      "targets": {
+        "node": {
+          "status": "ok",
+          "command": [
+            "node",
+            "benchmarks/workloads/objects_arrays.ts"
+          ],
+          "samples": 5,
+          "times_ms": [
+            46.18725000000268,
+            73.07600000000036,
+            54.14329200000623,
+            67.63508299999899,
+            47.65362499999526
+          ],
+          "median_ms": 54.14329200000623,
+          "min_ms": 46.18725000000268,
+          "max_ms": 73.07600000000036,
+          "stdev_ms": 12.054489419970865,
+          "median_rss_kb": 58816.0,
+          "max_rss_kb": 58976.0,
+          "stdout": "491875000"
+        },
+        "t0": {
+          "status": "ok",
+          "command": [
+            "./target/release/anagama",
+            "run",
+            "benchmarks/workloads/objects_arrays.ts",
+            "--tier",
+            "t0"
+          ],
+          "samples": 5,
+          "times_ms": [
+            383.143957999998,
+            439.7779580000005,
+            365.4518329999945,
+            380.78149999999766,
+            363.2634580000058
+          ],
+          "median_ms": 380.78149999999766,
+          "min_ms": 363.2634580000058,
+          "max_ms": 439.7779580000005,
+          "stdev_ms": 31.086435809179168,
+          "median_rss_kb": 51632.0,
+          "max_rss_kb": 51824.0,
+          "stdout": "491875000"
+        },
+        "d0": {
+          "status": "ok",
+          "command": [
+            "./target/release/anagama",
+            "run",
+            "benchmarks/workloads/objects_arrays.ts",
+            "--tier",
+            "d0"
+          ],
+          "samples": 5,
+          "times_ms": [
+            1493.1535840000051,
+            1510.3387910000024,
+            1612.3281250000048,
+            1626.8920419999945,
+            2080.0395419999945
+          ],
+          "median_ms": 1612.3281250000048,
+          "min_ms": 1493.1535840000051,
+          "max_ms": 2080.0395419999945,
+          "stdev_ms": 239.75749932933596,
+          "median_rss_kb": 5248.0,
+          "max_rss_kb": 5280.0,
+          "stdout": "491875000"
+        },
+        "d1": {
+          "status": "ok",
+          "command": [
+            "./target/release/anagama",
+            "run",
+            "benchmarks/workloads/objects_arrays.ts",
+            "--tier",
+            "d1"
+          ],
+          "samples": 5,
+          "times_ms": [
+            29.734790999995653,
+            30.24766699999759,
+            36.2848329999963,
+            31.636917000000153,
+            56.29795800000181
+          ],
+          "median_ms": 31.636917000000153,
+          "min_ms": 29.734790999995653,
+          "max_ms": 56.29795800000181,
+          "stdev_ms": 11.179616060166907,
+          "median_rss_kb": 7552.0,
+          "max_rss_kb": 7648.0,
+          "stdout": "491875000"
+        },
+        "native": {
+          "status": "ok",
+          "command": [
+            "/var/folders/qp/g5sz59qd7pd7dd9ghwn91h7r0000gn/T/anagama-bench-native/objects_arrays"
+          ],
+          "samples": 5,
+          "times_ms": [
+            40.67745800000466,
+            34.68725000000461,
+            35.60029100000861,
+            34.826374999994414,
+            52.98449999999377
+          ],
+          "median_ms": 35.60029100000861,
+          "min_ms": 34.68725000000461,
+          "max_ms": 52.98449999999377,
+          "stdev_ms": 7.795922655250234,
+          "median_rss_kb": 1552.0,
+          "max_rss_kb": 1552.0,
+          "stdout": "491875000"
+        }
+      }
+    },
+    "closures": {
+      "targets": {
+        "node": {
+          "status": "ok",
+          "command": [
+            "node",
+            "benchmarks/workloads/closures.ts"
+          ],
+          "samples": 5,
+          "times_ms": [
+            51.94154100000503,
+            55.96966699999939,
+            82.00912499999902,
+            54.829707999999755,
+            99.49899999999445
+          ],
+          "median_ms": 55.96966699999939,
+          "min_ms": 51.94154100000503,
+          "max_ms": 99.49899999999445,
+          "stdev_ms": 20.981487812426515,
+          "median_rss_kb": 58608.0,
+          "max_rss_kb": 58992.0,
+          "stdout": "6496500"
+        },
+        "t0": {
+          "status": "ok",
+          "command": [
+            "./target/release/anagama",
+            "run",
+            "benchmarks/workloads/closures.ts",
+            "--tier",
+            "t0"
+          ],
+          "samples": 5,
+          "times_ms": [
+            632.2322910000082,
+            657.2080840000041,
+            857.2978750000004,
+            674.3347080000035,
+            851.027000000002
+          ],
+          "median_ms": 674.3347080000035,
+          "min_ms": 632.2322910000082,
+          "max_ms": 857.2978750000004,
+          "stdev_ms": 110.35218028124558,
+          "median_rss_kb": 50352.0,
+          "max_rss_kb": 51920.0,
+          "stdout": "6496500"
+        },
+        "d0": {
+          "status": "ok",
+          "command": [
+            "./target/release/anagama",
+            "run",
+            "benchmarks/workloads/closures.ts",
+            "--tier",
+            "d0"
+          ],
+          "samples": 5,
+          "times_ms": [
+            2091.4264169999938,
+            1169.478374999997,
+            958.7860419999998,
+            1028.5297909999967,
+            1114.0890420000032
+          ],
+          "median_ms": 1114.0890420000032,
+          "min_ms": 958.7860419999998,
+          "max_ms": 2091.4264169999938,
+          "stdev_ms": 464.834880998287,
+          "median_rss_kb": 5168.0,
+          "max_rss_kb": 5184.0,
+          "stdout": "6496500"
+        },
+        "d1": {
+          "status": "ok",
+          "command": [
+            "./target/release/anagama",
+            "run",
+            "benchmarks/workloads/closures.ts",
+            "--tier",
+            "d1"
+          ],
+          "samples": 5,
+          "times_ms": [
+            992.5935419999945,
+            1395.4918750000047,
+            836.4469169999893,
+            750.1795419999979,
+            1001.1519579999941
+          ],
+          "median_ms": 992.5935419999945,
+          "min_ms": 750.1795419999979,
+          "max_ms": 1395.4918750000047,
+          "stdev_ms": 247.7465272767017,
+          "median_rss_kb": 10715648.0,
+          "max_rss_kb": 10715696.0,
+          "stdout": "6496500"
+        }
+      }
+    },
+    "json_parse": {
+      "targets": {
+        "d1": {
+          "status": "error",
+          "error": "anagama run (d1): D1 v0: JSON.parse arg kind Num unsupported in parseSum",
+          "observed_stdout": "",
+          "command": [
+            "./target/release/anagama",
+            "run",
+            "benchmarks/workloads/json_parse.ts",
+            "--tier",
+            "d1"
+          ]
+        },
+        "node": {
+          "status": "ok",
+          "command": [
+            "node",
+            "benchmarks/workloads/json_parse.ts"
+          ],
+          "samples": 5,
+          "times_ms": [
+            65.7362500000005,
+            58.676957999992396,
+            52.74808299999734,
+            52.57866600000227,
+            58.68191700000125
+          ],
+          "median_ms": 58.676957999992396,
+          "min_ms": 52.57866600000227,
+          "max_ms": 65.7362500000005,
+          "stdev_ms": 5.414061441543245,
+          "median_rss_kb": 60272.0,
+          "max_rss_kb": 60320.0,
+          "stdout": "200000"
+        },
+        "t0": {
+          "status": "ok",
+          "command": [
+            "./target/release/anagama",
+            "run",
+            "benchmarks/workloads/json_parse.ts",
+            "--tier",
+            "t0"
+          ],
+          "samples": 5,
+          "times_ms": [
+            138.03137500001128,
+            134.15916599998923,
+            118.60333299999581,
+            123.7282499999992,
+            126.20191700000305
+          ],
+          "median_ms": 126.20191700000305,
+          "min_ms": 118.60333299999581,
+          "max_ms": 138.03137500001128,
+          "stdev_ms": 7.8777735493394845,
+          "median_rss_kb": 51200.0,
+          "max_rss_kb": 51584.0,
+          "stdout": "200000"
+        },
+        "d0": {
+          "status": "ok",
+          "command": [
+            "./target/release/anagama",
+            "run",
+            "benchmarks/workloads/json_parse.ts",
+            "--tier",
+            "d0"
+          ],
+          "samples": 5,
+          "times_ms": [
+            85.07949999999198,
+            76.01145900000006,
+            76.05291599999475,
+            83.70866700001045,
+            73.84625000000256
+          ],
+          "median_ms": 76.05291599999475,
+          "min_ms": 73.84625000000256,
+          "max_ms": 85.07949999999198,
+          "stdev_ms": 5.081622289910928,
+          "median_rss_kb": 5440.0,
+          "max_rss_kb": 5472.0,
+          "stdout": "200000"
+        }
+      }
+    },
+    "json_roundtrip": {
+      "targets": {
+        "t0": {
+          "status": "error",
+          "error": "anagama: roundtrip: unknown identifier JSON",
+          "observed_stdout": "",
+          "command": [
+            "./target/release/anagama",
+            "run",
+            "benchmarks/workloads/json.ts",
+            "--tier",
+            "t0"
+          ]
+        },
+        "d1": {
+          "status": "error",
+          "error": "anagama run (d1): D1 v0 unsupported bytecode in roundtrip: JsonParse { has_reviver: false }",
+          "observed_stdout": "",
+          "command": [
+            "./target/release/anagama",
+            "run",
+            "benchmarks/workloads/json.ts",
+            "--tier",
+            "d1"
+          ]
+        },
+        "node": {
+          "status": "ok",
+          "command": [
+            "node",
+            "benchmarks/workloads/json.ts"
+          ],
+          "samples": 5,
+          "times_ms": [
+            150.48625000000015,
+            72.96508400000334,
+            69.84558300000288,
+            87.76541699999996,
+            105.64225000000249
+          ],
+          "median_ms": 87.76541699999996,
+          "min_ms": 69.84558300000288,
+          "max_ms": 150.48625000000015,
+          "stdev_ms": 32.92113065996883,
+          "median_rss_kb": 61040.0,
+          "max_rss_kb": 61152.0,
+          "stdout": "3300000"
+        },
+        "d0": {
+          "status": "ok",
+          "command": [
+            "./target/release/anagama",
+            "run",
+            "benchmarks/workloads/json.ts",
+            "--tier",
+            "d0"
+          ],
+          "samples": 5,
+          "times_ms": [
+            907.7882499999959,
+            550.1913330000008,
+            520.2747499999987,
+            653.0743339999958,
+            621.5788340000046
+          ],
+          "median_ms": 621.5788340000046,
+          "min_ms": 520.2747499999987,
+          "max_ms": 907.7882499999959,
+          "stdev_ms": 153.3465974743732,
+          "median_rss_kb": 6032.0,
+          "max_rss_kb": 6064.0,
+          "stdout": "3300000"
+        }
+      }
+    },
+    "regex": {
+      "targets": {
+        "t0": {
+          "status": "error",
+          "error": "anagama: main: regex literals unsupported in sealed tier (D0 only, Batch FT)",
+          "observed_stdout": "",
+          "command": [
+            "./target/release/anagama",
+            "run",
+            "benchmarks/workloads/regex.ts",
+            "--tier",
+            "t0"
+          ]
+        },
+        "node": {
+          "status": "ok",
+          "command": [
+            "node",
+            "benchmarks/workloads/regex.ts"
+          ],
+          "samples": 5,
+          "times_ms": [
+            89.45195900000158,
+            71.51495799999452,
+            64.13091699999995,
+            69.84975000000304,
+            61.23016699999084
+          ],
+          "median_ms": 69.84975000000304,
+          "min_ms": 61.23016699999084,
+          "max_ms": 89.45195900000158,
+          "stdev_ms": 11.004766766807837,
+          "median_rss_kb": 60112.0,
+          "max_rss_kb": 60176.0,
+          "stdout": "700000"
+        },
+        "d0": {
+          "status": "ok",
+          "command": [
+            "./target/release/anagama",
+            "run",
+            "benchmarks/workloads/regex.ts",
+            "--tier",
+            "d0"
+          ],
+          "samples": 5,
+          "times_ms": [
+            1596.132541000003,
+            1733.4263340000007,
+            1644.266290999994,
+            1424.5467500000045,
+            1576.167708
+          ],
+          "median_ms": 1596.132541000003,
+          "min_ms": 1424.5467500000045,
+          "max_ms": 1733.4263340000007,
+          "stdev_ms": 112.91503807178925,
+          "median_rss_kb": 6432.0,
+          "max_rss_kb": 6464.0,
+          "stdout": "700000"
+        },
+        "d1": {
+          "status": "ok",
+          "command": [
+            "./target/release/anagama",
+            "run",
+            "benchmarks/workloads/regex.ts",
+            "--tier",
+            "d1"
+          ],
+          "samples": 5,
+          "times_ms": [
+            1524.4206670000012,
+            1599.9976250000004,
+            1596.7339999999979,
+            1520.8528329999922,
+            1686.586584000011
+          ],
+          "median_ms": 1596.7339999999979,
+          "min_ms": 1520.8528329999922,
+          "max_ms": 1686.586584000011,
+          "stdev_ms": 67.94222565271059,
+          "median_rss_kb": 9280.0,
+          "max_rss_kb": 9312.0,
+          "stdout": "700000"
+        }
+      }
+    },
+    "async_microtasks": {
+      "targets": {
+        "t0": {
+          "status": "error",
+          "error": "anagama: compute: unknown identifier __anagama_tdz__",
+          "observed_stdout": "",
+          "command": [
+            "./target/release/anagama",
+            "run",
+            "benchmarks/workloads/async_microtasks.ts",
+            "--tier",
+            "t0"
+          ]
+        },
+        "d1": {
+          "status": "error",
+          "error": "anagama run (d1): D1 v0 unsupported bytecode in compute: ConstTdz",
+          "observed_stdout": "",
+          "command": [
+            "./target/release/anagama",
+            "run",
+            "benchmarks/workloads/async_microtasks.ts",
+            "--tier",
+            "d1"
+          ]
+        },
+        "node": {
+          "status": "ok",
+          "command": [
+            "node",
+            "benchmarks/workloads/async_microtasks.ts"
+          ],
+          "samples": 5,
+          "times_ms": [
+            52.82308299999272,
+            62.99145799999906,
+            72.3525419999902,
+            60.63916600000141,
+            63.24083399999836
+          ],
+          "median_ms": 62.99145799999906,
+          "min_ms": 52.82308299999272,
+          "max_ms": 72.3525419999902,
+          "stdev_ms": 6.980819237053895,
+          "median_rss_kb": 60304.0,
+          "max_rss_kb": 60592.0,
+          "stdout": "249974993"
+        },
+        "d0": {
+          "status": "ok",
+          "command": [
+            "./target/release/anagama",
+            "run",
+            "benchmarks/workloads/async_microtasks.ts",
+            "--tier",
+            "d0"
+          ],
+          "samples": 5,
+          "times_ms": [
+            273.882250000014,
+            316.5849160000107,
+            269.92495800000427,
+            259.89679199999216,
+            290.413834000006
+          ],
+          "median_ms": 273.882250000014,
+          "min_ms": 259.89679199999216,
+          "max_ms": 316.5849160000107,
+          "stdev_ms": 22.17581201472953,
+          "median_rss_kb": 65344.0,
+          "max_rss_kb": 65360.0,
+          "stdout": "249974993"
+        }
+      }
+    }
+  }
+}
