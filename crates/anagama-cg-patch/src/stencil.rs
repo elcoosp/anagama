@@ -203,6 +203,7 @@ fn inst_words(inst: &Inst, f: &LirFunction) -> Result<usize, String> {
         op::PRINT_NUM | op::PRINT_BOOL | op::PRINT_STR | op::PRINT_OBJ => 5,
         op::PRINT_PHIBOOL => 6,
         op::NOP => 0,
+        op::FREE_ARR => 0,
         op::JSON_PARSE => 8,
         op::JSON_STRINGIFY_OBJ => 8,
         op::LOAD_GLOBAL => 7,
@@ -1568,7 +1569,7 @@ fn emit_inst(
                 }
             }
         }
-        op::NOP => {}
+        op::NOP | op::FREE_ARR => {}
         other => return Err(format!("stencil unsupported op {other}")),
     }
     let _ = (layout, block_start);

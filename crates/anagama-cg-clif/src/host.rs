@@ -102,6 +102,21 @@ pub extern "C" fn anagama_alloc_arr(n: i64) -> i64 {
     Box::leak(v.into_boxed_slice()).as_mut_ptr() as i64
 }
 
+/// Free an array returned by `anagama_alloc_arr`. Only called for
+/// frames the compiler owns and never lets escape (D1 locals arrays),
+/// so the bump-only lifetime of other heap values is unchanged.
+#[unsafe(no_mangle)]
+pub extern "C" fn anagama_free_arr(ptr: i64) {
+    if ptr == 0 {
+        return;
+    }
+    unsafe {
+        let p = ptr as *mut i64;
+        let n = *p as usize;
+        drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(p, n + 1)));
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn anagama_str_concat(a: i64, b: i64) -> i64 {
     let x = String::from_utf8_lossy(&unsafe { str_bytes(a) }).into_owned();

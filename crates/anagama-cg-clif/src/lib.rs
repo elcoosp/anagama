@@ -35,6 +35,7 @@ fn sig(params: &[LTy], ret: LTy) -> Signature {
 const HOSTS: &[(&str, &[LTy], LTy)] = &[
     ("anagama_alloc_obj", &[LTy::I64], LTy::Ptr),
     ("anagama_alloc_arr", &[LTy::I64], LTy::Ptr),
+    ("anagama_free_arr", &[LTy::I64], LTy::Void),
     ("anagama_str_concat", &[LTy::Ptr, LTy::Ptr], LTy::Ptr),
     ("anagama_str_eq", &[LTy::Ptr, LTy::Ptr], LTy::I64),
     ("anagama_str_char_at", &[LTy::Ptr, LTy::I64], LTy::Ptr),
@@ -227,6 +228,7 @@ fn host_ptr(name: &str) -> usize {
     match name {
         "anagama_alloc_obj" => host::anagama_alloc_obj as *const () as usize,
         "anagama_alloc_arr" => host::anagama_alloc_arr as *const () as usize,
+        "anagama_free_arr" => host::anagama_free_arr as *const () as usize,
         "anagama_str_concat" => host::anagama_str_concat as *const () as usize,
         "anagama_str_eq" => host::anagama_str_eq as *const () as usize,
         "anagama_str_char_at" => host::anagama_str_char_at as *const () as usize,
@@ -765,6 +767,9 @@ fn emit_inst<M: ClifModule>(
             let r = host_call!("anagama_alloc_arr", &[n]);
             let v = builder.inst_results(r)[0];
             def!(v, i64t);
+        }
+        op::FREE_ARR => {
+            host_call!("anagama_free_arr", &[va.unwrap()]);
         }
         op::LOAD_ARR => {
             // Batch OD (agent6 S1): bounds-checked load —

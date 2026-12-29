@@ -224,6 +224,7 @@ fn inst_bytes(inst: &Inst, f: &LirFunction, module: &LirModule) -> Result<usize,
         op::ARR_LEN => 7 + 3 + 7,
         op::STR_LEN => 7 + 10 + 3 + 2 + 7,
         op::STORE_SLOT => 7 + 7 + 8,
+        op::FREE_ARR => 0,
         other => {
             return Err(format!(
                 "x86 stencil unsupported op {other} in fn {}",
@@ -1327,7 +1328,7 @@ fn emit_inst(
             b[3..].copy_from_slice(&((inst.aux * 8) as i32).to_le_bytes());
             put!(&b);
         }
-        op::NOP => {}
+        op::NOP | op::FREE_ARR => {}
         other => return Err(format!("x86 stencil unsupported op {other}")),
     }
     Ok(())

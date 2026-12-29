@@ -1655,6 +1655,7 @@ impl<'m> Emitter<'m> {
                 }
                 set_dst!();
             }
+            op::FREE_ARR => {}
             op::GUARD => {
                 if (inst.aux == 1 || inst.aux == 3) && inst.ty() == LTy::Ptr {
                     // Parity with native backends: aux-1/3 Ptr casts
