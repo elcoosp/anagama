@@ -3147,6 +3147,8 @@ console.log(s.split(',', -1).join('|'), s.split(',', undefined).join('|'));
 console.log(s.split(',', 2).join('|'), s.split(',', '2').join('|'), s.split(',', 'x').length);
 console.log('a1b2c'.split(/\d/, Infinity).length, 'a1b2c'.split(/\d/, 1).join('|'));
 console.log('a1b2'.split(/(\d)/, 2).join('|'), 'a1b2'.split(/(\d)/, -1).join('|'));
+console.log('a'.split(undefined, 0).length, 'a'.split(undefined).join('|'), 'a'.split(undefined, 1).length);
+console.log('a'.split(undefined, -1).length);
 "#,
     ),
     (

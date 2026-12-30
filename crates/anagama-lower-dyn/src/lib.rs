@@ -11309,6 +11309,26 @@ fn str_method_value_inner(
             Value::Str(anagama_interp::utf16_slice(s, a, b).to_string())
         }
         "split" => {
+            // JS ToUint32 limit is applied before separator coercion in
+            // StringSplit: limit 0 returns [] even for an undefined
+            // separator (for which the result would otherwise be [S]).
+            let limit: i64 = match args.get(1) {
+                None | Some(Value::Void) => 0xFFFF_FFFF,
+                Some(v) => {
+                    let n = to_number_js(v);
+                    if !n.is_finite() || n == 0.0 {
+                        0
+                    } else {
+                        let m = n.trunc() % 4294967296.0;
+                        (if m < 0.0 { m + 4294967296.0 } else { m }) as i64
+                    }
+                }
+            };
+            if limit == 0 {
+                return Ok(Value::Arr(Rc::new(RefCell::new(
+                    anagama_interp::ArrVal::new(Vec::new()),
+                ))));
+            }
             // Batch FX: string-separator split (regex separator
             // is an explicit Err via the regex_of check below in
             // replace/search style: here regex sep Errs).
@@ -11337,19 +11357,6 @@ fn str_method_value_inner(
                 }
             };
             // Batch PO2: honor the limit via the canonical helper.
-            // JS ToUint32: undefined -> 2^32-1, NaN/Infinity/0 -> 0.
-            let limit: i64 = match args.get(1) {
-                None | Some(Value::Void) => 0xFFFF_FFFF,
-                Some(v) => {
-                    let n = to_number_js(v);
-                    if !n.is_finite() || n == 0.0 {
-                        0
-                    } else {
-                        let m = n.trunc() % 4294967296.0;
-                        (if m < 0.0 { m + 4294967296.0 } else { m }) as i64
-                    }
-                }
-            };
             let parts: Vec<Value> = anagama_interp::str_split(s, &sep, limit)
                 .into_iter()
                 .map(Value::Str)
