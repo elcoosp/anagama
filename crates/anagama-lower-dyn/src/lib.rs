@@ -16849,6 +16849,16 @@ impl<'m> DynVm<'m> {
         let _ = self.dyn_field_set(desc, "configurable", Value::Bool(attrs.configurable));
     }
 
+    /// ToPropertyDescriptor field read: HasProperty then Get, honoring
+    /// inherited properties and accessor getters (spec 10.1.6.1).
+    fn descriptor_field(&mut self, desc: &Value, name: &str) -> Result<Option<Value>, DynFlow> {
+        let key = Value::Str(name.to_string());
+        if !self.in_op(&key, desc)? {
+            return Ok(None);
+        }
+        Ok(Some(self.reflect_get_value(desc, &key, None)?))
+    }
+
     /// [[DefineOwnProperty]] subset (D0 sweep-v3): data and accessor
     /// descriptors on plain objects, function props and array
     /// elements/named props, honoring writable/enumerable/
@@ -16877,24 +16887,32 @@ impl<'m> DynVm<'m> {
             }
             return Ok(false);
         }
-        let names = match desc {
-            Value::Obj { shape, .. } => self.shape_names(shape.get()),
-            _ => Vec::new(),
-        };
-        let has = |n: &str| names.iter().any(|x| x == n);
-        let has_get = has("get");
-        let has_set = has("set");
+        if !Self::is_object_value(desc) {
+            return Err(
+                self.throw_class_str("TypeError: Property description must be an object")
+            );
+        }
+        // ToPropertyDescriptor reads fields in spec order via HasProperty
+        // then Get, so inherited fields and getters are honored.
+        let en_field = self.descriptor_field(desc, "enumerable")?;
+        let cfg_field = self.descriptor_field(desc, "configurable")?;
+        let val_field = self.descriptor_field(desc, "value")?;
+        let wr_field = self.descriptor_field(desc, "writable")?;
+        let get_field = self.descriptor_field(desc, "get")?;
+        let set_field = self.descriptor_field(desc, "set")?;
+        let has_get = get_field.is_some();
+        let has_set = set_field.is_some();
         let is_accessor = has_get || has_set;
-        let has_value = has("value");
-        let has_writable = has("writable");
-        let has_enumerable = has("enumerable");
-        let has_configurable = has("configurable");
+        let has_value = val_field.is_some();
+        let has_writable = wr_field.is_some();
+        let has_enumerable = en_field.is_some();
+        let has_configurable = cfg_field.is_some();
         if is_accessor && (has_value || has_writable) {
             return Err(self.throw_class_str(
                 "TypeError: Invalid property descriptor. Cannot both specify accessors and a value or writable attribute",
             ));
         }
-        let flag = |vm: &mut Self, n: &str| truthy(&vm.field_get_value(desc, n));
+        let flag = |f: &Option<Value>| f.as_ref().is_some_and(truthy);
 
         let old = self.own_prop_value(target, k);
         let exists = old.is_some();
@@ -16921,26 +16939,26 @@ impl<'m> DynVm<'m> {
             return reject(self);
         }
         if exists && !cur.configurable {
-            if (has_configurable && flag(self, "configurable"))
-                || (has_enumerable && flag(self, "enumerable") != cur.enumerable)
+            if (has_configurable && flag(&cfg_field))
+                || (has_enumerable && flag(&en_field) != cur.enumerable)
                 || (is_accessor != old_is_accessor)
             {
                 return reject(self);
             }
             if is_accessor && old_is_accessor {
                 let (og, os) = accessor_parts(&old).unwrap_or((Value::Void, Value::Void));
-                if has_get && !dyn_eq(&self.field_get_value(desc, "get"), &og) {
+                if has_get && !dyn_eq(get_field.as_ref().unwrap(), &og) {
                     return reject(self);
                 }
-                if has_set && !dyn_eq(&self.field_get_value(desc, "set"), &os) {
+                if has_set && !dyn_eq(set_field.as_ref().unwrap(), &os) {
                     return reject(self);
                 }
             }
             if !is_accessor && !old_is_accessor && !cur.writable {
-                if has_writable && flag(self, "writable") {
+                if has_writable && flag(&wr_field) {
                     return reject(self);
                 }
-                if has_value && !dyn_eq(&self.field_get_value(desc, "value"), &old) {
+                if has_value && !dyn_eq(val_field.as_ref().unwrap(), &old) {
                     return reject(self);
                 }
             }
@@ -16953,15 +16971,15 @@ impl<'m> DynVm<'m> {
         } else if exists && old_is_accessor {
             // Accessor -> data conversion: [[Writable]] defaults to
             // false when the descriptor omits it (spec 10.1.6.2).
-            attrs.writable = has_writable && flag(self, "writable");
+            attrs.writable = has_writable && flag(&wr_field);
         } else if has_writable {
-            attrs.writable = flag(self, "writable");
+            attrs.writable = flag(&wr_field);
         }
         if has_enumerable {
-            attrs.enumerable = flag(self, "enumerable");
+            attrs.enumerable = flag(&en_field);
         }
         if has_configurable {
-            attrs.configurable = flag(self, "configurable");
+            attrs.configurable = flag(&cfg_field);
         }
         let new_val = if is_accessor {
             let (og, os) = if old_is_accessor {
@@ -16970,12 +16988,12 @@ impl<'m> DynVm<'m> {
                 (Value::Void, Value::Void)
             };
             let g = if has_get {
-                self.field_get_value(desc, "get")
+                get_field.unwrap()
             } else {
                 og
             };
             let s = if has_set {
-                self.field_get_value(desc, "set")
+                set_field.unwrap()
             } else {
                 os
             };
@@ -16983,7 +17001,7 @@ impl<'m> DynVm<'m> {
             av.set_prop("__anagama_accessor", Value::Bool(true));
             Some(Value::Arr(Rc::new(RefCell::new(av))))
         } else if has_value {
-            Some(self.field_get_value(desc, "value"))
+            Some(val_field.unwrap())
         } else if !exists {
             Some(Value::Void)
         } else {

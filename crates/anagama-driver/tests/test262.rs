@@ -8042,6 +8042,30 @@ console.log((9007199254740994).toString(3));
 try { (1).toExponential(101); } catch (e) { console.log(e.name); }
 "##,
     ),
+    (
+        "d0-defineproperty-descriptor-object",
+        r##"const o = {};
+for (const bad of [undefined, null, 5, 'x', true]) {
+  try { Object.defineProperty(o, 'a', bad); console.log('obj ok'); } catch (e) { console.log('obj', e.name); }
+  try { console.log('ref', Reflect.defineProperty(o, 'a', bad)); } catch (e) { console.log('ref', e.name); }
+  try { Object.defineProperties(o, { a: bad }); console.log('many ok'); } catch (e) { console.log('many', e.name); }
+}
+console.log('keys', Object.keys(o).length, 'a' in o);
+const inherited = Object.create({ value: 5, enumerable: true });
+Object.defineProperty(o, 'b', inherited);
+console.log(o.b, Object.keys(o).join(','), Object.getOwnPropertyDescriptor(o, 'b').enumerable);
+let log = [];
+const gd = { get value() { log.push('v'); return 7; }, enumerable: true };
+const o2 = {};
+Object.defineProperty(o2, 'c', gd);
+console.log(o2.c, log.join(','));
+const arrDesc = [];
+arrDesc.value = 9;
+arrDesc.enumerable = true;
+Object.defineProperty(o2, 'd', arrDesc);
+console.log(o2.d, Object.keys(o2).join(','));
+"##,
+    ),
 ];
 
 const D0_BUILTIN_CASES: &[(&str, &str)] = &[
