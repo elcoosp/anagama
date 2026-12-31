@@ -10028,7 +10028,7 @@ fn lower_fn_full(
     let mut leaders: Vec<usize> = vec![0];
     for (i, inst) in f.code.iter().enumerate() {
         match inst {
-            ByteInst::Jump(t) | ByteInst::JumpIfFalse(t) => {
+            ByteInst::Jump(t) | ByteInst::JumpIfFalse(t) | ByteInst::JumpIfNullish(t) => {
                 leaders.push(*t as usize);
                 if i + 1 < f.code.len() {
                     leaders.push(i + 1);
@@ -10417,7 +10417,14 @@ fn lower_fn_full(
         });
         let _ = bi;
     }
+    let mut dead_blocks: HashSet<usize> = HashSet::new();
     for (leader_pc, bi, end_pc) in &ranges {
+        if dead_blocks.contains(&(bi + 1)) {
+            lo.cur_block = bi + 1;
+            let dummy = lo.ret_dummy();
+            lo.blocks[bi + 1].term = LTerm::Return(Some(dummy));
+            continue;
+        }
         lo.cur_block = bi + 1;
         lo.resume = if bi + 1 < ranges.len() {
             Some(bi + 2)
@@ -13436,25 +13443,57 @@ fn lower_fn_full(
                     ));
                 }
                 ByteInst::JumpIfNullish(t) => {
-                    let (_c, kc) = lo.pop_k()?;
-                    match kc {
-                        Kind::Void | Kind::Null => {
-                            let target =
-                                *block_of.get(&(*t as usize)).ok_or("D1 bad jump target")? + 1;
-                            lo.snapshot(target)?;
-                            lo.blocks[lo.cur_block].term = LTerm::Branch {
-                                block: target,
-                                args: vec![],
-                            };
-                            terminated = true;
-                        }
-                        Kind::VoidNum => {
-                            // nullish iff the tag says undefined.
-                            let (flag, _elem) = lo.voidnum_parts(_c)?;
-                            let zero = lo.const_i(0);
-                            let cond = lo.fresh(op::CMP_I, LTy::I64, flag, zero, 0, 0, 0);
-                            let target =
-                                *block_of.get(&(*t as usize)).ok_or("D1 bad jump target")? + 1;
+                    let (c, kc) = lo.pop_k()?;
+                    if matches!(kc, Kind::Void | Kind::Null) {
+                        let target =
+                            *block_of.get(&(*t as usize)).ok_or("D1 bad jump target")? + 1;
+                        lo.snapshot(target)?;
+                        lo.blocks[lo.cur_block].term = LTerm::Branch {
+                            block: target,
+                            args: vec![],
+                        };
+                        terminated = true;
+                    } else {
+                        // Pair-backed families encode nullishness in their
+                        // tag: 0 is undefined (ArrIdx/PhiBool/Union), null
+                        // (ObjNull/NullNum/StrNull); Union also uses 1 for
+                        // null. NumStr/StrBool/RegexStr and the concrete
+                        // non-null kinds never short-circuit.
+                        let cond = match kc {
+                            Kind::VoidNum => {
+                                let (flag, _elem) = lo.voidnum_parts(c)?;
+                                let zero = lo.const_i(0);
+                                Some(lo.fresh(op::CMP_I, LTy::I64, flag, zero, 0, 0, 0))
+                            }
+                            Kind::ObjNull { .. } | Kind::ArrIdx | Kind::PhiBool => {
+                                let (flag_slot, _es, _ek) = *lo
+                                    .idx_results
+                                    .get(&c)
+                                    .ok_or("D1 internal: ObjNull without slots")?;
+                                let flag = lo.load_local_typed(flag_slot, LTy::I64);
+                                let zero = lo.const_i(0);
+                                Some(lo.fresh(op::CMP_I, LTy::I64, flag, zero, 0, 0, 0))
+                            }
+                            Kind::NullNum => {
+                                let (flag, _elem) = lo.nullnum_parts(c)?;
+                                let zero = lo.const_i(0);
+                                Some(lo.fresh(op::CMP_I, LTy::I64, flag, zero, 0, 0, 0))
+                            }
+                            Kind::StrNull => {
+                                let (flag, _ptr) = lo.strnull_parts(c)?;
+                                let zero = lo.const_i(0);
+                                Some(lo.fresh(op::CMP_I, LTy::I64, flag, zero, 0, 0, 0))
+                            }
+                            Kind::Union { .. } => {
+                                let (flag, _bits) = lo.union_parts(c)?;
+                                let one = lo.const_i(1);
+                                Some(lo.fresh(op::CMP_I, LTy::I64, flag, one, 0, 0, 3))
+                            }
+                            _ => None,
+                        };
+                        let target =
+                            *block_of.get(&(*t as usize)).ok_or("D1 bad jump target")? + 1;
+                        if let Some(cond) = cond {
                             let else_b = lo.resume.unwrap_or(lo.cur_block + 1);
                             lo.snapshot(target)?;
                             lo.snapshot(else_b)?;
@@ -13466,14 +13505,18 @@ fn lower_fn_full(
                                 else_args: vec![],
                             };
                             terminated = true;
+                        } else {
+                            // Non-nullish kind: the shortcut stub is
+                            // unreachable, so skip it and fall through.
+                            dead_blocks.insert(target);
+                            let else_b = lo.resume.unwrap_or(lo.cur_block + 1);
+                            lo.snapshot(else_b)?;
+                            lo.blocks[lo.cur_block].term = LTerm::Branch {
+                                block: else_b,
+                                args: vec![],
+                            };
+                            terminated = true;
                         }
-                        Kind::ArrIdx | Kind::PhiBool | Kind::ObjNull { .. } | Kind::NumStr => {
-                            return Err(format!(
-                                "D1 v0: nullish test of kind {kc:?} unsupported in {}",
-                                f.name
-                            ));
-                        }
-                        _ => {}
                     }
                 }
                 ByteInst::JumpIfFalse(t) => {
@@ -29564,6 +29607,36 @@ console.log(JSON.stringify(jn(true,0))); console.log(JSON.stringify(jn(true,5)))
 inner(0,1); inner(0,5);
 "#,
             "\"b\"\nundefined\n",
+        );
+    }
+
+    #[test]
+    fn d1_residual_wave11_optional_chain_and_nullish_unions() {
+        // Optional chaining and ?? over pair-backed union families:
+        // Obj|Null, Str|Null, Null|Num, Void|Num and ArrIdx checked-get
+        // all short-circuit by their tag; non-nullish NumStr and plain
+        // objects fall through. Node-verified.
+        d1_string_backends(
+            r#"function mk(c) { const o = c ? {a: 7} : null; return o?.a; }
+console.log(mk(1)); console.log(mk(0)); console.log(mk(0) === undefined);
+function f(i) { const a=[{x:1},{x:2}]; return a[i]?.x; }
+console.log(f(0)); console.log(f(5));
+"#,
+            "7\nundefined\ntrue\n1\nundefined\n",
+        );
+        d1_string_backends(
+            r#"function nu(c) { const o = c ? {a: 7} : null; const r = o ?? {a: 9}; return r.a; }
+console.log(nu(1)); console.log(nu(0));
+function v(i) { const a = [1, 2]; const x = a[i]; return x ?? 99; }
+console.log(v(0)); console.log(v(5));
+function sn(c) { const s = c ? "hi" : null; return s ?? "none"; }
+console.log(sn(1)); console.log(sn(0));
+function nn(c) { const n = c ? null : 3; return n ?? 9; }
+console.log(nn(1)); console.log(nn(0));
+function ns(c) { const v = c ? 3 : "s"; return v ?? "fb"; }
+console.log(ns(1)); console.log(ns(0));
+"#,
+            "7\n9\n1\n99\nhi\nnone\n9\n3\n3\ns\n",
         );
     }
 }
