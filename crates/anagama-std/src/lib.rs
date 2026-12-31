@@ -130,7 +130,7 @@ impl IntrinsicKind {
 /// Batch PAH3: JS-exact pow (NaN exponent -> NaN, unlike IEEE
 /// which returns 1 for pow(1, NaN) and pow(1, ±inf)).
 pub fn js_pow(a: f64, b: f64) -> f64 {
-    if b.is_nan() || (a == 1.0 && b.is_infinite()) {
+    if b.is_nan() || (a.abs() == 1.0 && b.is_infinite()) {
         f64::NAN
     } else {
         a.powf(b)
@@ -180,8 +180,15 @@ pub fn eval(kind: IntrinsicKind, args: &[f64]) -> f64 {
         // but JS Math.pow returns NaN when the exponent is NaN.
         IntrinsicKind::Pow => js_pow(args[0], args[1]),
         IntrinsicKind::Round => {
-            let r = (args[0] + 0.5).floor();
-            if r == 0.0 && args[0] < 0.0 { -0.0 } else { r }
+            let x = args[0];
+            if x >= 0.0 {
+                let f = x.floor();
+                if x - f >= 0.5 { f + 1.0 } else { f }
+            } else {
+                let c = x.ceil();
+                let r = if c - x > 0.5 { c - 1.0 } else { c };
+                if r == 0.0 { -0.0 } else { r }
+            }
         }
         IntrinsicKind::Trunc => args[0].trunc(),
         IntrinsicKind::Sign => {
@@ -933,9 +940,16 @@ mod tests {
             -2.0
         );
         assert_eq!(eval(IntrinsicKind::Pow, &[2.0, 10.0]), 1024.0);
+        assert!(eval(IntrinsicKind::Pow, &[-1.0, f64::INFINITY]).is_nan());
+        assert!(eval(IntrinsicKind::Pow, &[1.0, f64::NEG_INFINITY]).is_nan());
         assert_eq!(eval(IntrinsicKind::Round, &[2.5]), 3.0);
         assert_eq!(eval(IntrinsicKind::Round, &[-2.5]), -2.0);
         assert_eq!(eval(IntrinsicKind::Round, &[-0.5]), -0.0);
+        assert_eq!(eval(IntrinsicKind::Round, &[0.49999999999999994]), 0.0);
+        assert_eq!(
+            eval(IntrinsicKind::Round, &[-0.49999999999999994]).to_bits(),
+            (-0.0f64).to_bits()
+        );
         assert_eq!(eval(IntrinsicKind::Trunc, &[-2.7]), -2.0);
         assert!(eval(IntrinsicKind::Sign, &[f64::NAN]).is_nan());
         assert_eq!(eval(IntrinsicKind::Sign, &[-0.0]), -0.0);

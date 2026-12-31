@@ -2268,10 +2268,14 @@ impl<'a> FnLower<'a> {
                         };
                     }
                     if matches!(oty, Ty::Any) {
-                        return Err(
-                            "field access .length on any-typed value unsupported (object vs array pointer indistinguishable)"
-                                .into(),
-                        );
+                        let ov = self.lower_expr(env, obj, None)?;
+                        return Ok(self.emit(
+                            Op::FieldGetDyn {
+                                obj: ov,
+                                name: field.clone(),
+                            },
+                            true,
+                        ));
                     }
                     let ov = self.lower_expr(env, obj, None)?;
                     return Ok(self.emit(Op::ArrayLen(ov), true));

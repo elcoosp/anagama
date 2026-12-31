@@ -8020,6 +8020,28 @@ console.log(new Uint8Array(3).fill(7, 1).join(','), new Int32Array([3, 1, 2]).so
 console.log(new Uint8Array([1, 2, 3]).reverse().join(','), new Uint8Array([1,2]).toString());
 "##,
     ),
+    (
+        "d0-math-pow-round-edges",
+        r##"console.log(Math.pow(-1, Infinity), Math.pow(-1, -Infinity), Math.pow(1, Infinity), Math.pow(1, -Infinity));
+console.log(Math.pow(-1, 3), Math.pow(-2, 2), Math.pow(0, 0), Math.pow(2, -1));
+console.log(Math.round(0.49999999999999994), Math.round(-0.49999999999999994), Object.is(Math.round(-0.5), -0));
+console.log(Math.round(-2.5), Math.round(2.5), Math.round(4503599627370495.5));
+"##,
+    ),
+    (
+        "d0-number-toexponential-radix",
+        r##"console.log((123.456).toExponential(2));
+console.log((123.456).toExponential());
+console.log((0).toExponential(2), (-0).toExponential(), (0.000123).toExponential(1));
+console.log((-123.456).toExponential(1), (1e21).toExponential(2), (1.5).toExponential(0));
+console.log(typeof (1).toExponential, (1).toExponential.name);
+console.log((1e21).toString(16), (2 ** 53).toString(36), (255).toString(2), (0.5).toString(2));
+console.log((2.5).toExponential(0), (0.125).toExponential(1), (-2.5).toExponential(0));
+console.log((Infinity).toExponential(101), (-Infinity).toExponential(-1), NaN.toExponential(101));
+console.log((9007199254740994).toString(3));
+try { (1).toExponential(101); } catch (e) { console.log(e.name); }
+"##,
+    ),
 ];
 
 const D0_BUILTIN_CASES: &[(&str, &str)] = &[

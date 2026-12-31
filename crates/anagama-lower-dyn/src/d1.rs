@@ -7482,6 +7482,9 @@ fn union_merge_kind(a: Kind, b: Kind) -> Option<Kind> {
 }
 
 fn phibool_marker_kind(a: Kind, b: Kind) -> Option<Kind> {
+    if a == b {
+        return None;
+    }
     let fam = |k: Kind| {
         matches!(
             k,
@@ -7908,8 +7911,8 @@ fn infer_param_assign(
                     {
                         match want {
                             None => want = Some(k),
-                            Some(prev) => match union_merge_kind(prev, k)
-                                .or_else(|| phibool_marker_kind(prev, k))
+                            Some(prev) => match phibool_marker_kind(prev, k)
+                                .or_else(|| union_merge_kind(prev, k))
                             {
                                 Some(w) => want = Some(w),
                                 None => {
@@ -8077,7 +8080,7 @@ fn unanimous_lenient_ret(f: &DynFn, ret_kinds: &[(usize, Kind)]) -> Option<Kind>
             let mut merged = live[0];
             let mut ok = true;
             for k in &live[1..] {
-                match union_merge_kind(merged, *k).or_else(|| phibool_marker_kind(merged, *k)) {
+                match phibool_marker_kind(merged, *k).or_else(|| union_merge_kind(merged, *k)) {
                     Some(w) => merged = w,
                     None => {
                         ok = false;
@@ -16502,6 +16505,24 @@ fn lower_fn_full(
                         lo.push_k(d, Kind::NumStr);
                         continue;
                     }
+                    if kobj == Kind::VoidNum {
+                        let (flag, elem) = lo.voidnum_parts(obj)?;
+                        let bits = lo.bitcast(elem, LTy::I64)?;
+                        let s = emit_json_numstr_value(&mut lo, flag, bits, false)?;
+                        lo.push_k(s, Kind::Str);
+                        continue;
+                    }
+                    if kobj == Kind::PhiBool {
+                        let (fs, es, _) = *lo
+                            .idx_results
+                            .get(&obj)
+                            .ok_or("D1 internal: PhiBool without slots")?;
+                        let flag = lo.load_local_typed(fs, LTy::I64);
+                        let elem = lo.load_local_typed(es, LTy::F64);
+                        let s = emit_json_phibool_value(&mut lo, flag, elem, false)?;
+                        lo.push_k(s, Kind::Str);
+                        continue;
+                    }
                     if kobj == Kind::Void {
                         let v = lo.const_f(0.0);
                         lo.push_k(v, Kind::Void);
@@ -20413,6 +20434,76 @@ fn emit_json_num_str(lo: &mut FnLower, f: u32) -> Result<u32, String> {
     let s = lo.fresh(op::NUM_TO_STR, LTy::Ptr, f, 0, 0, 0, 0);
     lo.store_local(tmp, s);
     lo.blocks[ok_b].term = LTerm::Branch {
+        block: join_b,
+        args: vec![],
+    };
+    lo.cur_block = join_b;
+    Ok(lo.load_local_typed(tmp, LTy::Ptr))
+}
+
+/// JSON value text for a PhiBool-family pair (flag 0=undefined,
+/// 1=number, 2=bool). `undef_null` selects `null` for array elements
+/// versus the undefined sentinel for a top-level scalar.
+fn emit_json_phibool_value(
+    lo: &mut FnLower,
+    flag: u32,
+    elem: u32,
+    undef_null: bool,
+) -> Result<u32, String> {
+    let tmp = lo.alloc_tmp_n(1)?;
+    let zero = lo.const_i(0);
+    let is_undef = lo.fresh(op::CMP_I, LTy::I64, flag, zero, 0, 0, 0);
+    let (und_b, test_b, join_b) = lo.new_blocks3();
+    let cur = lo.cur_block;
+    lo.blocks[cur].term = LTerm::CondBranch {
+        cond: is_undef,
+        then_block: und_b,
+        then_args: vec![],
+        else_block: test_b,
+        else_args: vec![],
+    };
+    lo.cur_block = und_b;
+    let und = if undef_null {
+        lo.const_str("null")
+    } else {
+        lo.const_i(-1)
+    };
+    lo.store_local(tmp, und);
+    lo.blocks[und_b].term = LTerm::Branch {
+        block: join_b,
+        args: vec![],
+    };
+    lo.cur_block = test_b;
+    let two = lo.const_i(2);
+    let is_bool = lo.fresh(op::CMP_I, LTy::I64, flag, two, 0, 0, 0);
+    let (bool_b, num_b, j2_b) = lo.new_blocks3();
+    lo.blocks[test_b].term = LTerm::CondBranch {
+        cond: is_bool,
+        then_block: bool_b,
+        then_args: vec![],
+        else_block: num_b,
+        else_args: vec![],
+    };
+    lo.cur_block = bool_b;
+    let zero_f = lo.const_f(0.0);
+    let nonzero = lo.fresh(op::CMP_F, LTy::I64, elem, zero_f, 0, 0, 1);
+    let not_nan = lo.fresh(op::CMP_F, LTy::I64, elem, elem, 0, 0, 0);
+    let truth = lo.fresh(op::AND_I, LTy::I64, nonzero, not_nan, 0, 0, 0);
+    let bs = lo.fresh(op::BOOL_TO_STR, LTy::Ptr, truth, 0, 0, 0, 0);
+    lo.store_local(tmp, bs);
+    lo.blocks[bool_b].term = LTerm::Branch {
+        block: j2_b,
+        args: vec![],
+    };
+    lo.cur_block = num_b;
+    let ns = emit_json_num_str(lo, elem)?;
+    lo.store_local(tmp, ns);
+    let tail = lo.cur_block;
+    lo.blocks[tail].term = LTerm::Branch {
+        block: j2_b,
+        args: vec![],
+    };
+    lo.blocks[j2_b].term = LTerm::Branch {
         block: join_b,
         args: vec![],
     };
@@ -29414,6 +29505,65 @@ e1(); e2(); e3(); e4(); e5(); e6(); e7();
         d1_string_backends(
             repl,
             "TypeError\nString.prototype.replaceAll called with a non-global RegExp argument\nTypeError\nTypeError\nTypeError\na[1]b[2]\na[1]b2\na[1]b[2]\n",
+        );
+    }
+    #[test]
+    fn d1_residual_wave10_phibool_return_paths() {
+        // Mixed PhiBool return sites keep the pair transfer protocol
+        // across early returns, bool/number/undefined arms, locals,
+        // captured calls and plain calls. Node-verified.
+        let src = r#"function f(c,i){ const a=[true,false]; if(c) return a[i]; return false; }
+console.log(f(true,0)); console.log(f(true,5)); console.log(f(false,0));
+function g(c,i){ const a=[true,false]; if(!c) return false; return a[i]; }
+console.log(g(true,0)); console.log(g(true,5)); console.log(g(false,0));
+function h(c,i){ const a=[1,2]; if(c) return a[i]; return false; }
+console.log(h(true,0)); console.log(h(true,5)); console.log(h(false,0));
+function v(c,i){ const a=[true,false]; if(c) return a[i]; return undefined; }
+console.log(v(true,0)); console.log(v(true,5)); console.log(v(false,0));
+function p(c,i){ const a=[true,false]; const q = c && a[i]; return q; }
+console.log(p(true,0)); console.log(p(true,5)); console.log(p(false,0));
+function k(c,i){ const a=[true,false]; if(c) return a[i]; return 5; }
+console.log(k(true,0)); console.log(k(true,5)); console.log(k(false,0));
+function id(v){ return v; }
+function q(c,i){ const a=[true,false]; return id(c && a[i]); }
+console.log(q(true,0)); console.log(q(true,5)); console.log(q(false,0));
+function cl(c,i){ const a=[true,false]; const g=()=>c && a[i]; return g(); }
+console.log(cl(true,0)); console.log(cl(true,5)); console.log(cl(false,0));
+"#;
+        d1_string_backends(
+            src,
+            "true\nundefined\nfalse\ntrue\nundefined\nfalse\n1\nundefined\nfalse\ntrue\nundefined\nundefined\ntrue\nundefined\nfalse\ntrue\nundefined\n5\ntrue\nundefined\nfalse\ntrue\nundefined\nfalse\n",
+        );
+    }
+
+    #[test]
+    fn d1_residual_wave10_checked_get_json_returns() {
+        // Non-NumStr checked-get JSON survives the return boundary:
+        // Bool checked-gets return as PhiBool and Num checked-gets as
+        // VoidNum, both serializing undefined arms like Node.
+        d1_string_backends(
+            r#"function rb(i){ const a=[true,false]; return a[i]; }
+console.log(JSON.stringify(rb(0))); console.log(JSON.stringify(rb(1))); console.log(JSON.stringify(rb(5)));
+function rn(i){ const a=[1,2]; return a[i]; }
+console.log(JSON.stringify(rn(0))); console.log(JSON.stringify(rn(5)));
+function rs(i){ const a=["x","y"]; return a[i]; }
+console.log(JSON.stringify(rs(0))); console.log(JSON.stringify(rs(5)));
+"#,
+            "true\nfalse\nundefined\n1\nundefined\n\"x\"\nundefined\n",
+        );
+        d1_string_backends(
+            r#"function jb(c,i){ const a=[true,false]; return c && a[i]; }
+console.log(JSON.stringify(jb(true,0))); console.log(JSON.stringify(jb(true,5))); console.log(JSON.stringify(jb(false,0)));
+function jn(c,i){ const a=[1,2]; return c && a[i]; }
+console.log(JSON.stringify(jn(true,0))); console.log(JSON.stringify(jn(true,5))); console.log(JSON.stringify(jn(false,0)));
+"#,
+            "true\nundefined\nfalse\n1\nundefined\nfalse\n",
+        );
+        d1_string_backends(
+            r#"function inner(i,j){ const rows=[["a","b"],["c"]]; console.log(JSON.stringify(rows[i][j])); }
+inner(0,1); inner(0,5);
+"#,
+            "\"b\"\nundefined\n",
         );
     }
 }

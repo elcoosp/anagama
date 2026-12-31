@@ -8539,6 +8539,81 @@ fn crypto_random_bytes(n: usize) -> Vec<u8> {
     out
 }
 
+/// Number.prototype.toExponential(digits) with JS exponent formatting.
+fn num_to_exponential(n: f64, digits: Option<usize>) -> String {
+    if n.is_nan() {
+        return "NaN".to_string();
+    }
+    if n.is_infinite() {
+        return if n > 0.0 {
+            "Infinity".to_string()
+        } else {
+            "-Infinity".to_string()
+        };
+    }
+    if let Some(d) = digits {
+        let raw = format!("{:.*e}", 1100, n.abs());
+        let (mantissa, exp) = raw.split_once('e').unwrap_or((&raw, "0"));
+        let mut exp_final: i32 = exp.parse().unwrap_or(0);
+        let mut sig: Vec<u8> = mantissa.bytes().filter(|b| *b != b'.').collect();
+        let keep = d + 1;
+        let round_up = sig.get(keep).is_some_and(|b| *b >= b'5');
+        sig.truncate(keep);
+        if round_up {
+            let mut carry = true;
+            for b in sig.iter_mut().rev() {
+                if !carry {
+                    break;
+                }
+                if *b == b'9' {
+                    *b = b'0';
+                } else {
+                    *b += 1;
+                    carry = false;
+                }
+            }
+            if carry {
+                sig.insert(0, b'1');
+                sig.truncate(keep);
+                exp_final += 1;
+            }
+        }
+        let mut out = String::new();
+        if n.is_sign_negative() && n != 0.0 {
+            out.push('-');
+        }
+        out.push(sig[0] as char);
+        if keep > 1 {
+            out.push('.');
+            for b in &sig[1..] {
+                out.push(*b as char);
+            }
+        }
+        out.push('e');
+        if exp_final >= 0 {
+            out.push('+');
+        }
+        out.push_str(&exp_final.to_string());
+        return out;
+    }
+    let raw = if n == 0.0 {
+        "0e0".to_string()
+    } else {
+        format!("{:e}", n)
+    };
+    match raw.split_once('e') {
+        Some((mantissa, exp)) => {
+            let exp = exp.strip_prefix('+').unwrap_or(exp);
+            if exp.starts_with('-') {
+                format!("{mantissa}e{exp}")
+            } else {
+                format!("{mantissa}e+{exp}")
+            }
+        }
+        None => raw,
+    }
+}
+
 /// Number.prototype.toString(radix) subset (Batch GJ).
 fn num_to_string_radix(n: f64, radix: u32) -> String {
     if n.is_nan() {
@@ -8563,15 +8638,16 @@ fn num_to_string_radix(n: f64, radix: u32) -> String {
     let digits = b"0123456789abcdefghijklmnopqrstuvwxyz";
     let neg = n < 0.0;
     let v = n.abs();
-    let mut ip = v.trunc() as u64;
-    let mut frac = v - ip as f64;
+    let mut ip = v.trunc();
+    let mut frac = v - ip;
     let mut int_digits: Vec<u8> = Vec::new();
-    if ip == 0 {
+    if ip == 0.0 {
         int_digits.push(b'0');
     }
-    while ip > 0 {
-        int_digits.push(digits[(ip % radix as u64) as usize]);
-        ip /= radix as u64;
+    while ip > 0.0 {
+        let rem = ip % radix as f64;
+        int_digits.push(digits[rem as usize]);
+        ip = (ip - rem) / radix as f64;
     }
     int_digits.reverse();
     let mut out = String::new();
@@ -12011,7 +12087,15 @@ fn binop(op: BinOpKind, x: Value, y: Value) -> Result<Value, String> {
         B::Pow => match (&x, &y) {
             (Value::BigInt(a), Value::BigInt(b)) => Value::BigInt(Rc::new(bigint_pow(a, b)?)),
             _ if is_bigint(&x) || is_bigint(&y) => return Err(bigint_mix_error()),
-            _ => Value::Num(to_number_js(&x).powf(to_number_js(&y))),
+            _ => {
+                let a = to_number_js(&x);
+                let b = to_number_js(&y);
+                Value::Num(if b.is_nan() || (a.abs() == 1.0 && b.is_infinite()) {
+                    f64::NAN
+                } else {
+                    a.powf(b)
+                })
+            }
         },
         B::Instanceof => return Err("instanceof is handled by the VM (proto links)".into()),
         B::In => return Err("in is handled by the VM (shape lookup)".into()),
@@ -26517,6 +26601,29 @@ impl<'m> DynVm<'m> {
                     }
                 }
             }
+            0xFFFF_FD00 => {
+                let recv = argv.first().cloned().unwrap_or(Value::Void);
+                let Value::Num(n) = recv else {
+                    return Err(self.throw_class_str("TypeError: toExponential on non-number"));
+                };
+                if !n.is_finite() {
+                    return Ok(Value::Str(num_to_exponential(n, None)));
+                }
+                let digits = match argv.get(1) {
+                    None | Some(Value::Void) => None,
+                    Some(v) => {
+                        let f = to_number_js(v);
+                        let f = if f.is_nan() { 0.0 } else { f.trunc() };
+                        if !(0.0..=100.0).contains(&f) {
+                            return Err(self.throw_class_str(
+                                "RangeError: toExponential digits out of range (subset 0..=100)",
+                            ));
+                        }
+                        Some(f as usize)
+                    }
+                };
+                return Ok(Value::Str(num_to_exponential(n, digits)));
+            }
             0xFFFF_FFC7 => {
                 let recv = argv.first().cloned().unwrap_or(Value::Void);
                 let Value::Num(n) = recv else {
@@ -37670,6 +37777,7 @@ impl<'m> DynVm<'m> {
             0xFFFF_FE0C => "toString",
             0xFFFF_FE10 => "WeakRef",
             0xFFFF_FE12 => "FinalizationRegistry",
+            0xFFFF_FD00 => "toExponential",
             0xFFFF_FE21 => "toPrecision",
             0xFFFF_FE22 => "log10",
             0xFFFF_FE23 => "log2",
@@ -38309,7 +38417,7 @@ impl<'m> DynVm<'m> {
                 _ => 0,
             },
             0xFFFF_FE91..=0xFFFF_FE97 => 1,
-            0xFFFF_FE18 => 1,
+            0xFFFF_FE18 | 0xFFFF_FD00 => 1,
             0xFFFF_FE17 | 0xFFFF_FE19..=0xFFFF_FE1F => 0,
             _ => 0,
         }
@@ -39678,9 +39786,12 @@ impl<'m> DynVm<'m> {
             0xFFFF_FF21 => Value::Num(n0.floor()),
             0xFFFF_FF22 => Value::Num(n0.ceil()),
             0xFFFF_FF23 => Value::Num(if n0 >= 0.0 {
-                (n0 + 0.5).floor()
+                let f = n0.floor();
+                if n0 - f >= 0.5 { f + 1.0 } else { f }
             } else {
-                (n0 + 0.5).ceil()
+                let f = n0.ceil();
+                let r = if f - n0 > 0.5 { f - 1.0 } else { f };
+                if r == 0.0 { -0.0 } else { r }
             }),
             // Batch NF: NaN propagates (f64::max/min skip NaN).
             0xFFFF_FF24 => Value::Num(if argv.iter().any(|v| to_number_js(v).is_nan()) {
@@ -39695,7 +39806,14 @@ impl<'m> DynVm<'m> {
             } else {
                 argv.iter().map(to_number_js).fold(f64::INFINITY, f64::min)
             }),
-            0xFFFF_FF26 => Value::Num(n0.powf(argv.get(1).map(to_number_js).unwrap_or(0.0))),
+            0xFFFF_FF26 => {
+                let e = argv.get(1).map(to_number_js).unwrap_or(0.0);
+                Value::Num(if e.is_nan() || (n0.abs() == 1.0 && e.is_infinite()) {
+                    f64::NAN
+                } else {
+                    n0.powf(e)
+                })
+            }
             0xFFFF_FFBC => {
                 // Math.hypot (Batch NF): any infinite -> +inf,
                 // else any NaN -> NaN, else scaled sqrt.
@@ -43572,6 +43690,7 @@ impl<'m> DynVm<'m> {
                 || cl.func == 0xFFFF_FE42
                 || (0xFFFF_FEB8..=0xFFFF_FEBA).contains(&cl.func)
                 || cl.func == 0xFFFF_FE21
+                || cl.func == 0xFFFF_FD00
                 || matches!(cl.func, 0xFFFF_FED7 | 0xFFFF_FED8 | 0xFFFF_FEDE)
                 || matches!(cl.func, 0xFFFF_FB08 | 0xFFFF_FB09)
                 || (0xFFFF_FB13..=0xFFFF_FB16).contains(&cl.func)
@@ -57283,6 +57402,7 @@ impl<'m> DynVm<'m> {
                             || matches!(cl.func, 0xFFFF_FF86 | 0xFFFF_FF49..=0xFFFF_FF4C)
                             || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func)
                             || cl.func == 0xFFFF_FFC7
+                            || cl.func == 0xFFFF_FD00
                             || cl.func == 0xFFFF_FE21
                             || cl.func == 0xFFFF_FE30
                             || cl.func == 0xFFFF_FEAF
@@ -57472,6 +57592,7 @@ impl<'m> DynVm<'m> {
                             || cl.func == 0xFFFF_FF0B
                             || (0xFFFF_FFCB..=0xFFFF_FFCD).contains(&cl.func)
                             || cl.func == 0xFFFF_FFC7
+                            || cl.func == 0xFFFF_FD00
                             || cl.func == 0xFFFF_FE21
                             || cl.func == 0xFFFF_FE30
                             || cl.func == 0xFFFF_FEAF
@@ -59758,6 +59879,10 @@ impl<'m> DynVm<'m> {
                     }
                     if name == "toPrecision" && matches!(obj, Value::Num(_)) {
                         stack.push(Self::sentinel_fn(0xFFFF_FE21));
+                        continue;
+                    }
+                    if name == "toExponential" && matches!(obj, Value::Num(_)) {
+                        stack.push(Self::sentinel_fn(0xFFFF_FD00));
                         continue;
                     }
                     if name == "toLocaleString" && matches!(obj, Value::Num(_)) {

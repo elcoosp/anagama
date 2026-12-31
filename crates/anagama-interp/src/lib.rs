@@ -377,7 +377,7 @@ fn incr_decimal(s: &str, d: usize) -> String {
 /// Batch PAH3: JS-exact pow (NaN exponent -> NaN, unlike IEEE
 /// which returns 1 for pow(1, NaN)).
 pub fn js_pow(a: f64, b: f64) -> f64 {
-    if b.is_nan() || (a == 1.0 && b.is_infinite()) {
+    if b.is_nan() || (a.abs() == 1.0 && b.is_infinite()) {
         f64::NAN
     } else {
         a.powf(b)
@@ -2052,7 +2052,12 @@ impl<'m> Vm<'m> {
             } else {
                 Value::Num(s.borrow().entries.len() as f64)
             })),
-            Value::Arr(a) => Ok(a.borrow().prop(name)),
+            Value::Arr(a) => Ok(if name == "length" {
+                Some(Value::Num(a.borrow().elems.len() as f64))
+            } else {
+                a.borrow().prop(name)
+            }),
+            Value::Str(s) if name == "length" => Ok(Some(Value::Num(utf16_len(s) as f64))),
             Value::Fn(cl) => Ok(cl
                 .props
                 .borrow()
@@ -2281,13 +2286,20 @@ impl<'m> Vm<'m> {
             other => other.clone(),
         };
         match &key {
-            Value::Num(n) if *n >= 0.0 && n.fract() == 0.0 => {
-                let i = *n as usize;
-                match &obj {
-                    Value::Arr(a) => Ok(a.borrow().elems.get(i).cloned().unwrap_or(Value::Void)),
-                    Value::Str(s) => Ok(utf16_char_at(s, i).map(Value::Str).unwrap_or(Value::Void)),
-                    _ => Ok(Value::Void),
+            Value::Num(n) => {
+                if *n >= 0.0 && n.fract() == 0.0 {
+                    let i = *n as usize;
+                    match &obj {
+                        Value::Arr(a) => {
+                            return Ok(a.borrow().elems.get(i).cloned().unwrap_or(Value::Void));
+                        }
+                        Value::Str(s) => {
+                            return Ok(utf16_char_at(s, i).map(Value::Str).unwrap_or(Value::Void));
+                        }
+                        _ => {}
+                    }
                 }
+                self.dyn_key_get(&obj, &Value::Str(js_num_to_string(*n)))
             }
             Value::Str(s) => {
                 if let Value::Str(st) = &obj {
@@ -2304,11 +2316,14 @@ impl<'m> Vm<'m> {
                     if let Some(i) = array_index_of(&Value::Str(s.clone())) {
                         return Ok(a.borrow().elems.get(i).cloned().unwrap_or(Value::Void));
                     }
+                    if s == "length" {
+                        return Ok(Value::Num(a.borrow().elems.len() as f64));
+                    }
                     return Ok(a.borrow().prop(s).unwrap_or(Value::Void));
                 }
                 Ok(self.get_field(&obj, s)?.unwrap_or(Value::Void))
             }
-            _ => Ok(Value::Void),
+            _ => self.dyn_key_get(&obj, &Value::Str(dyn_to_string(&key))),
         }
     }
 
@@ -4856,18 +4871,7 @@ impl<'m> Vm<'m> {
             Op::DynIndex { obj, idx } => {
                 let o = vals[*obj as usize].clone();
                 let i = vals[*idx as usize].as_num()?;
-                let r = if i >= 0.0 && i.fract() == 0.0 {
-                    let ii = i as usize;
-                    match &o {
-                        Value::Arr(a) => a.borrow().elems.get(ii).cloned().unwrap_or(Value::Void),
-                        Value::Str(s) => {
-                            utf16_char_at(s, ii).map(Value::Str).unwrap_or(Value::Void)
-                        }
-                        _ => Value::Void,
-                    }
-                } else {
-                    Value::Void
-                };
+                let r = self.dyn_key_get(&o, &Value::Num(i))?;
                 set(r, vals);
             }
             Op::SetLoc { line, column } => {
@@ -5837,6 +5841,38 @@ mod tests {
                 "undefined",
                 "b,a,c",
                 "3 3 3",
+            ]
+        );
+    }
+
+    #[test]
+    fn dynamic_any_length_and_numeric_key_properties() {
+        let (_, lines) = run_src(
+            "const s: any = \"hello\";\n\
+             const arr: any = [1, 2, 3];\n\
+             const o: any = { \"1\": \"one\", \"2.5\": \"mid\", \"-1\": \"neg\", length: 42 };\n\
+             const plain: any = { a: 1 };\n\
+             const t: any = { \"true\": \"yes\" };\n\
+             const k1: any = 1;\n\
+             const k2: any = 2.5;\n\
+             const k3: any = -1;\n\
+             const kb: any = true;\n\
+             const kk: number = 1;\n\
+             const kf: number = 2.5;\n\
+             console.log(s.length, arr.length, o.length, plain.length);\n\
+             console.log(s[\"length\"], arr[\"length\"]);\n\
+             console.log(s[k1], arr[k1], o[k1], o[k2], o[k3]);\n\
+             console.log(t[kb], plain[kb]);\n\
+             console.log(s[kk], arr[kk], o[kk], o[kf]);\n",
+        );
+        assert_eq!(
+            lines,
+            vec![
+                "5 3 42 undefined",
+                "5 3",
+                "e 2 one mid neg",
+                "yes undefined",
+                "e 2 one mid",
             ]
         );
     }
