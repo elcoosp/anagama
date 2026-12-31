@@ -5905,10 +5905,7 @@ mod tests {
              a2[k] = 1;\n\
              console.log(a2.length);\n",
         );
-        assert_eq!(
-            lines,
-            vec!["3 3", "2 undefined", "4 undefined", "1"]
-        );
+        assert_eq!(lines, vec!["3 3", "2 undefined", "4 undefined", "1"]);
     }
 
     #[test]

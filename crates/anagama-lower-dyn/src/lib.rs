@@ -16888,9 +16888,7 @@ impl<'m> DynVm<'m> {
             return Ok(false);
         }
         if !Self::is_object_value(desc) {
-            return Err(
-                self.throw_class_str("TypeError: Property description must be an object")
-            );
+            return Err(self.throw_class_str("TypeError: Property description must be an object"));
         }
         // ToPropertyDescriptor reads fields in spec order via HasProperty
         // then Get, so inherited fields and getters are honored.
@@ -16987,16 +16985,8 @@ impl<'m> DynVm<'m> {
             } else {
                 (Value::Void, Value::Void)
             };
-            let g = if has_get {
-                get_field.unwrap()
-            } else {
-                og
-            };
-            let s = if has_set {
-                set_field.unwrap()
-            } else {
-                os
-            };
+            let g = if has_get { get_field.unwrap() } else { og };
+            let s = if has_set { set_field.unwrap() } else { os };
             let mut av = anagama_interp::ArrVal::new(vec![g, s]);
             av.set_prop("__anagama_accessor", Value::Bool(true));
             Some(Value::Arr(Rc::new(RefCell::new(av))))

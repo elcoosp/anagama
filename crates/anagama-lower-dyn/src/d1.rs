@@ -13445,8 +13445,7 @@ fn lower_fn_full(
                 ByteInst::JumpIfNullish(t) => {
                     let (c, kc) = lo.pop_k()?;
                     if matches!(kc, Kind::Void | Kind::Null) {
-                        let target =
-                            *block_of.get(&(*t as usize)).ok_or("D1 bad jump target")? + 1;
+                        let target = *block_of.get(&(*t as usize)).ok_or("D1 bad jump target")? + 1;
                         lo.snapshot(target)?;
                         lo.blocks[lo.cur_block].term = LTerm::Branch {
                             block: target,
@@ -13491,8 +13490,7 @@ fn lower_fn_full(
                             }
                             _ => None,
                         };
-                        let target =
-                            *block_of.get(&(*t as usize)).ok_or("D1 bad jump target")? + 1;
+                        let target = *block_of.get(&(*t as usize)).ok_or("D1 bad jump target")? + 1;
                         if let Some(cond) = cond {
                             let else_b = lo.resume.unwrap_or(lo.cur_block + 1);
                             lo.snapshot(target)?;
