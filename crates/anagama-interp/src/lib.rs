@@ -2104,6 +2104,20 @@ impl<'m> Vm<'m> {
                 self.dyn_field_set(&v, name, val)
             }
             Value::Arr(a) => {
+                if name == "length" {
+                    let n = dyn_to_number(&val);
+                    if !n.is_finite() || n < 0.0 || n.fract() != 0.0 || n > 4_294_967_295.0 {
+                        return Err("RangeError: Invalid array length".into());
+                    }
+                    let len = n as usize;
+                    let mut b = a.borrow_mut();
+                    if len < b.elems.len() {
+                        b.elems.truncate(len);
+                    } else {
+                        b.elems.resize(len, Value::Hole);
+                    }
+                    return Ok(());
+                }
                 a.borrow_mut().set_prop(name, val);
                 Ok(())
             }
@@ -5874,6 +5888,26 @@ mod tests {
                 "yes undefined",
                 "e 2 one mid",
             ]
+        );
+    }
+
+    #[test]
+    fn dynamic_any_array_length_assignment() {
+        let (_, lines) = run_src(
+            "const arr: any = [1, 2, 3];\n\
+             console.log(arr.length, arr[2]);\n\
+             arr.length = 2;\n\
+             console.log(arr.length, arr[2]);\n\
+             arr.length = 4;\n\
+             console.log(arr.length, arr[3]);\n\
+             const a2: any = [\"a\", \"b\"];\n\
+             const k: any = \"length\";\n\
+             a2[k] = 1;\n\
+             console.log(a2.length);\n",
+        );
+        assert_eq!(
+            lines,
+            vec!["3 3", "2 undefined", "4 undefined", "1"]
         );
     }
 
