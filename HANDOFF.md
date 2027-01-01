@@ -130,6 +130,13 @@ D0 Math.pow/round/toExponential/radix conformance, T0 dynamic `.length` and
 numeric-key access); blind reviews caught and fixed toExponential dispatch and
 rounding plus std pow/round edges; workspace lib tests 757, test262 43,
 differential 54, corpus 1, soak 8, security 5 (row 1191).
+Wave 19 added D0 spec-order property descriptors (non-object rejection,
+inherited/getter fields, callable get/set, defineProperties pre-validation),
+D1 optional chaining/`??` over union families with static-non-null dead-region
+handling, and T0 dynamic array length assignment through `any`; blind review
+caught and fixed the NumStr undefined-arm and dead-RHS off-by-one; workspace
+lib tests 759, test262 43, differential 54, corpus 1, soak 8, security 5
+(row 1192).
 
 ## 1b. Follow-up defect-fix swarm (2026-12-24)
 
@@ -306,6 +313,6 @@ These are deliberate, documented gaps, not regressions:
 - Crates: 25 in the 27 envelope
 - Corpus: 496 libs (496 run, 0 pinned Err, 0 recorded divergent runs)
 - test262: 43 driver tests (D0 Node-compared cases + typed skeleton + module interop)
-- workspace lib tests: 757 (wave 18 D0/D1/T0 additions included)
+- workspace lib tests: 759 (wave 19 D0/D1/T0 additions included)
 - Gate: fmt, clippy `-D warnings`, `whizzler check --workspace`, workspace lib
   tests, test262 43, differential 54, soak 8, security 5, corpus 1 all pass.

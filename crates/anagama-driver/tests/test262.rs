@@ -8064,6 +8064,14 @@ arrDesc.value = 9;
 arrDesc.enumerable = true;
 Object.defineProperty(o2, 'd', arrDesc);
 console.log(o2.d, Object.keys(o2).join(','));
+const o3 = {};
+try { Object.defineProperties(o3, { a: { value: 1 }, b: 5 }); } catch (e) { console.log('atomic', e.name); }
+console.log('atomic-a', 'a' in o3);
+const o4 = {};
+try { Object.defineProperty(o4, 'x', { get: 5 }); } catch (e) { console.log('getter', e.name); }
+console.log('getter-a', 'x' in o4);
+const rd = []; rd.value = 8;
+console.log('reflect-arr', Reflect.defineProperty(o4, 'z', rd), o4.z);
 "##,
     ),
 ];

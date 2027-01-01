@@ -13454,10 +13454,10 @@ fn lower_fn_full(
                         terminated = true;
                     } else {
                         // Pair-backed families encode nullishness in their
-                        // tag: 0 is undefined (ArrIdx/PhiBool/Union), null
-                        // (ObjNull/NullNum/StrNull); Union also uses 1 for
-                        // null. NumStr/StrBool/RegexStr and the concrete
-                        // non-null kinds never short-circuit.
+                        // tag: 0 is undefined (ArrIdx/PhiBool/NumStr/Union),
+                        // null (NullNum/StrNull/ObjNull); Union also uses 1
+                        // for null. StrBool/RegexStr and concrete non-null
+                        // kinds never short-circuit.
                         let cond = match kc {
                             Kind::VoidNum => {
                                 let (flag, _elem) = lo.voidnum_parts(c)?;
@@ -13483,6 +13483,11 @@ fn lower_fn_full(
                                 let zero = lo.const_i(0);
                                 Some(lo.fresh(op::CMP_I, LTy::I64, flag, zero, 0, 0, 0))
                             }
+                            Kind::NumStr => {
+                                let (flag, _is3, _elem, _guarded) = lo.numstr_parts(c)?;
+                                let zero = lo.const_i(0);
+                                Some(lo.fresh(op::CMP_I, LTy::I64, flag, zero, 0, 0, 0))
+                            }
                             Kind::Union { .. } => {
                                 let (flag, _bits) = lo.union_parts(c)?;
                                 let one = lo.const_i(1);
@@ -13504,9 +13509,20 @@ fn lower_fn_full(
                             };
                             terminated = true;
                         } else {
-                            // Non-nullish kind: the shortcut stub is
-                            // unreachable, so skip it and fall through.
-                            dead_blocks.insert(target);
+                            // Non-nullish kind: the shortcut branch is
+                            // unreachable. Skip the stub and, for ??
+                            // (where the next instruction is the jump
+                            // over the right-hand side), its whole dead
+                            // right-hand region.
+                            if let Some(ByteInst::Jump(end_pc)) = f.code.get(pc) {
+                                for (i, &lp) in leaders.iter().enumerate() {
+                                    if lp >= *t as usize && lp < *end_pc as usize {
+                                        dead_blocks.insert(i + 1);
+                                    }
+                                }
+                            } else {
+                                dead_blocks.insert(target);
+                            }
                             let else_b = lo.resume.unwrap_or(lo.cur_block + 1);
                             lo.snapshot(else_b)?;
                             lo.blocks[lo.cur_block].term = LTerm::Branch {
@@ -29633,8 +29649,12 @@ function nn(c) { const n = c ? null : 3; return n ?? 9; }
 console.log(nn(1)); console.log(nn(0));
 function ns(c) { const v = c ? 3 : "s"; return v ?? "fb"; }
 console.log(ns(1)); console.log(ns(0));
+function nu2(c) { if (c) return "s"; }
+console.log(nu2(0) ?? "fb");
+function mu(a, c) { return a ?? (c ? "x" : "y"); }
+console.log(mu(3, 1), mu(3, 0));
 "#,
-            "7\n9\n1\n99\nhi\nnone\n9\n3\n3\ns\n",
+            "7\n9\n1\n99\nhi\nnone\n9\n3\n3\ns\nfb\n3 3\n",
         );
     }
 }

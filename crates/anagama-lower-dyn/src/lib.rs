@@ -16900,6 +16900,18 @@ impl<'m> DynVm<'m> {
         let set_field = self.descriptor_field(desc, "set")?;
         let has_get = get_field.is_some();
         let has_set = set_field.is_some();
+        if let Some(g) = &get_field
+            && !matches!(g, Value::Void)
+            && !self.is_callable_value(g)
+        {
+            return Err(self.throw_class_str("TypeError: Getter must be a function"));
+        }
+        if let Some(s) = &set_field
+            && !matches!(s, Value::Void)
+            && !self.is_callable_value(s)
+        {
+            return Err(self.throw_class_str("TypeError: Setter must be a function"));
+        }
         let is_accessor = has_get || has_set;
         let has_value = val_field.is_some();
         let has_writable = wr_field.is_some();
@@ -22095,7 +22107,7 @@ impl<'m> DynVm<'m> {
                 let key = argv.get(1).cloned().unwrap_or(Value::Void);
                 let k = self.property_key_name(&key)?;
                 let desc = argv.get(2).cloned().unwrap_or(Value::Void);
-                if !matches!(desc, Value::Obj { .. }) {
+                if !Self::is_object_value(&desc) {
                     return Err(
                         self.throw_class_str("TypeError: Property description must be an object")
                     );
@@ -25830,6 +25842,12 @@ impl<'m> DynVm<'m> {
                     }
                     let desc = self.field_get_value(&props, &n);
                     pending.push((n, desc));
+                }
+                for (_, desc) in &pending {
+                    if !Self::is_object_value(desc) {
+                        return Err(self
+                            .throw_class_str("TypeError: Property description must be an object"));
+                    }
                 }
                 for (n, desc) in pending {
                     self.define_own_property(&target, &n, &desc, true)?;
@@ -42844,7 +42862,7 @@ impl<'m> DynVm<'m> {
         let Some(st) = self.proxy_state_live(p, "defineProperty")? else {
             return self.define_own_property(p, name, desc, false);
         };
-        if !matches!(desc, Value::Obj { .. }) {
+        if !Self::is_object_value(desc) {
             return Err(self.proxy_type_error("Property description must be an object"));
         }
         let Some(trap) = self.proxy_trap(&st.handler, "defineProperty")? else {
